@@ -156,9 +156,8 @@ object OverlayStreamFormatter {
 
         val committedTgt = history.mapNotNull { line ->
             when {
-                line.isSelfVoice -> null
+                line.isSelfVoice || line.isSameLang -> null
                 line.targetText.isNotBlank() -> line.targetText
-                line.isSameLang -> "[同语] ${line.sourceText}"
                 else -> null
             }
         }.joinToString("\n")

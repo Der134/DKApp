@@ -14,7 +14,9 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -120,6 +122,8 @@ class OverlaySubtitleService : Service() {
     private lateinit var ttSrcMicBtn: TextView
     private lateinit var ttSrcPlaybackBtn: TextView
     private lateinit var ttSrcCallBtn: TextView
+    private lateinit var ttReturnBtn: TextView
+    private lateinit var ttSeekFillDrawable: GradientDrawable
 
     // Window 2: 4 行极简穿透条带
     private var minimalRoot: FrameLayout? = null
@@ -223,9 +227,9 @@ class OverlaySubtitleService : Service() {
         }
         expandedCardBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(26).toFloat()
-            setColor(Color.argb(212, 24, 26, 30))
-            setStroke(1, 0x26FFFFFF)
+            cornerRadius = dp(28).toFloat()
+            setColor(Color.argb(218, 19, 22, 25))
+            setStroke(1, 0x14FFFFFF)
         }
         root.background = expandedCardBg
         root.setPadding(dp(16), dp(12), dp(16), dp(14))
@@ -454,7 +458,7 @@ class OverlaySubtitleService : Service() {
     private fun buildTtInlinePanel(): LinearLayout {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillDrawable(0x22FFFFFF, radiusDp = 14)
+            background = pillDrawable(0x0DFFFFFF, radiusDp = 20)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -497,6 +501,29 @@ class OverlaySubtitleService : Service() {
         ttAlphaSeek = SeekBar(this).apply {
             max = 27
             progress = (latestSettings.overlayAlphaPercent - 65).coerceIn(0, 27)
+            splitTrack = false
+            val bgTrack = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(1).toFloat()
+                setSize(-1, dp(2))
+                setColor(0x24FFFFFF)
+            }
+            ttSeekFillDrawable = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(1).toFloat()
+                setSize(-1, dp(2))
+                setColor(0xCCB2C0CC.toInt())
+            }
+            val clip = ClipDrawable(ttSeekFillDrawable, Gravity.START, ClipDrawable.HORIZONTAL)
+            progressDrawable = LayerDrawable(arrayOf(bgTrack, clip)).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(14), dp(14))
+                setColor(Color.WHITE)
+            }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -551,18 +578,18 @@ class OverlaySubtitleService : Service() {
         srcRow.addView(ttSrcCallBtn)
 
         // 返回主界面快捷入口
-        val returnBtn = TextView(this).apply {
-            text = "↗ 打开主界面（无缝接管当前会话）"
-            setTextColor(0xFF93C5FD.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(8), dp(6), dp(8), dp(4))
+        ttReturnBtn = TextView(this).apply {
+            text = "打开主界面 · 无缝接管当前会话 ›"
+            setTextColor(0xFFB2C0CC.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(4), dp(8), dp(4), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4) }
             setOnClickListener { openMainActivitySeamless() }
         }
-        panel.addView(returnBtn)
+        panel.addView(ttReturnBtn)
 
         return panel
     }
@@ -728,7 +755,7 @@ class OverlaySubtitleService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = getStatusBarHeight() + dp(8)
+            y = latestSettings.overlayCardY.coerceAtLeast(dp(36))
         }
         root.visibility = View.GONE
         minimalRoot = root
@@ -801,6 +828,8 @@ class OverlaySubtitleService : Service() {
             closePromptPanel()
             updateSubPanelVisibility()
             expandedRoot?.visibility = View.GONE
+            minimalLp.y = expandedLp.y
+            updateViewLayoutSafe(minimalRoot, minimalLp)
             minimalRoot?.visibility = View.VISIBLE
             updateEdgeHandleVisibility()
         } else {
@@ -896,13 +925,19 @@ class OverlaySubtitleService : Service() {
 
     private fun applyOverlayStyle(s: AppSettings) {
         if (expandedRoot == null) return
+        val isGold = s.uiTheme.equals("OBSIDIAN_GOLD", ignoreCase = true)
         val alphaInt = ((s.overlayAlphaPercent.coerceIn(65, 92) / 100f) * 255f).toInt().coerceIn(150, 236)
-        expandedCardBg.setColor(Color.argb(alphaInt, 24, 26, 30))
+        val cardColor = if (isGold) Color.argb(alphaInt, 22, 19, 15) else Color.argb(alphaInt, 19, 22, 25)
+        val themeAccent = if (isGold) 0xFFC9A96E.toInt() else 0xFFB2C0CC.toInt()
+        expandedCardBg.setColor(cardColor)
+        if (::ttReturnBtn.isInitialized) ttReturnBtn.setTextColor(themeAccent)
+        if (::ttSeekFillDrawable.isInitialized) ttSeekFillDrawable.setColor(themeAccent)
+        if (::promptOutputTv.isInitialized) promptOutputTv.setTextColor(themeAccent)
 
         val fontF = s.overlayFontSizeSp.toFloat()
         sourceStreamTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontF)
         targetStreamTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontF)
-        minimalPillView.setStyle(s.overlayFontSizeSp, s.overlayAlphaPercent)
+        minimalPillView.setStyle(s.overlayFontSizeSp, s.overlayAlphaPercent, s.uiTheme)
 
         styleChip(ttFontSmallBtn, s.overlayFontSizeSp <= 14)
         styleChip(ttFontMedBtn, s.overlayFontSizeSp in 15..17)
@@ -957,6 +992,10 @@ class OverlaySubtitleService : Service() {
 
             val note = flashStatusText ?: buildString {
                 append(st.activeSourceLabel)
+                val sameLangNote = st.recentLines.lastOrNull()?.isSameLang == true && st.liveTargetText.isBlank()
+                if (sameLangNote) {
+                    append(" · 同语免译")
+                }
                 if (st.engineStatusNote.isNotBlank()) {
                     append(" · ").append(st.engineStatusNote)
                 }
@@ -1086,6 +1125,8 @@ class OverlaySubtitleService : Service() {
         }
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            background = pillDrawable(0x0DFFFFFF, radiusDp = 12)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val inner = LinearLayout(this).apply {
@@ -1110,10 +1151,11 @@ class OverlaySubtitleService : Service() {
 
     private fun styleChip(tv: TextView, selected: Boolean) {
         tv.background = pillDrawable(
-            color = if (selected) Color.WHITE else 0x28FFFFFF,
-            radiusDp = 12
+            color = if (selected) 0x26FFFFFF else Color.TRANSPARENT,
+            radiusDp = 9
         )
-        tv.setTextColor(if (selected) 0xFF111316.toInt() else Color.WHITE)
+        tv.setTextColor(if (selected) Color.WHITE else 0x99FFFFFF.toInt())
+        tv.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
     }
 
     private fun pillDrawable(color: Int, radiusDp: Int) = GradientDrawable().apply {

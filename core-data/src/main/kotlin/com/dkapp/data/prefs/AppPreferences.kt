@@ -24,7 +24,8 @@ data class AppSettings(
     val overlayCardY: Int = 240,
     val overlayHandleY: Int = 1100,
     val overlayHandleSide: String = "RIGHT",
-    val selfVoiceEnrolled: Boolean = false
+    val selfVoiceEnrolled: Boolean = false,
+    val uiTheme: String = "TITANIUM"
 )
 
 /**
@@ -141,6 +142,16 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(selfVoiceEnrolled = enrolled)
     }
 
+    fun setUiTheme(theme: String) {
+        val norm = when {
+            theme.equals("OBSIDIAN_GOLD", ignoreCase = true) -> "OBSIDIAN_GOLD"
+            theme.equals("DAYLIGHT", ignoreCase = true) -> "DAYLIGHT"
+            else -> "TITANIUM"
+        }
+        prefs.edit().putString(KEY_UI_THEME, norm).apply()
+        _settings.value = _settings.value.copy(uiTheme = norm)
+    }
+
     private fun readFromPrefs(): AppSettings {
         val rateStr = prefs.getString(KEY_DKK_CNY_RATE_STR, null)
         val rate = rateStr?.toDoubleOrNull()
@@ -166,7 +177,12 @@ class AppPreferences(context: Context) {
             overlayCardY = prefs.getInt(KEY_OVERLAY_CARD_Y, 240).coerceAtLeast(40),
             overlayHandleY = prefs.getInt(KEY_OVERLAY_HANDLE_Y, 1100).coerceAtLeast(80),
             overlayHandleSide = prefs.getString(KEY_OVERLAY_HANDLE_SIDE, "RIGHT") ?: "RIGHT",
-            selfVoiceEnrolled = prefs.getBoolean(KEY_SELF_VOICE_ENROLLED, false)
+            selfVoiceEnrolled = prefs.getBoolean(KEY_SELF_VOICE_ENROLLED, false),
+            uiTheme = when (prefs.getString(KEY_UI_THEME, "TITANIUM")) {
+                "OBSIDIAN_GOLD" -> "OBSIDIAN_GOLD"
+                "DAYLIGHT" -> "DAYLIGHT"
+                else -> "TITANIUM"
+            }
         )
     }
 
@@ -191,5 +207,6 @@ class AppPreferences(context: Context) {
         private const val KEY_OVERLAY_HANDLE_Y = "overlay_handle_y"
         private const val KEY_OVERLAY_HANDLE_SIDE = "overlay_handle_side"
         private const val KEY_SELF_VOICE_ENROLLED = "self_voice_enrolled"
+        private const val KEY_UI_THEME = "ui_theme"
     }
 }

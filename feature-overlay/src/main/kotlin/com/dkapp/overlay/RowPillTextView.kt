@@ -48,14 +48,19 @@ class RowPillTextView(context: Context) : View(context) {
     private var targetLayout: StaticLayout? = null
     private var lastLayoutWidth = -1
 
-    fun setStyle(fontSizeSp: Int, alphaPercent: Int) {
+    fun setStyle(fontSizeSp: Int, alphaPercent: Int, uiTheme: String = "TITANIUM") {
         val nextPx = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_SP,
             fontSizeSp.coerceIn(13, 22).toFloat(),
             resources.displayMetrics
         )
         val alphaInt = ((alphaPercent.coerceIn(65, 92) / 100f) * 235f).toInt().coerceIn(130, 240)
-        val nextColor = Color.argb(alphaInt, 20, 22, 26)
+        val isGold = uiTheme.equals("OBSIDIAN_GOLD", ignoreCase = true)
+        val nextColor = if (isGold) {
+            Color.argb(alphaInt, 22, 19, 15)
+        } else {
+            Color.argb(alphaInt, 16, 18, 21)
+        }
         var changed = false
         if (textPaint.textSize != nextPx) {
             textPaint.textSize = nextPx
@@ -194,8 +199,9 @@ class RowPillTextView(context: Context) : View(context) {
         val lineBottom = layout.getLineBottom(lineIdx)
         val boxHeight = (lineBottom - lineTop).toFloat() + pillPadVPx * 2
 
-        val drawLeft = paddingLeft.toFloat()
-        val drawRight = (drawLeft + pillPadHPx + (lineRight - lineLeft) + pillPadHPx).coerceAtMost(width.toFloat())
+        val pillW = (pillPadHPx + (lineRight - lineLeft) + pillPadHPx).coerceAtMost(width.toFloat())
+        val drawLeft = ((width - pillW) / 2f).coerceAtLeast(0f)
+        val drawRight = (drawLeft + pillW).coerceAtMost(width.toFloat())
         pillRect.set(drawLeft, topY, drawRight, topY + boxHeight)
         canvas.drawRoundRect(pillRect, pillRadiusPx, pillRadiusPx, pillPaint)
 

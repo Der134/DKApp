@@ -75,7 +75,17 @@
 
 ### 4. 验证截图索引
 
-- 真机验证截图按规则 6.2 仅落盘根目录 [`verification_screenshots/`](../verification_screenshots/README.md)（`p4_` 前缀），并在此列出索引链接：
-  - 尚未落地，暂无。
+- 真机验证截图按规则 6.2 仅落盘根目录 [`verification_screenshots/`](../verification_screenshots/README.md)（`p4_` 前缀），已在 OPPO Find X9 Ultra (`3B1647011PA00000`) 逐张截屏并调用 `read_file` 读图核验：
+  - [p4_main_listening.png](../verification_screenshots/p4_main_listening.png)：主舞台聆听态（单行 4 元顶栏 + 编辑式 Serif/Sans 字幕流 + 零分配 `SilkOrb` 声波球心）
+  - [p4_main_paused.png](../verification_screenshots/p4_main_paused.png)：主舞台暂停态（暖金双竖线 `||` + 计时旁「结束本场」低饱和胶囊）
+  - [p4_main_font130.png](../verification_screenshots/p4_main_font130.png)：`font_scale = 1.3` 系统大字号验证（顶栏严守单行、底栏无裁切，测后已恢复 `1.0`）
+  - [p4_drawer.png](../verification_screenshots/p4_drawer.png)：`⋯` 控制抽屉（三路音源分段切换器、本场开关、前往导航与底部「结束本场」）
+  - [p4_lang_sheet.png](../verification_screenshots/p4_lang_sheet.png)：三语听译方向底抽屉（严格绑定 `SpokenLanguage` 枚举与同语跳过逻辑）
+  - [p4_settings_voiceprint.png](../verification_screenshots/p4_settings_voiceprint.png)：设置页 3 主题切换芯片 + 72 刻线零分配 `VoiceprintCalibrationRing`
+  - [p4_review_progress.png](../verification_screenshots/p4_review_progress.png)：复盘页 `Hy-MT3-7B` 离线精校流光进度条
+  - [p4_review_refined.png](../verification_screenshots/p4_review_refined.png)：复盘页 `[7B 精校 / 1.8B 初译]` 双层对照 + 自适应倍速分段胶囊 (`0.75× / 1.0× / 1.25×`)
+  - [p4_overlay_card.png](../verification_screenshots/p4_overlay_card.png)：原生 `:feature-overlay` 展开操控卡（暗色 Token 底色、`Activities: 0`、`ViewRootImpl: 3`）
+  - [p4_overlay_tt.png](../verification_screenshots/p4_overlay_tt.png)：悬浮窗 TT 内联设置（半透明选中态、自定义细滑块与三音源切换）
+  - [p4_overlay_strip_centered.png](../verification_screenshots/p4_overlay_strip_centered.png)：4 行穿透条（垂直拖拽继承 `expandedLp.y = 488` + `RowPillTextView` 水平居中紧贴胶囊 + `NOT_FOCUSABLE | NOT_TOUCHABLE`）
 
 > **浏览说明**：HTML 样机直接用浏览器打开即可；页面外框样式依赖 Tailwind CDN，离线时只影响外框排版，手机原型内部样式均使用自带 CSS，不受离线影响。

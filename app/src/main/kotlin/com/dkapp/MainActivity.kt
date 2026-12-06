@@ -13,17 +13,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import com.dkapp.benchmark.BenchmarkLabController
 import com.dkapp.benchmark.BenchmarkLabScreen
 import com.dkapp.overlay.DkOverlayTileService
@@ -34,6 +34,8 @@ import com.dkapp.session.DailySessionScreen
 import com.dkapp.session.ModelOnboardingScreen
 import com.dkapp.session.PreMeetingScreen
 import com.dkapp.session.SettingsScreen
+import com.dkapp.ui.DkTheme
+import com.dkapp.ui.DkThemeVariant
 
 private enum class AppRoute {
     DAILY_SESSION,
@@ -108,7 +110,15 @@ class MainActivity : ComponentActivity() {
         val launchedFromTileOverlay = intent?.getBooleanExtra(DkOverlayTileService.EXTRA_LAUNCH_OVERLAY, false) == true
 
         setContent {
-            val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            val appSettings by container.appPreferences.settings.collectAsState()
+            val themeVariant = DkThemeVariant.fromKey(appSettings.uiTheme)
+            val view = LocalView.current
+            SideEffect {
+                val controller = WindowCompat.getInsetsController(window, view)
+                val useLightBars = !themeVariant.isDark
+                controller.isAppearanceLightStatusBars = useLightBars
+                controller.isAppearanceLightNavigationBars = useLightBars
+            }
             var hasMicPerm by remember {
                 mutableStateOf(
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
@@ -173,7 +183,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            MaterialTheme(colorScheme = colors) {
+            DkTheme(variant = themeVariant) {
                 when (route) {
                     AppRoute.MODEL_ONBOARDING -> {
                         ModelOnboardingScreen(

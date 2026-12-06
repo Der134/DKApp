@@ -92,4 +92,27 @@ class OverlayStreamFormatterTest {
         assertEquals("人类又扮演着", minimal.targetSegments.fixedPrefix)
         assertEquals("怎样", minimal.targetSegments.provisionalTail)
     }
+
+    @Test
+    fun `buildExpandedContent does not duplicate same-language lines`() {
+        val state = OverlaySubtitleState(
+            isSessionRunning = true,
+            sourceLang = SpokenLanguage.ZH_EN_AUTO,
+            targetLang = SpokenLanguage.ZH,
+            recentLines = listOf(
+                OverlayUtteranceLine(
+                    id = "1",
+                    sourceText = "什么东西",
+                    targetText = "",
+                    speakerLabel = "对方",
+                    isSelfVoice = false,
+                    isSameLang = true
+                )
+            )
+        )
+        val (srcSeg, tgtSeg) = OverlayStreamFormatter.buildExpandedContent(state, "")
+        assertEquals("什么东西", srcSeg.fixedPrefix)
+        assertEquals("", srcSeg.provisionalTail)
+        assertEquals("", tgtSeg.fullText)
+    }
 }

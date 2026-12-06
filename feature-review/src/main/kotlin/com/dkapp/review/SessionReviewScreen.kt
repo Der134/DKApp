@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,25 +30,26 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -64,10 +66,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +83,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.SpeakerClusteringEngine
 import com.dkapp.audio.AudioPlaybackState
@@ -91,9 +102,14 @@ import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.TrilingualLanguageRouter
 import com.dkapp.nlp.DanishEntity
 import com.dkapp.nlp.DanishEntityEngine
-import com.dkapp.nlp.EntityType
+import com.dkapp.ui.DkEntityPill
+import com.dkapp.ui.DkShimmerProgressBar
+import com.dkapp.ui.DkTheme
+import com.dkapp.ui.DkType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -102,10 +118,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 会后复盘与多格式导出详情页：
- * - 点击任意语句卡片毫秒级跳转并回放 M4A 原声，支持 0.75x / 1.0x / 1.25x 倍速与进度条拖拽；
- * - 说话人声纹筛查与重命名锁定，支持 < 0.5s 全局 HAC 层次聚类精修（缺失向量的旧录音可自动补提）；
- * - 顶部重点实体（时间 / 周数 / 金额）跳转条 + Markdown / TXT / SRT / ZIP 四格式导出与系统分享。
+ * 会后复盘与多格式导出详情页（P4 编辑式双层排版 + 7B 流光进度 + 白板胶片条灯箱）：
+ * - 点击任意语句毫秒级跳转并回放 M4A 原声，支持 0.75x / 1.0x / 1.25x 倍速与进度条拖拽；
+ * - Hy-MT3-7B 精校译文为主层，1.8B 初译可选对照为次层，支持单句重译、HAC 全局声纹重聚与四格式导出。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -120,9 +135,12 @@ fun SessionReviewScreen(
     onReleaseLiveEngines: suspend () -> Unit,
     onBack: () -> Unit
 ) {
+    val c = DkTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val isFrozen = !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
     val session by repository.observeSession(sessionId).collectAsState(initial = null)
     val utterances by repository.observeUtterances(sessionId).collectAsState(initial = emptyList())
@@ -132,6 +150,7 @@ fun SessionReviewScreen(
 
     var selectedSpeakerFilter by remember { mutableStateOf<String?>(null) }
     var isPinnedExpanded by remember { mutableStateOf(true) }
+    var showInitialDraft by remember { mutableStateOf(true) }
     var highlightedUtteranceId by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var isRefining by remember { mutableStateOf(false) }
@@ -205,6 +224,7 @@ fun SessionReviewScreen(
     }
     val attachments = remember(sessionId) { repository.listSessionAttachments(sessionId) }
     var inspectedAttachment by remember { mutableStateOf<File?>(null) }
+    val refinedCount = remember(utterances) { utterances.count { it.refinedTranslation.isNotBlank() } }
 
     fun runGlobalHacRefinement() {
         if (isRefining) return
@@ -243,87 +263,108 @@ fun SessionReviewScreen(
     }
 
     Scaffold(
+        containerColor = c.bg,
         topBar = {
-            Surface(tonalElevation = 2.dp) {
-                Column(modifier = Modifier.statusBarsPadding()) {
-                    Row(
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.s1)
+                    .statusBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "← 历史",
+                        style = DkType.meta.copy(fontSize = 13.sp),
+                        color = c.inkSecondary,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        TextButton(onClick = onBack) { Text("返回") }
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onBack)
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                    )
+                    if (session?.isRefinedBy7b == true) {
                         Text(
-                            text = session?.title ?: "复盘加载中...",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable(enabled = session != null) { showTitleEditDialog = true }
+                            text = "7B 精校 $refinedCount/${utterances.size}",
+                            style = DkType.monoMeta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent
                         )
-                        if (session?.isRefinedBy7b == true) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color(0xFF059669).copy(alpha = 0.16f)
-                            ) {
-                                Text(
-                                    text = "7B 已精校",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF059669),
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
                     }
-                    FlowRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        session?.let { s ->
-                            OutlinedButton(
-                                onClick = {
-                                    scope.launch { repository.toggleStarred(s.id, !s.isStarred) }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                                modifier = Modifier.height(32.dp)
-                            ) {
-                                Text(if (s.isStarred) "已星标" else "星标", fontSize = 12.sp)
-                            }
-                        }
+                }
+
+                Text(
+                    text = session?.title ?: "复盘加载中...",
+                    fontFamily = FontFamily.Serif,
+                    fontSize = 23.sp,
+                    lineHeight = 29.sp,
+                    color = c.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable(enabled = session != null) { showTitleEditDialog = true }
+                )
+
+                val sMeta = session
+                if (sMeta != null) {
+                    Text(
+                        text = "时长 ${formatReviewMmSs(sMeta.durationMs)} · ${speakers.size.coerceAtLeast(1)} 位发言人 · ${utterances.size} 句",
+                        style = DkType.monoMeta.copy(fontSize = 12.sp),
+                        color = c.inkMuted
+                    )
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    session?.let { s ->
                         OutlinedButton(
-                            onClick = { runGlobalHacRefinement() },
-                            enabled = !isRefining && !refinementProgress.isRunning && utterances.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text(if (isRefining) "聚类中" else "重聚声纹", fontSize = 12.sp)
-                        }
-                        OutlinedButton(
-                            onClick = { showRefineConfirmDialog = true },
-                            enabled = !refinementProgress.isRunning && utterances.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp)
+                            onClick = { scope.launch { repository.toggleStarred(s.id, !s.isStarred) } },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            border = BorderStroke(1.dp, if (s.isStarred) c.accent else c.pillBorder),
+                            modifier = Modifier.heightIn(min = 38.dp)
                         ) {
                             Text(
-                                text = if (refinementProgress.isRunning) "7B 精校中..." else "7B 离线精校",
-                                fontSize = 12.sp
+                                text = if (s.isStarred) "✦ 已星标" else "星标",
+                                fontSize = 12.sp,
+                                color = if (s.isStarred) c.accent else c.inkSecondary
                             )
                         }
-                        Button(
-                            onClick = { showExportSheet = true },
-                            enabled = session != null,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("导出", fontSize = 12.sp)
-                        }
+                    }
+                    OutlinedButton(
+                        onClick = { runGlobalHacRefinement() },
+                        enabled = !isRefining && !refinementProgress.isRunning && utterances.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        border = BorderStroke(1.dp, c.pillBorder),
+                        modifier = Modifier.heightIn(min = 38.dp)
+                    ) {
+                        Text(if (isRefining) "聚类中..." else "重聚声纹", fontSize = 12.sp, color = c.inkSecondary)
+                    }
+                    OutlinedButton(
+                        onClick = { showRefineConfirmDialog = true },
+                        enabled = !refinementProgress.isRunning && utterances.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                        modifier = Modifier.heightIn(min = 38.dp)
+                    ) {
+                        Text(
+                            text = if (refinementProgress.isRunning) "7B 精校中..." else "7B 离线精校",
+                            fontSize = 12.sp,
+                            color = c.accent
+                        )
+                    }
+                    Button(
+                        onClick = { showExportSheet = true },
+                        enabled = session != null,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.bg),
+                        modifier = Modifier.heightIn(min = 38.dp)
+                    ) {
+                        Text("导出", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -356,26 +397,27 @@ fun SessionReviewScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(c.bg)
                 .padding(innerPadding)
         ) {
             val activeMessage = statusBanner ?: playback.errorMessage
             if (!activeMessage.isNullOrBlank()) {
                 Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                    color = c.s2,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(activeMessage, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        Text(activeMessage, fontSize = 12.sp, color = c.inkSecondary, modifier = Modifier.weight(1f))
                         TextButton(
                             onClick = { statusBanner = null },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                        ) { Text("关闭", fontSize = 11.sp) }
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("关闭", fontSize = 12.sp, color = c.accent) }
                     }
                 }
             }
@@ -384,61 +426,62 @@ fun SessionReviewScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    Text("正在执行全局声纹层次聚类...", fontSize = 12.sp)
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
+                    Text("正在执行全局声纹层次聚类...", fontSize = 12.sp, color = c.inkSecondary)
                 }
             }
 
             if (refinementProgress.isRunning) {
-                Surface(
-                    color = Color(0xFF059669).copy(alpha = 0.10f),
-                    modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(c.s2)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = refinementProgress.statusMessage.ifBlank { "Hy-MT3-7B 离线精校执行中..." },
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            TextButton(
-                                onClick = {
-                                    refinementJob?.cancel()
-                                    refinementProgress = RefinementProgress(isRunning = false)
-                                    statusBanner = "已取消 7B 离线精校，已完成句已保留并释放内存"
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("取消精校", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-                            }
-                        }
+                        Text(
+                            text = refinementProgress.statusMessage.ifBlank { "Hy-MT3-7B 上下文精校执行中..." },
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.ink,
+                            modifier = Modifier.weight(1f)
+                        )
                         if (refinementProgress.totalCount > 0) {
-                            LinearProgressIndicator(
-                                progress = {
-                                    (refinementProgress.currentIndex.toFloat() / refinementProgress.totalCount.toFloat())
-                                        .coerceIn(0f, 1f)
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            Text(
+                                text = "${refinementProgress.currentIndex}/${refinementProgress.totalCount}",
+                                style = DkType.monoMeta.copy(fontSize = 12.sp),
+                                color = c.accent,
+                                modifier = Modifier.padding(horizontal = 8.dp)
                             )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        TextButton(
+                            onClick = {
+                                refinementJob?.cancel()
+                                refinementProgress = RefinementProgress(isRunning = false)
+                                statusBanner = "已取消 7B 离线精校，已完成句已保留并释放内存"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("取消", fontSize = 12.sp, color = c.warm)
                         }
                     }
+                    DkShimmerProgressBar(
+                        progress = if (refinementProgress.totalCount > 0) {
+                            refinementProgress.currentIndex.toFloat() / refinementProgress.totalCount.toFloat()
+                        } else null,
+                        frozen = isFrozen,
+                        accent = c.accent,
+                        track = c.divider
+                    )
                 }
             }
 
@@ -471,28 +514,31 @@ fun SessionReviewScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     FilterChip(
                         selected = selectedSpeakerFilter == null,
                         onClick = { selectedSpeakerFilter = null },
-                        label = { Text("全部 (${utterances.size})", fontSize = 12.sp) }
+                        label = { Text("全部 (${utterances.size})", fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = c.accent.copy(alpha = 0.22f),
+                            selectedLabelColor = c.ink
+                        )
                     )
                     speakers.forEach { spk ->
                         val count = utterances.count { it.speakerClusterId == spk.clusterId }
-                        val spkColor = parseReviewHexColor(spk.colorHex, Color(0xFF0284C7))
                         FilterChip(
                             selected = selectedSpeakerFilter == spk.clusterId,
                             onClick = {
                                 selectedSpeakerFilter = if (selectedSpeakerFilter == spk.clusterId) null else spk.clusterId
                             },
-                            label = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("${spk.displayName} ($count)", fontSize = 12.sp, color = spkColor)
-                                }
-                            }
+                            label = { Text("${spk.displayName} ($count)", fontSize = 12.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = c.accent.copy(alpha = 0.22f),
+                                selectedLabelColor = c.ink
+                            )
                         )
                     }
                     selectedSpeakerFilter?.let { cid ->
@@ -501,8 +547,39 @@ fun SessionReviewScreen(
                             onClick = { renamingSpeaker = cid to currentName },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("改名", fontSize = 12.sp)
+                            Text("改名", fontSize = 12.sp, color = c.accent)
                         }
+                    }
+                }
+            }
+
+            if (utterances.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "逐句对照",
+                        style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.4.sp),
+                        color = c.inkMuted
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.clickable { showInitialDraft = !showInitialDraft }
+                    ) {
+                        Text(
+                            text = "显示 1.8B 初译",
+                            fontSize = 12.sp,
+                            color = c.inkSecondary
+                        )
+                        Switch(
+                            checked = showInitialDraft,
+                            onCheckedChange = { showInitialDraft = it }
+                        )
                     }
                 }
             }
@@ -516,7 +593,7 @@ fun SessionReviewScreen(
                 ) {
                     Text(
                         text = if (utterances.isEmpty()) "该会话暂无字幕内容" else "当前筛选下无发言段落",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = c.inkMuted
                     )
                 }
             } else {
@@ -525,23 +602,26 @@ fun SessionReviewScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    items(filteredUtterances, key = { it.id }) { utt ->
+                    val lastIdx = filteredUtterances.lastIndex
+                    itemsIndexed(filteredUtterances, key = { _, it -> it.id }) { idx, utt ->
                         val isPlayingThis = playback.isPlaying &&
                             audioFile != null &&
                             playback.activeFilePath == audioFile.absolutePath &&
                             playback.positionMs in utt.startMs..utt.endMs.coerceAtLeast(utt.startMs + 250L)
-                        ReviewUtteranceCard(
+                        ReviewUtteranceRow(
                             utt = utt,
                             speaker = speakerMap[utt.speakerClusterId],
+                            sourceLangCode = session?.sourceLang ?: "da",
                             entities = entitiesByUttId[utt.id].orEmpty(),
+                            showInitialDraft = showInitialDraft,
                             isPlaying = isPlayingThis,
                             isHighlighted = highlightedUtteranceId == utt.id,
                             hasAudio = audioFile != null,
                             canRefine7b = !refinementProgress.isRunning && utt.danishCorrected.isNotBlank(),
-                            onCardClick = {
+                            onRowClick = {
                                 if (audioFile != null) {
                                     audioPlayer.seekAndPlay(audioFile, utt.startMs)
                                 } else {
@@ -551,6 +631,13 @@ fun SessionReviewScreen(
                             onSpeakerClick = { cid, name -> renamingSpeaker = cid to name },
                             onRefineSingleClick = { launch7bRefinement(targetUtteranceId = utt.id) }
                         )
+                        if (idx < lastIdx) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(top = 14.dp),
+                                thickness = 0.5.dp,
+                                color = c.divider
+                            )
+                        }
                     }
                 }
             }
@@ -625,13 +712,13 @@ fun SessionReviewScreen(
                         Text(
                             "精校过程严格互斥：将先卸载所有常驻语音与 1.8B 翻译模型以腾出内存，再结合「前2句 + 后1句」语境与术语表重译全篇 ${utterances.size} 句，完成后立即自动释放 7B 内存。",
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = c.inkMuted
                         )
                     } else {
                         Text(
                             "未检测到 Hy-MT3-7B GGUF 模型。\n请在电脑终端运行 scripts/download_and_push_hymt3_7b.ps1 下载 Hy-MT3-7B-Q4_K_M.gguf（~5.1GB）并推送到设备 mt_hymt3_7b/ 目录。",
                             fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.error
+                            color = c.warm
                         )
                     }
                 }
@@ -657,24 +744,27 @@ fun SessionReviewScreen(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showExportSheet = false },
-            sheetState = sheetState
+            sheetState = sheetState,
+            containerColor = c.s2,
+            contentColor = c.ink
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
                     text = "离线导出会后记录",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.ink
                 )
                 Text(
                     text = "所有文件均生成在本地沙盒 exports/ 目录，无云端传输。",
                     fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = c.inkMuted
                 )
                 SessionExportFormat.entries.forEach { format ->
                     OutlinedButton(
@@ -704,12 +794,13 @@ fun SessionReviewScreen(
                                 }
                             }
                         },
+                        border = BorderStroke(1.dp, c.pillBorder),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
+                            .heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text(format.label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(format.label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
@@ -741,33 +832,61 @@ private fun ReviewAttachmentsStrip(
     attachments: List<File>,
     onClickAttachment: (File) -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text(
-                text = "会议白板 / 议程原图附件 (${attachments.size} 张 · 点击查看大图)",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+    val c = DkTheme.colors
+    // 统一做 35% 饱和度 / 80% 明度低刺激滤镜（零运行时高斯模糊）
+    val filmFilter = remember {
+        val satMatrix = ColorMatrix().apply { setToSaturation(0.35f) }
+        val scaleMatrix = ColorMatrix(
+            floatArrayOf(
+                0.82f, 0f, 0f, 0f, 0f,
+                0f, 0.82f, 0f, 0f, 0f,
+                0f, 0f, 0.82f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(attachments, key = { it.absolutePath }) { file ->
-                    val thumb by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
-                        value = withContext(Dispatchers.IO) { decodeSampledBitmap(file, maxDimPx = 220) }
-                    }
+        )
+        satMatrix.timesAssign(scaleMatrix)
+        ColorFilter.colorMatrix(satMatrix)
+    }
+    val holeColor = c.ink.copy(alpha = 0.14f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF0A0B0D))
+            .drawBehind {
+                val holeW = 6.dp.toPx()
+                val holeH = 3.5.dp.toPx()
+                val step = 13.dp.toPx()
+                val topY = 4.dp.toPx()
+                val bottomY = size.height - holeH - 4.dp.toPx()
+                var x = 10.dp.toPx()
+                while (x + holeW < size.width) {
+                    drawRect(color = holeColor, topLeft = Offset(x, topY), size = Size(holeW, holeH))
+                    drawRect(color = holeColor, topLeft = Offset(x, bottomY), size = Size(holeW, holeH))
+                    x += step
+                }
+            }
+            .padding(vertical = 12.dp)
+    ) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 18.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            itemsIndexed(attachments, key = { _, f -> f.absolutePath }) { index, file ->
+                val thumb by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
+                    value = withContext(Dispatchers.IO) { decodeSampledBitmap(file, maxDimPx = 220) }
+                }
+                Column(
+                    modifier = Modifier
+                        .width(104.dp)
+                        .clickable { onClickAttachment(file) },
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
                     Box(
                         modifier = Modifier
-                            .size(56.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF1E293B))
-                            .clickable { onClickAttachment(file) },
+                            .size(width = 104.dp, height = 70.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0xFF17191D)),
                         contentAlignment = Alignment.Center
                     ) {
                         val bmp = thumb
@@ -776,11 +895,31 @@ private fun ReviewAttachmentsStrip(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = file.name,
                                 contentScale = ContentScale.Crop,
+                                colorFilter = filmFilter,
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.5.dp,
+                                color = c.accent
+                            )
                         }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "%02d".format(index + 1),
+                            style = DkType.monoMeta.copy(fontSize = 11.sp),
+                            color = c.inkMuted
+                        )
+                        Text(
+                            text = "白板",
+                            fontSize = 11.sp,
+                            color = c.inkMuted
+                        )
                     }
                 }
             }
@@ -820,13 +959,13 @@ private fun AttachmentPreviewDialog(
                 ) {
                     Text(
                         text = file.name,
-                        color = Color.White,
-                        fontSize = 13.sp,
+                        style = DkType.monoMeta.copy(fontSize = 12.5.sp),
+                        color = Color.White.copy(alpha = 0.72f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = onShare) { Text("分享原图", color = Color(0xFF93C5FD)) }
+                    TextButton(onClick = onShare) { Text("分享原图", color = DkTheme.colors.accent) }
                     TextButton(onClick = onDismiss) { Text("关闭", color = Color.White) }
                 }
                 Box(
@@ -874,260 +1013,229 @@ private fun ReviewPinnedEntitiesBar(
     onJump: (String) -> Unit,
     onDismiss: (String) -> Unit
 ) {
-    Surface(
-        tonalElevation = 1.dp,
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-        modifier = Modifier.fillMaxWidth()
+    val c = DkTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .heightIn(min = 38.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = c.accent.copy(alpha = 0.14f),
             modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onToggleExpand)
         ) {
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                modifier = Modifier.clickable(onClick = onToggleExpand)
+            Text(
+                text = if (expanded) "实参 ${pinned.size} ▾" else "实参 ${pinned.size} ▸",
+                style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                color = c.accent,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+        if (expanded) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = if (expanded) "重点(${pinned.size}) ▾" else "重点(${pinned.size}) ▸",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                )
-            }
-            if (expanded) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    pinned.forEach { rec ->
-                        val label = buildString {
-                            append(rec.normalizedDisplay)
-                            if (!rec.cnyApprox.isNullOrBlank()) append(" ").append(rec.cnyApprox)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.combinedClickable(
-                                onClick = { onJump(rec.utteranceId) },
-                                onLongClick = { onDismiss(rec.id) }
-                            )
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
+                pinned.forEach { rec ->
+                    DkEntityPill(
+                        entityTypeName = rec.entityType,
+                        primaryText = rec.normalizedDisplay,
+                        secondaryText = rec.cnyApprox,
+                        modifier = Modifier.combinedClickable(
+                            onClick = { onJump(rec.utteranceId) },
+                            onLongClick = { onDismiss(rec.id) }
+                        )
+                    )
                 }
-            } else {
-                Text(
-                    text = "已折叠 ${pinned.size} 条核心实参",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
+        } else {
+            Text(
+                text = "已折叠 ${pinned.size} 条核心实参",
+                fontSize = 12.sp,
+                color = c.inkMuted
+            )
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReviewUtteranceCard(
+private fun ReviewUtteranceRow(
     utt: UtteranceEntity,
     speaker: SpeakerEntity?,
+    sourceLangCode: String,
     entities: List<DanishEntity>,
+    showInitialDraft: Boolean,
     isPlaying: Boolean,
     isHighlighted: Boolean,
     hasAudio: Boolean,
     canRefine7b: Boolean,
-    onCardClick: () -> Unit,
+    onRowClick: () -> Unit,
     onSpeakerClick: (clusterId: String, currentName: String) -> Unit,
     onRefineSingleClick: () -> Unit
 ) {
-    val spkColor = parseReviewHexColor(
-        speaker?.colorHex ?: SpeakerClusteringEngine.colorForClusterId(utt.speakerClusterId),
-        Color(0xFF0284C7)
-    )
+    val c = DkTheme.colors
     val spkName = speaker?.displayName ?: SpeakerClusteringEngine.defaultDisplayName(utt.speakerClusterId)
-    val border = when {
-        isPlaying -> BorderStroke(2.dp, Color(0xFF059669))
-        isHighlighted -> BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-        utt.isKeywordAlerted -> BorderStroke(1.5.dp, Color(0xFFDC2626).copy(alpha = 0.7f))
-        else -> null
+    val configuredSource = remember(sourceLangCode) { SpokenLanguage.fromCode(sourceLangCode, SpokenLanguage.DA) }
+    val isLatinSrc = remember(utt.danishCorrected, configuredSource) {
+        TrilingualLanguageRouter.detectDominantLanguage(utt.danishCorrected, configuredSource) != SpokenLanguage.ZH
     }
+    val hasRefined = utt.refinedTranslation.isNotBlank()
+    val isSameLang = utt.translationState == TranslationStates.SAME_LANG
 
-    Card(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onCardClick),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isPlaying) Color(0xFF059669).copy(alpha = 0.10f)
-            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.50f)
-        ),
-        border = border
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = spkColor.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, spkColor.copy(alpha = 0.5f)),
-                        modifier = Modifier.clickable { onSpeakerClick(utt.speakerClusterId, spkName) }
-                    ) {
-                        Text(
-                            text = spkName,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = spkColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
-                    }
-                    Text(
-                        text = "${formatReviewMmSs(utt.startMs)} – ${formatReviewMmSs(utt.endMs)}",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (utt.isKeywordAlerted) {
-                        Text(
-                            text = "点名",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFDC2626)
-                        )
-                    }
-                }
-                Text(
-                    text = if (isPlaying) "播放中..." else if (hasAudio) "点按回听" else "无原声",
-                    fontSize = 11.sp,
-                    color = if (isPlaying) Color(0xFF059669) else MaterialTheme.colorScheme.primary
-                )
-            }
-
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (utt.refinedTranslation.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = Color(0xFF059669).copy(alpha = 0.14f)
-                    ) {
-                        Text(
-                            text = "Hy-MT3-7B 精校",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF059669),
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Text(
-                    text = if (utt.refinedTranslation.isNotBlank()) "7B 重译此句" else "7B 精校此句",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (canRefine7b) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clickable(enabled = canRefine7b, onClick = onRefineSingleClick)
-                )
-            }
-
-            Text(
-                text = utt.danishCorrected,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f)
+            .then(
+                if (isHighlighted || isPlaying) {
+                    Modifier
+                        .background(c.accent.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                } else Modifier
             )
-
-            when {
-                utt.refinedTranslation.isNotBlank() -> {
-                    Text(
-                        text = utt.refinedTranslation,
-                        fontSize = 16.sp,
-                        lineHeight = 23.sp,
-                        fontWeight = FontWeight.SemiBold
+            .drawBehind {
+                when {
+                    isPlaying -> drawLine(
+                        color = c.accent,
+                        start = Offset(-10.dp.toPx(), 2.dp.toPx()),
+                        end = Offset(-10.dp.toPx(), size.height - 2.dp.toPx()),
+                        strokeWidth = 2.dp.toPx()
                     )
-                    if (utt.chineseTranslation.isNotBlank() && utt.chineseTranslation != utt.refinedTranslation) {
-                        Text(
-                            text = "1.8B 初译: ${utt.chineseTranslation}",
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                utt.translationState == TranslationStates.SAME_LANG -> {
-                    Text(
-                        text = "（原文即目标语 · 免译）",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                else -> {
-                    Text(
-                        text = utt.chineseTranslation.ifBlank { "（未完成翻译）" },
-                        fontSize = 16.sp,
-                        lineHeight = 23.sp,
-                        fontWeight = FontWeight.SemiBold
+                    utt.isKeywordAlerted -> drawLine(
+                        color = c.warm,
+                        start = Offset(-10.dp.toPx(), 2.dp.toPx()),
+                        end = Offset(-10.dp.toPx(), size.height - 2.dp.toPx()),
+                        strokeWidth = 2.dp.toPx()
                     )
                 }
             }
+            .clickable(onClick = onRowClick),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = spkName,
+                style = DkType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                color = if (isPlaying) c.accent else c.inkSecondary,
+                modifier = Modifier.clickable { onSpeakerClick(utt.speakerClusterId, spkName) }
+            )
+            Text(
+                text = "${formatReviewMmSs(utt.startMs)} – ${formatReviewMmSs(utt.endMs)}",
+                style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                color = c.inkMuted
+            )
+            if (utt.isKeywordAlerted) {
+                Text(
+                    text = "点名",
+                    style = DkType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.warm
+                )
+            }
+            if (isSameLang) {
+                Text(
+                    text = "同语 · 免译",
+                    style = DkType.meta.copy(fontSize = 11.sp),
+                    color = c.inkMuted
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            if (hasAudio && isPlaying) {
+                Text(
+                    text = "播放中",
+                    style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                    color = c.accent
+                )
+            }
+            Text(
+                text = if (hasRefined) "7B · 重译" else "7B 精校",
+                style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                color = if (canRefine7b) c.accent else c.inkMuted,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(enabled = canRefine7b, onClick = onRefineSingleClick)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
 
-            if (entities.isNotEmpty()) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    entities.forEach { ent ->
-                        val chipColor = when (ent.type) {
-                            EntityType.TIME -> Color(0xFF0284C7)
-                            EntityType.WEEK_UGE -> Color(0xFF7C3AED)
-                            EntityType.AMOUNT -> Color(0xFF059669)
-                            EntityType.DATE -> Color(0xFF2563EB)
-                            else -> Color(0xFF475569)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = chipColor.copy(alpha = 0.12f)
-                        ) {
-                            Text(
-                                text = ent.normalizedDisplay + (ent.cnyApprox?.let { " $it" } ?: ""),
-                                fontSize = 11.sp,
-                                color = chipColor,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                            )
-                        }
+        // 原文
+        Text(
+            text = utt.danishCorrected,
+            style = if (isLatinSrc) DkType.sourceHistoryLatin.copy(fontSize = 15.sp, lineHeight = 22.sp)
+            else DkType.sourceHistoryCjk.copy(fontSize = 15.sp, lineHeight = 22.sp),
+            color = if (isSameLang) c.ink else c.ink.copy(alpha = 0.78f)
+        )
+
+        // 主层译文 + 1.8B 初译对照次层
+        when {
+            hasRefined -> {
+                Text(
+                    text = utt.refinedTranslation,
+                    style = DkType.targetPrimary.copy(fontSize = 17.5.sp, lineHeight = 27.sp),
+                    color = c.ink
+                )
+                if (showInitialDraft && utt.chineseTranslation.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "1.8B",
+                            style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                            color = c.inkMuted
+                        )
+                        Text(
+                            text = if (utt.chineseTranslation == utt.refinedTranslation) "与初译一致" else utt.chineseTranslation,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = c.inkMuted,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
+                }
+            }
+            isSameLang -> Unit
+            else -> {
+                Text(
+                    text = utt.chineseTranslation.ifBlank { "（未完成翻译）" },
+                    style = DkType.targetPrimary.copy(fontSize = 17.sp, lineHeight = 26.sp),
+                    color = c.ink
+                )
+            }
+        }
+
+        if (entities.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(top = 3.dp)
+            ) {
+                entities.forEach { ent ->
+                    DkEntityPill(
+                        type = ent.type,
+                        primaryText = ent.normalizedDisplay,
+                        secondaryText = ent.cnyApprox
+                    )
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewAudioPlaybackBar(
     audioFile: File?,
@@ -1137,24 +1245,25 @@ private fun ReviewAudioPlaybackBar(
     onSeekTo: (Long) -> Unit,
     onSpeedSelect: (Float) -> Unit
 ) {
-    Surface(tonalElevation = 6.dp) {
+    val c = DkTheme.colors
+    Surface(color = c.s1) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
         ) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            HorizontalDivider(thickness = 0.5.dp, color = c.divider)
             if (audioFile == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "当前记录仅保留文稿（M4A 原声已被清理或未生成）",
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = c.inkMuted
                     )
                 }
             } else {
@@ -1165,49 +1274,92 @@ private fun ReviewAudioPlaybackBar(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Slider(
                         value = sliderVal,
                         onValueChange = { draggingPos = it },
                         onValueChangeFinished = {
-                            draggingPos?.let { target ->
-                                onSeekTo(target.toLong())
-                            }
+                            draggingPos?.let { target -> onSeekTo(target.toLong()) }
                             draggingPos = null
                         },
                         valueRange = 0f..durMs.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = c.accent,
+                            activeTrackColor = c.accent,
+                            inactiveTrackColor = c.divider
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = onTogglePlayPause,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                            modifier = Modifier.height(36.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(if (playback.isPlaying) "暂停" else "播放原声", fontSize = 12.sp)
+                            Button(
+                                onClick = onTogglePlayPause,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.bg),
+                                modifier = Modifier.heightIn(min = 38.dp)
+                            ) {
+                                Text(
+                                    text = if (playback.isPlaying) "暂停" else "播放原声",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+
+                            Text(
+                                text = "${formatReviewMmSs(sliderVal.toLong())} / ${formatReviewMmSs(durMs)}",
+                                style = DkType.timer.copy(fontSize = 12.sp),
+                                color = c.inkSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
 
-                        Text(
-                            text = "${formatReviewMmSs(sliderVal.toLong())} / ${formatReviewMmSs(durMs)}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(0.75f, 1.0f, 1.25f).forEach { spd ->
-                                val selected = kotlin.math.abs(playback.speed - spd) < 0.05f
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = { onSpeedSelect(spd) },
-                                    label = { Text("${spd}x", fontSize = 11.sp) }
-                                )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.pillBg,
+                            border = BorderStroke(1.dp, c.pillBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf(0.75f to "0.75×", 1.0f to "1.0×", 1.25f to "1.25×").forEach { (spd, label) ->
+                                    val selected = kotlin.math.abs(playback.speed - spd) < 0.05f
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = 32.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (selected) c.accent.copy(alpha = 0.24f) else Color.Transparent)
+                                            .clickable { onSpeedSelect(spd) }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = DkType.monoMeta.copy(
+                                                fontSize = 11.5.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                            ),
+                                            color = if (selected) c.ink else c.inkMuted,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1216,6 +1368,3 @@ private fun ReviewAudioPlaybackBar(
         }
     }
 }
-
-private fun parseReviewHexColor(hex: String, fallback: Color): Color =
-    runCatching { Color(android.graphics.Color.parseColor(hex)) }.getOrDefault(fallback)
