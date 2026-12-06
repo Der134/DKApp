@@ -1,0 +1,325 @@
+package com.dkapp.data.repo
+
+import android.content.Context
+import androidx.room.withTransaction
+import com.dkapp.asr.HacRefinementResult
+import com.dkapp.asr.SpeakerClusterInput
+import com.dkapp.asr.SpeakerClusteringEngine
+import com.dkapp.asr.SpeakerMeta
+import com.dkapp.data.db.AudioSources
+import com.dkapp.data.db.DkAppDatabase
+import com.dkapp.data.db.GlossaryTermEntity
+import com.dkapp.data.db.PinnedEntityRecord
+import com.dkapp.data.db.QuickPhraseEntity
+import com.dkapp.data.db.SessionEntity
+import com.dkapp.data.db.SessionModes
+import com.dkapp.data.db.SpeakerEntity
+import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.nlp.DanishEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * 离线会话与术语/快捷短语仓储（基于 Room WAL 实时逐句落盘，日常音频 7 天滚动清理且星标豁免）。
+ */
+class SessionRepository(
+    context: Context,
+    private val db: DkAppDatabase
+) {
+    private val appContext = context.applicationContext
+    private val sessionDao = db.sessionDao()
+    private val utteranceDao = db.utteranceDao()
+    private val speakerDao = db.speakerDao()
+    private val pinnedEntityDao = db.pinnedEntityDao()
+    private val glossaryDao = db.glossaryDao()
+    private val quickPhraseDao = db.quickPhraseDao()
+
+    fun recordingsDir(): File = File(appContext.filesDir, "recordings").apply { mkdirs() }
+
+    fun observeSession(sessionId: String): Flow<SessionEntity?> = sessionDao.observeSession(sessionId)
+
+    fun observeUtterances(sessionId: String): Flow<List<UtteranceEntity>> = utteranceDao.observeUtterances(sessionId)
+
+    fun observePinnedEntities(sessionId: String): Flow<List<PinnedEntityRecord>> = pinnedEntityDao.observePinnedEntities(sessionId)
+
+    fun observeSpeakers(sessionId: String): Flow<List<SpeakerEntity>> = speakerDao.observeSpeakers(sessionId)
+
+    fun observeAllSessions(): Flow<List<SessionEntity>> = sessionDao.observeAllSessions()
+
+    fun observeAllGlossaryTerms(): Flow<List<GlossaryTermEntity>> = glossaryDao.observeAllTerms()
+
+    fun observeQuickPhrases(): Flow<List<QuickPhraseEntity>> = quickPhraseDao.observeAllPhrases()
+
+    suspend fun createSession(
+        mode: String = SessionModes.DAILY,
+        audioSource: String = AudioSources.MIC,
+        customTitle: String? = null,
+        glossarySnapshotJson: String = "[]",
+        sourceLang: String = "da",
+        targetLang: String = "zh"
+    ): SessionEntity = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val labelFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        val prefix = if (mode == SessionModes.MEETING) "会议" else "日常对话"
+        val finalTitle = customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "$prefix ${labelFmt.format(Date(now))}"
+        val audioFile = File(recordingsDir(), "rec_${now}_${id.take(6)}.m4a")
+        val entity = SessionEntity(
+            id = id,
+            mode = mode,
+            audioSource = audioSource,
+            title = finalTitle,
+            createdAt = now,
+            audioPath = audioFile.absolutePath,
+            glossarySnapshotJson = glossarySnapshotJson,
+            sourceLang = sourceLang,
+            targetLang = targetLang
+        )
+        sessionDao.upsertSession(entity)
+        entity
+    }
+
+    suspend fun getSession(sessionId: String): SessionEntity? = sessionDao.getSessionById(sessionId)
+
+    suspend fun finishSession(sessionId: String, durationMs: Long) {
+        sessionDao.finishSession(sessionId, System.currentTimeMillis(), durationMs)
+    }
+
+    /**
+     * 日常模式中途无损升级为会议模式：不中断录音、保留同一 sessionId 与音频文件。
+     */
+    suspend fun upgradeSessionToMeeting(sessionId: String) {
+        sessionDao.updateSessionMode(sessionId, SessionModes.MEETING)
+    }
+
+    suspend fun toggleStarred(sessionId: String, starred: Boolean) {
+        sessionDao.updateSessionStarred(sessionId, starred)
+    }
+
+    suspend fun updateSessionLanguagePair(sessionId: String, sourceLang: String, targetLang: String) {
+        sessionDao.updateSessionLanguagePair(sessionId, sourceLang, targetLang)
+    }
+
+    suspend fun markSessionRefinedBy7b(sessionId: String, refined: Boolean) {
+        sessionDao.updateSessionRefinedBy7b(sessionId, refined)
+    }
+
+    suspend fun updateUtteranceRefinedTranslation(utteranceId: String, refinedTranslation: String) {
+        utteranceDao.updateRefinedTranslation(utteranceId, refinedTranslation)
+    }
+
+    suspend fun upsertUtterance(utterance: UtteranceEntity) {
+        utteranceDao.upsertUtterance(utterance)
+    }
+
+    suspend fun replacePinnedEntitiesForUtterance(
+        sessionId: String,
+        utteranceId: String,
+        entities: List<DanishEntity>
+    ) {
+        pinnedEntityDao.deleteByUtterance(utteranceId)
+        val pinned = entities.filter { it.shouldPin }.mapIndexed { idx, ent ->
+            PinnedEntityRecord(
+                id = "${utteranceId}_e$idx",
+                sessionId = sessionId,
+                utteranceId = utteranceId,
+                entityType = ent.type.name,
+                rawDanish = ent.rawDanish,
+                normalizedDisplay = ent.normalizedDisplay,
+                cnyApprox = ent.cnyApprox
+            )
+        }
+        if (pinned.isNotEmpty()) {
+            pinnedEntityDao.insertAll(pinned)
+        }
+    }
+
+    suspend fun listDefaultGlossaryTerms(): List<GlossaryTermEntity> = glossaryDao.listDefaultEnabledTerms()
+
+    suspend fun listAllGlossaryTerms(): List<GlossaryTermEntity> = glossaryDao.listAllTerms()
+
+    suspend fun upsertGlossaryTerm(term: GlossaryTermEntity) {
+        glossaryDao.upsert(term)
+    }
+
+    suspend fun upsertGlossaryTerms(terms: List<GlossaryTermEntity>) {
+        if (terms.isNotEmpty()) glossaryDao.upsertAll(terms)
+    }
+
+    suspend fun setGlossaryTermEnabled(id: String, enabled: Boolean) {
+        glossaryDao.setEnabled(id, enabled)
+    }
+
+    suspend fun deleteGlossaryTerm(id: String) {
+        glossaryDao.deleteById(id)
+    }
+
+    suspend fun listUtterances(sessionId: String): List<UtteranceEntity> = utteranceDao.listUtterances(sessionId)
+
+    suspend fun listPinnedEntities(sessionId: String): List<PinnedEntityRecord> =
+        pinnedEntityDao.listPinnedEntities(sessionId)
+
+    suspend fun dismissPinnedEntity(id: String) {
+        pinnedEntityDao.dismissEntity(id)
+    }
+
+    suspend fun listSpeakers(sessionId: String): List<SpeakerEntity> = speakerDao.listSpeakers(sessionId)
+
+    suspend fun upsertSpeaker(speaker: SpeakerEntity) {
+        speakerDao.upsert(speaker)
+    }
+
+    suspend fun markUtteranceKeywordAlerted(utteranceId: String) {
+        utteranceDao.updateKeywordAlerted(utteranceId, true)
+    }
+
+    suspend fun renameSpeakerAndLock(sessionId: String, clusterId: String, displayName: String) {
+        val trimmed = displayName.trim()
+        if (trimmed.isEmpty()) return
+        if (speakerDao.listSpeakers(sessionId).none { it.clusterId == clusterId }) {
+            speakerDao.upsert(
+                SpeakerEntity(
+                    sessionId = sessionId,
+                    clusterId = clusterId,
+                    displayName = trimmed,
+                    colorHex = SpeakerClusteringEngine.colorForClusterId(clusterId),
+                    isUserLocked = true
+                )
+            )
+        } else {
+            speakerDao.renameAndLockSpeaker(sessionId, clusterId, trimmed)
+        }
+    }
+
+    /**
+     * 运行会后全局 HAC 平均链接层次声纹精修，并将最终簇归属与说话人表事务落盘。
+     */
+    suspend fun refineSessionSpeakersWithHac(sessionId: String): HacRefinementResult = withContext(Dispatchers.Default) {
+        val utterances = utteranceDao.listUtterances(sessionId)
+        val existingSpeakers = speakerDao.listSpeakers(sessionId).map { spk ->
+            SpeakerMeta(
+                clusterId = spk.clusterId,
+                displayName = spk.displayName,
+                colorHex = spk.colorHex,
+                isUserLocked = spk.isUserLocked,
+                isSelfVoice = spk.isSelfVoice
+            )
+        }
+        val inputs = utterances.map { u ->
+            SpeakerClusterInput(
+                utteranceId = u.id,
+                seqIndex = u.seqIndex,
+                currentClusterId = u.speakerClusterId,
+                embedding = SpeakerClusteringEngine.bytesToFloatArray(u.embeddingBlob)
+            )
+        }
+        val result = SpeakerClusteringEngine.refineSpeakersHac(inputs, existingSpeakers)
+        val entities = result.speakers.map { m ->
+            SpeakerEntity(
+                sessionId = sessionId,
+                clusterId = m.clusterId,
+                displayName = m.displayName,
+                colorHex = m.colorHex,
+                isUserLocked = m.isUserLocked,
+                isSelfVoice = m.isSelfVoice
+            )
+        }
+        applyRefinedSpeakers(sessionId, result.utteranceToCluster, entities)
+        result
+    }
+
+    /**
+     * 事务写入会后 HAC 层次聚类精修结果，保证说话人列表与语句归属原子同步。
+     */
+    suspend fun applyRefinedSpeakers(
+        sessionId: String,
+        utteranceToCluster: Map<String, String>,
+        finalSpeakers: List<SpeakerEntity>
+    ) {
+        db.withTransaction {
+            for ((uttId, cid) in utteranceToCluster) {
+                utteranceDao.updateSpeakerCluster(uttId, cid)
+            }
+            speakerDao.deleteBySession(sessionId)
+            if (finalSpeakers.isNotEmpty()) {
+                speakerDao.upsertAll(finalSpeakers)
+            }
+        }
+    }
+
+    suspend fun updateSessionTitle(sessionId: String, title: String) {
+        val clean = title.trim()
+        if (clean.isNotEmpty()) sessionDao.updateSessionTitle(sessionId, clean)
+    }
+
+    suspend fun deleteSession(sessionId: String) = withContext(Dispatchers.IO) {
+        val session = sessionDao.getSessionById(sessionId)
+        val path = session?.audioPath
+        if (!path.isNullOrBlank()) {
+            File(path).takeIf { it.exists() }?.delete()
+        }
+        sessionDao.deleteSessionById(sessionId)
+    }
+
+    suspend fun saveCustomQuickPhrase(category: String, chineseText: String, danishText: String) {
+        val phrase = QuickPhraseEntity(
+            id = "custom_${System.currentTimeMillis()}",
+            category = category.ifBlank { "日常" },
+            chineseText = chineseText.trim(),
+            cachedDanishText = danishText.trim(),
+            sortOrder = 1000 + (System.currentTimeMillis() % 100_000).toInt()
+        )
+        quickPhraseDao.upsert(phrase)
+    }
+
+    /**
+     * 初始化默认离线高频丹麦语快捷短语库（仅在空表时写入一次）。
+     */
+    suspend fun ensureDefaultQuickPhrases() = withContext(Dispatchers.IO) {
+        if (quickPhraseDao.count() > 0) return@withContext
+        val defaults = listOf(
+            QuickPhraseEntity("qp_1", "日常", "不好意思，请您再说一遍，说慢一点可以吗？", "Undskyld, vil du ikke godt gentage det lidt langsommere?", 1),
+            QuickPhraseEntity("qp_2", "日常", "我在学丹麦语，请您用简单一点的丹麦语或让我看中文翻译。", "Jeg er ved at lære dansk. Kan vi tage det helt stille og roligt?", 2),
+            QuickPhraseEntity("qp_3", "日常", "请问您能把时间或数字写下来给我确认一下吗？", "Kan du skrive tidspunktet eller beløbet ned for mig?", 3),
+            QuickPhraseEntity("qp_4", "出行", "请问去哥本哈根中央车站怎么走？", "Hvordan kommer man til Københavns Hovedbanegård?", 4),
+            QuickPhraseEntity("qp_5", "出行", "这班火车或地铁在下一站停吗？", "Stopper det her tog på næste station?", 5),
+            QuickPhraseEntity("qp_6", "出行", "我想买一张去这里的单程票，请刷卡支付。", "Jeg vil gerne købe en enkeltbillet hertil med kort.", 6),
+            QuickPhraseEntity("qp_7", "出行", "请问厕所在哪里？", "Undskyld, hvor ligger toilettet?", 7),
+            QuickPhraseEntity("qp_8", "餐饮", "麻烦给我一杯温水或咖啡，谢谢。", "Må jeg bede om et glas vand eller en kop kaffe, tak?", 8),
+            QuickPhraseEntity("qp_9", "餐饮", "我对花生和坚果过敏，这道菜里面有吗？", "Jeg er allergisk over for nødder. Er der nødder i denne ret?", 9),
+            QuickPhraseEntity("qp_10", "餐饮", "麻烦结账，我想用银行卡付款。", "Må vi bede om regningen? Jeg vil gerne betale med kort.", 10),
+            QuickPhraseEntity("qp_11", "就医", "我有点不舒服，这里有药店或急诊诊所吗？", "Jeg har det ikke så godt. Hvor er det nærmeste apotek eller lægevagt?", 11),
+            QuickPhraseEntity("qp_12", "就医", "请问这个药每天需要吃几次？", "Hvor mange gange om dagen skal jeg tage denne medicin?", 12),
+            QuickPhraseEntity("qp_13", "会议", "不好意思打断一下，您刚才提到的具体时间是几点几分？", "Undskyld jeg afbryder, hvilket præcist klokkeslæt mente du lige før?", 13),
+            QuickPhraseEntity("qp_14", "会议", "我们可以先确认一下第几周交付吗？", "Kan vi lige bekræfte, hvilken uge vi leverer i?", 14)
+        )
+        quickPhraseDao.upsertAll(defaults)
+    }
+
+    /**
+     * 清理超过 [retentionDays] 天的非星标日常模式 M4A 音频文件，但永久保留文字记录。
+     */
+    suspend fun cleanupExpiredDailyAudio(retentionDays: Int = 7): Int = withContext(Dispatchers.IO) {
+        val cutoffMs = System.currentTimeMillis() - retentionDays * 24L * 60L * 60L * 1000L
+        val expired = sessionDao.findExpiredUnstarredDailySessions(cutoffMs)
+        var cleaned = 0
+        for (session in expired) {
+            val path = session.audioPath
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.exists()) {
+                    f.delete()
+                }
+            }
+            sessionDao.clearSessionAudioPath(session.id)
+            cleaned++
+        }
+        cleaned
+    }
+}

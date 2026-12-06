@@ -1,0 +1,154 @@
+package com.dkapp.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface SessionDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSession(session: SessionEntity)
+
+    @Query("SELECT * FROM sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getSessionById(sessionId: String): SessionEntity?
+
+    @Query("SELECT * FROM sessions WHERE id = :sessionId LIMIT 1")
+    fun observeSession(sessionId: String): Flow<SessionEntity?>
+
+    @Query("SELECT * FROM sessions ORDER BY createdAt DESC")
+    fun observeAllSessions(): Flow<List<SessionEntity>>
+
+    @Query("UPDATE sessions SET mode = :newMode WHERE id = :sessionId")
+    suspend fun updateSessionMode(sessionId: String, newMode: String)
+
+    @Query("UPDATE sessions SET title = :title WHERE id = :sessionId")
+    suspend fun updateSessionTitle(sessionId: String, title: String)
+
+    @Query("UPDATE sessions SET isStarred = :starred WHERE id = :sessionId")
+    suspend fun updateSessionStarred(sessionId: String, starred: Boolean)
+
+    @Query("UPDATE sessions SET endedAt = :endedAt, durationMs = :durationMs WHERE id = :sessionId")
+    suspend fun finishSession(sessionId: String, endedAt: Long, durationMs: Long)
+
+    @Query("UPDATE sessions SET audioPath = NULL WHERE id = :sessionId")
+    suspend fun clearSessionAudioPath(sessionId: String)
+
+    @Query("DELETE FROM sessions WHERE id = :sessionId")
+    suspend fun deleteSessionById(sessionId: String)
+
+    @Query("SELECT * FROM sessions WHERE mode = 'DAILY' AND isStarred = 0 AND audioPath IS NOT NULL AND createdAt < :cutoffMs")
+    suspend fun findExpiredUnstarredDailySessions(cutoffMs: Long): List<SessionEntity>
+
+    @Query("UPDATE sessions SET sourceLang = :sourceLang, targetLang = :targetLang WHERE id = :sessionId")
+    suspend fun updateSessionLanguagePair(sessionId: String, sourceLang: String, targetLang: String)
+
+    @Query("UPDATE sessions SET isRefinedBy7b = :refined WHERE id = :sessionId")
+    suspend fun updateSessionRefinedBy7b(sessionId: String, refined: Boolean)
+}
+
+@Dao
+interface UtteranceDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertUtterance(utterance: UtteranceEntity)
+
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC")
+    fun observeUtterances(sessionId: String): Flow<List<UtteranceEntity>>
+
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC")
+    suspend fun listUtterances(sessionId: String): List<UtteranceEntity>
+
+    @Query("SELECT * FROM utterances WHERE id = :utteranceId LIMIT 1")
+    suspend fun getById(utteranceId: String): UtteranceEntity?
+
+    @Query("UPDATE utterances SET speakerClusterId = :clusterId WHERE id = :utteranceId")
+    suspend fun updateSpeakerCluster(utteranceId: String, clusterId: String)
+
+    @Query("UPDATE utterances SET isKeywordAlerted = :alerted WHERE id = :utteranceId")
+    suspend fun updateKeywordAlerted(utteranceId: String, alerted: Boolean)
+
+    @Query("SELECT COUNT(*) FROM utterances WHERE sessionId = :sessionId")
+    suspend fun countBySession(sessionId: String): Int
+
+    @Query("UPDATE utterances SET refinedTranslation = :refinedTranslation WHERE id = :utteranceId")
+    suspend fun updateRefinedTranslation(utteranceId: String, refinedTranslation: String)
+}
+
+@Dao
+interface SpeakerDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(speaker: SpeakerEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(speakers: List<SpeakerEntity>)
+
+    @Query("SELECT * FROM speakers WHERE sessionId = :sessionId ORDER BY clusterId ASC")
+    fun observeSpeakers(sessionId: String): Flow<List<SpeakerEntity>>
+
+    @Query("SELECT * FROM speakers WHERE sessionId = :sessionId ORDER BY clusterId ASC")
+    suspend fun listSpeakers(sessionId: String): List<SpeakerEntity>
+
+    @Query("UPDATE speakers SET displayName = :displayName, isUserLocked = 1 WHERE sessionId = :sessionId AND clusterId = :clusterId")
+    suspend fun renameAndLockSpeaker(sessionId: String, clusterId: String, displayName: String)
+
+    @Query("DELETE FROM speakers WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
+}
+
+@Dao
+interface PinnedEntityDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(records: List<PinnedEntityRecord>)
+
+    @Query("DELETE FROM pinned_entities WHERE utteranceId = :utteranceId")
+    suspend fun deleteByUtterance(utteranceId: String)
+
+    @Query("SELECT * FROM pinned_entities WHERE sessionId = :sessionId AND isDismissed = 0 ORDER BY rowid ASC")
+    fun observePinnedEntities(sessionId: String): Flow<List<PinnedEntityRecord>>
+
+    @Query("SELECT * FROM pinned_entities WHERE sessionId = :sessionId AND isDismissed = 0 ORDER BY rowid ASC")
+    suspend fun listPinnedEntities(sessionId: String): List<PinnedEntityRecord>
+
+    @Query("UPDATE pinned_entities SET isDismissed = 1 WHERE id = :id")
+    suspend fun dismissEntity(id: String)
+}
+
+@Dao
+interface GlossaryDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(term: GlossaryTermEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(terms: List<GlossaryTermEntity>)
+
+    @Query("SELECT * FROM glossary_terms WHERE enabledByDefault = 1 ORDER BY groupName, danishTerm")
+    suspend fun listDefaultEnabledTerms(): List<GlossaryTermEntity>
+
+    @Query("SELECT * FROM glossary_terms ORDER BY groupName, danishTerm")
+    suspend fun listAllTerms(): List<GlossaryTermEntity>
+
+    @Query("SELECT * FROM glossary_terms ORDER BY groupName, danishTerm")
+    fun observeAllTerms(): Flow<List<GlossaryTermEntity>>
+
+    @Query("UPDATE glossary_terms SET enabledByDefault = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean)
+
+    @Query("DELETE FROM glossary_terms WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface QuickPhraseDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(phrases: List<QuickPhraseEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(phrase: QuickPhraseEntity)
+
+    @Query("SELECT * FROM quick_phrases ORDER BY sortOrder ASC")
+    fun observeAllPhrases(): Flow<List<QuickPhraseEntity>>
+
+    @Query("SELECT COUNT(*) FROM quick_phrases")
+    suspend fun count(): Int
+}

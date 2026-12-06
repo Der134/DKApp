@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="internal_reports" path="reports/" />
+    <files-path name="internal_exports" path="exports/" />
+    <external-files-path name="external_reports" path="reports/" />
+    <cache-path name="cache_exports" path="." />
+</paths>

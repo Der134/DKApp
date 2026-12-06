@@ -1,0 +1,296 @@
+package com.dkapp.review
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.PowerManager
+import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.prefs.AppPreferences
+import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.HyMt3PromptBuilder
+import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.TrilingualLanguageRouter
+import com.dkapp.nlp.DanishEntityEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Hy-MT3-7B 会后上下文精校纯逻辑辅助器：构建前2句+后1句滑动背景窗与术语表快照解析。
+ */
+object RefinementContextBuilder {
+
+    fun buildBackgroundWindow(
+        utterances: List<UtteranceEntity>,
+        targetIndex: Int,
+        speakerNames: Map<String, String>,
+        maxChars: Int = 450
+    ): String {
+        if (targetIndex !in utterances.indices || maxChars <= 0) return ""
+        val lines = mutableListOf<String>()
+        val fromIdx = (targetIndex - 2).coerceAtLeast(0)
+        val toIdx = (targetIndex + 1).coerceAtMost(utterances.lastIndex)
+        for (i in fromIdx..toIdx) {
+            if (i == targetIndex) continue
+            val u = utterances[i]
+            val src = u.danishCorrected.trim()
+            if (src.isEmpty()) continue
+            val role = if (i < targetIndex) "前文" else "下文"
+            val spk = speakerNames[u.speakerClusterId]?.takeIf { it.isNotBlank() } ?: "说话人${u.speakerClusterId}"
+            lines += "[$role·$spk] $src"
+        }
+        val joined = lines.joinToString("\n")
+        return if (joined.length <= maxChars) joined else joined.take(maxChars).trimEnd() + "..."
+    }
+
+    fun parseGlossarySnapshot(json: String?): List<MtGlossaryPair> {
+        val trimmed = json?.trim() ?: return emptyList()
+        if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return emptyList()
+        val objRegex = Regex("""\{([^{}]*)\}""")
+        val daRegex = Regex(""""da"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+        val zhRegex = Regex(""""zh"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+        fun unescapeJson(s: String): String =
+            s.replace("\\\"", "\"").replace("\\\\", "\\").trim()
+        return buildList {
+            for (m in objRegex.findAll(trimmed)) {
+                val body = m.groupValues[1]
+                val da = daRegex.find(body)?.groupValues?.get(1)?.let(::unescapeJson).orEmpty()
+                val zh = zhRegex.find(body)?.groupValues?.get(1)?.let(::unescapeJson).orEmpty()
+                if (da.isNotEmpty() && zh.isNotEmpty()) {
+                    add(MtGlossaryPair(da, zh))
+                }
+            }
+        }
+    }
+}
+
+data class RefinementProgress(
+    val isRunning: Boolean = false,
+    val currentIndex: Int = 0,
+    val totalCount: Int = 0,
+    val lastTokensPerSec: Double = 0.0,
+    val batteryTempC: Float? = null,
+    val statusMessage: String = "",
+    val errorMessage: String? = null
+)
+
+/**
+ * 会后 / 日常对话后 Hy-MT3-7B 离线精校执行器：
+ * - 执行前强制释放一切在线驻留模型（ASR / CAM++ / 1.8B MT / TTS），为 7B 让出完整物理内存；
+ * - 逐句带前2后1滑动窗口与术语表执行官方【背景信息】指令精校，每完成一句即写入 Room WAL；
+ * - `finally` 块无条件释放 7B 句柄并执行 Scudo `M_PURGE` 物理内存归还。
+ */
+class OfflineSessionRefiner(
+    private val context: Context,
+    private val repository: SessionRepository,
+    private val registry: ModelRegistry,
+    private val preferences: AppPreferences,
+    private val mtEngine: HyMt3Engine,
+    private val releaseLiveEngines: suspend () -> Unit
+) {
+    private val appContext = context.applicationContext
+
+    suspend fun refineSession(
+        sessionId: String,
+        targetUtteranceId: String? = null,
+        onProgress: (RefinementProgress) -> Unit
+    ) = withContext(Dispatchers.Default) {
+        val gguf = registry.resolvePreferredRefine7bGguf()
+        if (gguf == null) {
+            onProgress(
+                RefinementProgress(
+                    isRunning = false,
+                    errorMessage = "未检测到 Hy-MT3-7B GGUF，请运行 scripts/download_and_push_hymt3_7b.ps1 拉取 Q4_K_M 权重并推送至 mt_hymt3_7b/"
+                )
+            )
+            return@withContext
+        }
+
+        val session = repository.getSession(sessionId)
+        if (session == null) {
+            onProgress(RefinementProgress(isRunning = false, errorMessage = "未找到对应会话记录"))
+            return@withContext
+        }
+
+        val allUtterances = repository.listUtterances(sessionId).sortedBy { it.seqIndex }
+        if (allUtterances.isEmpty()) {
+            onProgress(RefinementProgress(isRunning = false, statusMessage = "当前会话暂无可精校语句"))
+            return@withContext
+        }
+
+        val targetIndices = if (targetUtteranceId != null) {
+            val idx = allUtterances.indexOfFirst { it.id == targetUtteranceId }
+            if (idx < 0) emptyList() else listOf(idx)
+        } else {
+            allUtterances.indices.toList()
+        }
+        if (targetIndices.isEmpty()) {
+            onProgress(RefinementProgress(isRunning = false, errorMessage = "未定位到目标语句"))
+            return@withContext
+        }
+
+        val speakerNames = repository.listSpeakers(sessionId).associate { it.clusterId to it.displayName }
+        val srcLang = SpokenLanguage.fromCode(session.sourceLang, SpokenLanguage.DA)
+        val rawDstLang = SpokenLanguage.fromCode(session.targetLang, SpokenLanguage.ZH)
+        val (_, dstLang) = TrilingualLanguageRouter.normalizePair(srcLang, rawDstLang)
+        val glossary = if (srcLang == SpokenLanguage.DA && dstLang == SpokenLanguage.ZH) {
+            RefinementContextBuilder.parseGlossarySnapshot(session.glossarySnapshotJson)
+        } else {
+            emptyList()
+        }
+
+        var abortedForThermal = false
+        var completedCount = 0
+
+        try {
+            onProgress(
+                RefinementProgress(
+                    isRunning = true,
+                    currentIndex = 0,
+                    totalCount = targetIndices.size,
+                    statusMessage = "正在释放常驻引擎并为 Hy-MT3-7B 腾出物理内存..."
+                )
+            )
+            releaseLiveEngines()
+            mtEngine.release()
+            System.gc()
+            mtEngine.trimNativeMemory()
+            delay(250)
+
+            val (initTempC, _) = sampleThermal()
+            val threads = preferences.current().mtThreads.coerceIn(2, 6)
+            onProgress(
+                RefinementProgress(
+                    isRunning = true,
+                    currentIndex = 0,
+                    totalCount = targetIndices.size,
+                    batteryTempC = initTempC,
+                    statusMessage = "正在加载 ${gguf.file.name} (${ModelRegistry.formatBytes(gguf.sizeBytes)}, ${threads}核)..."
+                )
+            )
+            mtEngine.load(gguf.file, nCtx = 2048, nThreads = threads)
+
+            for ((pos, uttIdx) in targetIndices.withIndex()) {
+                if (!coroutineContext.isActive) break
+
+                val (tempC, isSevereThermal) = sampleThermal()
+                if (isSevereThermal) {
+                    abortedForThermal = true
+                    onProgress(
+                        RefinementProgress(
+                            isRunning = false,
+                            currentIndex = pos,
+                            totalCount = targetIndices.size,
+                            batteryTempC = tempC,
+                            statusMessage = "检测到设备高温 (${tempC?.let { "%.1f°C".format(it) } ?: "SEVERE"})，已安全保留已完成 $completedCount 句并暂停精校"
+                        )
+                    )
+                    break
+                }
+
+                val u = allUtterances[uttIdx]
+                val cleanText = u.danishCorrected.trim()
+                val route = TrilingualLanguageRouter.resolveTranslationDecision(cleanText, srcLang, dstLang)
+                if (cleanText.isNotEmpty() && !route.shouldSkipSameLang) {
+                    val preparedSource = if (srcLang == SpokenLanguage.DA) {
+                        DanishEntityEngine.normalizeClockTrapsForMt(cleanText)
+                    } else {
+                        cleanText
+                    }
+                    val bgWindow = RefinementContextBuilder.buildBackgroundWindow(
+                        utterances = allUtterances,
+                        targetIndex = uttIdx,
+                        speakerNames = speakerNames,
+                        maxChars = 450
+                    )
+                    val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+                        sourceText = preparedSource,
+                        backgroundContext = bgWindow,
+                        targetLang = route.effectiveTarget.mtTargetName,
+                        glossary = glossary
+                    )
+                    val res = mtEngine.translateWithRawPrompt(
+                        fullPrompt = prompt,
+                        maxTokens = 320,
+                        priorityHigh = true
+                    )
+                    if (res.translatedText.isNotBlank()) {
+                        repository.updateUtteranceRefinedTranslation(u.id, res.translatedText)
+                    }
+                    completedCount++
+                    onProgress(
+                        RefinementProgress(
+                            isRunning = true,
+                            currentIndex = pos + 1,
+                            totalCount = targetIndices.size,
+                            lastTokensPerSec = res.tokensPerSec,
+                            batteryTempC = tempC,
+                            statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size} · ${"%.1f".format(res.tokensPerSec)} tok/s"
+                        )
+                    )
+                } else {
+                    completedCount++
+                    onProgress(
+                        RefinementProgress(
+                            isRunning = true,
+                            currentIndex = pos + 1,
+                            totalCount = targetIndices.size,
+                            batteryTempC = tempC,
+                            statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size}（同语跳过）"
+                        )
+                    )
+                }
+            }
+
+            if (!abortedForThermal && targetUtteranceId == null && coroutineContext.isActive) {
+                repository.markSessionRefinedBy7b(sessionId, true)
+            }
+            if (!abortedForThermal) {
+                val (endTempC, _) = sampleThermal()
+                onProgress(
+                    RefinementProgress(
+                        isRunning = false,
+                        currentIndex = targetIndices.size,
+                        totalCount = targetIndices.size,
+                        batteryTempC = endTempC,
+                        statusMessage = "Hy-MT3-7B 离线精校完成（共处理 $completedCount 句，已完成上下文润色并释放内存）"
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            onProgress(
+                RefinementProgress(
+                    isRunning = false,
+                    errorMessage = "7B 精校异常: ${t.message ?: t::class.java.simpleName}"
+                )
+            )
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { mtEngine.release() }
+                System.gc()
+                runCatching { mtEngine.trimNativeMemory() }
+            }
+        }
+    }
+
+    private fun sampleThermal(): Pair<Float?, Boolean> {
+        val batteryIntent = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val rawTemp = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val tempC = if (rawTemp != Int.MIN_VALUE) rawTemp / 10.0f else null
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val severe = (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >= PowerManager.THERMAL_STATUS_SEVERE
+        return tempC to severe
+    }
+}

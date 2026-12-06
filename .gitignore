@@ -1,0 +1,24 @@
+*.iml
+.gradle/
+.kotlin/
+local.properties
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+**/build/
+
+# 原生第三方构建产物与大型外部权重（保留 silero_vad.onnx 与极短基准测试样本）
+third_party/llama.cpp/build*/
+models/
+models_staging/
+pianissimo_da_sherpa_int8.zip
+*.gguf
+*.nemo
+*.onnx
+*.tar.bz2
+*.zip
+*.part
+*.log
+*.hprof
+!core-asr/src/main/assets/models/silero_vad.onnx

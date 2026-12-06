@@ -1,0 +1,2182 @@
+package com.dkapp.session
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.core.content.ContextCompat
+import com.dkapp.asr.SenseVoiceAsrEngine
+import com.dkapp.asr.SpeakerClusterInput
+import com.dkapp.asr.SpeakerClusteringEngine
+import com.dkapp.asr.SpeakerMeta
+import com.dkapp.asr.VadSegment
+import com.dkapp.asr.XAsrStreamingEngine
+import com.dkapp.audio.M4aMediaCodecEncoder
+import com.dkapp.audio.MicAudioCapturer
+import com.dkapp.audio.OutputRoute
+import com.dkapp.audio.PcmRingBuffer
+import com.dkapp.audio.WavAudioLoader
+import com.dkapp.data.db.AudioSources
+import com.dkapp.data.db.GlossaryTermEntity
+import com.dkapp.data.db.PinnedEntityRecord
+import com.dkapp.data.db.QuickPhraseEntity
+import com.dkapp.data.db.SessionEntity
+import com.dkapp.data.db.SessionModes
+import com.dkapp.data.db.SpeakerEntity
+import com.dkapp.data.db.TranslationStates
+import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.data.model.ModelSlot
+import com.dkapp.data.ocr.OfflineGlossaryOcr
+import com.dkapp.data.ocr.OfflineOcrExtraction
+import com.dkapp.data.prefs.AppSettings
+import com.dkapp.mt.ActiveAsrKind
+import com.dkapp.mt.HyMt3PromptBuilder
+import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.TrilingualLanguageRouter
+import com.dkapp.nlp.DanishEntity
+import com.dkapp.nlp.DanishEntityEngine
+import com.dkapp.nlp.GlossaryEntry
+import com.dkapp.nlp.GlossaryFuzzyCorrector
+import com.dkapp.nlp.KeywordAlertMatcher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class LiveUtteranceItem(
+    val entity: UtteranceEntity,
+    val entities: List<DanishEntity>
+)
+
+data class LiveDraftState(
+    val startMs: Long,
+    val danishPreview: String,
+    val chinesePreview: String,
+    val isTranslating: Boolean = false,
+    val fixedPreview: String = "",
+    val provisionalSuffix: String = ""
+)
+
+data class SlowReplayState(
+    val isVisible: Boolean = false,
+    val isPlaying: Boolean = false,
+    val speed: Float = 0.78f,
+    val forceSpeaker: Boolean = false,
+    val headsetConnected: Boolean = false,
+    val activeRoute: OutputRoute = OutputRoute.EARPIECE,
+    val durationMs: Long = 0L,
+    val pairedDanishText: String = "",
+    val pairedChineseText: String = "",
+    val samples: FloatArray = FloatArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SlowReplayState) return false
+        return isVisible == other.isVisible &&
+            isPlaying == other.isPlaying &&
+            speed == other.speed &&
+            forceSpeaker == other.forceSpeaker &&
+            headsetConnected == other.headsetConnected &&
+            activeRoute == other.activeRoute &&
+            durationMs == other.durationMs &&
+            pairedDanishText == other.pairedDanishText &&
+            pairedChineseText == other.pairedChineseText &&
+            samples.contentEquals(other.samples)
+    }
+
+    override fun hashCode(): Int = samples.contentHashCode() + durationMs.hashCode()
+}
+
+data class PromptSpeakState(
+    val isVisible: Boolean = false,
+    val chineseInput: String = "",
+    val danishOutput: String = "",
+    val targetLang: SpokenLanguage = SpokenLanguage.DA,
+    val isTranslating: Boolean = false,
+    val isFlipped180: Boolean = false,
+    val isTtsAvailable: Boolean = false,
+    val isSynthesizingOrPlaying: Boolean = false,
+    val ttsRouteNote: String = "",
+    val selectedCategory: String = "全部",
+    val errorMessage: String? = null
+)
+
+data class DailySessionUiState(
+    val sessionId: String? = null,
+    val sessionTitle: String = "",
+    val isSessionRunning: Boolean = false,
+    val isRecordingActive: Boolean = false,
+    val isPaused: Boolean = false,
+    val isAsrInputMuted: Boolean = false,
+    val isMeetingUpgraded: Boolean = false,
+    val isStarred: Boolean = false,
+    val outdoorNoiseReduction: Boolean = false,
+    val sourceLang: SpokenLanguage = SpokenLanguage.DA,
+    val targetLang: SpokenLanguage = SpokenLanguage.ZH,
+    val activeAsrKind: ActiveAsrKind = ActiveAsrKind.PIANISSIMO_DA,
+    val elapsedMs: Long = 0L,
+    val waveformRms: Float = 0f,
+    val engineReadyStatus: String = "待机",
+    val activeQuantTag: String = "Q8_0",
+    val isWarmingModels: Boolean = false,
+    val isCamppLoaded: Boolean = false,
+    val isRefiningSpeakers: Boolean = false,
+    val utterances: List<LiveUtteranceItem> = emptyList(),
+    val speakers: Map<String, SpeakerEntity> = emptyMap(),
+    val pinnedEntities: List<PinnedEntityRecord> = emptyList(),
+    val permanentGlossary: List<GlossaryTermEntity> = emptyList(),
+    val alertKeywords: List<String> = emptyList(),
+    val latestKeywordAlert: String? = null,
+    val liveDraft: LiveDraftState? = null,
+    val redecodingUtteranceId: String? = null,
+    val slowReplay: SlowReplayState = SlowReplayState(),
+    val promptSpeak: PromptSpeakState = PromptSpeakState(),
+    val quickPhrases: List<QuickPhraseEntity> = emptyList(),
+    val settings: AppSettings = AppSettings(),
+    val errorMessage: String? = null
+)
+
+private data class AudioFrameEvent(
+    val samples: FloatArray,
+    val rms: Float,
+    val inputMuted: Boolean
+)
+
+private data class CommittedAudioSegment(
+    val seqIndex: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val archiveStartSample: Long,
+    val archiveEndSample: Long,
+    val samples: FloatArray
+)
+
+/**
+ * 日常聊天 / 出行模式核心会话协调器：
+ * - 实现冷启动 < 1.0s 开录、15s 慢放环形缓冲、60s ±2s 扩窗精解缓冲与 M4A 实时录盘；
+ * - 串联 Silero VAD 双态状态机（1.5s 灰字预览 / >4s 临时中译 / 500ms 停顿或 6.5s 上限定稿）；
+ * - 集成 DanishEntityEngine 时钟陷阱零延迟预归一化与 Hy-MT3 Q8_0 优先加载；
+ * - 实现「8 秒慢放救急」耳机/听筒/外放防回录与手动「中译丹麦语大字提词」插队 + Piper TTS 懒加载 5 分钟释放。
+ */
+class DailySessionCoordinator(
+    private val context: Context,
+    private val deps: SessionEngineDependencies
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val _uiState = MutableStateFlow(DailySessionUiState(settings = deps.preferences.current()))
+    val uiState: StateFlow<DailySessionUiState> = _uiState.asStateFlow()
+
+    // 15 秒 8s 慢放零 IO 环形缓冲 + 60 秒扩窗重译辅助环形缓冲（约 3.8MB）
+    private val replayRingBuffer = PcmRingBuffer(sampleRate = 16_000, capacitySeconds = 15)
+    private val archiveRingBuffer = PcmRingBuffer(sampleRate = 16_000, capacitySeconds = 60)
+    private val utteranceSampleMap = ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    private val capturer = MicAudioCapturer(sampleRate = 16_000, frameSize = 512)
+    private var m4aEncoder: M4aMediaCodecEncoder? = null
+    private var activeSession: SessionEntity? = null
+
+    private var audioFrameChannel: Channel<AudioFrameEvent>? = null
+    private var commitChannel: Channel<CommittedAudioSegment>? = null
+    private var xAsrLiveChannel: Channel<Pair<Long, FloatArray>?>? = null
+
+    private var frameLoopJob: Job? = null
+    private var commitLoopJob: Job? = null
+    private var xAsrLiveJob: Job? = null
+    private var previewJob: Job? = null
+    private var warmupJob: Job? = null
+    private var timerJob: Job? = null
+    private var ttsAutoUnloadJob: Job? = null
+    private var utterancesCollectJob: Job? = null
+    private var speakersCollectJob: Job? = null
+    private var pinnedCollectJob: Job? = null
+
+    private val engineLifecycleMutex = Mutex()
+
+    private val asrReady = AtomicBoolean(false)
+    private val mtReady = AtomicBoolean(false)
+    private val gtcrnReady = AtomicBoolean(false)
+    private val camppReady = AtomicBoolean(false)
+    private val isStartingSession = AtomicBoolean(false)
+    private val sessionStartedAtElapsedMs = AtomicLong(0L)
+    private val playbackGeneration = AtomicLong(0L)
+    private val vadEpochArchiveSample = AtomicLong(0L)
+    private val lastKeywordAlertAtMs = AtomicLong(0L)
+    private val onlineSpeakerTracker = SpeakerClusteringEngine.OnlineTracker(similarityThreshold = 0.62f)
+
+    @Volatile
+    private var sessionExtraGlossary: List<GlossaryEntry> = emptyList()
+
+    @Volatile
+    private var activeGlossaryEntries: List<GlossaryEntry> = emptyList()
+
+    @Volatile
+    private var activeMtGlossary: List<MtGlossaryPair> = emptyList()
+
+    @Volatile
+    private var currentUtteranceSeq = 0
+
+    @Volatile
+    private var sessionAudioSamplesWritten = 0L
+
+    init {
+        val initSettings = deps.preferences.current()
+        val (initSrc, initDst) = TrilingualLanguageRouter.normalizePair(
+            SpokenLanguage.fromCode(initSettings.sourceLangCode, SpokenLanguage.DA),
+            SpokenLanguage.fromCode(initSettings.targetLangCode, SpokenLanguage.ZH)
+        )
+        val initAsr = resolveCurrentAsrKind(initSrc, initSettings.preferredZhEnAsr)
+        val initPromptTgt = if (initSrc == SpokenLanguage.ZH && initDst == SpokenLanguage.EN) {
+            SpokenLanguage.EN
+        } else {
+            SpokenLanguage.DA
+        }
+        _uiState.update {
+            it.copy(
+                sourceLang = initSrc,
+                targetLang = initDst,
+                activeAsrKind = initAsr,
+                promptSpeak = it.promptSpeak.copy(targetLang = initPromptTgt)
+            )
+        }
+        scope.launch {
+            deps.repository.ensureDefaultQuickPhrases()
+            deps.repository.cleanupExpiredDailyAudio(retentionDays = 7)
+        }
+        scope.launch {
+            deps.repository.observeQuickPhrases().collectLatest { list ->
+                _uiState.update { it.copy(quickPhrases = list) }
+            }
+        }
+        scope.launch {
+            deps.repository.observeAllGlossaryTerms().collectLatest { list ->
+                _uiState.update { it.copy(permanentGlossary = list) }
+            }
+        }
+        scope.launch {
+            deps.preferences.settings.collectLatest { settings ->
+                capturer.highPassEnabled = settings.outdoorNoiseReduction
+                _uiState.update {
+                    it.copy(
+                        settings = settings,
+                        outdoorNoiseReduction = settings.outdoorNoiseReduction,
+                        alertKeywords = KeywordAlertMatcher.parseKeywords(settings.alertKeywordsRaw)
+                    )
+                }
+            }
+        }
+    }
+
+    fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun isCoreModelsReady(): Boolean = deps.registry.scanOverview().coreReady
+
+    private fun resolveCurrentAsrKind(source: SpokenLanguage, preferredZhEn: String): ActiveAsrKind {
+        val hasX = XAsrStreamingEngine.resolveModelFiles(deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)) != null
+        val hasSv = SenseVoiceAsrEngine.resolveModelFiles(deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)) != null
+        return TrilingualLanguageRouter.resolveAsrKind(source, preferredZhEn, hasXAsr = hasX, hasSenseVoice = hasSv)
+    }
+
+    fun setLanguagePair(source: SpokenLanguage, target: SpokenLanguage) {
+        val (normSrc, normDst) = TrilingualLanguageRouter.normalizePair(source, target)
+        val settings = deps.preferences.current()
+        val nextAsr = resolveCurrentAsrKind(normSrc, settings.preferredZhEnAsr)
+        deps.preferences.setLanguagePair(normSrc.code, normDst.code)
+
+        val defaultPromptTgt = when {
+            normDst == SpokenLanguage.EN -> SpokenLanguage.EN
+            normSrc == SpokenLanguage.EN && normDst == SpokenLanguage.ZH -> SpokenLanguage.EN
+            else -> SpokenLanguage.DA
+        }
+        val wasSameAsrKind = (_uiState.value.activeAsrKind == nextAsr)
+        _uiState.update {
+            it.copy(
+                sourceLang = normSrc,
+                targetLang = normDst,
+                activeAsrKind = nextAsr,
+                liveDraft = null,
+                errorMessage = null,
+                promptSpeak = it.promptSpeak.copy(targetLang = defaultPromptTgt)
+            )
+        }
+
+        val sid = activeSession?.id ?: _uiState.value.sessionId
+        if (sid != null) {
+            scope.launch {
+                runCatching { deps.repository.updateSessionLanguagePair(sid, normSrc.code, normDst.code) }
+            }
+        }
+        if (_uiState.value.isSessionRunning) {
+            xAsrLiveChannel?.trySend(null)
+            warmupJob?.cancel()
+            warmupJob = scope.launch {
+                engineLifecycleMutex.withLock {
+                    applyTrilingualEngineStateLocked(
+                        settings = deps.preferences.current(),
+                        source = normSrc,
+                        target = normDst,
+                        asrKind = nextAsr,
+                        loadCampp = _uiState.value.isMeetingUpgraded,
+                        forceReloadAsr = !wasSameAsrKind
+                    )
+                }
+            }
+        }
+    }
+
+    fun setPreferredZhEnAsr(engineName: String) {
+        deps.preferences.setPreferredZhEnAsr(engineName)
+        val st = _uiState.value
+        val settings = deps.preferences.current()
+        val nextAsr = resolveCurrentAsrKind(st.sourceLang, settings.preferredZhEnAsr)
+        val changed = st.activeAsrKind != nextAsr
+        _uiState.update { it.copy(activeAsrKind = nextAsr) }
+        if (st.isSessionRunning && changed) {
+            xAsrLiveChannel?.trySend(null)
+            warmupJob?.cancel()
+            warmupJob = scope.launch {
+                engineLifecycleMutex.withLock {
+                    applyTrilingualEngineStateLocked(
+                        settings = settings,
+                        source = st.sourceLang,
+                        target = st.targetLang,
+                        asrKind = nextAsr,
+                        loadCampp = st.isMeetingUpgraded,
+                        forceReloadAsr = true
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 释放全套端侧常驻模型（供会后进入 Hy-MT3-7B 离线精校前腾出完整物理内存）。
+     */
+    suspend fun releaseAllResidentEngines() {
+        val currentSession = activeSession
+        val elapsed = _uiState.value.elapsedMs
+        if (_uiState.value.isSessionRunning) {
+            haltLiveCapturePipeline(keepCommitJobAlive = false)
+            finalizeClosedSession(currentSession, elapsed)
+            AudioSessionService.stopService(appContext)
+            _uiState.update {
+                it.copy(
+                    isSessionRunning = false,
+                    isRecordingActive = false,
+                    isPaused = false,
+                    isAsrInputMuted = false,
+                    isWarmingModels = false,
+                    isCamppLoaded = false,
+                    waveformRms = 0f,
+                    liveDraft = null,
+                    engineReadyStatus = "已释放实时引擎（为 Hy-MT3-7B 让出内存）"
+                )
+            }
+        }
+        engineLifecycleMutex.withLock {
+            asrReady.set(false)
+            mtReady.set(false)
+            gtcrnReady.set(false)
+            camppReady.set(false)
+            runCatching { deps.asrEngine.release() }
+            runCatching { deps.xAsrEngine.release() }
+            runCatching { deps.senseVoiceEngine.release() }
+            runCatching { deps.camppEngine.release() }
+            runCatching { deps.piperEngine.release() }
+            runCatching { deps.gtcrnEngine.release() }
+            runCatching { deps.mtEngine.release() }
+            System.gc()
+            runCatching { deps.mtEngine.trimNativeMemory() }
+        }
+    }
+
+    fun refreshTtsAvailability() {
+        val ttsAvailable = deps.registry.scanOverview().slotStatuses
+            .firstOrNull { it.slot == ModelSlot.TTS }?.ready == true
+        _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(isTtsAvailable = ttsAvailable)) }
+    }
+
+    fun startNewDailySession(forceRestart: Boolean = false) {
+        startSessionInternal(
+            mode = SessionModes.DAILY,
+            customTitle = null,
+            explicitTerms = null,
+            alertKeywordsRaw = null,
+            forceRestart = forceRestart
+        )
+    }
+
+    fun startNewMeetingSession(
+        title: String,
+        selectedPersistentTerms: List<GlossaryTermEntity>,
+        tempSessionTerms: List<GlossaryEntry>,
+        alertKeywordsRaw: String,
+        forceRestart: Boolean = true
+    ) {
+        deps.preferences.setAlertKeywordsRaw(alertKeywordsRaw)
+        val combined = buildList {
+            for (t in selectedPersistentTerms) {
+                add(
+                    GlossaryEntry(
+                        danishTerm = t.danishTerm,
+                        preferredChinese = t.preferredChinese.takeIf { it.isNotBlank() },
+                        aliases = parseJsonArray(t.aliasesJson)
+                    )
+                )
+            }
+            addAll(tempSessionTerms)
+        }
+        startSessionInternal(
+            mode = SessionModes.MEETING,
+            customTitle = title,
+            explicitTerms = combined,
+            alertKeywordsRaw = alertKeywordsRaw,
+            forceRestart = forceRestart
+        )
+    }
+
+    private fun startSessionInternal(
+        mode: String,
+        customTitle: String?,
+        explicitTerms: List<GlossaryEntry>?,
+        alertKeywordsRaw: String?,
+        forceRestart: Boolean
+    ) {
+        if (!hasMicPermission()) {
+            _uiState.update { it.copy(errorMessage = "尚未授予麦克风权限，无法开始听译") }
+            return
+        }
+        if (!isCoreModelsReady()) {
+            _uiState.update { it.copy(errorMessage = "离线核心模型尚未齐备，请先导入模型") }
+            return
+        }
+        if (_uiState.value.isSessionRunning && !forceRestart) {
+            if (_uiState.value.isPaused) {
+                togglePauseResume()
+            }
+            return
+        }
+        if (!isStartingSession.compareAndSet(false, true)) {
+            return
+        }
+
+        val previousSession = if (forceRestart) activeSession else null
+        val previousElapsed = if (forceRestart) _uiState.value.elapsedMs else 0L
+        if (forceRestart && previousSession != null) {
+            haltLiveCapturePipeline()
+        }
+
+        scope.launch {
+            try {
+                if (previousSession != null) {
+                    finalizeClosedSession(previousSession, previousElapsed)
+                }
+                if (_uiState.value.isSessionRunning && !forceRestart) {
+                    return@launch
+                }
+                val isMeeting = (mode == SessionModes.MEETING)
+                val settings = deps.preferences.current()
+                val rawKeywords = alertKeywordsRaw ?: settings.alertKeywordsRaw
+                sessionExtraGlossary = explicitTerms ?: emptyList()
+                loadGlossaryFromDb(overrideExplicit = explicitTerms)
+                val glossarySnapshotJson = serializeGlossarySnapshot(activeGlossaryEntries)
+
+                val sessionLangPair = TrilingualLanguageRouter.normalizePair(
+                    _uiState.value.sourceLang,
+                    _uiState.value.targetLang
+                )
+                val session = deps.repository.createSession(
+                    mode = mode,
+                    audioSource = AudioSources.MIC,
+                    customTitle = customTitle,
+                    glossarySnapshotJson = glossarySnapshotJson,
+                    sourceLang = sessionLangPair.first.code,
+                    targetLang = sessionLangPair.second.code
+                )
+                activeSession = session
+                currentUtteranceSeq = 0
+                sessionAudioSamplesWritten = 0L
+                replayRingBuffer.clear()
+                archiveRingBuffer.clear()
+                vadEpochArchiveSample.set(0L)
+                utteranceSampleMap.clear()
+                asrReady.set(false)
+                mtReady.set(false)
+                gtcrnReady.set(false)
+                camppReady.set(false)
+                lastKeywordAlertAtMs.set(0L)
+                onlineSpeakerTracker.seedFromUtterances(emptyList())
+
+                if (isMeeting) {
+                    deps.repository.upsertSpeaker(
+                        SpeakerEntity(
+                            sessionId = session.id,
+                            clusterId = "A",
+                            displayName = SpeakerClusteringEngine.defaultDisplayName("A"),
+                            colorHex = SpeakerClusteringEngine.colorForClusterId("A")
+                        )
+                    )
+                }
+
+                val encoder = session.audioPath?.let { path ->
+                    M4aMediaCodecEncoder(File(path), sampleRate = 16_000, bitRate = 32_000).apply { start() }
+                }
+                m4aEncoder = encoder
+
+                // 立即配置内置 2MB Silero VAD，抢在 1.0 秒内开启物理录音与 VAD 分段
+                configureVadForCurrentState(settings.outdoorNoiseReduction, isMeeting = isMeeting)
+
+                val frameCh = Channel<AudioFrameEvent>(capacity = 512)
+                val commitCh = Channel<CommittedAudioSegment>(capacity = Channel.UNLIMITED)
+                val xLiveCh = Channel<Pair<Long, FloatArray>?>(capacity = 64)
+                audioFrameChannel = frameCh
+                commitChannel = commitCh
+                xAsrLiveChannel = xLiveCh
+
+                capturer.highPassEnabled = settings.outdoorNoiseReduction
+                capturer.asrInputMuted = false
+                capturer.start(
+                    onFrame = { floats, rms, inputMuted ->
+                        _uiState.update { state ->
+                            if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
+                                state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
+                            } else state
+                        }
+                        frameCh.trySend(AudioFrameEvent(floats, rms, inputMuted))
+                    },
+                    onError = { err ->
+                        _uiState.update { it.copy(errorMessage = "录音采集异常: ${err.message}") }
+                    }
+                )
+
+                AudioSessionService.startService(appContext)
+                sessionStartedAtElapsedMs.set(System.currentTimeMillis())
+
+                val ttsReady = deps.registry.scanOverview().slotStatuses
+                    .firstOrNull { it.slot == ModelSlot.TTS }?.ready == true
+                val preferredGguf = deps.registry.resolvePreferredGguf(settings.preferredMtQuant)
+
+                _uiState.update {
+                    it.copy(
+                        sessionId = session.id,
+                        sessionTitle = session.title,
+                        isSessionRunning = true,
+                        isRecordingActive = true,
+                        isPaused = false,
+                        isMeetingUpgraded = isMeeting,
+                        isStarred = false,
+                        elapsedMs = 0L,
+                        activeQuantTag = preferredGguf?.quantizationTag ?: settings.preferredMtQuant,
+                        isWarmingModels = true,
+                        isCamppLoaded = false,
+                        isRefiningSpeakers = false,
+                        engineReadyStatus = if (isMeeting) "会议模式已开录 · 正在加载 ASR / MT / CAM++..." else "麦克风已开录 · 正在热身端侧模型...",
+                        utterances = emptyList(),
+                        speakers = emptyMap(),
+                        pinnedEntities = emptyList(),
+                        alertKeywords = KeywordAlertMatcher.parseKeywords(rawKeywords),
+                        latestKeywordAlert = null,
+                        liveDraft = null,
+                        errorMessage = null,
+                        promptSpeak = it.promptSpeak.copy(isTtsAvailable = ttsReady)
+                    )
+                }
+
+                observeSessionUtterances(session.id)
+                observeSessionSpeakers(session.id)
+                observeSessionPinnedEntities(session.id)
+                startTimerLoop()
+                startXAsrLiveStreamLoop(xLiveCh)
+                startAudioFrameLoop(frameCh, commitCh, xLiveCh)
+                startCommitPipelineLoop(commitCh)
+                startModelWarmupAsync(settings, loadCampp = isMeeting)
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isSessionRunning = false,
+                        isRecordingActive = false,
+                        isWarmingModels = false,
+                        errorMessage = "启动会话失败: ${t.message}"
+                    )
+                }
+            } finally {
+                isStartingSession.set(false)
+            }
+        }
+    }
+
+    fun togglePauseResume() {
+        val st = _uiState.value
+        if (!st.isSessionRunning) {
+            startNewDailySession()
+            return
+        }
+        val nextPaused = !st.isPaused
+        capturer.isPaused = nextPaused
+        _uiState.update {
+            it.copy(
+                isPaused = nextPaused,
+                isRecordingActive = !nextPaused,
+                waveformRms = if (nextPaused) 0f else it.waveformRms,
+                engineReadyStatus = if (nextPaused) "已暂停收音（点击中间键继续）" else "正在聆听${it.sourceLang.displayName}..."
+            )
+        }
+        if (nextPaused) {
+            scope.launch {
+                val flushed = deps.vadEngine.flushStreaming(16_000)
+                val baseMs = _uiState.value.elapsedMs
+                val endArch = archiveRingBuffer.totalSamplesWritten()
+                for (seg in flushed) {
+                    val segMs = (seg.samples.size * 1000L) / 16_000L
+                    val seq = ++currentUtteranceSeq
+                    commitChannel?.trySend(
+                        CommittedAudioSegment(
+                            seqIndex = seq,
+                            startMs = (baseMs - segMs).coerceAtLeast(0L),
+                            endMs = baseMs,
+                            archiveStartSample = (endArch - seg.samples.size).coerceAtLeast(0L),
+                            archiveEndSample = endArch,
+                            samples = seg.samples
+                        )
+                    )
+                }
+                _uiState.update { it.copy(liveDraft = null) }
+            }
+        }
+    }
+
+    private fun haltLiveCapturePipeline(keepCommitJobAlive: Boolean = false) {
+        capturer.stop()
+        deps.playbackManager.stopCurrentPlayback()
+        previewJob?.cancel()
+        warmupJob?.cancel()
+        timerJob?.cancel()
+        frameLoopJob?.cancel()
+        xAsrLiveJob?.cancel()
+        if (!keepCommitJobAlive) {
+            commitLoopJob?.cancel()
+        }
+        utterancesCollectJob?.cancel()
+        speakersCollectJob?.cancel()
+        pinnedCollectJob?.cancel()
+
+        audioFrameChannel?.close()
+        commitChannel?.close()
+        xAsrLiveChannel?.close()
+        audioFrameChannel = null
+        commitChannel = null
+        xAsrLiveChannel = null
+
+        runCatching { m4aEncoder?.close() }
+        m4aEncoder = null
+        activeSession = null
+    }
+
+    private suspend fun finalizeClosedSession(closedSession: SessionEntity?, elapsedMs: Long) {
+        if (closedSession != null) {
+            runCatching {
+                deps.repository.finishSession(closedSession.id, elapsedMs)
+                val utts = deps.repository.listUtterances(closedSession.id)
+                if (utts.isEmpty() && !closedSession.isStarred && !closedSession.audioPath.isNullOrBlank()) {
+                    File(closedSession.audioPath!!).takeIf { it.exists() }?.delete()
+                }
+            }
+        }
+        runCatching {
+            deps.vadEngine.resetStreaming()
+            vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
+        }
+    }
+
+    fun stopSession() {
+        val currentSession = activeSession
+        val elapsed = _uiState.value.elapsedMs
+        haltLiveCapturePipeline(keepCommitJobAlive = false)
+        scope.launch {
+            finalizeClosedSession(currentSession, elapsed)
+        }
+        AudioSessionService.stopService(appContext)
+        _uiState.update {
+            it.copy(
+                isSessionRunning = false,
+                isRecordingActive = false,
+                isPaused = false,
+                isAsrInputMuted = false,
+                waveformRms = 0f,
+                liveDraft = null,
+                engineReadyStatus = "会话已结束并归档至本地数据库"
+            )
+        }
+    }
+
+    /**
+     * 停止会议录音，等待最后片段入库后执行 <0.5s 会后 HAC 全局声纹精修，并回调跳转复盘详情页。
+     */
+    fun stopSessionAndRefineForReview(onReady: (String) -> Unit) {
+        val currentSession = activeSession
+        val sid = currentSession?.id ?: _uiState.value.sessionId ?: return
+        val elapsed = _uiState.value.elapsedMs
+
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isRefiningSpeakers = true,
+                    engineReadyStatus = "正在收尾录音并执行全局声纹精修..."
+                )
+            }
+            val flushed = runCatching { deps.vadEngine.flushStreaming(16_000) }.getOrDefault(emptyList())
+            val ch = commitChannel
+            if (ch != null && flushed.isNotEmpty()) {
+                val endArch = archiveRingBuffer.totalSamplesWritten()
+                for (seg in flushed) {
+                    val seq = ++currentUtteranceSeq
+                    val durMs = (seg.samples.size * 1000L) / 16_000L
+                    ch.trySend(
+                        CommittedAudioSegment(
+                            seqIndex = seq,
+                            startMs = (elapsed - durMs).coerceAtLeast(0L),
+                            endMs = elapsed,
+                            archiveStartSample = (endArch - seg.samples.size).coerceAtLeast(0L),
+                            archiveEndSample = endArch,
+                            samples = seg.samples
+                        )
+                    )
+                }
+            }
+
+            haltLiveCapturePipeline(keepCommitJobAlive = true)
+            withTimeoutOrNull(2_000L) {
+                commitLoopJob?.join()
+            }
+            commitLoopJob?.cancel()
+            AudioSessionService.stopService(appContext)
+
+            if (currentSession != null) {
+                finalizeClosedSession(currentSession, elapsed)
+            } else {
+                runCatching { deps.repository.finishSession(sid, elapsed) }
+            }
+            val hasUtts = deps.repository.listUtterances(sid).isNotEmpty()
+            if (hasUtts) {
+                runCatching { deps.repository.refineSessionSpeakersWithHac(sid) }
+            }
+
+            _uiState.update {
+                it.copy(
+                    isSessionRunning = false,
+                    isRecordingActive = false,
+                    isPaused = false,
+                    isAsrInputMuted = false,
+                    isRefiningSpeakers = false,
+                    waveformRms = 0f,
+                    liveDraft = null,
+                    engineReadyStatus = "会议已归档并完成全局声纹聚类"
+                )
+            }
+            withContext(Dispatchers.Main) {
+                onReady(sid)
+            }
+        }
+    }
+
+    /**
+     * 录音中途无损升级为会议模式：不停麦、不断 M4A、保留同一个 sessionId，并按需懒挂载 CAM++ 声纹引擎。
+     */
+    fun upgradeToMeeting() {
+        val sid = _uiState.value.sessionId ?: return
+        if (_uiState.value.isMeetingUpgraded) return
+        scope.launch {
+            deps.repository.upgradeSessionToMeeting(sid)
+            configureVadForCurrentState(_uiState.value.outdoorNoiseReduction, isMeeting = true)
+            val existingSpeakers = deps.repository.listSpeakers(sid)
+            if (existingSpeakers.isEmpty()) {
+                deps.repository.upsertSpeaker(
+                    SpeakerEntity(
+                        sessionId = sid,
+                        clusterId = "A",
+                        displayName = SpeakerClusteringEngine.defaultDisplayName("A"),
+                        colorHex = SpeakerClusteringEngine.colorForClusterId("A")
+                    )
+                )
+            }
+            val prevUtts = deps.repository.listUtterances(sid)
+            onlineSpeakerTracker.seedFromUtterances(
+                prevUtts.map {
+                    SpeakerClusterInput(
+                        utteranceId = it.id,
+                        seqIndex = it.seqIndex,
+                        currentClusterId = it.speakerClusterId,
+                        embedding = SpeakerClusteringEngine.bytesToFloatArray(it.embeddingBlob)
+                    )
+                }
+            )
+            observeSessionSpeakers(sid)
+            observeSessionPinnedEntities(sid)
+            _uiState.update {
+                it.copy(
+                    isMeetingUpgraded = true,
+                    engineReadyStatus = "已无缝升级为会议模式（正在挂载 CAM++ 声纹）"
+                )
+            }
+            ensureCamppLoadedAsync()
+        }
+    }
+
+    fun renameSpeaker(clusterId: String, newName: String) {
+        val sid = _uiState.value.sessionId ?: return
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            deps.repository.renameSpeakerAndLock(sid, clusterId, clean)
+        }
+    }
+
+    fun dismissPinnedEntity(entityId: String) {
+        scope.launch {
+            deps.repository.dismissPinnedEntity(entityId)
+        }
+    }
+
+    suspend fun recognizeGlossaryImage(uri: Uri): OfflineOcrExtraction =
+        OfflineGlossaryOcr.extractFromImageUri(appContext, uri)
+
+    fun saveGlossaryTerm(
+        danish: String,
+        chinese: String,
+        aliasesCsv: String,
+        persistent: Boolean,
+        groupName: String = "会议术语"
+    ) {
+        val cleanDa = danish.trim()
+        if (cleanDa.isEmpty()) return
+        val cleanZh = chinese.trim()
+        val aliases = aliasesCsv.split(",", "，", "\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals(cleanDa, ignoreCase = true) }
+
+        scope.launch {
+            if (persistent) {
+                val aliasesArr = JSONArray().apply { aliases.forEach { put(it) } }.toString()
+                deps.repository.upsertGlossaryTerm(
+                    GlossaryTermEntity(
+                        id = "gt_${cleanDa.lowercase().hashCode()}_${UUID.randomUUID().toString().take(4)}",
+                        groupName = groupName,
+                        danishTerm = cleanDa,
+                        preferredChinese = cleanZh,
+                        aliasesJson = aliasesArr,
+                        isPersistent = true,
+                        enabledByDefault = true
+                    )
+                )
+            }
+            val newEntry = GlossaryEntry(
+                danishTerm = cleanDa,
+                preferredChinese = cleanZh.ifBlank { null },
+                aliases = aliases
+            )
+            injectSessionGlossaryTerms(listOf(newEntry))
+        }
+    }
+
+    fun setGlossaryTermEnabled(id: String, enabled: Boolean) {
+        scope.launch {
+            deps.repository.setGlossaryTermEnabled(id, enabled)
+            loadGlossaryFromDb()
+        }
+    }
+
+    fun deleteGlossaryTerm(id: String) {
+        scope.launch {
+            deps.repository.deleteGlossaryTerm(id)
+            loadGlossaryFromDb()
+        }
+    }
+
+    fun injectSessionGlossaryTerms(entries: List<GlossaryEntry>) {
+        if (entries.isEmpty()) return
+        val mergedExtra = linkedMapOf<String, GlossaryEntry>()
+        for (e in sessionExtraGlossary) mergedExtra[e.danishTerm.lowercase()] = e
+        for (e in entries) mergedExtra[e.danishTerm.lowercase()] = e
+        sessionExtraGlossary = mergedExtra.values.toList()
+        scope.launch {
+            loadGlossaryFromDb()
+            if (mtReady.get()) {
+                val st = _uiState.value
+                val g = if (st.sourceLang == SpokenLanguage.DA && st.targetLang == SpokenLanguage.ZH) {
+                    activeMtGlossary
+                } else emptyList()
+                runCatching { deps.mtEngine.warmupPrefix(st.targetLang.mtTargetName, g) }
+            }
+        }
+    }
+
+    fun updateAlertKeywords(raw: String) {
+        deps.preferences.setAlertKeywordsRaw(raw)
+        _uiState.update { it.copy(alertKeywords = KeywordAlertMatcher.parseKeywords(raw)) }
+    }
+
+    fun clearLatestKeywordAlert() {
+        _uiState.update { it.copy(latestKeywordAlert = null) }
+    }
+
+    fun testKeywordHapticAlert() {
+        triggerKeywordHaptics(matchedKeyword = "测试点名", bypassCooldown = true)
+    }
+
+    private fun triggerKeywordHaptics(matchedKeyword: String, bypassCooldown: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val prev = lastKeywordAlertAtMs.get()
+        if (!bypassCooldown && now - prev < 8_000L) return
+        if (!bypassCooldown && !lastKeywordAlertAtMs.compareAndSet(prev, now)) return
+
+        _uiState.update { it.copy(latestKeywordAlert = matchedKeyword) }
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return@runCatching
+
+            if (!vibrator.hasVibrator()) return@runCatching
+            val effect = if (vibrator.hasAmplitudeControl()) {
+                VibrationEffect.createWaveform(longArrayOf(0L, 45L, 70L, 65L), intArrayOf(0, 180, 0, 255), -1)
+            } else {
+                VibrationEffect.createOneShot(80L, VibrationEffect.DEFAULT_AMPLITUDE)
+            }
+            vibrator.vibrate(effect)
+        }
+    }
+
+    fun toggleOutdoorNoiseReduction() {
+        val next = !_uiState.value.outdoorNoiseReduction
+        deps.preferences.setOutdoorNoiseReduction(next)
+        capturer.highPassEnabled = next
+        scope.launch {
+            configureVadForCurrentState(next, _uiState.value.isMeetingUpgraded)
+            if (next && !gtcrnReady.get()) {
+                val gtcrnFile = deps.registry.resolveGtcrnModelFile()
+                if (gtcrnFile != null) {
+                    runCatching {
+                        deps.gtcrnEngine.load(gtcrnFile, 1)
+                        gtcrnReady.set(true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleStarred() {
+        val sid = _uiState.value.sessionId ?: return
+        val next = !_uiState.value.isStarred
+        scope.launch {
+            deps.repository.toggleStarred(sid, next)
+            _uiState.update { it.copy(isStarred = next) }
+        }
+    }
+
+    fun updatePreferredMtQuant(quant: String) {
+        deps.preferences.setPreferredMtQuant(quant)
+        val settings = deps.preferences.current()
+        if (_uiState.value.isSessionRunning) {
+            scope.launch {
+                val targetGguf = deps.registry.resolvePreferredGguf(settings.preferredMtQuant) ?: return@launch
+                if (deps.mtEngine.currentModelPath() != targetGguf.file.absolutePath) {
+                    _uiState.update { it.copy(engineReadyStatus = "正在热切换 Hy-MT3 ${targetGguf.quantizationTag}...") }
+                    runCatching {
+                        val st = _uiState.value
+                        val g = if (st.sourceLang == SpokenLanguage.DA && st.targetLang == SpokenLanguage.ZH) {
+                            activeMtGlossary
+                        } else emptyList()
+                        deps.mtEngine.load(targetGguf.file, nCtx = 2048, nThreads = settings.mtThreads)
+                        deps.mtEngine.warmupPrefix(st.targetLang.mtTargetName, g)
+                        _uiState.update {
+                            it.copy(
+                                activeQuantTag = targetGguf.quantizationTag,
+                                engineReadyStatus = "已切换为 ${targetGguf.quantizationTag}"
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(errorMessage = "切换量化失败: ${err.message}") }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== 8 秒慢放救急 ====================
+
+    fun openSlowReplay() {
+        val samples = replayRingBuffer.readLastSeconds(8.0f)
+        if (samples.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "暂无可回放的最近语音（请先录制几秒丹麦语）") }
+            return
+        }
+        val durationMs = (samples.size * 1000L) / 16_000L
+        val currentElapsed = _uiState.value.elapsedMs
+        val windowStart = (currentElapsed - 8_500L).coerceAtLeast(0L)
+        val recentUtterances = _uiState.value.utterances.filter {
+            it.entity.endMs >= windowStart
+        }.takeLast(3)
+
+        val pairedDa = buildString {
+            recentUtterances.forEach { append(it.entity.danishCorrected).append(" ") }
+            _uiState.value.liveDraft?.danishPreview?.takeIf { it.isNotBlank() }?.let { append(it) }
+        }.trim().ifBlank { "（最近 8 秒原始声波缓冲）" }
+
+        val pairedZh = buildString {
+            recentUtterances.forEach {
+                if (it.entity.chineseTranslation.isNotBlank()) append(it.entity.chineseTranslation).append(" ")
+            }
+            _uiState.value.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }?.let { append(it) }
+        }.trim()
+
+        val headset = deps.playbackManager.isHeadsetConnected()
+        val forceSpk = _uiState.value.slowReplay.forceSpeaker
+        val route = deps.playbackManager.resolveRoute(forceSpk)
+        val speed = _uiState.value.slowReplay.speed
+
+        _uiState.update {
+            it.copy(
+                slowReplay = SlowReplayState(
+                    isVisible = true,
+                    isPlaying = true,
+                    speed = speed,
+                    forceSpeaker = forceSpk,
+                    headsetConnected = headset,
+                    activeRoute = route,
+                    durationMs = durationMs,
+                    pairedDanishText = pairedDa,
+                    pairedChineseText = pairedZh,
+                    samples = samples
+                )
+            )
+        }
+        playSlowSamples(samples, speed, forceSpk)
+    }
+
+    fun replaySlowAgain(speed: Float? = null, forceSpeaker: Boolean? = null) {
+        val cur = _uiState.value.slowReplay
+        val targetSpeed = speed ?: cur.speed
+        val targetForceSpeaker = forceSpeaker ?: cur.forceSpeaker
+        val headset = deps.playbackManager.isHeadsetConnected()
+        val route = deps.playbackManager.resolveRoute(targetForceSpeaker)
+        _uiState.update {
+            it.copy(
+                slowReplay = it.slowReplay.copy(
+                    speed = targetSpeed,
+                    forceSpeaker = targetForceSpeaker,
+                    headsetConnected = headset,
+                    activeRoute = route,
+                    isPlaying = true
+                )
+            )
+        }
+        if (cur.samples.isNotEmpty()) {
+            playSlowSamples(cur.samples, targetSpeed, targetForceSpeaker)
+        }
+    }
+
+    fun closeSlowReplay() {
+        deps.playbackManager.stopCurrentPlayback()
+        capturer.asrInputMuted = false
+        _uiState.update {
+            it.copy(
+                isAsrInputMuted = false,
+                slowReplay = it.slowReplay.copy(isVisible = false, isPlaying = false)
+            )
+        }
+    }
+
+    private fun playSlowSamples(samples: FloatArray, speed: Float, forceSpeaker: Boolean) {
+        val gen = playbackGeneration.incrementAndGet()
+        scope.launch {
+            try {
+                deps.playbackManager.playSlowReplay(
+                    samples = samples,
+                    sampleRate = 16_000,
+                    speed = speed,
+                    forceSpeaker = forceSpeaker,
+                    onMuteAsrChanged = { muted ->
+                        if (playbackGeneration.get() == gen || !muted) {
+                            capturer.asrInputMuted = muted
+                            _uiState.update { it.copy(isAsrInputMuted = muted) }
+                        }
+                    },
+                    onFinished = {
+                        if (playbackGeneration.get() == gen) {
+                            _uiState.update { it.copy(slowReplay = it.slowReplay.copy(isPlaying = false)) }
+                        }
+                    }
+                )
+            } catch (_: CancellationException) {
+                // 用户切外放/重放/收起主动取消上一条音轨属于正常流程，不提示报错
+            } catch (err: Throwable) {
+                if (playbackGeneration.get() == gen) {
+                    capturer.asrInputMuted = false
+                    _uiState.update {
+                        it.copy(
+                            isAsrInputMuted = false,
+                            slowReplay = it.slowReplay.copy(isPlaying = false),
+                            errorMessage = "慢放回放失败: ${err.message}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== 手动中译丹麦语大字提词 + Piper TTS 懒加载 ====================
+
+    fun openPromptSpeak() {
+        refreshTtsAvailability()
+        _uiState.update {
+            it.copy(promptSpeak = it.promptSpeak.copy(isVisible = true, errorMessage = null))
+        }
+    }
+
+    fun closePromptSpeak() {
+        deps.playbackManager.stopCurrentPlayback()
+        capturer.asrInputMuted = false
+        _uiState.update {
+            it.copy(
+                isAsrInputMuted = false,
+                promptSpeak = it.promptSpeak.copy(isVisible = false, isSynthesizingOrPlaying = false)
+            )
+        }
+    }
+
+    fun updatePromptChineseInput(text: String) {
+        _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(chineseInput = text, errorMessage = null)) }
+    }
+
+    fun selectPromptCategory(cat: String) {
+        _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(selectedCategory = cat)) }
+    }
+
+    fun setPromptTargetLang(target: SpokenLanguage) {
+        val safeTarget = if (target == SpokenLanguage.EN) SpokenLanguage.EN else SpokenLanguage.DA
+        _uiState.update {
+            it.copy(
+                promptSpeak = it.promptSpeak.copy(
+                    targetLang = safeTarget,
+                    danishOutput = "",
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun togglePromptFlip180() {
+        _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(isFlipped180 = !it.promptSpeak.isFlipped180)) }
+    }
+
+    fun applyQuickPhrase(phrase: QuickPhraseEntity) {
+        _uiState.update {
+            it.copy(
+                promptSpeak = it.promptSpeak.copy(
+                    chineseInput = phrase.chineseText,
+                    danishOutput = phrase.cachedDanishText,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun saveCurrentPromptAsQuickPhrase(category: String = "日常") {
+        val zh = _uiState.value.promptSpeak.chineseInput.trim()
+        val da = _uiState.value.promptSpeak.danishOutput.trim()
+        if (zh.isBlank() || da.isBlank()) return
+        scope.launch {
+            deps.repository.saveCustomQuickPhrase(category, zh, da)
+        }
+    }
+
+    /**
+     * 高优先级插队翻译「中 -> 丹」大字提词（清空并抢占排队中的日常/会议丹->中句）。
+     */
+    fun translatePromptChineseToDanish() {
+        val zh = _uiState.value.promptSpeak.chineseInput.trim()
+        if (zh.isEmpty()) return
+        val promptTargetLang = _uiState.value.promptSpeak.targetLang
+        scope.launch {
+            _uiState.update {
+                it.copy(promptSpeak = it.promptSpeak.copy(isTranslating = true, danishOutput = "", errorMessage = null))
+            }
+            runCatching {
+                ensureMtEngineLoaded()
+                val res = deps.mtEngine.translate(
+                    sourceText = zh,
+                    targetLang = promptTargetLang.mtTargetName,
+                    glossary = emptyList(),
+                    usePrefixCache = false,
+                    maxTokens = 128,
+                    priorityHigh = true,
+                    onTokenStream = { piece ->
+                        _uiState.update { st ->
+                            st.copy(promptSpeak = st.promptSpeak.copy(danishOutput = st.promptSpeak.danishOutput + piece))
+                        }
+                    }
+                )
+                _uiState.update { st ->
+                    st.copy(
+                        promptSpeak = st.promptSpeak.copy(
+                            danishOutput = res.translatedText,
+                            isTranslating = false
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    st.copy(
+                        promptSpeak = st.promptSpeak.copy(
+                            isTranslating = false,
+                            errorMessage = "提词翻译失败: ${err.message}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 按需懒加载 Piper TTS 合成并朗读丹麦语；空闲 5 分钟后自动释放 C++ 内存。
+     */
+    fun playPromptTts(playToOtherPerson: Boolean) {
+        val danish = _uiState.value.promptSpeak.danishOutput.trim()
+        if (danish.isEmpty()) return
+        ttsAutoUnloadJob?.cancel()
+        val gen = playbackGeneration.incrementAndGet()
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    promptSpeak = it.promptSpeak.copy(
+                        isSynthesizingOrPlaying = true,
+                        errorMessage = null,
+                        ttsRouteNote = if (playToOtherPerson) {
+                            "外放给对方听（实时收音已自动静音防回录）"
+                        } else if (deps.playbackManager.isHeadsetConnected()) {
+                            "耳机跟读中（前台收音保持不断）"
+                        } else {
+                            "听筒贴耳跟读中（防串入麦克风）"
+                        }
+                    )
+                )
+            }
+            try {
+                val ttsDir = deps.registry.resolveSlotDir(ModelSlot.TTS)
+                if (!deps.piperEngine.isLoaded()) {
+                    deps.piperEngine.load(ttsDir, numThreads = 2)
+                }
+                val syn = deps.piperEngine.synthesize(danish, speed = 0.96f)
+                deps.playbackManager.playTtsAudio(
+                    samples = syn.samples,
+                    sampleRate = syn.sampleRate,
+                    playToOtherPerson = playToOtherPerson,
+                    onMuteAsrChanged = { muted ->
+                        if (playbackGeneration.get() == gen || !muted) {
+                            capturer.asrInputMuted = muted
+                            _uiState.update { st -> st.copy(isAsrInputMuted = muted) }
+                        }
+                    },
+                    onFinished = {
+                        if (playbackGeneration.get() == gen) {
+                            _uiState.update { st ->
+                                st.copy(promptSpeak = st.promptSpeak.copy(isSynthesizingOrPlaying = false))
+                            }
+                        }
+                    }
+                )
+                scheduleTtsAutoUnload()
+            } catch (_: CancellationException) {
+                // 正常取消不报错
+            } catch (err: Throwable) {
+                if (playbackGeneration.get() == gen) {
+                    capturer.asrInputMuted = false
+                    _uiState.update { st ->
+                        st.copy(
+                            isAsrInputMuted = false,
+                            promptSpeak = st.promptSpeak.copy(
+                                isSynthesizingOrPlaying = false,
+                                errorMessage = "Piper 朗读失败: ${err.message}"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleTtsAutoUnload() {
+        ttsAutoUnloadJob?.cancel()
+        val idleMinutes = deps.preferences.current().ttsAutoUnloadMinutes
+        ttsAutoUnloadJob = scope.launch {
+            delay(idleMinutes * 60_000L)
+            deps.piperEngine.release()
+            deps.mtEngine.trimNativeMemory()
+        }
+    }
+
+    // ==================== 低置信度 ±2s 扩窗重新精解 ====================
+
+    fun redecodeUtterance(utteranceId: String) {
+        val currentItem = _uiState.value.utterances.firstOrNull { it.entity.id == utteranceId } ?: return
+        val session = activeSession ?: return
+        scope.launch {
+            _uiState.update { it.copy(redecodingUtteranceId = utteranceId) }
+            runCatching {
+                val range = utteranceSampleMap[utteranceId]
+                val paddingSamples = 2 * 16_000L
+                val expandedSamples = if (range != null) {
+                    archiveRingBuffer.readRangeByAbsoluteSamples(
+                        startSample = (range.first - paddingSamples).coerceAtLeast(0L),
+                        endSample = range.second + paddingSamples
+                    )
+                } else null
+
+                val audioForDecode = expandedSamples ?: run {
+                    // 环形缓冲已覆盖时回退尝试文件窗口（已结束会话可用）
+                    val path = session.audioPath
+                    if (!path.isNullOrBlank() && !_uiState.value.isSessionRunning) {
+                        WavAudioLoader.decodeFileWindowTo16kMono(
+                            File(path),
+                            startMs = (currentItem.entity.startMs - 2000L).coerceAtLeast(0L),
+                            endMs = currentItem.entity.endMs + 2000L
+                        )
+                    } else FloatArray(0)
+                }
+
+                if (audioForDecode.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            redecodingUtteranceId = null,
+                            errorMessage = "该句音频已滚出内存缓冲，请结束会话后在复盘页对 M4A 原声重解"
+                        )
+                    }
+                    return@launch
+                }
+
+                val settings = deps.preferences.current()
+                val stSnapshot = _uiState.value
+                val srcLang = stSnapshot.sourceLang
+                val dstLang = stSnapshot.targetLang
+                val asrKind = stSnapshot.activeAsrKind
+                val decodeRes = decodeWithActiveAsr(asrKind, srcLang, audioForDecode, settings.asrThreads)
+                val rawText = decodeRes.text.ifBlank { currentItem.entity.danishRaw }
+                val corrText = if (srcLang == SpokenLanguage.DA) {
+                    GlossaryFuzzyCorrector.correct(rawText, activeGlossaryEntries).correctedText
+                } else {
+                    rawText
+                }
+                val entities = if (srcLang == SpokenLanguage.DA) {
+                    DanishEntityEngine.extractEntities(
+                        corrText,
+                        dkkToCnyRate = settings.dkkToCnyRate,
+                        includeCnyApprox = true
+                    )
+                } else {
+                    emptyList()
+                }
+                val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
+                val finalState: String
+                val finalTranslation: String
+                if (route.shouldSkipSameLang) {
+                    finalState = TranslationStates.SAME_LANG
+                    finalTranslation = ""
+                } else {
+                    val mtSourceCopy = if (srcLang == SpokenLanguage.DA) {
+                        DanishEntityEngine.normalizeClockTrapsForMt(corrText, entities)
+                    } else {
+                        corrText
+                    }
+                    val activeGlossary = if (srcLang == SpokenLanguage.DA && route.effectiveTarget == SpokenLanguage.ZH) {
+                        activeMtGlossary
+                    } else emptyList()
+                    ensureMtEngineLoaded()
+                    val mtRes = deps.mtEngine.translate(
+                        sourceText = mtSourceCopy,
+                        targetLang = route.effectiveTarget.mtTargetName,
+                        glossary = activeGlossary,
+                        usePrefixCache = true,
+                        maxTokens = 320,
+                        priorityHigh = true
+                    )
+                    finalState = TranslationStates.DONE
+                    finalTranslation = mtRes.translatedText
+                }
+
+                val updatedEntity = currentItem.entity.copy(
+                    danishRaw = rawText,
+                    danishCorrected = corrText,
+                    chineseTranslation = finalTranslation,
+                    translationState = finalState,
+                    avgConfidence = decodeRes.estimatedConfidence,
+                    isLowConfidence = false
+                )
+                deps.repository.upsertUtterance(updatedEntity)
+                deps.repository.replacePinnedEntitiesForUtterance(session.id, updatedEntity.id, entities)
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorMessage = "扩窗重解失败: ${err.message}") }
+            }
+            _uiState.update { it.copy(redecodingUtteranceId = null) }
+        }
+    }
+
+    // ==================== 内部实时管线：音频采集 / VAD 双态 / 定稿翻译 ====================
+
+    private fun startXAsrLiveStreamLoop(xLiveCh: Channel<Pair<Long, FloatArray>?>) {
+        xAsrLiveJob?.cancel()
+        xAsrLiveJob = scope.launch {
+            for (msg in xLiveCh) {
+                if (!isActive) break
+                if (msg == null) {
+                    runCatching { deps.xAsrEngine.resetStream() }
+                    continue
+                }
+                val stSnapshot = _uiState.value
+                if (stSnapshot.activeAsrKind != ActiveAsrKind.XASR_ZH_EN || !asrReady.get()) continue
+                val (startMs, chunk) = msg
+                runCatching {
+                    val step = deps.xAsrEngine.feedChunk(chunk, 16_000)
+                    if (!isActive) return@runCatching
+                    if (step.fixedText.isNotEmpty() || step.provisionalSuffix.isNotEmpty()) {
+                        _uiState.update { st ->
+                            if (st.liveDraft == null || st.activeAsrKind != ActiveAsrKind.XASR_ZH_EN) st
+                            else st.copy(
+                                liveDraft = st.liveDraft.copy(
+                                    startMs = startMs,
+                                    danishPreview = step.fullText,
+                                    fixedPreview = step.fixedText,
+                                    provisionalSuffix = step.provisionalSuffix
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startAudioFrameLoop(
+        frameCh: Channel<AudioFrameEvent>,
+        commitCh: Channel<CommittedAudioSegment>,
+        xLiveCh: Channel<Pair<Long, FloatArray>?>
+    ) {
+        frameLoopJob?.cancel()
+        frameLoopJob = scope.launch {
+            val activeSpeechChunks = mutableListOf<FloatArray>()
+            val xAsrChunkBuf = mutableListOf<Float>()
+            var speechStartSessionMs = -1L
+            var speechStartArchiveSample = -1L
+            var lastCommittedEndArchiveSample = 0L
+            var lastPreviewLaunchMs = 0L
+            var lastTempMtLaunchMs = 0L
+            var wasSpeaking = false
+
+            for (frame in frameCh) {
+                if (!isActive) break
+                val samples = frame.samples
+                sessionAudioSamplesWritten += samples.size
+                val currentSessionMs = (sessionAudioSamplesWritten * 1000L) / 16_000L
+
+                if (frame.inputMuted) {
+                    // 扬声器外放静音门控期间：M4A 写等长静音保持时间戳绝对同步；RingBuffer 与 VAD 不摄入回声
+                    m4aEncoder?.writeFloatSamples(FloatArray(samples.size))
+                    xAsrChunkBuf.clear()
+                    if (wasSpeaking) {
+                        activeSpeechChunks.clear()
+                        wasSpeaking = false
+                        speechStartSessionMs = -1L
+                        speechStartArchiveSample = -1L
+                        xLiveCh.trySend(null)
+                        deps.vadEngine.resetStreaming()
+                        vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
+                        _uiState.update { it.copy(liveDraft = null) }
+                    }
+                    continue
+                }
+
+                // 正常未静音帧：写入 15s 慢放 RingBuffer、60s 扩窗缓存、M4A 录盘
+                replayRingBuffer.write(samples)
+                archiveRingBuffer.write(samples)
+                m4aEncoder?.writeFloatSamples(samples)
+
+                val vadRes = deps.vadEngine.acceptStreamingChunk(samples, 16_000)
+
+                fun enqueueCommittedSegments(segments: List<VadSegment>, endArchSample: Long, epochSample: Long) {
+                    val preRollSamples = 5_120L  // 320ms @ 16kHz，救回句首弱读词 Jeg / Hvor / Hun
+                    val tailPadSamples = 1_920L  // 120ms @ 16kHz，防止句尾轻音被截断
+                    for (seg in segments) {
+                        val exactStartArch = (epochSample + seg.startSample).coerceAtLeast(0L)
+                        val exactEndArch = (exactStartArch + seg.samples.size).coerceAtMost(endArchSample)
+                        val paddedStart = maxOf(lastCommittedEndArchiveSample, exactStartArch - preRollSamples)
+                        val paddedEnd = minOf(endArchSample, exactEndArch + tailPadSamples)
+                        val paddedAudio = archiveRingBuffer.readRangeByAbsoluteSamples(paddedStart, paddedEnd)
+                            ?: seg.samples
+
+                        val durMs = (paddedAudio.size * 1000L) / 16_000L
+                        val startMs = ((paddedStart * 1000L) / 16_000L).coerceAtLeast(0L)
+                        val endMs = (startMs + durMs).coerceAtLeast(startMs + 50L)
+                        lastCommittedEndArchiveSample = maxOf(lastCommittedEndArchiveSample, exactEndArch)
+
+                        val seq = ++currentUtteranceSeq
+                        commitCh.trySend(
+                            CommittedAudioSegment(
+                                seqIndex = seq,
+                                startMs = startMs,
+                                endMs = endMs,
+                                archiveStartSample = paddedStart,
+                                archiveEndSample = paddedEnd,
+                                samples = paddedAudio
+                            )
+                        )
+                    }
+                    activeSpeechChunks.clear()
+                    xAsrChunkBuf.clear()
+                    if (_uiState.value.activeAsrKind == ActiveAsrKind.XASR_ZH_EN) {
+                        xLiveCh.trySend(null)
+                    }
+                    wasSpeaking = false
+                    speechStartSessionMs = -1L
+                    speechStartArchiveSample = -1L
+                    lastPreviewLaunchMs = 0L
+                    lastTempMtLaunchMs = 0L
+                    _uiState.update { it.copy(liveDraft = null) }
+                }
+
+                if (vadRes.completedSegments.isNotEmpty()) {
+                    enqueueCommittedSegments(
+                        segments = vadRes.completedSegments,
+                        endArchSample = archiveRingBuffer.totalSamplesWritten(),
+                        epochSample = vadEpochArchiveSample.get()
+                    )
+                }
+
+                val curAsrKind = _uiState.value.activeAsrKind
+                if (vadRes.isSpeechActive) {
+                    if (!wasSpeaking) {
+                        wasSpeaking = true
+                        speechStartSessionMs = currentSessionMs
+                        speechStartArchiveSample = (archiveRingBuffer.totalSamplesWritten() - samples.size).coerceAtLeast(0L)
+                        lastPreviewLaunchMs = System.currentTimeMillis()
+                        lastTempMtLaunchMs = System.currentTimeMillis()
+                        _uiState.update {
+                            if (it.liveDraft == null) {
+                                it.copy(liveDraft = LiveDraftState(speechStartSessionMs, "...", "", false))
+                            } else it
+                        }
+                    }
+                    activeSpeechChunks.add(samples)
+
+                    if (curAsrKind == ActiveAsrKind.XASR_ZH_EN && asrReady.get()) {
+                        for (s in samples) xAsrChunkBuf.add(s)
+                        if (xAsrChunkBuf.size >= 2560) {
+                            val slice = xAsrChunkBuf.toFloatArray()
+                            xAsrChunkBuf.clear()
+                            xLiveCh.trySend(speechStartSessionMs to slice)
+                        }
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val speechElapsedMs = currentSessionMs - speechStartSessionMs
+                    // 会议模式 10 秒长独白强制软切，防止持续发言无限积压拖垮端侧延迟
+                    if (_uiState.value.isMeetingUpgraded && speechElapsedMs >= 10_000L) {
+                        val endArch = archiveRingBuffer.totalSamplesWritten()
+                        val epochNow = vadEpochArchiveSample.get()
+                        val flushed = deps.vadEngine.flushStreaming(16_000)
+                        if (flushed.isNotEmpty()) {
+                            enqueueCommittedSegments(flushed, endArch, epochNow)
+                            deps.vadEngine.resetStreaming()
+                            vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
+                        }
+                    } else if (curAsrKind != ActiveAsrKind.XASR_ZH_EN && now - lastPreviewLaunchMs >= 1_500L && asrReady.get()) {
+                        // SPEC 4.1：每 ~1.5 秒触发一次 conflated 灰色实时预览；日常 >4.0s 附带临时灰字译文
+                        lastPreviewLaunchMs = now
+                        val shouldTempMt = !_uiState.value.isMeetingUpgraded &&
+                            speechElapsedMs >= 4_000L &&
+                            (now - lastTempMtLaunchMs >= 4_000L) &&
+                            mtReady.get()
+                        if (shouldTempMt) lastTempMtLaunchMs = now
+                        val previewStart = maxOf(lastCommittedEndArchiveSample, speechStartArchiveSample - 5_120L)
+                        val snapshot = archiveRingBuffer.readRangeByAbsoluteSamples(
+                            previewStart,
+                            archiveRingBuffer.totalSamplesWritten()
+                        ) ?: concatChunks(activeSpeechChunks)
+                        launchConflatedPreview(speechStartSessionMs, snapshot, shouldTempMt)
+                    }
+                } else if (wasSpeaking && vadRes.completedSegments.isEmpty()) {
+                    // VAD 等待尾停顿中
+                    activeSpeechChunks.add(samples)
+                    if (curAsrKind == ActiveAsrKind.XASR_ZH_EN && asrReady.get()) {
+                        for (s in samples) xAsrChunkBuf.add(s)
+                        if (xAsrChunkBuf.size >= 2560) {
+                            val slice = xAsrChunkBuf.toFloatArray()
+                            xAsrChunkBuf.clear()
+                            xLiveCh.trySend(speechStartSessionMs to slice)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchConflatedPreview(startMs: Long, snapshot: FloatArray, triggerTempMt: Boolean) {
+        if (snapshot.size < 4_000) return
+        previewJob?.cancel()
+        previewJob = scope.launch {
+            runCatching {
+                val settings = deps.preferences.current()
+                val stSnap = _uiState.value
+                val srcLang = stSnap.sourceLang
+                val dstLang = stSnap.targetLang
+                val asrKind = stSnap.activeAsrKind
+                val asrInput = if (stSnap.outdoorNoiseReduction && gtcrnReady.get()) {
+                    deps.gtcrnEngine.denoise(snapshot, 16_000)
+                } else snapshot
+                val res = decodeWithActiveAsr(asrKind, srcLang, asrInput, settings.asrThreads)
+                if (!isActive || res.text.isBlank()) return@launch
+                val corrText = if (srcLang == SpokenLanguage.DA) {
+                    GlossaryFuzzyCorrector.correct(res.text, activeGlossaryEntries).correctedText
+                } else {
+                    res.text
+                }
+                val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
+                val doTempMt = triggerTempMt && !route.shouldSkipSameLang
+                _uiState.update { st ->
+                    if (st.liveDraft == null) st
+                    else st.copy(
+                        liveDraft = st.liveDraft.copy(
+                            startMs = startMs,
+                            danishPreview = corrText,
+                            fixedPreview = "",
+                            provisionalSuffix = corrText,
+                            isTranslating = doTempMt
+                        )
+                    )
+                }
+                if (doTempMt && isActive) {
+                    val mtSource = if (srcLang == SpokenLanguage.DA) {
+                        DanishEntityEngine.normalizeClockTrapsForMt(corrText)
+                    } else corrText
+                    val g = if (srcLang == SpokenLanguage.DA && route.effectiveTarget == SpokenLanguage.ZH) {
+                        activeMtGlossary
+                    } else emptyList()
+                    val mtRes = deps.mtEngine.translate(
+                        sourceText = mtSource,
+                        targetLang = route.effectiveTarget.mtTargetName,
+                        glossary = g,
+                        usePrefixCache = true,
+                        maxTokens = 160,
+                        priorityHigh = false
+                    )
+                    if (isActive) {
+                        _uiState.update { st ->
+                            if (st.liveDraft == null) st
+                            else st.copy(
+                                liveDraft = st.liveDraft.copy(
+                                    chinesePreview = mtRes.translatedText,
+                                    isTranslating = false
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startCommitPipelineLoop(commitCh: Channel<CommittedAudioSegment>) {
+        commitLoopJob?.cancel()
+        commitLoopJob = scope.launch {
+            val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
+            for (seg in commitCh) {
+                if (!isActive) break
+                val session = activeSession ?: continue
+                runCatching {
+                    // 若刚冷启动或刚热切语种正在预热引擎，在此等待 ASR 就绪，确保 0 漏句
+                    while (!asrReady.get() && isActive) {
+                        delay(50)
+                    }
+                    if (!isActive) break
+
+                    val settings = deps.preferences.current()
+                    val stSnapshot = _uiState.value
+                    val srcLang = stSnapshot.sourceLang
+                    val dstLang = stSnapshot.targetLang
+                    val asrKind = stSnapshot.activeAsrKind
+                    val audioForAsr = if (stSnapshot.outdoorNoiseReduction && gtcrnReady.get()) {
+                        deps.gtcrnEngine.denoise(seg.samples, 16_000)
+                    } else seg.samples
+
+                    val decodeRes = decodeWithActiveAsr(asrKind, srcLang, audioForAsr, settings.asrThreads)
+                    if (decodeRes.text.isBlank()) continue
+
+                    val corrText = if (srcLang == SpokenLanguage.DA) {
+                        GlossaryFuzzyCorrector.correct(decodeRes.text, activeGlossaryEntries).correctedText
+                    } else {
+                        decodeRes.text
+                    }
+                    val entities = if (srcLang == SpokenLanguage.DA) {
+                        DanishEntityEngine.extractEntities(
+                            corrText,
+                            dkkToCnyRate = settings.dkkToCnyRate,
+                            includeCnyApprox = true
+                        )
+                    } else {
+                        emptyList()
+                    }
+
+                    var clusterId = "A"
+                    var embBlob: ByteArray? = null
+                    if (stSnapshot.isMeetingUpgraded && camppReady.get()) {
+                        val spkRes = runCatching {
+                            deps.camppEngine.extractEmbedding(spkDir, audioForAsr, 16_000, numThreads = 2)
+                        }.getOrNull()
+                        val vec = spkRes?.embedding
+                        val assign = onlineSpeakerTracker.assign(vec)
+                        clusterId = assign.clusterId
+                        embBlob = vec?.let { SpeakerClusteringEngine.floatArrayToBytes(it) }
+                        if (assign.isNewCluster || clusterId !in _uiState.value.speakers) {
+                            deps.repository.upsertSpeaker(
+                                SpeakerEntity(
+                                    sessionId = session.id,
+                                    clusterId = clusterId,
+                                    displayName = SpeakerClusteringEngine.defaultDisplayName(clusterId),
+                                    colorHex = SpeakerClusteringEngine.colorForClusterId(clusterId)
+                                )
+                            )
+                        }
+                    }
+
+                    val keywords = _uiState.value.alertKeywords
+                    var matchedKeyword = KeywordAlertMatcher.findFirstMatch(corrText, "", keywords)
+                    if (matchedKeyword != null) {
+                        triggerKeywordHaptics(matchedKeyword)
+                    }
+
+                    val isLowConf = decodeRes.estimatedConfidence < 0.55f
+                    val uttId = "u_${session.id.take(6)}_${seg.seqIndex}_${UUID.randomUUID().toString().take(4)}"
+                    utteranceSampleMap[uttId] = seg.archiveStartSample to seg.archiveEndSample
+
+                    val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
+                    val pendingEntity = UtteranceEntity(
+                        id = uttId,
+                        sessionId = session.id,
+                        seqIndex = seg.seqIndex,
+                        startMs = seg.startMs,
+                        endMs = seg.endMs,
+                        speakerClusterId = clusterId,
+                        danishRaw = decodeRes.text,
+                        danishCorrected = corrText,
+                        chineseTranslation = "",
+                        translationState = if (route.shouldSkipSameLang) TranslationStates.SAME_LANG else TranslationStates.PENDING,
+                        avgConfidence = decodeRes.estimatedConfidence,
+                        isLowConfidence = isLowConf,
+                        isKeywordAlerted = matchedKeyword != null,
+                        embeddingBlob = embBlob
+                    )
+                    // 逐句先落盘定稿源语言与实体（Room WAL）
+                    deps.repository.upsertUtterance(pendingEntity)
+                    deps.repository.replacePinnedEntitiesForUtterance(session.id, uttId, entities)
+
+                    if (route.shouldSkipSameLang) {
+                        continue
+                    }
+
+                    while (!mtReady.get() && isActive) {
+                        delay(50)
+                    }
+                    if (!isActive) break
+
+                    // 丹麦语保留时钟陷阱零延迟 MT 预归一化；中英文直接送入 Hy-MT3
+                    val mtSourceCopy = if (srcLang == SpokenLanguage.DA) {
+                        DanishEntityEngine.normalizeClockTrapsForMt(corrText, entities)
+                    } else {
+                        corrText
+                    }
+                    val mtGlossary = if (srcLang == SpokenLanguage.DA && route.effectiveTarget == SpokenLanguage.ZH) {
+                        activeMtGlossary
+                    } else {
+                        emptyList()
+                    }
+                    val mtRes = deps.mtEngine.translate(
+                        sourceText = mtSourceCopy,
+                        targetLang = route.effectiveTarget.mtTargetName,
+                        glossary = mtGlossary,
+                        usePrefixCache = true,
+                        maxTokens = 280,
+                        priorityHigh = false
+                    )
+                    if (matchedKeyword == null) {
+                        matchedKeyword = KeywordAlertMatcher.findFirstMatch(
+                            corrText,
+                            mtRes.translatedText,
+                            keywords
+                        )
+                        if (matchedKeyword != null) {
+                            triggerKeywordHaptics(matchedKeyword)
+                        }
+                    }
+                    val doneEntity = pendingEntity.copy(
+                        chineseTranslation = mtRes.translatedText,
+                        translationState = TranslationStates.DONE,
+                        isKeywordAlerted = pendingEntity.isKeywordAlerted || matchedKeyword != null
+                    )
+                    deps.repository.upsertUtterance(doneEntity)
+                }.onFailure { err ->
+                    _uiState.update { it.copy(errorMessage = "听译处理异常: ${err.message}") }
+                }
+            }
+        }
+    }
+
+    private suspend fun decodeWithActiveAsr(
+        asrKind: ActiveAsrKind,
+        sourceLang: SpokenLanguage,
+        samples: FloatArray,
+        threads: Int
+    ): com.dkapp.asr.AsrDecodeResult {
+        return when (asrKind) {
+            ActiveAsrKind.PIANISSIMO_DA -> {
+                val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
+                deps.asrEngine.decode(asrDir, samples, 16_000, threads)
+            }
+            ActiveAsrKind.XASR_ZH_EN -> {
+                val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
+                deps.xAsrEngine.load(xDir, threads)
+                deps.xAsrEngine.decodeUtterance(samples, 16_000)
+            }
+            ActiveAsrKind.SENSEVOICE_ZH_EN -> {
+                val svDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
+                deps.senseVoiceEngine.decode(svDir, samples, senseVoiceLangFor(sourceLang), 16_000, threads)
+            }
+        }
+    }
+
+    private fun senseVoiceLangFor(source: SpokenLanguage): String = when (source) {
+        SpokenLanguage.ZH -> "zh"
+        SpokenLanguage.EN -> "en"
+        else -> "auto"
+    }
+
+    private fun ensureCamppLoadedAsync() {
+        if (camppReady.get()) {
+            _uiState.update { it.copy(isCamppLoaded = true) }
+            return
+        }
+        scope.launch {
+            runCatching {
+                val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
+                deps.camppEngine.load(spkDir, numThreads = 2)
+                camppReady.set(true)
+                _uiState.update {
+                    it.copy(
+                        isCamppLoaded = true,
+                        engineReadyStatus = if (asrReady.get() && mtReady.get()) {
+                            "会议模式四引擎就绪 (ASR + Hy-MT3 + CAM++ + Silero)"
+                        } else {
+                            it.engineReadyStatus
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startModelWarmupAsync(settings: AppSettings, loadCampp: Boolean = false) {
+        warmupJob?.cancel()
+        warmupJob = scope.launch {
+            engineLifecycleMutex.withLock {
+                val st = _uiState.value
+                applyTrilingualEngineStateLocked(
+                    settings = settings,
+                    source = st.sourceLang,
+                    target = st.targetLang,
+                    asrKind = st.activeAsrKind,
+                    loadCampp = loadCampp || st.isMeetingUpgraded,
+                    forceReloadAsr = true
+                )
+            }
+        }
+    }
+
+    private suspend fun applyTrilingualEngineStateLocked(
+        settings: AppSettings,
+        source: SpokenLanguage,
+        target: SpokenLanguage,
+        asrKind: ActiveAsrKind,
+        loadCampp: Boolean,
+        forceReloadAsr: Boolean
+    ) {
+        runCatching {
+            val badge = TrilingualLanguageRouter.pairBadge(source, target)
+            if (forceReloadAsr) {
+                asrReady.set(false)
+                _uiState.update {
+                    it.copy(
+                        isWarmingModels = true,
+                        engineReadyStatus = "正在按需切换 $badge 识别引擎..."
+                    )
+                }
+                // 严格互斥：先卸载非当前使用的 2 个 ASR 引擎，避免双 ASR 常驻吃内存
+                when (asrKind) {
+                    ActiveAsrKind.PIANISSIMO_DA -> {
+                        deps.xAsrEngine.release()
+                        deps.senseVoiceEngine.release()
+                        deps.mtEngine.trimNativeMemory()
+                        val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
+                        deps.asrEngine.load(asrDir, settings.asrThreads)
+                    }
+                    ActiveAsrKind.XASR_ZH_EN -> {
+                        deps.asrEngine.release()
+                        deps.senseVoiceEngine.release()
+                        deps.mtEngine.trimNativeMemory()
+                        val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
+                        deps.xAsrEngine.load(xDir, settings.asrThreads)
+                        deps.xAsrEngine.startStream()
+                    }
+                    ActiveAsrKind.SENSEVOICE_ZH_EN -> {
+                        deps.asrEngine.release()
+                        deps.xAsrEngine.release()
+                        deps.mtEngine.trimNativeMemory()
+                        val svDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
+                        deps.senseVoiceEngine.load(svDir, senseVoiceLangFor(source), settings.asrThreads)
+                    }
+                }
+                asrReady.set(true)
+            }
+
+            _uiState.update { it.copy(engineReadyStatus = "$badge ASR 就绪 · 正在载入 Hy-MT3 ${settings.preferredMtQuant}...") }
+            ensureMtEngineLoaded()
+            mtReady.set(true)
+
+            if (loadCampp && !camppReady.get()) {
+                val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
+                runCatching {
+                    deps.camppEngine.load(spkDir, numThreads = 2)
+                    camppReady.set(true)
+                }
+            }
+
+            if (settings.outdoorNoiseReduction && !gtcrnReady.get()) {
+                deps.registry.resolveGtcrnModelFile()?.let { f ->
+                    runCatching {
+                        deps.gtcrnEngine.load(f, 1)
+                        gtcrnReady.set(true)
+                    }
+                }
+            }
+            val loadedName = File(deps.mtEngine.currentModelPath() ?: "").name
+            val asrTag = when (asrKind) {
+                ActiveAsrKind.PIANISSIMO_DA -> "pianissimo-da"
+                ActiveAsrKind.XASR_ZH_EN -> "X-ASR流式"
+                ActiveAsrKind.SENSEVOICE_ZH_EN -> "SenseVoice"
+            }
+            _uiState.update {
+                it.copy(
+                    isWarmingModels = false,
+                    isCamppLoaded = camppReady.get(),
+                    engineReadyStatus = if (camppReady.get()) {
+                        "$badge 会议就绪 ($asrTag · $loadedName · CAM++)"
+                    } else {
+                        "$badge 离线就绪 ($asrTag · $loadedName)"
+                    }
+                )
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(
+                    isWarmingModels = false,
+                    engineReadyStatus = "模型切换/预热失败",
+                    errorMessage = "模型加载失败: ${err.message}"
+                )
+            }
+        }
+    }
+
+    private suspend fun ensureMtEngineLoaded() {
+        val settings = deps.preferences.current()
+        val gguf = deps.registry.resolvePreferredGguf(settings.preferredMtQuant)
+            ?: error("未找到 Hy-MT3-1.8B *.gguf 模型")
+        val st = _uiState.value
+        val activeGlossary = if (st.sourceLang == SpokenLanguage.DA && st.targetLang == SpokenLanguage.ZH) {
+            activeMtGlossary
+        } else {
+            emptyList()
+        }
+        val targetLangName = st.targetLang.mtTargetName
+        if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
+            deps.mtEngine.load(gguf.file, nCtx = 2048, nThreads = settings.mtThreads)
+            deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
+            mtReady.set(true)
+            _uiState.update { it.copy(activeQuantTag = gguf.quantizationTag) }
+        } else {
+            deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
+            mtReady.set(true)
+        }
+    }
+
+    private suspend fun configureVadForCurrentState(outdoorNr: Boolean, isMeeting: Boolean) {
+        deps.vadEngine.configureStreaming(
+            assetManager = appContext.assets,
+            threshold = if (outdoorNr) 0.58f else 0.35f,
+            minSilenceDuration = if (outdoorNr) 0.55f else 0.70f,
+            maxSpeechDuration = if (isMeeting) 10.0f else 8.0f,
+            minSpeechDuration = 0.15f
+        )
+        vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
+    }
+
+    private fun observeSessionSpeakers(sessionId: String) {
+        speakersCollectJob?.cancel()
+        speakersCollectJob = scope.launch {
+            deps.repository.observeSpeakers(sessionId).collectLatest { list ->
+                _uiState.update { it.copy(speakers = list.associateBy { sp -> sp.clusterId }) }
+            }
+        }
+    }
+
+    private fun observeSessionPinnedEntities(sessionId: String) {
+        pinnedCollectJob?.cancel()
+        pinnedCollectJob = scope.launch {
+            deps.repository.observePinnedEntities(sessionId).collectLatest { list ->
+                _uiState.update { it.copy(pinnedEntities = list) }
+            }
+        }
+    }
+
+    private fun observeSessionUtterances(sessionId: String) {
+        utterancesCollectJob?.cancel()
+        utterancesCollectJob = scope.launch {
+            deps.repository.observeUtterances(sessionId).collectLatest { list ->
+                val rate = deps.preferences.current().dkkToCnyRate
+                val isDaSource = (_uiState.value.sourceLang == SpokenLanguage.DA)
+                val mapped = list.map { utt ->
+                    val entities = if (isDaSource) {
+                        DanishEntityEngine.extractEntities(
+                            utt.danishCorrected,
+                            dkkToCnyRate = rate,
+                            includeCnyApprox = true
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    LiveUtteranceItem(utt, entities)
+                }
+                _uiState.update { it.copy(utterances = mapped) }
+            }
+        }
+    }
+
+    private fun startTimerLoop() {
+        timerJob?.cancel()
+        timerJob = scope.launch {
+            var lastTick = System.currentTimeMillis()
+            while (isActive) {
+                delay(250)
+                val now = System.currentTimeMillis()
+                val delta = now - lastTick
+                lastTick = now
+                if (_uiState.value.isSessionRunning && !_uiState.value.isPaused) {
+                    _uiState.update { it.copy(elapsedMs = it.elapsedMs + delta) }
+                }
+            }
+        }
+    }
+
+    private suspend fun loadGlossaryFromDb(overrideExplicit: List<GlossaryEntry>? = null) {
+        val mergedMap = linkedMapOf<String, GlossaryEntry>()
+        if (overrideExplicit != null) {
+            for (g in overrideExplicit) {
+                mergedMap[g.danishTerm.lowercase()] = g
+            }
+        } else {
+            val dbTerms = deps.repository.listDefaultGlossaryTerms()
+            val dbEntries = if (dbTerms.isNotEmpty()) {
+                dbTerms.map {
+                    GlossaryEntry(
+                        danishTerm = it.danishTerm,
+                        preferredChinese = it.preferredChinese.takeIf { zh -> zh.isNotBlank() },
+                        aliases = parseJsonArray(it.aliasesJson)
+                    )
+                }
+            } else {
+                listOf(
+                    GlossaryEntry("Øresundsbroen", "厄勒海峡大桥", listOf("ønsbruen", "Öresundsbroen")),
+                    GlossaryEntry("MitID", "丹麦数字身份", listOf("NemID")),
+                    GlossaryEntry("København", "哥本哈根", listOf("Kobenhavn"))
+                )
+            }
+            for (g in dbEntries) mergedMap[g.danishTerm.lowercase()] = g
+            for (g in sessionExtraGlossary) mergedMap[g.danishTerm.lowercase()] = g
+        }
+        val combined = mergedMap.values.toList()
+        activeGlossaryEntries = combined
+        activeMtGlossary = combined.mapNotNull { g ->
+            g.preferredChinese?.takeIf { it.isNotBlank() }?.let { zh -> MtGlossaryPair(g.danishTerm, zh) }
+        }
+    }
+
+    private fun serializeGlossarySnapshot(entries: List<GlossaryEntry>): String {
+        val arr = JSONArray()
+        for (e in entries) {
+            arr.put(
+                JSONObject().apply {
+                    put("da", e.danishTerm)
+                    put("zh", e.preferredChinese ?: "")
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseJsonArray(raw: String): List<String> {
+        val trimmed = raw.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isBlank()) return emptyList()
+        return trimmed.split(",").map { it.trim().removeSurrounding("\"") }.filter { it.isNotBlank() }
+    }
+
+    private fun concatChunks(chunks: List<FloatArray>): FloatArray {
+        val total = chunks.sumOf { it.size }
+        val out = FloatArray(total)
+        var pos = 0
+        for (c in chunks) {
+            System.arraycopy(c, 0, out, pos, c.size)
+            pos += c.size
+        }
+        return out
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+}

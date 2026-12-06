@@ -1,0 +1,906 @@
+package com.dkapp.benchmark
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dkapp.data.export.BenchStatus
+import com.dkapp.data.export.MtComparisonResult
+import com.dkapp.data.export.SingleModuleBenchResult
+import com.dkapp.data.export.StressMinuteSnapshot
+import com.dkapp.data.export.ZhEnAsrBenchDetail
+import com.dkapp.data.export.ZhEnAsrComparisonResult
+import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.model.ModelSlot
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BenchmarkLabScreen(
+    controller: BenchmarkLabController,
+    modifier: Modifier = Modifier,
+    initialTab: Int = 0,
+    onBack: (() -> Unit)? = null
+) {
+    val uiState by controller.uiState.collectAsStateWithLifecycle()
+    val stressState by StressTestCoordinator.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
+    var pendingImportSlot by remember { androidx.compose.runtime.mutableStateOf(ModelSlot.ASR) }
+
+    val slotFilesPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        controller.importFilesForSlot(pendingImportSlot, uris)
+    }
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) controller.importModelFolderTree(treeUri)
+    }
+    val audioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) controller.setCustomAudioUri(uri)
+    }
+    val zhEnAudioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) controller.setCustomZhEnAudioUri(uri)
+    }
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) controller.setCustomImageUri(uri)
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        if (granted[Manifest.permission.RECORD_AUDIO] == true) {
+            MeetingStressTestService.start(context)
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    if (onBack != null) {
+                        TextButton(onClick = onBack) {
+                            Text("← 返回")
+                        }
+                    }
+                },
+                title = {
+                    Column {
+                        Text("DKApp M1 Benchmark Lab", fontWeight = FontWeight.Bold)
+                        val mem = stressState.latestMemory ?: uiState.currentMemory
+                        val therm = stressState.latestThermal ?: uiState.currentThermal
+                        val sub = buildString {
+                            if (mem != null) {
+                                append("PSS ${mem.totalPssKb / 1024}MB · VmRSS ${mem.vmRssKb / 1024}MB")
+                            }
+                            if (therm != null) {
+                                append(" · ${"%.1f".format(therm.batteryTempC)}°C (${therm.thermalStatusLabel})")
+                            }
+                        }
+                        Text(sub, style = MaterialTheme.typography.labelSmall)
+                    }
+                },
+                actions = {
+                    OutlinedButton(
+                        onClick = {
+                            controller.refreshModels()
+                            controller.refreshTelemetry()
+                        },
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        Text("刷新")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .padding(innerPadding)
+                .fillMaxSize()
+        ) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("模型管理") }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("单体体检") }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = { Text("并发压测") }
+                )
+            }
+
+            when (selectedTab) {
+                0 -> ModelsTab(
+                    uiState = uiState,
+                    selectedGgufPath = stressState.selectedGgufPath,
+                    onSelectGguf = controller::selectGguf,
+                    onImportSlotFiles = { slot ->
+                        pendingImportSlot = slot
+                        slotFilesPicker.launch(arrayOf("*/*"))
+                    },
+                    onImportFolder = { folderPicker.launch(null) },
+                    onComputeSha = controller::computeSelectedGgufSha256
+                )
+                1 -> SingleSuiteTab(
+                    uiState = uiState,
+                    mtThreads = stressState.config.mtThreads,
+                    asrThreads = stressState.config.asrThreads,
+                    onPickAudio = { audioPicker.launch(arrayOf("audio/*")) },
+                    onResetAudio = { controller.setCustomAudioUri(null) },
+                    onPickZhEnAudio = { zhEnAudioPicker.launch(arrayOf("audio/*")) },
+                    onResetZhEnAudio = { controller.setCustomZhEnAudioUri(null) },
+                    onPickImage = { imagePicker.launch(arrayOf("image/*")) },
+                    onResetImage = { controller.setCustomImageUri(null) },
+                    onRunAll = controller::runSingleModelSuite,
+                    onRunCompare = controller::runQ4VsQ8Comparison,
+                    onRunRefine7b = controller::runRefine7bSingleBench,
+                    onSetZhEnParams = controller::setZhEnParams,
+                    onRunXAsrBench = controller::runXAsrStreamingBench,
+                    onRunSenseVoiceBench = controller::runSenseVoiceBench,
+                    onRunZhEnCompare = controller::runZhEnComparison,
+                    onPlayPiper = controller::playLastPiperAudio
+                )
+                2 -> StressTab(
+                    uiState = uiState,
+                    stressState = stressState,
+                    onStartStress = {
+                        val perms = buildList {
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            MeetingStressTestService.start(context)
+                        } else {
+                            permissionLauncher.launch(perms.toTypedArray())
+                        }
+                    },
+                    onStopStress = { MeetingStressTestService.stop(context) },
+                    onExportJson = { controller.exportAndShareReport(shareAsJson = true) },
+                    onExportMd = { controller.exportAndShareReport(shareAsJson = false) }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModelsTab(
+    uiState: BenchmarkUiState,
+    selectedGgufPath: String?,
+    onSelectGguf: (String) -> Unit,
+    onImportSlotFiles: (ModelSlot) -> Unit,
+    onImportFolder: () -> Unit,
+    onComputeSha: () -> Unit
+) {
+    val overview = uiState.overview
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("纯离线模型状态与目录（零 INTERNET 权限）", fontWeight = FontWeight.SemiBold)
+                    val vadLabel = if (overview?.sileroVadBuiltIn == true) "已内置 APK (silero_vad.onnx)" else "缺失"
+                    Text("• Silero VAD v5: $vadLabel", style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "• ADB 推入目录: ${overview?.externalModelsRoot?.absolutePath ?: "-"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onImportFolder) {
+                            Text("SAF 导入整个 models 目录")
+                        }
+                    }
+                    uiState.importStatusText?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    uiState.lastError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+
+        if (overview != null) {
+            items(overview.slotStatuses) { st ->
+                val bg = if (st.ready) {
+                    MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = bg)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                st.slot.displayName,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                if (st.ready) "就绪" else if (st.slot.requiredForCore) "缺失" else "可选",
+                                color = if (st.ready) Color(0xFF1B5E20) else MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(st.detailText, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "目录: ${st.activeDir.absolutePath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onImportSlotFiles(st.slot) }) {
+                                Text("选择文件导入")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (overview.ggufVariants.isNotEmpty()) {
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Hy-MT3-1.8B GGUF 量化切换", fontWeight = FontWeight.SemiBold)
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                overview.ggufVariants.forEach { variant ->
+                                    FilterChip(
+                                        selected = variant.file.absolutePath == selectedGgufPath,
+                                        onClick = { onSelectGguf(variant.file.absolutePath) },
+                                        label = {
+                                            Text("${variant.quantizationTag} (${ModelRegistry.formatBytes(variant.sizeBytes)})")
+                                        }
+                                    )
+                                }
+                            }
+                            OutlinedButton(onClick = onComputeSha) {
+                                Text("校验当前 GGUF SHA-256")
+                            }
+                            uiState.sha256Preview?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SingleSuiteTab(
+    uiState: BenchmarkUiState,
+    asrThreads: Int,
+    mtThreads: Int,
+    onPickAudio: () -> Unit,
+    onResetAudio: () -> Unit,
+    onPickZhEnAudio: () -> Unit,
+    onResetZhEnAudio: () -> Unit,
+    onPickImage: () -> Unit,
+    onResetImage: () -> Unit,
+    onRunAll: () -> Unit,
+    onRunCompare: () -> Unit,
+    onRunRefine7b: () -> Unit,
+    onSetZhEnParams: (Int?, String?) -> Unit,
+    onRunXAsrBench: () -> Unit,
+    onRunSenseVoiceBench: () -> Unit,
+    onRunZhEnCompare: () -> Unit,
+    onPlayPiper: () -> Unit
+) {
+    val busy = uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning || uiState.isZhEnRunning
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("全模型单体体检（当前默认 ASR=${asrThreads}核, MT=${mtThreads}核）", fontWeight = FontWeight.SemiBold)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(onClick = onPickAudio) {
+                            Text(if (uiState.customAudioUri == null) "换丹麦语音频" else "已选丹麦语音频")
+                        }
+                        if (uiState.customAudioUri != null) {
+                            OutlinedButton(onClick = onResetAudio) { Text("恢复丹麦样本") }
+                        }
+                        OutlinedButton(onClick = onPickImage) {
+                            Text(if (uiState.customImageUri == null) "换自定义图片" else "已选自定义图")
+                        }
+                        if (uiState.customImageUri != null) {
+                            OutlinedButton(onClick = onResetImage) { Text("恢复内置PNG") }
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = onRunAll,
+                            enabled = !busy
+                        ) {
+                            Text(if (uiState.isSingleRunning) "体检运行中..." else "一键全量 8 模块体检")
+                        }
+                        OutlinedButton(
+                            onClick = onRunCompare,
+                            enabled = !busy
+                        ) {
+                            Text(if (uiState.isComparisonRunning) "对比运行中..." else "Hy-MT3 Q4/Q8 对比")
+                        }
+                        OutlinedButton(
+                            onClick = onRunRefine7b,
+                            enabled = !busy
+                        ) {
+                            Text(if (uiState.isRefine7bRunning) "7B 精校单测中..." else "单测 Hy-MT3-7B 精校")
+                        }
+                    }
+                    if (uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (uiState.singleProgressText.isNotEmpty()) {
+                        Text(uiState.singleProgressText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    uiState.lastError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+
+        item {
+            ZhEnBenchmarkCard(
+                uiState = uiState,
+                asrThreads = asrThreads,
+                busy = busy,
+                onPickZhEnAudio = onPickZhEnAudio,
+                onResetZhEnAudio = onResetZhEnAudio,
+                onSetZhEnParams = onSetZhEnParams,
+                onRunXAsrBench = onRunXAsrBench,
+                onRunSenseVoiceBench = onRunSenseVoiceBench,
+                onRunZhEnCompare = onRunZhEnCompare
+            )
+        }
+
+        uiState.zhEnComparison?.let { zhCmp ->
+            item {
+                ZhEnComparisonCard(zhCmp)
+            }
+        }
+
+        uiState.mtComparison?.let { cmp ->
+            item {
+                MtComparisonCard(cmp)
+            }
+        }
+
+        items(uiState.singleResults) { res ->
+            SingleResultCard(res = res, canPlayPiper = res.moduleId == "tts" && uiState.lastPiperAudio != null, onPlayPiper = onPlayPiper)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ZhEnBenchmarkCard(
+    uiState: BenchmarkUiState,
+    asrThreads: Int,
+    busy: Boolean,
+    onPickZhEnAudio: () -> Unit,
+    onResetZhEnAudio: () -> Unit,
+    onSetZhEnParams: (Int?, String?) -> Unit,
+    onRunXAsrBench: () -> Unit,
+    onRunSenseVoiceBench: () -> Unit,
+    onRunZhEnCompare: () -> Unit
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("中英轻量化 ASR 专项跑分（sherpa-onnx INT8 · ${asrThreads} 核）", fontWeight = FontWeight.Bold)
+            Text(
+                text = if (uiState.customZhEnAudioUri == null) {
+                    "当前测试音频: 内置中英混说样本 (sample_r2t2_zh_en.m4a)"
+                } else {
+                    "当前测试音频: 自定义中英导入音频"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                OutlinedButton(onClick = onPickZhEnAudio, enabled = !busy) {
+                    Text(if (uiState.customZhEnAudioUri == null) "换中英音频" else "已选中英音频")
+                }
+                if (uiState.customZhEnAudioUri != null) {
+                    OutlinedButton(onClick = onResetZhEnAudio, enabled = !busy) {
+                        Text("恢复内置中英样本")
+                    }
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf(160, 320).forEach { ms ->
+                    FilterChip(
+                        selected = uiState.zhEnChunkSizeMs == ms,
+                        onClick = { onSetZhEnParams(ms, null) },
+                        enabled = !busy,
+                        label = { Text("X-ASR ${ms}ms") }
+                    )
+                }
+                listOf("auto" to "SenseVoice 自动", "zh" to "中文", "en" to "英语").forEach { (lang, label) ->
+                    FilterChip(
+                        selected = uiState.senseVoiceLang == lang,
+                        onClick = { onSetZhEnParams(null, lang) },
+                        enabled = !busy,
+                        label = { Text(label) }
+                    )
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val btnPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                Button(
+                    onClick = onRunXAsrBench,
+                    enabled = !busy,
+                    contentPadding = btnPadding
+                ) {
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.XASR) "X-ASR 运行中..." else "单跑 X-ASR")
+                }
+                OutlinedButton(
+                    onClick = onRunSenseVoiceBench,
+                    enabled = !busy,
+                    contentPadding = btnPadding
+                ) {
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.SENSEVOICE) "SenseVoice 运行中..." else "单跑 SenseVoice")
+                }
+                OutlinedButton(
+                    onClick = onRunZhEnCompare,
+                    enabled = !busy,
+                    contentPadding = btnPadding
+                ) {
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.COMPARE) "对比运行中..." else "X-ASR vs SenseVoice 对比")
+                }
+            }
+
+            if (uiState.isZhEnRunning) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (uiState.zhEnStatusText.isNotEmpty()) {
+                Text(
+                    text = uiState.zhEnStatusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (uiState.zhEnStatusText.startsWith("❌")) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                )
+            }
+
+            // 截图同款白字稳定前缀 + 半透明灰字临时尾字实时预览区（仅在 X-ASR 运行或有流式输出时展示）
+            val preview = uiState.zhEnLivePreview
+            if (uiState.activeZhEnAction == ZhEnBenchAction.XASR || preview.fixedText.isNotEmpty() || preview.provisionalSuffix.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xD4181A1E), MaterialTheme.shapes.medium)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        "X-ASR 实时流式预览 · 块#${preview.chunkIndex} · ${"%.1f".format(preview.lastChunkLatencyMs)}ms",
+                        color = Color(0x99FFFFFF),
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = Color.White)) {
+                                append(preview.fixedText)
+                            }
+                            withStyle(SpanStyle(color = Color(0x7AFFFFFF))) {
+                                append(preview.provisionalSuffix)
+                            }
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+
+            uiState.zhEnLastResult?.let { r ->
+                HorizontalDivider()
+                Text(
+                    "${r.engineName} (${r.modeLabel}) · 加载 ${"%.0f".format(r.loadMs)}ms · RTF ${"%.4f".format(r.rtf)} · " +
+                        "块P50/P95 ${"%.1f".format(r.chunkLatencyP50Ms)}/${"%.1f".format(r.chunkLatencyP95Ms)}ms · " +
+                        "VmRSS +${"%.1f".format(r.nativeRssDeltaKb / 1024.0)}MB · 卸载回落 ${"%.1f".format(r.unloadedNativeRssDropKb / 1024.0)}MB",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (r.outputText.isNotBlank()) {
+                    Text("输出: ${r.outputText}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZhEnComparisonCard(cmp: ZhEnAsrComparisonResult) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("X-ASR 480ms 流式 vs SenseVoice INT8 同屏对比", fontWeight = FontWeight.Bold)
+            listOfNotNull(cmp.xAsrStreaming, cmp.senseVoiceOffline).forEach { item: ZhEnAsrBenchDetail ->
+                HorizontalDivider()
+                Text("${item.engineName} (${item.modeLabel})", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "加载 ${"%.0f".format(item.loadMs)}ms · RTF ${"%.4f".format(item.rtf)} · 延迟P50/P95 ${"%.1f".format(item.chunkLatencyP50Ms)}/${"%.1f".format(item.chunkLatencyP95Ms)}ms · VmRSS +${"%.1f".format(item.nativeRssDeltaKb / 1024.0)}MB · 卸载回落 ${"%.1f".format(item.unloadedNativeRssDropKb / 1024.0)}MB",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text("识别文本: ${item.outputText}", style = MaterialTheme.typography.bodySmall)
+            }
+            cmp.errorMessage?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SingleResultCard(
+    res: SingleModuleBenchResult,
+    canPlayPiper: Boolean,
+    onPlayPiper: () -> Unit
+) {
+    val badgeColor = when (res.status) {
+        BenchStatus.PASSED -> Color(0xFF1B5E20)
+        BenchStatus.FAILED -> MaterialTheme.colorScheme.error
+        BenchStatus.SKIPPED -> Color(0xFF795548)
+        else -> MaterialTheme.colorScheme.primary
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(res.moduleName, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(res.status.name, color = badgeColor, fontWeight = FontWeight.Bold)
+            }
+            if (res.status == BenchStatus.PASSED) {
+                Text(
+                    "加载: ${"%.1f".format(res.loadMs)}ms · 推理: ${"%.1f".format(res.inferenceMs)}ms · ${res.primaryMetricLabel}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "VmRSS增量: +${"%.1f".format(res.nativeRssDeltaKb / 1024.0)}MB · PSS增量: +${"%.1f".format(res.totalPssDeltaKb / 1024.0)}MB · 峰值VmRSS: ${res.peakNativeRssKb / 1024}MB",
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            if (res.extraNotes.isNotBlank()) {
+                Text(res.extraNotes, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+            }
+            if (res.outputText.isNotBlank()) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Text(res.outputText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            }
+            res.errorMessage?.let {
+                Text("错误: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            if (canPlayPiper) {
+                OutlinedButton(onClick = onPlayPiper) {
+                    Text("试听 Piper 丹麦语合成音频")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MtComparisonCard(cmp: MtComparisonResult) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Hy-MT3-1.8B Q4_K_M vs Q8_0 同屏对比", fontWeight = FontWeight.Bold)
+            listOfNotNull(cmp.q4, cmp.q8).forEach { q ->
+                HorizontalDivider()
+                Text("${q.variantTag} (${q.fileName})", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "加载 ${"%.0f".format(q.loadMs)}ms · 冷TTFT ${"%.1f".format(q.coldTtftMs)}ms · KV复用TTFT ${"%.1f".format(q.warmTtftMs)}ms · ${"%.1f".format(q.tokensPerSec)} tok/s · VmRSS +${"%.1f".format(q.nativeRssDeltaKb / 1024.0)}MB",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text("丹→中: ${q.daToZhOutput}", style = MaterialTheme.typography.bodySmall)
+                Text("中→丹: ${q.zhToDaOutput}", style = MaterialTheme.typography.bodySmall)
+            }
+            cmp.errorMessage?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StressTab(
+    uiState: BenchmarkUiState,
+    stressState: StressLiveState,
+    onStartStress: () -> Unit,
+    onStopStress: () -> Unit,
+    onExportJson: () -> Unit,
+    onExportMd: () -> Unit
+) {
+    val cfg = stressState.config
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("模拟会议并发与温控压测参数（支持运行中实时调核）", fontWeight = FontWeight.SemiBold)
+
+                    Text("ASR 压测引擎路由（严格互斥，禁止双 ASR 同驻）", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            "PIANISSIMO_DA" to "丹麦语 pianissimo-da",
+                            "XASR_ZH_EN" to "中英 X-ASR 流式",
+                            "SENSEVOICE_ZH_EN" to "中英 SenseVoice"
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = cfg.asrEngineMode == mode,
+                                onClick = {
+                                    StressTestCoordinator.updateConfig { it.copy(asrEngineMode = mode) }
+                                },
+                                enabled = !stressState.isRunning,
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+
+                    Text("ASR (sherpa-onnx) 线程数: ${cfg.asrThreads} 核")
+                    Slider(
+                        value = cfg.asrThreads.toFloat(),
+                        onValueChange = { v ->
+                            StressTestCoordinator.updateConfig { it.copy(asrThreads = v.roundToInt().coerceIn(1, 6)) }
+                        },
+                        valueRange = 1f..6f,
+                        steps = 4
+                    )
+
+                    Text("MT (llama.cpp Hy-MT3) 线程数: ${cfg.mtThreads} 核")
+                    Slider(
+                        value = cfg.mtThreads.toFloat(),
+                        onValueChange = { v ->
+                            StressTestCoordinator.updateConfig { it.copy(mtThreads = v.roundToInt().coerceIn(1, 6)) }
+                        },
+                        valueRange = 1f..6f,
+                        steps = 4
+                    )
+
+                    Text("压测目标时长: ${cfg.targetMinutes} 分钟")
+                    Slider(
+                        value = cfg.targetMinutes.toFloat(),
+                        onValueChange = { v ->
+                            StressTestCoordinator.updateConfig { it.copy(targetMinutes = v.roundToInt().coerceIn(1, 30)) }
+                        },
+                        enabled = !stressState.isRunning,
+                        valueRange = 1f..30f,
+                        steps = 28
+                    )
+
+                    ToggleRow("叠加 CAM++ 声纹特征提取", cfg.enableSpeakerEmbedding) { checked ->
+                        StressTestCoordinator.updateConfig { it.copy(enableSpeakerEmbedding = checked) }
+                    }
+                    ToggleRow("叠加 1.5s 灰字预览重解负载", cfg.enablePreviewReDecode) { checked ->
+                        StressTestCoordinator.updateConfig { it.copy(enablePreviewReDecode = checked) }
+                    }
+                    ToggleRow("叠加硬件 MediaCodec M4A 编码落盘", cfg.enableM4aEncoding) { checked ->
+                        StressTestCoordinator.updateConfig { it.copy(enableM4aEncoding = checked) }
+                    }
+                    ToggleRow("模拟息屏智能降频（停预览+MT限2核）", cfg.simulateScreenOffThrottle) { checked ->
+                        StressTestCoordinator.updateConfig { it.copy(simulateScreenOffThrottle = checked) }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!stressState.isRunning) {
+                            Button(onClick = onStartStress) {
+                                Text("开始 ${cfg.targetMinutes} 分钟并发压测")
+                            }
+                        } else {
+                            Button(
+                                onClick = onStopStress,
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                            ) {
+                                Text("立即停止压测")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("实时遥测状态", fontWeight = FontWeight.SemiBold)
+                    Text(stressState.statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        "轮次: ${stressState.roundsCompleted} · ASR延迟: ${"%.0f".format(stressState.lastAsrMs)}ms · MT TTFT: ${"%.0f".format(stressState.lastMtTtftMs)}ms (${"%.1f".format(stressState.lastMtTps)} tok/s)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "峰值 PSS: ${stressState.peakTotalPssKb / 1024}MB · 峰值 VmRSS: ${stressState.peakNativeRssKb / 1024}MB · M4A: ${ModelRegistry.formatBytes(stressState.totalM4aBytes)}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    stressState.errorMessage?.let {
+                        Text("错误: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(onClick = onExportJson) { Text("导出 JSON 报告") }
+                        OutlinedButton(onClick = onExportMd) { Text("导出 Markdown 报告") }
+                    }
+                    uiState.exportedFiles?.let { files ->
+                        Text(
+                            "已保存:\n• ${files.jsonFile.absolutePath}\n• ${files.markdownFile.absolutePath}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
+
+        items(stressState.minuteSnapshots.reversed()) { snap ->
+            MinuteSnapshotRow(snap)
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun MinuteSnapshotRow(snap: StressMinuteSnapshot) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    "第 ${snap.minuteIndex} 分钟 (ASR/${snap.asrThreads}核 · MT/${snap.mtThreads}核)",
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("${"%.1f".format(snap.batteryTempC)}°C · ${snap.thermalStatusLabel}", fontWeight = FontWeight.Bold)
+            }
+            Text(
+                "ASR P50/P95: ${"%.0f".format(snap.asrP50Ms)}/${"%.0f".format(snap.asrP95Ms)}ms (RTF ${"%.3f".format(snap.asrAvgRtf)}) · MT TTFT ${"%.0f".format(snap.mtAvgTtftMs)}ms (${"%.1f".format(snap.mtAvgTps)} tok/s)",
+                style = MaterialTheme.typography.bodySmall
+            )
+            Text(
+                "峰值 VmRSS ${snap.nativeRssPeakKb / 1024}MB · PSS ${snap.totalPssPeakKb / 1024}MB · 电量 ${snap.batteryLevelPct}%${if (snap.thermalThrottled) " [L3高温降级]" else ""}",
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+    }
+}

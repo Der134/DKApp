@@ -1,0 +1,33 @@
+package com.dkapp.session
+
+import com.dkapp.asr.CamppSpeakerEngine
+import com.dkapp.asr.GtcrnDenoiserEngine
+import com.dkapp.asr.PianissimoAsrEngine
+import com.dkapp.asr.PiperTtsEngine
+import com.dkapp.asr.SenseVoiceAsrEngine
+import com.dkapp.asr.SileroVadEngine
+import com.dkapp.asr.XAsrStreamingEngine
+import com.dkapp.audio.AudioRoutePlaybackManager
+import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.prefs.AppPreferences
+import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.HyMt3Engine
+
+interface DailySessionDependenciesProvider {
+    val dailySessionCoordinator: DailySessionCoordinator
+}
+
+data class SessionEngineDependencies(
+    val registry: ModelRegistry,
+    val preferences: AppPreferences,
+    val repository: SessionRepository,
+    val vadEngine: SileroVadEngine,
+    val asrEngine: PianissimoAsrEngine,
+    val xAsrEngine: XAsrStreamingEngine,
+    val senseVoiceEngine: SenseVoiceAsrEngine,
+    val camppEngine: CamppSpeakerEngine,
+    val mtEngine: HyMt3Engine,
+    val piperEngine: PiperTtsEngine,
+    val gtcrnEngine: GtcrnDenoiserEngine,
+    val playbackManager: AudioRoutePlaybackManager
+)

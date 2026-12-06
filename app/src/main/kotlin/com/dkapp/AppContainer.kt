@@ -1,0 +1,80 @@
+package com.dkapp
+
+import android.content.Context
+import com.dkapp.asr.CamppSpeakerEngine
+import com.dkapp.asr.GtcrnDenoiserEngine
+import com.dkapp.asr.PianissimoAsrEngine
+import com.dkapp.asr.PiperTtsEngine
+import com.dkapp.asr.SenseVoiceAsrEngine
+import com.dkapp.asr.SileroVadEngine
+import com.dkapp.asr.XAsrStreamingEngine
+import com.dkapp.audio.AudioRoutePlaybackManager
+import com.dkapp.audio.SessionAudioPlayer
+import com.dkapp.benchmark.BenchmarkDependencies
+import com.dkapp.data.db.DkAppDatabase
+import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.prefs.AppPreferences
+import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.HyMt3Engine
+import com.dkapp.session.DailySessionCoordinator
+import com.dkapp.session.SessionEngineDependencies
+
+/**
+ * 轻量纯 Kotlin 手动依赖容器（零 Hilt/KSP 注解摩擦，所有重型 C++ 模型均按需/懒加载）。
+ */
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    val modelRegistry: ModelRegistry by lazy { ModelRegistry(appContext) }
+    val appPreferences: AppPreferences by lazy { AppPreferences(appContext) }
+    val database: DkAppDatabase by lazy { DkAppDatabase.getInstance(appContext) }
+    val sessionRepository: SessionRepository by lazy { SessionRepository(appContext, database) }
+
+    val vadEngine: SileroVadEngine by lazy { SileroVadEngine() }
+    val asrEngine: PianissimoAsrEngine by lazy { PianissimoAsrEngine() }
+    val camppEngine: CamppSpeakerEngine by lazy { CamppSpeakerEngine() }
+    val mtEngine: HyMt3Engine by lazy { HyMt3Engine() }
+    val gtcrnEngine: GtcrnDenoiserEngine by lazy { GtcrnDenoiserEngine() }
+    val playbackManager: AudioRoutePlaybackManager by lazy { AudioRoutePlaybackManager(appContext) }
+    val sessionAudioPlayer: SessionAudioPlayer by lazy { SessionAudioPlayer() }
+
+    // Piper TTS 绝不随冷启动加载模型，仅保留懒加载控制器实例
+    val piperEngine: PiperTtsEngine by lazy { PiperTtsEngine() }
+
+    // 中英轻量化 ASR 引擎（X-ASR 480ms 流式 + SenseVoice INT8，与丹麦语 ASR 严格互斥懒加载）
+    val xAsrEngine: XAsrStreamingEngine by lazy { XAsrStreamingEngine() }
+    val senseVoiceEngine: SenseVoiceAsrEngine by lazy { SenseVoiceAsrEngine() }
+
+    val benchmarkDependencies: BenchmarkDependencies by lazy {
+        BenchmarkDependencies(
+            registry = modelRegistry,
+            vadEngine = vadEngine,
+            asrEngine = asrEngine,
+            xAsrEngine = xAsrEngine,
+            senseVoiceEngine = senseVoiceEngine,
+            camppEngine = camppEngine,
+            mtEngine = mtEngine,
+            piperEngine = piperEngine
+        )
+    }
+
+    val dailySessionCoordinator: DailySessionCoordinator by lazy {
+        DailySessionCoordinator(
+            context = appContext,
+            deps = SessionEngineDependencies(
+                registry = modelRegistry,
+                preferences = appPreferences,
+                repository = sessionRepository,
+                vadEngine = vadEngine,
+                asrEngine = asrEngine,
+                xAsrEngine = xAsrEngine,
+                senseVoiceEngine = senseVoiceEngine,
+                camppEngine = camppEngine,
+                mtEngine = mtEngine,
+                piperEngine = piperEngine,
+                gtcrnEngine = gtcrnEngine,
+                playbackManager = playbackManager
+            )
+        )
+    }
+}

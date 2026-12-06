@@ -1,0 +1,383 @@
+package com.dkapp.mt
+
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.coroutines.resume
+
+internal class LlamaBridge {
+    companion object {
+        init {
+            System.loadLibrary("llama_jni")
+        }
+    }
+
+    external fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
+    external fun nativeSetThreads(handle: Long, nThreads: Int)
+    external fun nativeWarmupPrefix(handle: Long, prefix: String): Double
+    external fun nativeTranslate(
+        handle: Long,
+        promptOrSuffix: String,
+        usePrefixCache: Boolean,
+        maxTokens: Int,
+        sink: TranslateSink
+    )
+    external fun nativeRelease(handle: Long)
+    external fun nativeTrimMemory()
+}
+
+interface TranslateSink {
+    fun onToken(piece: String)
+    fun onMetrics(
+        promptTokens: Int,
+        generatedTokens: Int,
+        prefillMs: Double,
+        ttftMs: Double,
+        decodeMs: Double,
+        tokensPerSec: Double,
+        fullText: String,
+        error: String?
+    )
+}
+
+data class MtTranslationResult(
+    val translatedText: String,
+    val promptTokens: Int,
+    val generatedTokens: Int,
+    val prefillMs: Double,
+    val ttftMs: Double,
+    val decodeMs: Double,
+    val tokensPerSec: Double,
+    val usedPrefixCache: Boolean
+)
+
+/**
+ * tencent/Hy-MT3-1.8B GGUF 端侧推理引擎封装。
+ * 通过 limitedParallelism(1) 隔离在独立单并发调度器，支持运行时调节 1..6 线程与 Q4_K_M / Q8_0 模型切换。
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class HyMt3Engine {
+    private val dispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val bridge = LlamaBridge()
+    private val gate = PriorityEngineGate()
+    private var handle: Long = 0L
+    private var loadedPath: String? = null
+    private var currentThreads: Int = 4
+    private var warmedPrefix: String? = null
+
+    fun currentModelPath(): String? = loadedPath
+    fun isLoaded(): Boolean = handle != 0L
+
+    suspend fun load(
+        modelFile: File,
+        nCtx: Int = 2048,
+        nThreads: Int = 4
+    ): Double = gate.withGate(highPriority = true) {
+        withContext(dispatcher) {
+            require(modelFile.exists() && modelFile.length() > 0L) {
+                "GGUF 模型文件不存在: ${modelFile.absolutePath}"
+            }
+            val threads = nThreads.coerceIn(1, 6)
+            if (handle != 0L && loadedPath == modelFile.absolutePath) {
+                if (currentThreads != threads) {
+                    bridge.nativeSetThreads(handle, threads)
+                    currentThreads = threads
+                }
+                return@withContext 0.0
+            }
+
+            val t0 = System.nanoTime()
+            if (handle != 0L) {
+                bridge.nativeRelease(handle)
+                handle = 0L
+            }
+            warmedPrefix = null
+
+            val h = bridge.nativeInit(modelFile.absolutePath, nCtx, threads)
+            check(h != 0L) { "Hy-MT3 GGUF 初始化失败: ${modelFile.name}" }
+            handle = h
+            loadedPath = modelFile.absolutePath
+            currentThreads = threads
+            (System.nanoTime() - t0) / 1_000_000.0
+        }
+    }
+
+    suspend fun setThreads(nThreads: Int) = gate.withGate(highPriority = true) {
+        withContext(dispatcher) {
+            val threads = nThreads.coerceIn(1, 6)
+            currentThreads = threads
+            if (handle != 0L) {
+                bridge.nativeSetThreads(handle, threads)
+            }
+        }
+    }
+
+    suspend fun warmupPrefix(
+        targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
+        glossary: List<MtGlossaryPair> = emptyList()
+    ): Double = gate.withGate(highPriority = true) {
+        withContext(dispatcher) {
+            check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+            val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, glossary)
+            val ms = bridge.nativeWarmupPrefix(handle, prefix)
+            check(ms >= 0.0) { "KV 前缀预热失败 (code=$ms)" }
+            warmedPrefix = prefix
+            ms
+        }
+    }
+
+    suspend fun translate(
+        sourceText: String,
+        targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
+        glossary: List<MtGlossaryPair> = emptyList(),
+        usePrefixCache: Boolean = true,
+        maxTokens: Int = 512,
+        priorityHigh: Boolean = false,
+        onTokenStream: ((String) -> Unit)? = null
+    ): MtTranslationResult = gate.withGate(highPriority = priorityHigh) {
+        withContext(dispatcher) {
+            check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+            val cleanSource = sourceText.trim()
+            if (cleanSource.isEmpty()) {
+                return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
+            }
+
+            val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, glossary)
+            if (usePrefixCache && warmedPrefix != expectedPrefix) {
+                val ms = bridge.nativeWarmupPrefix(handle, expectedPrefix)
+                warmedPrefix = if (ms >= 0.0) expectedPrefix else null
+            }
+
+            val applyPrefixCache = usePrefixCache && (warmedPrefix == expectedPrefix)
+            val inputToNative = if (applyPrefixCache) {
+                cleanSource
+            } else {
+                expectedPrefix + cleanSource
+            }
+
+            var result: MtTranslationResult? = null
+            var nativeErr: String? = null
+
+            bridge.nativeTranslate(
+                handle = handle,
+                promptOrSuffix = inputToNative,
+                usePrefixCache = applyPrefixCache,
+                maxTokens = maxTokens,
+                sink = object : TranslateSink {
+                    override fun onToken(piece: String) {
+                        onTokenStream?.invoke(piece)
+                    }
+
+                    override fun onMetrics(
+                        promptTokens: Int,
+                        generatedTokens: Int,
+                        prefillMs: Double,
+                        ttftMs: Double,
+                        decodeMs: Double,
+                        tokensPerSec: Double,
+                        fullText: String,
+                        error: String?
+                    ) {
+                        if (!error.isNullOrBlank()) {
+                            nativeErr = error
+                        } else {
+                            result = MtTranslationResult(
+                                translatedText = cleanOutput(fullText),
+                                promptTokens = promptTokens,
+                                generatedTokens = generatedTokens,
+                                prefillMs = prefillMs,
+                                ttftMs = ttftMs,
+                                decodeMs = decodeMs,
+                                tokensPerSec = tokensPerSec,
+                                usedPrefixCache = applyPrefixCache
+                            )
+                        }
+                    }
+                }
+            )
+
+            // 非前缀复用推理会清空 C++ 侧 KV-Cache，必须同步失效 Kotlin 侧前缀缓存标记
+            if (!applyPrefixCache) {
+                warmedPrefix = null
+            }
+
+            if (nativeErr != null) {
+                error("Hy-MT3 推理异常: $nativeErr")
+            }
+            requireNotNull(result) { "Hy-MT3 未返回推理结果" }
+        }
+    }
+
+    /**
+     * 直接以完整构造好的 Prompt（如 7B 上下文背景精校指令）执行一次性无前缀缓存推理，防止二次包装指令模板。
+     */
+    suspend fun translateWithRawPrompt(
+        fullPrompt: String,
+        maxTokens: Int = 512,
+        priorityHigh: Boolean = false,
+        onTokenStream: ((String) -> Unit)? = null
+    ): MtTranslationResult = gate.withGate(highPriority = priorityHigh) {
+        withContext(dispatcher) {
+            check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+            val cleanPrompt = fullPrompt.trim()
+            if (cleanPrompt.isEmpty()) {
+                return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
+            }
+
+            var result: MtTranslationResult? = null
+            var nativeErr: String? = null
+
+            bridge.nativeTranslate(
+                handle = handle,
+                promptOrSuffix = cleanPrompt,
+                usePrefixCache = false,
+                maxTokens = maxTokens,
+                sink = object : TranslateSink {
+                    override fun onToken(piece: String) {
+                        onTokenStream?.invoke(piece)
+                    }
+
+                    override fun onMetrics(
+                        promptTokens: Int,
+                        generatedTokens: Int,
+                        prefillMs: Double,
+                        ttftMs: Double,
+                        decodeMs: Double,
+                        tokensPerSec: Double,
+                        fullText: String,
+                        error: String?
+                    ) {
+                        if (!error.isNullOrBlank()) {
+                            nativeErr = error
+                        } else {
+                            result = MtTranslationResult(
+                                translatedText = cleanOutput(fullText),
+                                promptTokens = promptTokens,
+                                generatedTokens = generatedTokens,
+                                prefillMs = prefillMs,
+                                ttftMs = ttftMs,
+                                decodeMs = decodeMs,
+                                tokensPerSec = tokensPerSec,
+                                usedPrefixCache = false
+                            )
+                        }
+                    }
+                }
+            )
+            warmedPrefix = null
+
+            if (nativeErr != null) {
+                error("Hy-MT3 推理异常: $nativeErr")
+            }
+            requireNotNull(result) { "Hy-MT3 未返回推理结果" }
+        }
+    }
+
+    private fun cleanOutput(raw: String): String {
+        return raw
+            .replace("<｜hy_place▁holder▁no▁2｜>", "")
+            .replace("<｜hy_Assistant｜>", "")
+            .replace("<|eos|>", "")
+            .replace("<|extra_0|>", "")
+            .replace("<|startoftext|>", "")
+            .trim()
+    }
+
+    suspend fun release() = gate.withGate(highPriority = true) {
+        withContext(dispatcher) {
+            if (handle != 0L) {
+                bridge.nativeRelease(handle)
+                handle = 0L
+            }
+            loadedPath = null
+            warmedPrefix = null
+        }
+    }
+
+    suspend fun trimNativeMemory() = gate.withGate(highPriority = true) {
+        withContext(dispatcher) {
+            bridge.nativeTrimMemory()
+        }
+    }
+}
+
+/**
+ * 双优先级协程互斥门：确保手动「中译丹麦语大字提词」等高优先级请求在排队时总是插队先于背景译文。
+ */
+internal class PriorityEngineGate {
+    private val lock = Any()
+    private var busy = false
+    private val highQueue = ArrayDeque<CancellableContinuation<Unit>>()
+    private val normalQueue = ArrayDeque<CancellableContinuation<Unit>>()
+
+    suspend fun <T> withGate(highPriority: Boolean, block: suspend () -> T): T {
+        acquire(highPriority)
+        return try {
+            block()
+        } finally {
+            release()
+        }
+    }
+
+    private suspend fun acquire(highPriority: Boolean) {
+        val immediate = synchronized(lock) {
+            if (!busy) {
+                busy = true
+                true
+            } else {
+                false
+            }
+        }
+        if (immediate) return
+
+        suspendCancellableCoroutine { cont ->
+            val grantedImmediately: Boolean
+            synchronized(lock) {
+                if (!busy) {
+                    busy = true
+                    grantedImmediately = true
+                } else {
+                    grantedImmediately = false
+                    val queue = if (highPriority) highQueue else normalQueue
+                    queue.addLast(cont)
+                    cont.invokeOnCancellation {
+                        synchronized(lock) {
+                            queue.remove(cont)
+                        }
+                    }
+                }
+            }
+            if (grantedImmediately) {
+                cont.resume(Unit)
+            }
+        }
+    }
+
+    private fun release() {
+        while (true) {
+            val next = synchronized(lock) {
+                var picked: CancellableContinuation<Unit>? = null
+                while (highQueue.isNotEmpty() && picked == null) {
+                    val c = highQueue.removeFirst()
+                    if (c.isActive) picked = c
+                }
+                while (normalQueue.isNotEmpty() && picked == null) {
+                    val c = normalQueue.removeFirst()
+                    if (c.isActive) picked = c
+                }
+                if (picked == null) {
+                    busy = false
+                }
+                picked
+            }
+            if (next == null) return
+            if (next.isActive) {
+                next.resume(Unit)
+                return
+            }
+        }
+    }
+}
