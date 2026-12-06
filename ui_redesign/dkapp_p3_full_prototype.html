@@ -1,0 +1,1962 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DKApp P3 · 中·英·丹三语离线听译全场景高保真交互样机</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    /* ==================== HARDWARE PHONE BEZEL ==================== */
+    .phone-bezel {
+      width: 382px;
+      height: 808px;
+      border-radius: 52px;
+      padding: 10px;
+      position: relative;
+      transition: background 0.45s ease, box-shadow 0.45s ease;
+    }
+
+    @media (max-width: 430px) {
+      .phone-bezel {
+        width: 100%;
+        max-width: 382px;
+        height: 772px;
+        border-radius: 44px;
+        padding: 8px;
+      }
+    }
+
+    .phone-bezel[data-shell="obsidian"] {
+      background: linear-gradient(145deg, #272e3a 0%, #10131a 45%, #1d232e 100%);
+      box-shadow: 0 34px 74px -18px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.1), inset 0 1px 1px rgba(255, 255, 255, 0.18);
+    }
+    .phone-bezel[data-shell="titanium"] {
+      background: linear-gradient(145deg, #4b4741 0%, #242321 48%, #3c3832 100%);
+      box-shadow: 0 34px 74px -18px rgba(0, 0, 0, 0.54), 0 0 0 1px rgba(226, 194, 144, 0.2), inset 0 1px 1px rgba(255, 245, 228, 0.24);
+    }
+    .phone-bezel[data-shell="fluid-light"] {
+      background: linear-gradient(145deg, #dae0ea 0%, #b5becb 48%, #dce2ec 100%);
+      box-shadow: 0 28px 64px -18px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.7), inset 0 1px 1px rgba(255, 255, 255, 0.9);
+    }
+    .phone-bezel[data-shell="fluid-dark"] {
+      background: linear-gradient(145deg, #2a354b 0%, #111827 50%, #222e44 100%);
+      box-shadow: 0 34px 74px -18px rgba(2, 6, 23, 0.62), 0 0 0 1px rgba(148, 163, 184, 0.18), inset 0 1px 1px rgba(255, 255, 255, 0.16);
+    }
+
+    /* ==================== UNIFIED CROSS-STACK THEME TOKENS (SCOPED) ==================== */
+    .dk-scope[data-theme="obsidian"] {
+      --dk-bg: #07090e;
+      --dk-bg-rad: radial-gradient(120% 70% at 50% -10%, rgba(45, 212, 191, 0.11) 0%, rgba(56, 189, 248, 0.05) 38%, transparent 72%);
+      --dk-bg-bot: radial-gradient(85% 42% at 50% 100%, rgba(45, 212, 191, 0.11) 0%, rgba(129, 140, 248, 0.06) 44%, transparent 78%);
+      --dk-hero-bg: linear-gradient(165deg, rgba(20, 27, 40, 0.88) 0%, rgba(12, 16, 25, 0.94) 100%);
+      --dk-hero-bd: rgba(148, 226, 213, 0.15);
+      --dk-hero-sh: 0 20px 44px -16px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+      --dk-soft-bg: rgba(255, 255, 255, 0.04);
+      --dk-soft-bd: rgba(255, 255, 255, 0.07);
+      --dk-dock-bg: linear-gradient(180deg, rgba(7, 9, 14, 0) 0%, rgba(7, 9, 14, 0.9) 28%, rgba(7, 9, 14, 0.99) 100%);
+      --dk-sheet-bg: rgba(13, 18, 29, 0.97);
+      --dk-ov-card: rgba(14, 18, 26, 0.86);
+      --dk-ov-pill: rgba(13, 17, 24, 0.82);
+      --dk-ov-bd: rgba(148, 226, 213, 0.18);
+      --dk-fg: #f4f7fb;
+      --dk-fg-src: #a6b9cf;
+      --dk-fg-muted: #697a91;
+      --dk-fg-faint: #4a576a;
+      --dk-accent: #2dd4bf;
+      --dk-accent-2: #38bdf8;
+      --dk-accent-3: #818cf8;
+      --dk-accent-fg: #041517;
+      --dk-cap-t-bg: rgba(56, 189, 248, 0.12); --dk-cap-t-fg: #7dd3fc; --dk-cap-t-bd: rgba(56, 189, 248, 0.24);
+      --dk-cap-w-bg: rgba(129, 140, 248, 0.12); --dk-cap-w-fg: #c7d2fe; --dk-cap-w-bd: rgba(129, 140, 248, 0.24);
+      --dk-cap-a-bg: rgba(45, 212, 191, 0.12); --dk-cap-a-fg: #5eead4; --dk-cap-a-bd: rgba(45, 212, 191, 0.24);
+      --dk-warn: #fbbf24;
+      --dk-ok: #34d399;
+      --dk-btn-idle-bg: linear-gradient(160deg, #161e2b 0%, #0e131d 100%);
+      --dk-btn-idle-fg: #f4f7fb;
+      --dk-btn-rec-bg: linear-gradient(145deg, #0b262c 0%, #0b1b2b 52%, #131632 100%);
+      --dk-btn-rec-fg: #ffffff;
+      --dk-btn-pause-bg: linear-gradient(150deg, #35141c 0%, #220d13 100%);
+      --dk-btn-pause-fg: #fff1f2;
+      --dk-btn-side-bg: linear-gradient(165deg, rgba(22, 28, 40, 0.94) 0%, rgba(13, 17, 25, 0.96) 100%);
+      --dk-btn-side-fg: #d5e0ec;
+      --dk-btn-speak-bg: linear-gradient(155deg, rgba(14, 38, 42, 0.95) 0%, rgba(12, 24, 34, 0.96) 100%);
+      --dk-btn-speak-fg: #99f6e4;
+      --dk-ring-base: rgba(255, 255, 255, 0.07);
+      --dk-ring-idle-1: rgba(45, 212, 191, 0.48);
+      --dk-ring-idle-2: rgba(56, 189, 248, 0.36);
+      --dk-ring-rec-1: #2dd4bf;
+      --dk-ring-rec-2: #38bdf8;
+      --dk-ring-rec-3: #818cf8;
+      --dk-ring-pause-1: #fb7185;
+      --dk-ring-pause-2: #f43f5e;
+      --dk-ring-pause-3: #fda4af;
+      --dk-halo-idle: rgba(45, 212, 191, 0.28);
+      --dk-halo-rec: rgba(56, 189, 248, 0.42);
+      --dk-halo-pause: rgba(244, 63, 94, 0.34);
+    }
+
+    .dk-scope[data-theme="titanium"] {
+      --dk-bg: #111214;
+      --dk-bg-rad: radial-gradient(110% 65% at 50% -12%, rgba(226, 194, 144, 0.09) 0%, rgba(161, 152, 138, 0.03) 40%, transparent 72%);
+      --dk-bg-bot: radial-gradient(80% 42% at 50% 100%, rgba(226, 194, 144, 0.10) 0%, rgba(198, 156, 109, 0.04) 45%, transparent 78%);
+      --dk-hero-bg: linear-gradient(168deg, rgba(31, 33, 38, 0.94) 0%, rgba(22, 23, 27, 0.96) 100%);
+      --dk-hero-bd: rgba(226, 194, 144, 0.18);
+      --dk-hero-sh: 0 20px 44px -16px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 246, 232, 0.09);
+      --dk-soft-bg: rgba(255, 250, 240, 0.04);
+      --dk-soft-bd: rgba(255, 248, 236, 0.08);
+      --dk-dock-bg: linear-gradient(180deg, rgba(17, 18, 20, 0) 0%, rgba(17, 18, 20, 0.9) 28%, rgba(15, 16, 18, 0.99) 100%);
+      --dk-sheet-bg: rgba(24, 25, 29, 0.97);
+      --dk-ov-card: rgba(24, 25, 29, 0.87);
+      --dk-ov-pill: rgba(21, 22, 25, 0.84);
+      --dk-ov-bd: rgba(226, 194, 144, 0.22);
+      --dk-fg: #f5f2eb;
+      --dk-fg-src: #b5b3ae;
+      --dk-fg-muted: #7a7975;
+      --dk-fg-faint: #555451;
+      --dk-accent: #e2c290;
+      --dk-accent-2: #f3dfc1;
+      --dk-accent-3: #b78d5b;
+      --dk-accent-fg: #18140e;
+      --dk-cap-t-bg: rgba(226, 194, 144, 0.12); --dk-cap-t-fg: #f0d7b1; --dk-cap-t-bd: rgba(226, 194, 144, 0.26);
+      --dk-cap-w-bg: rgba(212, 212, 216, 0.09); --dk-cap-w-fg: #e4e4e7; --dk-cap-w-bd: rgba(212, 212, 216, 0.2);
+      --dk-cap-a-bg: rgba(168, 203, 183, 0.11); --dk-cap-a-fg: #c2e3d0; --dk-cap-a-bd: rgba(168, 203, 183, 0.24);
+      --dk-warn: #eab308;
+      --dk-ok: #86efac;
+      --dk-btn-idle-bg: linear-gradient(160deg, #25262b 0%, #191a1d 100%);
+      --dk-btn-idle-fg: #f5f2eb;
+      --dk-btn-rec-bg: linear-gradient(148deg, #2e261d 0%, #1f1c18 55%, #181716 100%);
+      --dk-btn-rec-fg: #fff7eb;
+      --dk-btn-pause-bg: linear-gradient(150deg, #38181c 0%, #241114 100%);
+      --dk-btn-pause-fg: #fff1f2;
+      --dk-btn-side-bg: linear-gradient(165deg, rgba(35, 36, 41, 0.94) 0%, rgba(22, 23, 27, 0.96) 100%);
+      --dk-btn-side-fg: #dcdbd7;
+      --dk-btn-speak-bg: linear-gradient(155deg, rgba(44, 38, 29, 0.95) 0%, rgba(26, 24, 21, 0.96) 100%);
+      --dk-btn-speak-fg: #f0d7b1;
+      --dk-ring-base: rgba(255, 248, 236, 0.08);
+      --dk-ring-idle-1: rgba(226, 194, 144, 0.45);
+      --dk-ring-idle-2: rgba(245, 240, 230, 0.28);
+      --dk-ring-rec-1: #f5e2c4;
+      --dk-ring-rec-2: #d8ac71;
+      --dk-ring-rec-3: #9a7448;
+      --dk-ring-pause-1: #fb7185;
+      --dk-ring-pause-2: #e11d48;
+      --dk-ring-pause-3: #fecdd3;
+      --dk-halo-idle: rgba(226, 194, 144, 0.24);
+      --dk-halo-rec: rgba(226, 194, 144, 0.38);
+      --dk-halo-pause: rgba(225, 29, 72, 0.34);
+    }
+
+    .dk-scope[data-theme="fluid-light"] {
+      --dk-bg: #f5f7fb;
+      --dk-bg-rad: radial-gradient(120% 75% at 50% -10%, rgba(59, 130, 246, 0.08) 0%, rgba(14, 165, 233, 0.04) 40%, transparent 75%);
+      --dk-bg-bot: radial-gradient(85% 45% at 50% 100%, rgba(37, 99, 235, 0.08) 0%, rgba(14, 165, 233, 0.04) 45%, transparent 78%);
+      --dk-hero-bg: linear-gradient(170deg, rgba(255, 255, 255, 0.97) 0%, rgba(248, 250, 254, 0.94) 100%);
+      --dk-hero-bd: rgba(15, 23, 42, 0.08);
+      --dk-hero-sh: 0 16px 38px -14px rgba(15, 23, 42, 0.11), 0 2px 8px -2px rgba(15, 23, 42, 0.04), inset 0 1px 0 #ffffff;
+      --dk-soft-bg: rgba(15, 23, 42, 0.04);
+      --dk-soft-bd: rgba(15, 23, 42, 0.08);
+      --dk-dock-bg: linear-gradient(180deg, rgba(245, 247, 251, 0) 0%, rgba(245, 247, 251, 0.92) 28%, rgba(245, 247, 251, 0.99) 100%);
+      --dk-sheet-bg: rgba(255, 255, 255, 0.98);
+      --dk-ov-card: rgba(15, 23, 42, 0.86);
+      --dk-ov-pill: rgba(15, 23, 42, 0.82);
+      --dk-ov-bd: rgba(147, 197, 253, 0.24);
+      --dk-fg: #0f172a;
+      --dk-fg-src: #475569;
+      --dk-fg-muted: #64748b;
+      --dk-fg-faint: #94a3b8;
+      --dk-accent: #2563eb;
+      --dk-accent-2: #0ea5e9;
+      --dk-accent-3: #6366f1;
+      --dk-accent-fg: #ffffff;
+      --dk-cap-t-bg: rgba(14, 165, 233, 0.10); --dk-cap-t-fg: #0369a1; --dk-cap-t-bd: rgba(14, 165, 233, 0.24);
+      --dk-cap-w-bg: rgba(99, 102, 241, 0.09); --dk-cap-w-fg: #4338ca; --dk-cap-w-bd: rgba(99, 102, 241, 0.22);
+      --dk-cap-a-bg: rgba(16, 185, 129, 0.10); --dk-cap-a-fg: #047857; --dk-cap-a-bd: rgba(16, 185, 129, 0.24);
+      --dk-warn: #d97706;
+      --dk-ok: #059669;
+      --dk-btn-idle-bg: linear-gradient(160deg, #172033 0%, #0f172a 100%);
+      --dk-btn-idle-fg: #f8fafc;
+      --dk-btn-rec-bg: linear-gradient(145deg, #143269 0%, #102a56 50%, #152447 100%);
+      --dk-btn-rec-fg: #ffffff;
+      --dk-btn-pause-bg: linear-gradient(150deg, #881337 0%, #5c0d25 100%);
+      --dk-btn-pause-fg: #fff1f2;
+      --dk-btn-side-bg: linear-gradient(165deg, rgba(255, 255, 255, 0.98) 0%, rgba(241, 245, 251, 0.96) 100%);
+      --dk-btn-side-fg: #1e293b;
+      --dk-btn-speak-bg: linear-gradient(155deg, rgba(239, 246, 255, 0.98) 0%, rgba(224, 242, 254, 0.95) 100%);
+      --dk-btn-speak-fg: #1d4ed8;
+      --dk-ring-base: rgba(15, 23, 42, 0.10);
+      --dk-ring-idle-1: rgba(37, 99, 235, 0.5);
+      --dk-ring-idle-2: rgba(14, 165, 233, 0.42);
+      --dk-ring-rec-1: #38bdf8;
+      --dk-ring-rec-2: #3b82f6;
+      --dk-ring-rec-3: #818cf8;
+      --dk-ring-pause-1: #fb7185;
+      --dk-ring-pause-2: #f43f5e;
+      --dk-ring-pause-3: #fda4af;
+      --dk-halo-idle: rgba(37, 99, 235, 0.22);
+      --dk-halo-rec: rgba(37, 99, 235, 0.36);
+      --dk-halo-pause: rgba(225, 29, 72, 0.28);
+    }
+
+    .dk-scope[data-theme="fluid-dark"] {
+      --dk-bg: #0a0f1c;
+      --dk-bg-rad: radial-gradient(120% 75% at 50% -10%, rgba(96, 165, 250, 0.14) 0%, rgba(45, 212, 191, 0.06) 42%, transparent 74%);
+      --dk-bg-bot: radial-gradient(85% 45% at 50% 100%, rgba(96, 165, 250, 0.14) 0%, rgba(45, 212, 191, 0.06) 45%, transparent 78%);
+      --dk-hero-bg: linear-gradient(165deg, rgba(22, 32, 54, 0.90) 0%, rgba(14, 21, 37, 0.95) 100%);
+      --dk-hero-bd: rgba(147, 197, 253, 0.17);
+      --dk-hero-sh: 0 20px 44px -16px rgba(2, 6, 23, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --dk-soft-bg: rgba(255, 255, 255, 0.045);
+      --dk-soft-bd: rgba(148, 163, 184, 0.10);
+      --dk-dock-bg: linear-gradient(180deg, rgba(10, 15, 28, 0) 0%, rgba(10, 15, 28, 0.9) 28%, rgba(10, 15, 28, 0.99) 100%);
+      --dk-sheet-bg: rgba(15, 23, 41, 0.97);
+      --dk-ov-card: rgba(14, 21, 38, 0.87);
+      --dk-ov-pill: rgba(12, 19, 34, 0.83);
+      --dk-ov-bd: rgba(147, 197, 253, 0.22);
+      --dk-fg: #f1f5f9;
+      --dk-fg-src: #a8bbd6;
+      --dk-fg-muted: #7084a1;
+      --dk-fg-faint: #4b5c78;
+      --dk-accent: #60a5fa;
+      --dk-accent-2: #2dd4bf;
+      --dk-accent-3: #a5b4fc;
+      --dk-accent-fg: #071324;
+      --dk-cap-t-bg: rgba(96, 165, 250, 0.14); --dk-cap-t-fg: #93c5fd; --dk-cap-t-bd: rgba(96, 165, 250, 0.26);
+      --dk-cap-w-bg: rgba(165, 180, 252, 0.12); --dk-cap-w-fg: #c7d2fe; --dk-cap-w-bd: rgba(165, 180, 252, 0.24);
+      --dk-cap-a-bg: rgba(45, 212, 191, 0.12); --dk-cap-a-fg: #5eead4; --dk-cap-a-bd: rgba(45, 212, 191, 0.24);
+      --dk-warn: #fbbf24;
+      --dk-ok: #34d399;
+      --dk-btn-idle-bg: linear-gradient(160deg, #19243d 0%, #10182b 100%);
+      --dk-btn-idle-fg: #f1f5f9;
+      --dk-btn-rec-bg: linear-gradient(145deg, #132c57 0%, #0f2546 50%, #113044 100%);
+      --dk-btn-rec-fg: #ffffff;
+      --dk-btn-pause-bg: linear-gradient(150deg, #3c1422 0%, #240d16 100%);
+      --dk-btn-pause-fg: #fff1f2;
+      --dk-btn-side-bg: linear-gradient(165deg, rgba(24, 34, 56, 0.94) 0%, rgba(15, 22, 38, 0.96) 100%);
+      --dk-btn-side-fg: #d6e2f2;
+      --dk-btn-speak-bg: linear-gradient(155deg, rgba(19, 41, 68, 0.95) 0%, rgba(14, 29, 49, 0.96) 100%);
+      --dk-btn-speak-fg: #bae6fd;
+      --dk-ring-base: rgba(148, 163, 184, 0.10);
+      --dk-ring-idle-1: rgba(96, 165, 250, 0.48);
+      --dk-ring-idle-2: rgba(45, 212, 191, 0.36);
+      --dk-ring-rec-1: #60a5fa;
+      --dk-ring-rec-2: #2dd4bf;
+      --dk-ring-rec-3: #a5b4fc;
+      --dk-ring-pause-1: #fb7185;
+      --dk-ring-pause-2: #f43f5e;
+      --dk-ring-pause-3: #fda4af;
+      --dk-halo-idle: rgba(96, 165, 250, 0.28);
+      --dk-halo-rec: rgba(96, 165, 250, 0.44);
+      --dk-halo-pause: rgba(244, 63, 94, 0.34);
+    }
+
+    .phone-screen {
+      width: 100%;
+      height: 100%;
+      border-radius: 42px;
+      background-color: var(--dk-bg);
+      background-image: var(--dk-bg-rad), var(--dk-bg-bot);
+      color: var(--dk-fg);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: background-color 0.4s ease, color 0.3s ease;
+    }
+
+    /* OPPO Find X9 Ultra System Large Font Simulation */
+    .font-scale-normal { --dk-fs: 1; }
+    .font-scale-large  { --dk-fs: 1.18; }
+    .fs-xs  { font-size: calc(11px * var(--dk-fs, 1)); }
+    .fs-sm  { font-size: calc(12.5px * var(--dk-fs, 1)); }
+    .fs-src { font-size: calc(14.5px * var(--dk-fs, 1)); }
+    .fs-zh  { font-size: calc(20px * var(--dk-fs, 1)); }
+
+    /* ==================== SHIMMER ANIMATION ENGINE ==================== */
+    @keyframes dk-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes dk-breathe {
+      0%, 100% { opacity: 0.42; transform: scale(0.985); }
+      50% { opacity: 0.9; transform: scale(1.03); }
+    }
+    @keyframes dk-sheen {
+      0% { transform: translateX(-140%) skewX(-20deg); opacity: 0; }
+      25%, 55% { opacity: 0.55; }
+      100% { transform: translateX(220%) skewX(-20deg); opacity: 0; }
+    }
+    @keyframes dk-pulse {
+      0%, 100% { transform: scale(1); opacity: 0.95; }
+      50% { transform: scale(1.42); opacity: 0.42; }
+    }
+    @keyframes dk-bar-flow {
+      0% { background-position: 0% 50%; }
+      100% { background-position: 200% 50%; }
+    }
+    @keyframes dk-spring {
+      0% { transform: scale(1); }
+      24% { transform: scale(0.92); }
+      54% { transform: scale(1.045); }
+      76% { transform: scale(0.99); }
+      100% { transform: scale(1); }
+    }
+
+    .motion-normal * { --sp: 1; }
+    .motion-slow *   { --sp: 2.5; }
+
+    /* Screen-Off / Background Animator Suspension Demo */
+    .anim-suspended *,
+    .anim-suspended *::before,
+    .anim-suspended *::after {
+      animation-play-state: paused !important;
+    }
+
+    .shimmer-btn {
+      position: relative;
+      border-radius: 9999px;
+      isolation: isolate;
+      cursor: pointer;
+      user-select: none;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      transition: transform 0.42s cubic-bezier(0.22, 1.42, 0.36, 1);
+    }
+    .shimmer-btn:active, .shimmer-btn.is-pressed {
+      transform: scale(0.925);
+      transition: transform 0.1s ease-out;
+    }
+    .shimmer-btn.is-rebounding {
+      animation: dk-spring calc(0.66s * var(--sp, 1)) cubic-bezier(0.22, 1.25, 0.36, 1);
+    }
+
+    .shimmer-btn .btn-halo {
+      position: absolute;
+      inset: -4px;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: -1;
+      filter: blur(14px);
+    }
+    .primary-btn[data-state="idle"] .btn-halo {
+      background: radial-gradient(circle, var(--dk-halo-idle), transparent 72%);
+      animation: dk-breathe calc(4.2s * var(--sp, 1)) ease-in-out infinite;
+    }
+    .primary-btn[data-state="recording"] .btn-halo {
+      background: radial-gradient(circle, var(--dk-halo-rec), transparent 70%);
+      animation: dk-breathe calc(2.1s * var(--sp, 1)) ease-in-out infinite;
+    }
+    .primary-btn[data-state="paused"] .btn-halo {
+      background: radial-gradient(circle, var(--dk-halo-pause), transparent 72%);
+      animation: dk-breathe calc(3.2s * var(--sp, 1)) ease-in-out infinite;
+    }
+
+    .shimmer-shell {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: inherit;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .shimmer-ring {
+      position: absolute;
+      inset: -145%;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    .primary-btn[data-state="idle"] .shimmer-ring {
+      background: conic-gradient(from 0deg, var(--dk-ring-base) 0deg, var(--dk-ring-idle-1) 65deg, var(--dk-ring-idle-2) 125deg, var(--dk-ring-base) 195deg, var(--dk-ring-idle-1) 280deg, var(--dk-ring-base) 360deg);
+      opacity: 0.8;
+      animation: dk-spin calc(8.5s * var(--sp, 1)) linear infinite;
+    }
+    .primary-btn[data-state="recording"] .shimmer-ring {
+      background: conic-gradient(from 0deg, transparent 0deg, var(--dk-ring-rec-1) 75deg, var(--dk-ring-rec-2) 150deg, var(--dk-ring-rec-3) 225deg, rgba(255,255,255,0.88) 265deg, transparent 330deg);
+      opacity: 1;
+      animation: dk-spin calc(2.6s * var(--sp, 1)) linear infinite;
+    }
+    .primary-btn[data-state="paused"] .shimmer-ring {
+      background: conic-gradient(from 40deg, rgba(251,113,133,0.18) 0deg, var(--dk-ring-pause-1) 90deg, var(--dk-ring-pause-3) 145deg, rgba(251,113,133,0.18) 230deg, var(--dk-ring-pause-2) 310deg, rgba(251,113,133,0.18) 360deg);
+      opacity: 0.95;
+      animation: dk-spin calc(6.2s * var(--sp, 1)) linear infinite;
+    }
+
+    .side-btn .shimmer-ring {
+      background: conic-gradient(from 20deg, var(--dk-ring-base) 0deg, var(--dk-ring-idle-1) 70deg, var(--dk-ring-base) 160deg, var(--dk-ring-idle-2) 265deg, var(--dk-ring-base) 360deg);
+      opacity: 0.6;
+      animation: dk-spin calc(10.5s * var(--sp, 1)) linear infinite;
+    }
+    .side-btn[data-state="recording"] .shimmer-ring {
+      background: conic-gradient(from 80deg, transparent 0deg, var(--dk-ring-rec-1) 95deg, var(--dk-ring-rec-2) 170deg, transparent 250deg, var(--dk-ring-rec-3) 320deg, transparent 360deg);
+      opacity: 0.8;
+      animation: dk-spin calc(4.6s * var(--sp, 1)) linear infinite;
+    }
+
+    .shimmer-inner {
+      position: absolute;
+      inset: 1.5px;
+      border-radius: inherit;
+      z-index: 1;
+      overflow: hidden;
+    }
+    .primary-btn[data-state="idle"] .shimmer-inner { background: var(--dk-btn-idle-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,0.14); }
+    .primary-btn[data-state="recording"] .shimmer-inner { background: var(--dk-btn-rec-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), inset 0 0 22px rgba(255,255,255,0.05); }
+    .primary-btn[data-state="paused"] .shimmer-inner { background: var(--dk-btn-pause-bg); box-shadow: inset 0 1px 0 rgba(255,241,242,0.16); }
+    .side-btn .shimmer-inner { background: var(--dk-btn-side-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,0.12); }
+    .side-btn.speak-btn .shimmer-inner { background: var(--dk-btn-speak-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,0.15); }
+
+    .shimmer-sheen {
+      position: absolute;
+      top: -20%;
+      bottom: -20%;
+      width: 44%;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.18), transparent);
+      pointer-events: none;
+      opacity: 0;
+    }
+    .primary-btn[data-state="recording"] .shimmer-sheen { animation: dk-sheen calc(2.7s * var(--sp, 1)) ease-in-out infinite; }
+    .primary-btn[data-state="idle"] .shimmer-sheen { animation: dk-sheen calc(5.5s * var(--sp, 1)) ease-in-out infinite; }
+
+    .press-flare {
+      position: absolute;
+      width: 140px;
+      height: 140px;
+      border-radius: 50%;
+      transform: translate(-50%, -50%) scale(0.15);
+      background: radial-gradient(circle, rgba(255,255,255,0.45) 0%, var(--dk-accent) 32%, transparent 70%);
+      opacity: 0;
+      pointer-events: none;
+      z-index: 2;
+      transition: transform 0.42s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.42s ease;
+    }
+    .press-flare.burst { transform: translate(-50%, -50%) scale(1.25); opacity: 0.72; transition: transform 0.14s ease-out, opacity 0.1s ease-out; }
+
+    .btn-content {
+      position: relative;
+      z-index: 3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      width: 100%;
+      padding: 0 10px;
+    }
+
+    /* Cards & Capsules */
+    .hero-card {
+      background: var(--dk-hero-bg);
+      border: 1px solid var(--dk-hero-bd);
+      box-shadow: var(--dk-hero-sh);
+      border-radius: 24px;
+    }
+    .soft-card {
+      background: var(--dk-soft-bg);
+      border: 1px solid var(--dk-soft-bd);
+      border-radius: 20px;
+    }
+    .entity-cap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3.5px 9px;
+      border-radius: 9999px;
+      font-weight: 500;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+    .cap-t { background: var(--dk-cap-t-bg); color: var(--dk-cap-t-fg); border: 1px solid var(--dk-cap-t-bd); }
+    .cap-w { background: var(--dk-cap-w-bg); color: var(--dk-cap-w-fg); border: 1px solid var(--dk-cap-w-bd); }
+    .cap-a { background: var(--dk-cap-a-bg); color: var(--dk-cap-a-fg); border: 1px solid var(--dk-cap-a-bd); }
+
+    /* 7B Shimmer Progress Bar */
+    .refine-shimmer-track {
+      height: 6px;
+      border-radius: 99px;
+      background: var(--dk-soft-bg);
+      overflow: hidden;
+    }
+    .refine-shimmer-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--dk-accent), var(--dk-accent-2), var(--dk-accent-3), var(--dk-accent));
+      background-size: 200% 100%;
+      animation: dk-bar-flow calc(2.2s * var(--sp, 1)) linear infinite;
+      transition: width 0.35s ease;
+    }
+
+    /* Simulated Third-Party Video/Meeting Backdrop for Native Overlay */
+    .sim-app-backdrop {
+      background:
+        radial-gradient(circle at 22% 28%, rgba(56, 189, 248, 0.24), transparent 44%),
+        radial-gradient(circle at 78% 62%, rgba(249, 115, 22, 0.22), transparent 46%),
+        linear-gradient(165deg, #1b2236 0%, #121725 48%, #1e1828 100%);
+    }
+
+    .wave-bar { width: 2.5px; border-radius: 99px; transition: height 0.13s ease; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0 motion-normal font-scale-normal" id="appBody">
+
+  <!-- ==================== STICKY WORKBENCH HEADER ==================== -->
+  <header class="sticky top-0 z-40 border-b border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-md">
+    <div class="max-w-[1240px] mx-auto px-4 py-2.5 space-y-2.5">
+      <!-- Row 1: Title + 3 Themes + Find X9 Ultra Large Font Stress Toggle -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-8 h-8 rounded-xl bg-[var(--primary)]/15 border border-[var(--primary)]/30 flex items-center justify-center shrink-0">
+            <svg class="w-4 h-4 text-[var(--primary)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4"/>
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="text-sm font-semibold tracking-tight truncate">DKApp P3 · 三语离线听译全场景高保真交互样机</div>
+            <div class="text-xs text-[var(--muted-foreground)] truncate">Commit <span class="font-mono">0bee6cd</span> · Compose 主应用 + 纯原生 <span class="font-mono">:feature-overlay</span> 跨栈统一</div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- 3 Theme Switcher -->
+          <div class="inline-flex items-center p-0.5 rounded-xl bg-[var(--background)] border border-[var(--border)] gap-0.5 overflow-x-auto max-w-full">
+            <button type="button" data-theme-pick="obsidian" class="theme-tab px-2.5 py-1 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">① 曜石极光</button>
+            <button type="button" data-theme-pick="titanium" class="theme-tab px-2.5 py-1 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">② 深空钛金</button>
+            <button type="button" data-theme-pick="fluid" class="theme-tab px-2.5 py-1 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">③ 昼夜流体</button>
+          </div>
+          <div id="fluidPolarityBox" class="hidden inline-flex items-center p-0.5 rounded-xl bg-[var(--background)] border border-[var(--border)] gap-0.5">
+            <button type="button" id="btnDay" class="px-2 py-1 rounded-lg text-xs font-medium cursor-pointer">☀ 昼</button>
+            <button type="button" id="btnNight" class="px-2 py-1 rounded-lg text-xs font-medium cursor-pointer">☾ 夜</button>
+          </div>
+          <!-- Find X9 Ultra Large Font Toggle -->
+          <button type="button" id="btnLargeFont" class="px-2.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-all cursor-pointer whitespace-nowrap">
+            Aa Find X9 大字号测试：关
+          </button>
+        </div>
+      </div>
+
+      <!-- Row 2: 5 Full-Scenario Screen Tabs -->
+      <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        <button type="button" data-view="main" class="view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">
+          1. 主舞台（日常/会议）
+        </button>
+        <button type="button" data-view="overlay-card" class="view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">
+          2. 原生悬浮窗 · 展开卡
+        </button>
+        <button type="button" data-view="overlay-minimal" class="view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">
+          3. 原生悬浮窗 · 4行穿透条
+        </button>
+        <button type="button" data-view="review" class="view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">
+          4. 会后复盘（7B精校+原图）
+        </button>
+        <button type="button" data-view="settings" class="view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer">
+          5. 设置（5秒声纹声波卡）
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN WORKBENCH LAYOUT ==================== -->
+  <main class="max-w-[1240px] mx-auto px-4 py-5 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+
+    <!-- LEFT COLUMN: FLAGSHIP PHONE PREVIEW (OPPO Find X9 Ultra Ratio) -->
+    <section class="lg:col-span-5 flex flex-col items-center">
+      <div class="phone-bezel" id="phoneBezel" data-shell="obsidian">
+        <div class="phone-screen dk-scope" id="phoneScreen" data-theme="obsidian">
+
+          <!-- System Status Bar -->
+          <div class="px-6 pt-3 pb-1 flex items-center justify-between text-xs font-medium select-none shrink-0 z-30" id="phoneStatusBar" style="color: var(--dk-fg);">
+            <span class="tabular-nums opacity-90">22:59</span>
+            <div class="w-20 h-[18px] rounded-full bg-black/85 flex items-center justify-end pr-2 border border-white/10">
+              <span class="w-1.5 h-1.5 rounded-full bg-[#1a2b42] ring-1 ring-white/20"></span>
+            </div>
+            <div class="flex items-center gap-1.5 opacity-80">
+              <span class="text-[10px] tracking-tight">纯离线</span>
+              <svg class="w-4 h-3" viewBox="0 0 22 12" fill="none">
+                <rect x="0.75" y="1.25" width="17.5" height="9.5" rx="2.5" stroke="currentColor" stroke-width="1.2" opacity="0.7"/>
+                <rect x="2.5" y="3" width="13" height="6" rx="1.2" fill="currentColor"/>
+                <path d="M20 4.2v3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity="0.6"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- ===================================================================== -->
+          <!-- VIEW 1: UNIFIED DAILY / MEETING MAIN STAGE (Compose)                  -->
+          <!-- ===================================================================== -->
+          <div id="screen-main" class="screen-pane flex-1 flex flex-col min-h-0 relative">
+
+            <!-- REDESIGNED SINGLE-ROW TOP BAR (Fixes Pain Point #1: 9 pills -> 4 clean elements) -->
+            <div class="px-4 pt-1.5 pb-2 flex items-center justify-between gap-2 shrink-0">
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <!-- 1) Unified Source & Mode Capsule -->
+                <button type="button" id="btnCycleSource" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full min-w-0 transition-all cursor-pointer shrink" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd);">
+                  <span id="mainLiveDot" class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--dk-accent); animation: dk-pulse 1.8s infinite;"></span>
+                  <span id="mainSourceLabel" class="fs-xs font-semibold truncate" style="color: var(--dk-fg);">麦克风·日常</span>
+                </button>
+
+                <!-- 2) Trilingual Direction Capsule -->
+                <button type="button" id="btnOpenLangSheet" class="flex items-center gap-1 px-2.5 py-1.5 rounded-full transition-all cursor-pointer shrink-0" style="background: var(--dk-cap-t-bg); border: 1px solid var(--dk-cap-t-bd); color: var(--dk-cap-t-fg);">
+                  <span id="mainLangBadge" class="fs-xs font-bold tracking-tight">丹→中</span>
+                  <span class="text-[10px] opacity-80">▾</span>
+                </button>
+              </div>
+
+              <!-- 3) Quick Overlay Launch + 4) Overflow Drawer (Holds NR/Star/Meeting/End/History/Settings) -->
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" id="btnTopOverlay" title="一键切纯原生悬浮窗（释放 2K Compose 缓冲）" class="h-8 px-2.5 rounded-full flex items-center gap-1 transition-all cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg-src);">
+                  <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="14" rx="3"/><rect x="11" y="10" width="8" height="6" rx="1.5" fill="currentColor" fill-opacity="0.25"/>
+                  </svg>
+                  <span class="fs-xs font-medium">浮窗</span>
+                </button>
+                <button type="button" id="btnOpenMoreDrawer" title="更多操作（转为会议 / 抗噪 / 星标 / 历史 / 设置 / 结束）" class="w-8 h-8 rounded-full flex items-center justify-center transition-all cursor-pointer relative" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">
+                  <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
+                    <circle cx="6" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="18" cy="12" r="1.4"/>
+                  </svg>
+                  <span id="moreDotBadge" class="w-1.5 h-1.5 rounded-full absolute top-1.5 right-1.5" style="background: var(--dk-accent);"></span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Whisper Engine Telemetry Line (Zero heavy box) -->
+            <div class="px-5 pb-1.5 flex items-center justify-between gap-2 shrink-0">
+              <span id="engineTelemetryLeft" class="fs-xs truncate" style="color: var(--dk-fg-muted);">Pianissimo-DA · 丹麦语确定性规则已激活</span>
+              <span id="engineTelemetryRight" class="fs-xs font-semibold tabular-nums shrink-0" style="color: var(--dk-accent);">Hy-MT3 Q8_0</span>
+            </div>
+
+            <!-- Frozen Key Entity Capsule Strip (Visible when DA or Meeting Entities Exist) -->
+            <div id="mainEntityStrip" class="px-4 pb-2 shrink-0">
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                <span class="fs-xs font-medium shrink-0 pr-0.5" style="color: var(--dk-fg-faint);">冻结</span>
+                <span class="entity-cap cap-t fs-xs"><span class="tabular-nums font-semibold">14:30</span><span class="opacity-70">halv tre</span></span>
+                <span class="entity-cap cap-w fs-xs"><span class="tabular-nums font-semibold">第49周</span><span class="opacity-70">uge 49</span></span>
+                <span class="entity-cap cap-a fs-xs"><span class="tabular-nums font-semibold">450 DKK</span><span class="opacity-75">≈¥472</span></span>
+              </div>
+            </div>
+
+            <!-- Focal Bilingual Stream -->
+            <div class="flex-1 overflow-y-auto no-scrollbar px-4 pb-32 space-y-4">
+              <!-- Receding History Utterance (Borderless) -->
+              <div class="px-1.5 transition-opacity" style="opacity: 0.48;">
+                <div class="flex items-center gap-2 mb-1">
+                  <span class="meeting-only hidden fs-xs font-semibold px-2 py-0.5 rounded-full" style="background: rgba(56,189,248,0.14); color: #38bdf8;">Mads</span>
+                  <span class="fs-xs tabular-nums" style="color: var(--dk-fg-muted);">01:12 – 01:19</span>
+                </div>
+                <p id="histSrc" class="fs-src leading-relaxed mb-0.5" style="color: var(--dk-fg-src);">
+                  Har du set de nye leveringstider for Øresundsbroen?
+                </p>
+                <p id="histTgt" class="fs-sm leading-snug font-medium" style="color: var(--dk-fg);">
+                  你看到厄勒海峡大桥的新交付时间表了吗？
+                </p>
+              </div>
+
+              <!-- HERO LATEST FINALIZED UTTERANCE -->
+              <article class="hero-card p-4 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <span class="meeting-only hidden fs-xs font-semibold px-2 py-0.5 rounded-full shrink-0" style="background: rgba(129,140,248,0.18); color: #a5b4fc;">Sofie · CAM++</span>
+                    <span class="fs-xs font-semibold tracking-wide" style="color: var(--dk-accent);">最新定稿</span>
+                    <span class="fs-xs tabular-nums" style="color: var(--dk-fg-muted);">02:04 – 02:13</span>
+                  </div>
+                  <span id="heroSameLangTag" class="hidden fs-xs px-2 py-0.5 rounded-full" style="background: var(--dk-soft-bg); color: var(--dk-fg-muted);">同语免译</span>
+                </div>
+
+                <p id="heroSrc" class="fs-src leading-[1.55]" style="color: var(--dk-fg-src);">
+                  Vi mødes klokken <span style="color: var(--dk-fg); font-weight: 500;">halv tre</span> i <span style="color: var(--dk-fg); font-weight: 500;">uge niogfyrre</span>, og prisen er 450 kroner.
+                </p>
+
+                <p id="heroTgt" class="fs-zh leading-[1.42] font-semibold tracking-[-0.01em]" style="color: var(--dk-fg);">
+                  我们在第 49 周下午 2:30 见面，费用是 450 克朗。
+                </p>
+
+                <div id="heroEntityRow" class="flex flex-wrap gap-1.5 pt-1">
+                  <span class="entity-cap cap-t fs-xs"><span class="tabular-nums font-semibold">14:30</span><span class="opacity-70">halv tre</span></span>
+                  <span class="entity-cap cap-w fs-xs"><span class="tabular-nums font-semibold">第49周</span><span class="opacity-70">uge 49</span></span>
+                  <span class="entity-cap cap-a fs-xs"><span class="tabular-nums font-semibold">450 DKK</span><span class="opacity-75">≈¥472</span></span>
+                </div>
+              </article>
+
+              <!-- LIVE STREAMING PREVIEW BUBBLE (White Stable Prefix + Gray Provisional Tail) -->
+              <div class="soft-card p-3.5 space-y-1.5" id="liveStreamBox">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-1.5">
+                    <span id="streamDot" class="w-1.5 h-1.5 rounded-full" style="background: var(--dk-accent); animation: dk-pulse 1.3s infinite;"></span>
+                    <span id="streamLabel" class="fs-xs font-medium" style="color: var(--dk-accent);">实时流式预览 · 白字稳态 / 灰字尾段</span>
+                  </div>
+                </div>
+                <p class="fs-src leading-relaxed">
+                  <span id="liveFixedPrefix" class="font-medium" style="color: var(--dk-fg);">Jeg sender den opdaterede fil til </span><span id="liveProvisionalTail" style="color: var(--dk-fg-muted); opacity: 0.62;">dig lige om</span>
+                </p>
+                <p id="liveTgtPreview" class="fs-sm leading-snug" style="color: var(--dk-fg-src);">
+                  我马上把更新后的文件发给<span style="opacity: 0.5;">你…</span>
+                </p>
+              </div>
+            </div>
+
+            <!-- BOTTOM FLAGSHIP SHIMMER 3-BUTTON DOCK (Fixes Pain Point #2 & #3) -->
+            <div class="absolute left-0 right-0 bottom-0 z-20 px-3.5 pt-7 pb-4" style="background: var(--dk-dock-bg);">
+              <div class="flex items-center gap-2">
+                <!-- Left: 8秒慢放 / 会议补拍 OCR -->
+                <button type="button" id="dockLeftBtn" class="shimmer-btn side-btn h-[54px] flex-1" data-state="recording">
+                  <span class="shimmer-shell">
+                    <span class="shimmer-ring"></span>
+                    <span class="shimmer-inner"><span class="shimmer-sheen"></span><span class="press-flare"></span></span>
+                    <span class="btn-content flex-col gap-0.5" style="color: var(--dk-btn-side-fg);">
+                      <svg class="w-4 h-4 opacity-90" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+                      </svg>
+                      <span id="dockLeftLabel" class="fs-xs font-medium leading-none truncate max-w-full">8秒慢放</span>
+                    </span>
+                  </span>
+                </button>
+
+                <!-- Center: High-Contrast Shimmer Record/Pause Primary Button -->
+                <button type="button" id="dockCenterBtn" class="shimmer-btn primary-btn h-[58px] flex-[1.48]" data-state="recording">
+                  <span class="btn-halo"></span>
+                  <span class="shimmer-shell">
+                    <span class="shimmer-ring"></span>
+                    <span class="shimmer-inner"><span class="shimmer-sheen"></span><span class="press-flare"></span></span>
+                    <span class="btn-content" id="dockCenterContent" style="color: var(--dk-btn-rec-fg);">
+                      <span class="flex items-center gap-[3px] h-4 shrink-0" id="dockWave">
+                        <span class="wave-bar" style="height: 6px; background: var(--dk-accent);"></span>
+                        <span class="wave-bar" style="height: 13px; background: var(--dk-accent-2);"></span>
+                        <span class="wave-bar" style="height: 9px; background: var(--dk-accent);"></span>
+                        <span class="wave-bar" style="height: 14px; background: var(--dk-accent-3);"></span>
+                      </span>
+                      <span class="flex flex-col items-start leading-tight min-w-0">
+                        <span id="dockCenterTitle" class="fs-sm font-bold tracking-wide truncate">收音中</span>
+                        <span id="dockCenterSub" class="fs-xs tabular-nums opacity-85">02:18</span>
+                      </span>
+                    </span>
+                  </span>
+                </button>
+
+                <!-- Right: Dynamic Trilingual Prompt Button (Fixes Pain Point #3!) -->
+                <button type="button" id="dockRightBtn" class="shimmer-btn side-btn speak-btn h-[54px] flex-1" data-state="recording">
+                  <span class="shimmer-shell">
+                    <span class="shimmer-ring"></span>
+                    <span class="shimmer-inner"><span class="shimmer-sheen"></span><span class="press-flare"></span></span>
+                    <span class="btn-content flex-col gap-0.5" style="color: var(--dk-btn-speak-fg);">
+                      <svg class="w-4 h-4 opacity-95" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                      </svg>
+                      <span id="dockRightLabel" class="fs-xs font-semibold leading-none truncate max-w-full">说丹麦语</span>
+                    </span>
+                  </span>
+                </button>
+              </div>
+              <div class="w-28 h-1 rounded-full mx-auto mt-3 opacity-25" style="background: var(--dk-fg);"></div>
+            </div>
+
+            <!-- IN-PHONE BOTTOM SHEET: OVERFLOW CONTROLS DRAWER -->
+            <div id="moreDrawerSheet" class="hidden absolute inset-0 z-30 flex flex-col justify-end bg-black/55 backdrop-blur-[2px]">
+              <div class="rounded-t-[28px] p-5 space-y-4" style="background: var(--dk-sheet-bg); border-top: 1px solid var(--dk-hero-bd);">
+                <div class="w-10 h-1 rounded-full mx-auto opacity-30" style="background: var(--dk-fg);"></div>
+                <div class="flex items-center justify-between">
+                  <span class="text-sm font-semibold" style="color: var(--dk-fg);">会话操控与设置</span>
+                  <button type="button" id="closeMoreDrawer" class="text-xs px-2.5 py-1 rounded-full cursor-pointer" style="background: var(--dk-soft-bg); color: var(--dk-fg-muted);">完成</button>
+                </div>
+
+                <!-- 3 Audio Sources Row -->
+                <div class="space-y-1.5">
+                  <div class="text-xs" style="color: var(--dk-fg-muted);">三路音源热切换（遵循动态 FGS 权限红线）</div>
+                  <div class="grid grid-cols-3 gap-2">
+                    <button type="button" data-src-pick="MIC" class="src-pick-btn py-2 rounded-xl text-xs font-medium cursor-pointer border">麦克风</button>
+                    <button type="button" data-src-pick="PLAYBACK" class="src-pick-btn py-2 rounded-xl text-xs font-medium cursor-pointer border">系统内录</button>
+                    <button type="button" data-src-pick="CALL_SPEAKER" class="src-pick-btn py-2 rounded-xl text-xs font-medium cursor-pointer border">免提通话</button>
+                  </div>
+                </div>
+
+                <!-- Toggles & Low-Freq Actions -->
+                <div class="grid grid-cols-2 gap-2">
+                  <button type="button" id="drawerToggleMeeting" class="p-3 rounded-xl text-left text-xs font-medium cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">
+                    <div class="font-semibold">转为会议 · CAM++</div>
+                    <div class="text-[11px] mt-0.5 opacity-70" id="drawerMeetingSub">挂载声纹聚类与白板OCR</div>
+                  </button>
+                  <button type="button" id="drawerToggleNr" class="p-3 rounded-xl text-left text-xs font-medium cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">
+                    <div class="font-semibold">户外抗噪 · 80Hz</div>
+                    <div class="text-[11px] mt-0.5" id="drawerNrSub" style="color: var(--dk-accent);">已开启防风滤波</div>
+                  </button>
+                  <button type="button" id="drawerGoReview" class="p-3 rounded-xl text-left text-xs font-medium cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">
+                    <div class="font-semibold">历史与会后复盘</div>
+                    <div class="text-[11px] mt-0.5 opacity-70">7B精校 · 附件 · 导出</div>
+                  </button>
+                  <button type="button" id="drawerGoSettings" class="p-3 rounded-xl text-left text-xs font-medium cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">
+                    <div class="font-semibold">设置与声纹引擎</div>
+                    <div class="text-[11px] mt-0.5 opacity-70">5秒本人声纹 · 模型管理</div>
+                  </button>
+                </div>
+
+                <div class="flex items-center gap-2 pt-1">
+                  <button type="button" id="drawerStarBtn" class="flex-1 py-2.5 rounded-xl text-xs font-semibold cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg);">☆ 标记本场重点</button>
+                  <button type="button" id="drawerEndBtn" class="flex-1 py-2.5 rounded-xl text-xs font-semibold cursor-pointer" style="background: rgba(244,63,94,0.14); border: 1px solid rgba(244,63,94,0.34); color: #fda4af;">结束并归档</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- IN-PHONE BOTTOM SHEET: TRILINGUAL LANGUAGE PAIR PICKER -->
+            <div id="langDrawerSheet" class="hidden absolute inset-0 z-30 flex flex-col justify-end bg-black/55 backdrop-blur-[2px]">
+              <div class="rounded-t-[28px] p-5 space-y-3.5" style="background: var(--dk-sheet-bg); border-top: 1px solid var(--dk-hero-bd);">
+                <div class="w-10 h-1 rounded-full mx-auto opacity-30" style="background: var(--dk-fg);"></div>
+                <div class="flex items-center justify-between">
+                  <span class="text-sm font-semibold" style="color: var(--dk-fg);">三语听译方向（ASR 互斥热切）</span>
+                  <button type="button" id="closeLangDrawer" class="text-xs px-2.5 py-1 rounded-full cursor-pointer" style="background: var(--dk-soft-bg); color: var(--dk-fg-muted);">关闭</button>
+                </div>
+                <div class="grid grid-cols-1 gap-2">
+                  <button type="button" data-pair="da-zh" class="pair-opt-btn p-3 rounded-xl text-left flex items-center justify-between cursor-pointer border">
+                    <div><div class="text-xs font-bold">丹麦语 → 简体中文（丹→中）</div><div class="text-[11px] opacity-70 mt-0.5">Pianissimo-DA · 开启 halv/uge/DKK 确定性引擎 · 提词联动「说丹麦语」</div></div>
+                    <span class="text-xs font-mono opacity-80">DA→ZH</span>
+                  </button>
+                  <button type="button" data-pair="en-zh" class="pair-opt-btn p-3 rounded-xl text-left flex items-center justify-between cursor-pointer border">
+                    <div><div class="text-xs font-bold">英语 → 简体中文（英→中）</div><div class="text-[11px] opacity-70 mt-0.5">X-ASR 480ms 流式 · 提词自动联动「说英语」</div></div>
+                    <span class="text-xs font-mono opacity-80">EN→ZH</span>
+                  </button>
+                  <button type="button" data-pair="zhen-zh" class="pair-opt-btn p-3 rounded-xl text-left flex items-center justify-between cursor-pointer border">
+                    <div><div class="text-xs font-bold">中英混说 → 简体中文（中英→中）</div><div class="text-[11px] opacity-70 mt-0.5">X-ASR 混说 · 中文句自动触发 SAME_LANG 单行免译 · 提词联动「双向提词」</div></div>
+                    <span class="text-xs font-mono opacity-80">MIX→ZH</span>
+                  </button>
+                  <button type="button" data-pair="zh-da" class="pair-opt-btn p-3 rounded-xl text-left flex items-center justify-between cursor-pointer border">
+                    <div><div class="text-xs font-bold">中文 → 丹麦语（中→丹）</div><div class="text-[11px] opacity-70 mt-0.5">X-ASR 中文采集 · 实时译为丹麦语 · 提词联动「说丹麦语」</div></div>
+                    <span class="text-xs font-mono opacity-80">ZH→DA</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ===================================================================== -->
+          <!-- VIEW 2: PURE NATIVE OVERLAY — EXPANDED CONTROL CARD (:feature-overlay)-->
+          <!-- ===================================================================== -->
+          <div id="screen-overlay-card" class="screen-pane hidden flex-1 flex flex-col min-h-0 relative sim-app-backdrop px-3.5 pt-3 pb-4">
+            <!-- Simulated background desktop / Zoom meeting icons -->
+            <div class="absolute inset-x-6 bottom-20 grid grid-cols-3 gap-6 opacity-50 pointer-events-none select-none">
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-sky-500/80 flex items-center justify-center text-white text-xs font-bold">Zoom</div><span class="text-[11px] text-white/80">Zoom</span></div>
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-blue-600/80 flex items-center justify-center text-white text-xs font-bold">会议</div><span class="text-[11px] text-white/80">腾讯会议</span></div>
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-emerald-500/80 flex items-center justify-center text-white text-xs font-bold">YouTube</div><span class="text-[11px] text-white/80">视频播放</span></div>
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-indigo-500/80 flex items-center justify-center text-white text-xs font-bold">飞书</div><span class="text-[11px] text-white/80">飞书</span></div>
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-rose-500/80 flex items-center justify-center text-white text-xs font-bold">播客</div><span class="text-[11px] text-white/80">丹麦播客</span></div>
+              <div class="flex flex-col items-center gap-1.5"><div class="w-12 h-12 rounded-2xl bg-amber-500/80 flex items-center justify-center text-white text-xs font-bold">邮件</div><span class="text-[11px] text-white/80">Outlook</span></div>
+            </div>
+
+            <!-- PURE NATIVE VIEW EXPANDED OVERLAY CARD (Zero Compose, Zero RenderEffect Blur, Unified Curvature 26dp) -->
+            <div id="nativeOverlayCard" class="relative z-10 rounded-[26px] p-4 space-y-3 transition-all" style="background: var(--dk-ov-card); border: 1px solid var(--dk-ov-bd); box-shadow: 0 22px 46px rgba(0,0,0,0.52); color: #f8fafc;">
+              <!-- Row 1: Collapse / TT / Drag Pill / Trilingual Capsule -->
+              <div class="flex items-center gap-2">
+                <button type="button" id="ovCollapseBtn" title="收起为 4 行极简穿透条" class="w-8 h-8 rounded-full flex items-center justify-center bg-white/10 hover:bg-white/20 text-white cursor-pointer shrink-0">
+                  <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>
+                </button>
+                <button type="button" id="ovTtBtn" class="w-8 h-8 rounded-full flex items-center justify-center bg-white/10 hover:bg-white/20 text-white text-xs font-bold cursor-pointer shrink-0">
+                  TT
+                </button>
+                <div class="flex-1 flex justify-center py-2">
+                  <div class="w-10 h-1 rounded-full bg-white/35"></div>
+                </div>
+                <button type="button" id="ovLangPill" class="px-3 py-1 rounded-full text-xs font-semibold cursor-pointer shrink-0" style="background: rgba(255,255,255,0.12); border: 1px solid var(--dk-ov-bd); color: #ffffff;">
+                  中英 → 简体中文
+                </button>
+              </div>
+
+              <!-- Collapsible TT Settings Inline Panel -->
+              <div id="ovTtPanel" class="hidden rounded-2xl p-3 space-y-2.5 bg-white/[0.06] border border-white/10 text-xs">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-white/70">字号</span>
+                  <div class="flex gap-1.5">
+                    <span class="px-2.5 py-0.5 rounded-full bg-white/10 text-white/80">小</span>
+                    <span class="px-2.5 py-0.5 rounded-full font-semibold" style="background: var(--dk-accent); color: var(--dk-accent-fg);">中</span>
+                    <span class="px-2.5 py-0.5 rounded-full bg-white/10 text-white/80">大</span>
+                  </div>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-white/70">显示</span>
+                  <div class="flex gap-1.5">
+                    <span class="px-2.5 py-0.5 rounded-full font-semibold" style="background: var(--dk-accent); color: var(--dk-accent-fg);">双语对照</span>
+                    <span class="px-2.5 py-0.5 rounded-full bg-white/10 text-white/80">仅译文</span>
+                  </div>
+                </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-white/70">音源</span>
+                  <div class="flex gap-1.5">
+                    <span class="px-2 py-0.5 rounded-full bg-white/10 text-white/80">麦克风</span>
+                    <span class="px-2 py-0.5 rounded-full font-semibold" style="background: var(--dk-accent); color: var(--dk-accent-fg);">系统内录</span>
+                    <span class="px-2 py-0.5 rounded-full bg-white/10 text-white/80">免提</span>
+                  </div>
+                </div>
+                <button type="button" id="ovReturnMainBtn" class="w-full text-left text-xs font-medium pt-1 cursor-pointer" style="color: var(--dk-accent);">
+                  ↗ 打开主界面（无缝热接管当前会话）
+                </button>
+              </div>
+
+              <!-- SAME_LANG Dedup Subtitle Display (Fixes Pain Point #4!) -->
+              <div class="space-y-2.5 py-1 min-h-[112px]">
+                <!-- Regular translated sentence -->
+                <div class="space-y-0.5">
+                  <p class="fs-src leading-snug text-white/80">Let's align the delivery window for week 49.</p>
+                  <p class="fs-src leading-snug font-semibold text-white">我们把第 49 周的交付窗口对齐一下。</p>
+                </div>
+
+                <!-- SAME_LANG Sentence: Toggles between AFTER (Deduped single-line + subtle badge) vs BEFORE (Duplicate!) -->
+                <div id="ovSameLangAfter" class="pt-1.5 border-t border-white/10">
+                  <div class="flex items-baseline justify-between gap-2">
+                    <p class="fs-src leading-snug font-medium text-white">
+                      这个文件我刚才已经发到<span class="text-white/50">群里了</span>
+                    </p>
+                    <span class="text-[10px] px-1.5 py-0.5 rounded-md bg-white/[0.08] text-white/50 shrink-0">同语</span>
+                  </div>
+                </div>
+
+                <div id="ovSameLangBefore" class="hidden pt-1.5 border-t border-rose-400/30 space-y-1">
+                  <p class="fs-src leading-snug text-white">什么东西</p>
+                  <p class="fs-src leading-snug text-rose-300">[同语] 什么东西 <span class="text-[10px] opacity-80">← 旧版重复占两行</span></p>
+                </div>
+              </div>
+
+              <!-- Micro status line -->
+              <div class="flex items-center justify-between text-[11px] text-white/55">
+                <span>纯原生 View · 无高斯模糊</span>
+                <span>系统内录 · FLAG_NOT_FOCUSABLE</span>
+              </div>
+
+              <!-- Optional inline prompt bar (demonstrating dynamic focusable unlock) -->
+              <div id="ovPromptBar" class="hidden flex items-center gap-1.5 p-2 rounded-xl bg-white/10 border border-white/15">
+                <input type="text" placeholder="输入中文提词（临时解锁焦点）" class="flex-1 bg-transparent text-xs text-white placeholder-white/50 outline-none min-w-0"/>
+                <span class="px-2 py-1 rounded-lg text-[11px] font-semibold shrink-0" style="background: var(--dk-accent); color: var(--dk-accent-fg);">→英语</span>
+              </div>
+
+              <!-- Bottom Action Row (Unified semantics with main dock) -->
+              <div class="flex items-center justify-between pt-1">
+                <div class="flex items-center gap-2">
+                  <button type="button" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white cursor-pointer" title="复制片段">
+                    <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                  <button type="button" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-amber-300 cursor-pointer" title="星标重点">
+                    <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+                  </button>
+                  <button type="button" id="ovPromptToggle" class="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-white text-xs font-bold cursor-pointer" title="轻量提词">
+                    译
+                  </button>
+                </div>
+
+                <!-- Unified Stop Pill (matching refined obsidian/accent language instead of harsh flat block) -->
+                <button type="button" class="h-11 px-4 rounded-full flex items-center gap-2 font-semibold text-xs cursor-pointer" style="background: linear-gradient(145deg, #ffffff, #e2e8f0); color: #0f172a; box-shadow: 0 6px 18px rgba(0,0,0,0.35);">
+                  <span class="w-3 h-3 rounded-[3px] bg-slate-900"></span>
+                  <span>停止</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- In-screen Before/After comparison pill for Pain Point #4 -->
+            <div class="mt-auto relative z-10 flex items-center justify-center pb-2">
+              <button type="button" id="toggleSameLangDemo" class="px-3.5 py-1.5 rounded-full text-xs font-medium bg-black/70 border border-white/20 text-white cursor-pointer backdrop-blur-md">
+                对比同语去重：当前「新版单行去重」· 点切旧版
+              </button>
+            </div>
+            <div class="w-28 h-1 rounded-full mx-auto opacity-30 bg-white"></div>
+          </div>
+
+          <!-- ===================================================================== -->
+          <!-- VIEW 3: PURE NATIVE OVERLAY — 4-LINE TOUCH-THROUGH STRIP              -->
+          <!-- ===================================================================== -->
+          <div id="screen-overlay-minimal" class="screen-pane hidden flex-1 flex flex-col min-h-0 relative sim-app-backdrop">
+            <!-- Simulated landscape-in-portrait video player frame -->
+            <div class="mx-4 mt-20 rounded-2xl overflow-hidden border border-white/10 bg-gradient-to-br from-slate-800/80 via-slate-900/90 to-teal-950/70 h-48 flex flex-col items-center justify-center relative pointer-events-none select-none">
+              <div class="w-12 h-12 rounded-full bg-white/15 flex items-center justify-center mb-2">
+                <svg class="w-5 h-5 text-white/80 ml-0.5" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              </div>
+              <span class="text-xs text-white/70 font-medium">DR TV · 丹麦语访谈视频播放中</span>
+              <span class="text-[11px] text-white/45 mt-0.5">穿透条携带 FLAG_NOT_TOUCHABLE，底层视频 100% 可点击</span>
+            </div>
+
+            <!-- 4-LINE ROW PILL STRIP (Fixes Pain Point #5: Inherits Dragged Y + Centered!) -->
+            <div id="minimalStripContainer" class="absolute left-3 right-3 z-20 pointer-events-none transition-all duration-300 flex flex-col items-center gap-1" style="top: 62%;">
+              <!-- Source lines (tight per-line rounded pills, white stable + translucent tail) -->
+              <div class="minimal-pill inline-block px-3 py-1 rounded-[12px] fs-src leading-snug text-white" style="background: var(--dk-ov-pill); border: 1px solid rgba(255,255,255,0.08);">
+                Vi mødes klokken halv tre i uge
+              </div>
+              <div class="minimal-pill inline-block px-3 py-1 rounded-[12px] fs-src leading-snug text-white" style="background: var(--dk-ov-pill); border: 1px solid rgba(255,255,255,0.08);">
+                niogfyrre ved <span class="text-white/55">Nørreport</span>
+              </div>
+              <div class="h-0.5"></div>
+              <!-- Target lines -->
+              <div class="minimal-pill inline-block px-3 py-1 rounded-[12px] fs-src font-semibold leading-snug text-white" style="background: var(--dk-ov-pill); border: 1px solid var(--dk-ov-bd);">
+                我们在第 49 周下午 2:30 见面
+              </div>
+              <div class="minimal-pill inline-block px-3 py-1 rounded-[12px] fs-src font-semibold leading-snug text-white" style="background: var(--dk-ov-pill); border: 1px solid var(--dk-ov-bd);">
+                地点在诺勒波特<span class="text-white/55">地铁站…</span>
+              </div>
+            </div>
+
+            <!-- Right-Edge Anti-Gesture Wake Handle (EdgeHandleView) -->
+            <button type="button" id="edgeHandleBtn" title="点击侧边把手展开悬浮操控卡" class="absolute right-0 top-[44%] z-20 w-5 h-16 flex items-center justify-end pr-1 cursor-pointer group">
+              <span class="w-1.5 h-12 rounded-full bg-white/75 group-hover:bg-white shadow-lg transition-all"></span>
+            </button>
+
+            <!-- Interactive Vertical Y Height & Before/After Position Control -->
+            <div class="mt-auto mx-4 mb-3 p-3 rounded-2xl bg-black/70 border border-white/15 backdrop-blur-md z-20 space-y-2">
+              <div class="flex items-center justify-between text-xs text-white">
+                <span class="font-medium">继承展开卡垂直高度 Y</span>
+                <button type="button" id="toggleMinimalPosBtn" class="px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer" style="background: var(--dk-accent); color: var(--dk-accent-fg);">
+                  新版：居中+继承高度
+                </button>
+              </div>
+              <input id="minimalYSlider" type="range" min="6" max="70" value="62" class="w-full accent-[var(--primary)] cursor-pointer" />
+              <div class="flex items-center justify-between text-[11px] text-white/60">
+                <span>顶部区域</span>
+                <span>点右侧白条把手可展开操控卡 →</span>
+              </div>
+            </div>
+            <div class="w-28 h-1 rounded-full mx-auto mb-3 opacity-30 bg-white"></div>
+          </div>
+
+          <!-- ===================================================================== -->
+          <!-- VIEW 4: POST-MEETING REVIEW (7B Shimmer + Diff + Attachment Gallery)  -->
+          <!-- ===================================================================== -->
+          <div id="screen-review" class="screen-pane hidden flex-1 flex flex-col min-h-0 relative">
+            <!-- Quiet Single-Row Review Header -->
+            <div class="px-4 pt-1.5 pb-2 flex items-center justify-between gap-2 shrink-0">
+              <button type="button" data-jump-view="main" class="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer" style="background: var(--dk-soft-bg); color: var(--dk-fg-src);">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>
+              </button>
+              <div class="flex-1 min-w-0">
+                <div class="fs-sm font-semibold truncate" style="color: var(--dk-fg);">厄勒海峡大桥 Q4 交付评审</div>
+                <div class="fs-xs tabular-nums" style="color: var(--dk-fg-muted);">丹→中 · 28:40 · 3 位说话人</div>
+              </div>
+              <button type="button" id="btnTrigger7b" class="px-3 py-1.5 rounded-full fs-xs font-semibold cursor-pointer shrink-0" style="background: var(--dk-cap-a-bg); border: 1px solid var(--dk-cap-a-bd); color: var(--dk-cap-a-fg);">
+                7B 精校
+              </button>
+            </div>
+
+            <!-- Hy-MT3-7B CONTEXT REFINEMENT SHIMMER PROGRESS CARD -->
+            <div id="refine7bBanner" class="mx-4 mb-2.5 p-3 rounded-2xl shrink-0 space-y-2" style="background: var(--dk-hero-bg); border: 1px solid var(--dk-hero-bd);">
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span id="refine7bDot" class="w-2 h-2 rounded-full shrink-0" style="background: var(--dk-accent); animation: dk-pulse 1.2s infinite;"></span>
+                  <span id="refine7bStatus" class="fs-xs font-semibold truncate" style="color: var(--dk-fg);">Hy-MT3-7B 上下文滑窗精校中 (14/18)</span>
+                </div>
+                <span id="refine7bTok" class="fs-xs tabular-nums font-mono shrink-0" style="color: var(--dk-accent);">6.7 tok/s</span>
+              </div>
+              <div class="refine-shimmer-track">
+                <div id="refine7bFill" class="refine-shimmer-fill" style="width: 78%;"></div>
+              </div>
+              <div class="flex items-center justify-between fs-xs" style="color: var(--dk-fg-muted);">
+                <span>前2句+后1句语境 · 术语表已注入</span>
+                <button type="button" id="toggle7bRunBtn" class="font-medium cursor-pointer" style="color: var(--dk-accent);">切至完成态</button>
+              </div>
+            </div>
+
+            <!-- Scrollable Review Body -->
+            <div class="flex-1 overflow-y-auto no-scrollbar px-4 pb-24 space-y-3">
+              <!-- WHITEBOARD / AGENDA HORIZONTAL THUMBNAIL GALLERY -->
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between px-0.5">
+                  <span class="fs-xs font-semibold" style="color: var(--dk-fg-muted);">白板 / 议程原图附件 (3 张 · ZIP 随导)</span>
+                  <span class="fs-xs" style="color: var(--dk-fg-faint);">轻触大图</span>
+                </div>
+                <div class="flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
+                  <button type="button" class="att-thumb shrink-0 w-[108px] rounded-xl overflow-hidden text-left cursor-pointer transition-transform active:scale-95" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd);" data-att-title="白板 · Øresundsbroen 排期.jpg" data-att-terms="Øresundsbroen, uge 43, 450 DKK">
+                    <div class="h-14 p-2 flex flex-col justify-between bg-gradient-to-br from-slate-800 to-slate-900 text-white">
+                      <span class="text-[9px] font-mono text-teal-300">WHITEBOARD #1</span>
+                      <span class="text-[10px] font-semibold leading-tight">Uge 43 · Øresund</span>
+                    </div>
+                    <div class="px-2 py-1 text-[10px] truncate" style="color: var(--dk-fg-muted);">排期白板.jpg</div>
+                  </button>
+                  <button type="button" class="att-thumb shrink-0 w-[108px] rounded-xl overflow-hidden text-left cursor-pointer transition-transform active:scale-95" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd);" data-att-title="议程 · Q4 预算与风控.jpg" data-att-terms="Budget, MitID, København">
+                    <div class="h-14 p-2 flex flex-col justify-between bg-gradient-to-br from-indigo-950 to-slate-900 text-white">
+                      <span class="text-[9px] font-mono text-sky-300">AGENDA #2</span>
+                      <span class="text-[10px] font-semibold leading-tight">Q4 Budget · 450k</span>
+                    </div>
+                    <div class="px-2 py-1 text-[10px] truncate" style="color: var(--dk-fg-muted);">会议议程.jpg</div>
+                  </button>
+                  <button type="button" class="att-thumb shrink-0 w-[108px] rounded-xl overflow-hidden text-left cursor-pointer transition-transform active:scale-95" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd);" data-att-title="架构 · CAM++ 现场笔记.jpg" data-att-terms="HAC, Nørreport, Aarhus">
+                    <div class="h-14 p-2 flex flex-col justify-between bg-gradient-to-br from-amber-950/90 to-slate-900 text-white">
+                      <span class="text-[9px] font-mono text-amber-300">NOTES #3</span>
+                      <span class="text-[10px] font-semibold leading-tight">Levering · Aarhus</span>
+                    </div>
+                    <div class="px-2 py-1 text-[10px] truncate" style="color: var(--dk-fg-muted);">补充黑板.jpg</div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Speaker Filter Row -->
+              <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                <span class="px-2.5 py-1 rounded-full fs-xs font-semibold shrink-0" style="background: var(--dk-accent); color: var(--dk-accent-fg);">全部 (18)</span>
+                <span class="px-2.5 py-1 rounded-full fs-xs font-medium shrink-0" style="background: rgba(56,189,248,0.12); color: #38bdf8;">Mads (9)</span>
+                <span class="px-2.5 py-1 rounded-full fs-xs font-medium shrink-0" style="background: rgba(129,140,248,0.14); color: #a5b4fc;">Sofie (6)</span>
+                <span class="px-2.5 py-1 rounded-full fs-xs font-medium shrink-0" style="background: var(--dk-soft-bg); color: var(--dk-fg-muted);">我(本人) (3)</span>
+              </div>
+
+              <!-- [7B 精校 / 1.8B 初译] COMPARISON CARD #1 -->
+              <article class="hero-card p-4 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5">
+                    <span class="fs-xs font-semibold px-2 py-0.5 rounded-full" style="background: rgba(56,189,248,0.14); color: #38bdf8;">Mads</span>
+                    <span class="fs-xs tabular-nums" style="color: var(--dk-fg-muted);">04:12 – 04:21</span>
+                  </div>
+                  <span class="fs-xs font-semibold px-2 py-0.5 rounded-full" style="background: var(--dk-cap-a-bg); color: var(--dk-cap-a-fg);">7B 已精校</span>
+                </div>
+
+                <p class="fs-src leading-relaxed" style="color: var(--dk-fg-src);">
+                  Vi udskyder leveringen ved Øresundsbroen til uge treogfyrre, så budgettet kan holde.
+                </p>
+
+                <!-- 7B Refined Editorial Output -->
+                <div class="space-y-2 pt-0.5">
+                  <div>
+                    <div class="flex items-center gap-1.5 mb-0.5">
+                      <span class="w-1.5 h-1.5 rounded-full" style="background: var(--dk-accent);"></span>
+                      <span class="text-[10px] font-bold tracking-wider uppercase" style="color: var(--dk-accent);">7B 上下文精校</span>
+                    </div>
+                    <p class="fs-sm font-semibold leading-relaxed" style="color: var(--dk-fg); font-size: calc(16px * var(--dk-fs, 1));">
+                      我们将厄勒海峡大桥处的交付时间推迟到第 43 周，这样预算就能得到控制。
+                    </p>
+                  </div>
+
+                  <!-- 1.8B Initial Draft Comparison (Subtle left hairline) -->
+                  <div class="pl-2.5 py-0.5" style="border-left: 2px solid var(--dk-soft-bd);">
+                    <div class="text-[10px] font-medium" style="color: var(--dk-fg-faint);">1.8B 实时初译对照</div>
+                    <p class="fs-xs leading-relaxed mt-0.5" style="color: var(--dk-fg-muted);">
+                      我们把奥勒松桥的交付推迟到四十三周，以便预算可以保持。
+                    </p>
+                  </div>
+                </div>
+              </article>
+
+              <!-- [7B 精校] CARD #2 -->
+              <article class="soft-card p-3.5 space-y-2">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-1.5">
+                    <span class="fs-xs font-semibold px-2 py-0.5 rounded-full" style="background: rgba(129,140,248,0.16); color: #a5b4fc;">Sofie</span>
+                    <span class="fs-xs tabular-nums" style="color: var(--dk-fg-muted);">04:24 – 04:31</span>
+                  </div>
+                  <span class="fs-xs font-medium" style="color: var(--dk-accent);">点按回听 ▶</span>
+                </div>
+                <p class="fs-src leading-relaxed" style="color: var(--dk-fg-src);">Det passer fint, vi bekræfter med holdet i København.</p>
+                <p class="fs-sm font-semibold" style="color: var(--dk-fg);">这样安排很合适，我们会和哥本哈根团队确认。</p>
+              </article>
+            </div>
+
+            <!-- Compact Bottom M4A Playback Bar -->
+            <div class="absolute left-0 right-0 bottom-0 px-4 pt-3 pb-4 z-20" style="background: var(--dk-dock-bg);">
+              <div class="soft-card px-3.5 py-2.5 flex items-center gap-3">
+                <button type="button" class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer" style="background: var(--dk-accent); color: var(--dk-accent-fg);">
+                  <svg class="w-4 h-4 ml-0.5" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                </button>
+                <div class="flex-1 min-w-0 space-y-1">
+                  <div class="h-1 rounded-full overflow-hidden" style="background: var(--dk-soft-bd);">
+                    <div class="h-full w-[38%] rounded-full" style="background: var(--dk-accent);"></div>
+                  </div>
+                  <div class="flex justify-between text-[10px] tabular-nums" style="color: var(--dk-fg-muted);">
+                    <span>04:12</span><span>28:40</span>
+                  </div>
+                </div>
+                <span class="px-2 py-1 rounded-lg fs-xs font-semibold tabular-nums shrink-0" style="background: var(--dk-soft-bg); color: var(--dk-fg);">1.0×</span>
+              </div>
+              <div class="w-28 h-1 rounded-full mx-auto mt-2.5 opacity-25" style="background: var(--dk-fg);"></div>
+            </div>
+
+            <!-- Lightbox Modal for Attachment Preview -->
+            <div id="attLightbox" class="hidden absolute inset-0 z-30 bg-black/80 backdrop-blur-md p-5 flex flex-col justify-center">
+              <div class="rounded-2xl p-4 space-y-3" style="background: var(--dk-sheet-bg); border: 1px solid var(--dk-hero-bd);">
+                <div class="flex items-center justify-between">
+                  <span id="attLbTitle" class="text-xs font-semibold" style="color: var(--dk-fg);">白板原图</span>
+                  <button type="button" id="closeAttLb" class="text-xs px-2 py-0.5 rounded-md cursor-pointer" style="color: var(--dk-fg-muted);">关闭</button>
+                </div>
+                <div class="h-44 rounded-xl bg-gradient-to-br from-slate-800 via-slate-900 to-teal-950 p-4 flex flex-col justify-between border border-white/10 text-white">
+                  <span class="text-[10px] font-mono text-teal-300">ML KIT OFFLINE OCR · ORIGINAL PHOTO</span>
+                  <div class="space-y-1">
+                    <div class="text-base font-bold">Øresundsbroen Q4</div>
+                    <div class="text-xs text-white/75">Levering: Uge 43 · Budget: 450 DKK</div>
+                  </div>
+                  <div id="attLbTerms" class="text-[11px] text-teal-300/90 font-mono">已注入术语：Øresundsbroen, uge 43</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ===================================================================== -->
+          <!-- VIEW 5: SETTINGS & 5-SECOND SELF-VOICEPRINT WAVEFORM CARD             -->
+          <!-- ===================================================================== -->
+          <div id="screen-settings" class="screen-pane hidden flex-1 flex flex-col min-h-0 relative">
+            <div class="px-4 pt-1.5 pb-2 flex items-center gap-2 shrink-0">
+              <button type="button" data-jump-view="main" class="w-8 h-8 rounded-full flex items-center justify-center cursor-pointer" style="background: var(--dk-soft-bg); color: var(--dk-fg-src);">
+                <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>
+              </button>
+              <span class="fs-sm font-semibold" style="color: var(--dk-fg);">设置与端侧引擎</span>
+            </div>
+
+            <div class="flex-1 overflow-y-auto no-scrollbar px-4 pb-8 space-y-3.5">
+              <!-- FLAGSHIP 5-SECOND SELF-VOICEPRINT ACOUSTIC WAVEFORM CARD -->
+              <article class="hero-card p-4 space-y-3 relative overflow-hidden">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="fs-sm font-semibold" style="color: var(--dk-fg);">本人声纹校准 · 免提弱化自声</div>
+                    <div class="fs-xs mt-0.5 leading-relaxed" style="color: var(--dk-fg-muted);">
+                      CAM++ 余弦 ≥ 0.72 自动标记「我(本人)」，跳过翻译与 4 行穿透条占位
+                    </div>
+                  </div>
+                  <span id="vpStatusPill" class="fs-xs font-semibold px-2.5 py-0.5 rounded-full shrink-0" style="background: var(--dk-cap-a-bg); color: var(--dk-cap-a-fg);">已校准</span>
+                </div>
+
+                <!-- Acoustic Waveform Visualizer Stage -->
+                <div class="rounded-2xl p-3.5 flex flex-col items-center gap-2" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd);">
+                  <div class="flex items-center justify-center gap-[4px] h-11 w-full" id="vpWaveContainer">
+                    <!-- 22 animated acoustic bars injected via JS -->
+                  </div>
+                  <div class="flex items-center justify-between w-full fs-xs">
+                    <span id="vpPromptLine" style="color: var(--dk-fg-src);">512 维声纹特征向量已锁定（本地加密存储）</span>
+                    <span id="vpCountdown" class="tabular-nums font-mono font-semibold" style="color: var(--dk-accent);">5.0s</span>
+                  </div>
+                </div>
+
+                <!-- Action Buttons -->
+                <div class="flex items-center gap-2">
+                  <button type="button" id="btnStartVoiceprint" class="shimmer-btn primary-btn h-11 flex-1" data-state="idle">
+                    <span class="shimmer-shell">
+                      <span class="shimmer-ring"></span>
+                      <span class="shimmer-inner"><span class="shimmer-sheen"></span><span class="press-flare"></span></span>
+                      <span class="btn-content fs-xs font-semibold" id="vpBtnLabel" style="color: var(--dk-btn-idle-fg);">重新录制 5 秒本人声纹</span>
+                    </span>
+                  </button>
+                  <button type="button" id="btnClearVoiceprint" class="h-11 px-3.5 rounded-full fs-xs font-medium cursor-pointer" style="background: var(--dk-soft-bg); border: 1px solid var(--dk-soft-bd); color: var(--dk-fg-muted);">
+                    清除
+                  </button>
+                </div>
+              </article>
+
+              <!-- Engine Routing Card -->
+              <div class="soft-card p-3.5 space-y-2.5">
+                <div class="fs-sm font-semibold" style="color: var(--dk-fg);">端侧推理引擎配置</div>
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <div class="fs-xs font-medium" style="color: var(--dk-fg);">Hy-MT3-1.8B 默认量化</div>
+                    <div class="text-[11px]" style="color: var(--dk-fg-muted);">Find X9 Ultra 实测 Q8_0 首字更快</div>
+                  </div>
+                  <div class="flex gap-1">
+                    <span class="px-2.5 py-1 rounded-lg fs-xs font-semibold" style="background: var(--dk-accent); color: var(--dk-accent-fg);">Q8_0</span>
+                    <span class="px-2.5 py-1 rounded-lg fs-xs" style="background: var(--dk-soft-bg); color: var(--dk-fg-muted);">Q4_K_M</span>
+                  </div>
+                </div>
+                <div class="h-px" style="background: var(--dk-soft-bd);"></div>
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <div class="fs-xs font-medium" style="color: var(--dk-fg);">中英听写引擎（与丹麦语互斥）</div>
+                    <div class="text-[11px]" style="color: var(--dk-fg-muted);">X-ASR 480ms RTF 0.068 · 真流式</div>
+                  </div>
+                  <span class="px-2.5 py-1 rounded-lg fs-xs font-semibold" style="background: var(--dk-cap-t-bg); color: var(--dk-cap-t-fg);">X-ASR</span>
+                </div>
+              </div>
+
+              <!-- 100% Zero-Network Local Model Matrix -->
+              <div class="soft-card p-3.5 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="fs-sm font-semibold" style="color: var(--dk-fg);">本地离线模型资产（零联网）</span>
+                  <span class="fs-xs font-semibold" style="color: var(--dk-ok);">7/7 就绪</span>
+                </div>
+                <div class="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">Pianissimo-DA</span><span class="tabular-nums" style="color: var(--dk-ok);">618M</span></div>
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">X-ASR 480ms</span><span class="tabular-nums" style="color: var(--dk-ok);">162M</span></div>
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">SenseVoice</span><span class="tabular-nums" style="color: var(--dk-ok);">229M</span></div>
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">Hy-MT3-1.8B</span><span class="tabular-nums" style="color: var(--dk-ok);">3.03G</span></div>
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">Hy-MT3-7B</span><span class="tabular-nums" style="color: var(--dk-ok);">4.79G</span></div>
+                  <div class="px-2.5 py-1.5 rounded-xl flex justify-between" style="background: var(--dk-soft-bg);"><span style="color: var(--dk-fg-src);">CAM++ / Piper</span><span class="tabular-nums" style="color: var(--dk-ok);">105M</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="w-28 h-1 rounded-full mx-auto mb-3 opacity-25 shrink-0" style="background: var(--dk-fg);"></div>
+          </div>
+
+        </div>
+      </div>
+      <p class="text-xs text-[var(--muted-foreground)] mt-2.5 text-center">
+        屏幕内按钮、语言对、抽屉、浮窗拖拽滑块、白板原图与 5 秒声纹录制均可实时交互
+      </p>
+    </section>
+
+    <!-- RIGHT COLUMN: 5 PAIN-POINT VERIFIER + SHIMMER MOTION LAB + ZERO-BLOAT SPEC -->
+    <section class="lg:col-span-7 space-y-4 min-w-0">
+
+      <!-- CARD 1: 5 REAL-DEVICE PAIN POINTS INTERACTIVE AUDIT -->
+      <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">5 大真机截图痛点 · 一键定位验证</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">点击任意条目，左侧样机自动切换至对应视图并演示修复效果</p>
+          </div>
+          <span class="text-xs font-semibold px-2.5 py-1 rounded-full bg-[var(--primary)]/12 text-[var(--primary)] shrink-0">5/5 已闭环</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button type="button" data-audit="p1" class="audit-btn p-3 rounded-xl border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] text-left transition-all cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">① 顶栏 9 胶囊降噪 → 单行 4 元</span>
+              <span class="text-[11px] text-[var(--primary)] font-medium">测试大字号</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] mt-1">收拢抗噪/星标/会议/历史/设置至精致抽屉，Find X9 Ultra 大字号零折行截断。</p>
+          </button>
+
+          <button type="button" data-audit="p2" class="audit-btn p-3 rounded-xl border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] text-left transition-all cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">② 暂停红底紫字对比度彻底修复</span>
+              <span class="text-[11px] text-[var(--primary)] font-medium">查看暂停态</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] mt-1">消除 2.1:1 误配；升级三态流光渐变钮，暂停态深酒红玻璃+纯白字达 13.8:1 AAA。</p>
+          </button>
+
+          <button type="button" data-audit="p3" class="audit-btn p-3 rounded-xl border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] text-left transition-all cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">③ 提词钮三语动态联动</span>
+              <span class="text-[11px] text-[var(--primary)] font-medium">切换 英→中</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] mt-1">跟随语言对自动切换「说丹麦语」「说英语」「双向提词」，杜绝写死丹麦语。</p>
+          </button>
+
+          <button type="button" data-audit="p4" class="audit-btn p-3 rounded-xl border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] text-left transition-all cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">④ 悬浮窗 SAME_LANG 同语去重</span>
+              <span class="text-[11px] text-[var(--primary)] font-medium">查看展开卡</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] mt-1">取消「原文 + [同语]原文」重复两行，改为单行稳态原文配极微弱「同语」角标。</p>
+          </button>
+
+          <button type="button" data-audit="p5" class="audit-btn sm:col-span-2 p-3 rounded-xl border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] text-left transition-all cursor-pointer">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold">⑤ 4 行穿透条继承拖拽高度 Y + 水平居中对齐</span>
+              <span class="text-[11px] text-[var(--primary)] font-medium">查看穿透条</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] mt-1">摆脱默认死贴屏幕左上角，改为 `minimalLp.y = expandedLp.y` 并居中绘制紧贴字宽的 12dp 胶囊，观影视线自然。</p>
+          </button>
+        </div>
+      </div>
+
+      <!-- CARD 2: SHIMMER GRADIENT BUTTON LAB & SCREEN-OFF SUSPENSION -->
+      <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold">高定流光主按钮打样台 · Draw 阶段零分配方案</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">实时同步主舞台底栏，验证三态对比度与 `isScreenOff` 动画挂起</p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" id="btnSlowMotion" class="px-2.5 py-1 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)] cursor-pointer">1.0× 常速</button>
+            <button type="button" id="btnScreenOffSim" class="px-2.5 py-1 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)] cursor-pointer">息屏挂起：关</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <button type="button" data-btn-state="idle" class="state-pill px-2.5 py-2 rounded-xl border text-left cursor-pointer">
+            <div class="text-xs font-semibold">待机微呼吸</div>
+            <div class="text-[11px] opacity-70">4.2s 柔光 · 14.5:1</div>
+          </button>
+          <button type="button" data-btn-state="recording" class="state-pill px-2.5 py-2 rounded-xl border text-left cursor-pointer">
+            <div class="text-xs font-semibold">收音流光态</div>
+            <div class="text-[11px] opacity-70">2.6s 扫光 · 15.2:1</div>
+          </button>
+          <button type="button" data-btn-state="paused" class="state-pill px-2.5 py-2 rounded-xl border text-left cursor-pointer">
+            <div class="text-xs font-semibold">暂停清晰态</div>
+            <div class="text-[11px] opacity-70">深红玻璃 · 13.8:1</div>
+          </button>
+          <button type="button" data-btn-state="rebound" class="state-pill px-2.5 py-2 rounded-xl border text-left cursor-pointer">
+            <div class="text-xs font-semibold">触发按压回弹</div>
+            <div class="text-[11px] opacity-70">0.925× → 弹簧过冲</div>
+          </button>
+        </div>
+
+        <!-- Magnified Theme-Matched Preview Stage -->
+        <div id="labCanvas" class="dk-scope rounded-2xl p-4 border border-[var(--border)] space-y-3" data-theme="obsidian" style="background-color: var(--dk-bg); background-image: var(--dk-bg-rad);">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span id="labContrastInfo" class="font-medium" style="color: var(--dk-fg-src);">对比度核验：#FFFFFF on #0B1B2B = 15.2:1 (WCAG AAA)</span>
+            <span id="labAllocBadge" class="font-mono text-[11px] px-2 py-0.5 rounded-full" style="background: var(--dk-cap-a-bg); color: var(--dk-cap-a-fg);">Recomposition = 0</span>
+          </div>
+
+          <div class="flex items-center gap-2.5 py-1">
+            <button type="button" id="labLeftBtn" class="shimmer-btn side-btn h-[56px] flex-1" data-state="recording">
+              <span class="shimmer-shell"><span class="shimmer-ring"></span><span class="shimmer-inner"><span class="press-flare"></span></span>
+                <span class="btn-content text-xs font-medium" style="color: var(--dk-btn-side-fg);">8秒慢放</span>
+              </span>
+            </button>
+            <button type="button" id="labCenterBtn" class="shimmer-btn primary-btn h-[62px] flex-[1.55]" data-state="recording">
+              <span class="btn-halo"></span>
+              <span class="shimmer-shell"><span class="shimmer-ring"></span><span class="shimmer-inner"><span class="shimmer-sheen"></span><span class="press-flare"></span></span>
+                <span class="btn-content" id="labCenterContent" style="color: var(--dk-btn-rec-fg);">
+                  <span class="flex items-center gap-[3px] h-4" id="labWave">
+                    <span class="wave-bar" style="height: 7px; background: var(--dk-accent);"></span>
+                    <span class="wave-bar" style="height: 14px; background: var(--dk-accent-2);"></span>
+                    <span class="wave-bar" style="height: 9px; background: var(--dk-accent);"></span>
+                    <span class="wave-bar" style="height: 15px; background: var(--dk-accent-3);"></span>
+                  </span>
+                  <span class="flex flex-col items-start leading-tight">
+                    <span id="labCenterTitle" class="text-sm font-bold">收音中</span>
+                    <span id="labCenterSub" class="text-xs tabular-nums opacity-85">02:18</span>
+                  </span>
+                </span>
+              </span>
+            </button>
+            <button type="button" id="labRightBtn" class="shimmer-btn side-btn speak-btn h-[56px] flex-1" data-state="recording">
+              <span class="shimmer-shell"><span class="shimmer-ring"></span><span class="shimmer-inner"><span class="press-flare"></span></span>
+                <span class="btn-content text-xs font-semibold" id="labRightLabel" style="color: var(--dk-btn-speak-fg);">说丹麦语</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- CARD 3: CROSS-STACK UNIFICATION & ZERO-MEMORY-BLOAT ARCHITECTURE REDLINES -->
+      <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h2 class="text-sm font-semibold">跨栈视觉统一与零内存膨胀红线（Compose + 纯原生 View）</h2>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">40/40 单测零破坏</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+          <div class="rounded-xl p-3 bg-[var(--background)] border border-[var(--border)] space-y-1">
+            <div class="font-semibold text-[var(--primary)]">Compose 主应用流光</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              使用 <code class="font-mono text-[11px]">Modifier.drawWithCache</code> 缓存单一 <code class="font-mono text-[11px]">SweepGradient</code>，每帧仅更新 <code class="font-mono text-[11px]">Matrix.setRotate</code>（或 API 33+ AGSL <code class="font-mono text-[11px]">RuntimeShader</code>），Draw 阶段零分配、Recomposition = 0；监听 <code class="font-mono text-[11px]">isScreenOff || lifecycle &lt; STARTED</code> 自动暂停动画协程。
+            </p>
+          </div>
+          <div class="rounded-xl p-3 bg-[var(--background)] border border-[var(--border)] space-y-1">
+            <div class="font-semibold text-[var(--primary)]">:feature-overlay 纯原生</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              保持零 Compose 依赖与零 <code class="font-mono text-[11px]">RenderEffect</code> 模糊；展开卡沿用主界面 <code class="font-mono text-[11px]">26dp</code> 圆角与同源 RGB Alpha（曜石 <code class="font-mono text-[11px]">#0E121A</code> / 钛金 <code class="font-mono text-[11px]">#18191D</code>），4 行穿透条采用 <code class="font-mono text-[11px]">12dp</code> 居中紧贴胶囊并同步 <code class="font-mono text-[11px]">expandedLp.y</code>。
+            </p>
+          </div>
+          <div class="rounded-xl p-3 bg-[var(--background)] border border-[var(--border)] space-y-1">
+            <div class="font-semibold text-[var(--primary)]">底层禁区严守</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              绝不改动 <code class="font-mono text-[11px]">:core-mt</code> JNI、<code class="font-mono text-[11px]">:core-asr</code> 互斥锁、<code class="font-mono text-[11px]">:core-audio</code> 三路采集与动态 FGS 时序、Room v2 Schema 与 <code class="font-mono text-[11px]">FLAG_NOT_FOCUSABLE</code> 焦点保护红线；禁用 Lottie 与位图纹理，APK 体积零增量。
+            </p>
+          </div>
+        </div>
+      </div>
+
+    </section>
+  </main>
+
+  <script>
+    const st = {
+      theme: 'obsidian',          // obsidian | titanium | fluid
+      fluidPolarity: 'light',     // light | dark
+      view: 'main',               // main | overlay-card | overlay-minimal | review | settings
+      btnState: 'recording',      // idle | recording | paused
+      pair: 'da-zh',              // da-zh | en-zh | zhen-zh | zh-da
+      audioSource: 'MIC',         // MIC | PLAYBACK | CALL_SPEAKER
+      isMeeting: false,
+      outdoorNr: true,
+      largeFont: false,
+      slowMo: false,
+      screenOff: false,
+      sameLangAfter: true,
+      minimalModernPos: true,
+      refine7bRunning: true,
+      vpEnrolled: true,
+      vpRecording: false,
+      elapsedSec: 138
+    };
+
+    const PAIR_CFG = {
+      'da-zh': {
+        badge: '丹→中',
+        ovTitle: '丹麦语 → 简体中文',
+        telemetry: 'Pianissimo-DA · 丹麦语确定性规则已激活',
+        showEntities: true,
+        promptLabel: '说丹麦语',
+        histSrc: 'Har du set de nye leveringstider for Øresundsbroen?',
+        histTgt: '你看到厄勒海峡大桥的新交付时间表了吗？',
+        heroSrc: 'Vi mødes klokken <span style="color:var(--dk-fg);font-weight:500;">halv tre</span> i <span style="color:var(--dk-fg);font-weight:500;">uge niogfyrre</span>, og prisen er 450 kroner.',
+        heroTgt: '我们在第 49 周下午 2:30 见面，费用是 450 克朗。',
+        sameLang: false,
+        fixed: 'Jeg sender den opdaterede fil til ',
+        tail: 'dig lige om',
+        liveTgt: '我马上把更新后的文件发给<span style="opacity:0.5;">你…</span>'
+      },
+      'en-zh': {
+        badge: '英→中',
+        ovTitle: '英语 → 简体中文',
+        telemetry: 'X-ASR 480ms 真流式 · RTF 0.068',
+        showEntities: false,
+        promptLabel: '说英语',
+        histSrc: 'Could you share the Q4 benchmark report before the sync?',
+        histTgt: '你能在同步会前把第四季度的性能报告发一下吗？',
+        heroSrc: "That's exactly what I'm talking about — let's keep latency under 300ms.",
+        heroTgt: '这就是我所说的——我们把端侧延迟控制在 300 毫秒以内。',
+        sameLang: false,
+        fixed: 'We can switch to the floating overlay ',
+        tail: 'during the demo',
+        liveTgt: '演示的时候我们可以切到悬浮<span style="opacity:0.5;">窗…</span>'
+      },
+      'zhen-zh': {
+        badge: '中英→中',
+        ovTitle: '中英 → 简体中文',
+        telemetry: 'X-ASR 中英混说 · 同语自动免译',
+        showEntities: false,
+        promptLabel: '双向提词',
+        histSrc: 'Let us review the PR comments together.',
+        histTgt: '我们一起看一下这个 PR 的评审意见。',
+        heroSrc: '我刚才把测试录屏和日志发到项目群里了，你可以直接点开看。',
+        heroTgt: '',
+        sameLang: true,
+        fixed: '这个 benchmark 的 RTF 已经压到 ',
+        tail: '零点零六左右',
+        liveTgt: '（检测到中文 · 自动免译透传）'
+      },
+      'zh-da': {
+        badge: '中→丹',
+        ovTitle: '中文 → 丹麦语',
+        telemetry: 'X-ASR 中文流式 · Hy-MT3 译丹麦语',
+        showEntities: false,
+        promptLabel: '说丹麦语',
+        histSrc: '请问这里可以刷卡或者用 MobilePay 付款吗？',
+        histTgt: 'Kan jeg betale med kort eller MobilePay her?',
+        heroSrc: '不好意思，请问能稍微说慢一点吗？我们确认一下两点半的会议。',
+        heroTgt: 'Undskyld, kan du tale lidt langsommere? Lad os bekræfte mødet klokken halv tre.',
+        sameLang: false,
+        fixed: '我们明天上午十点在',
+        tail: '哥本哈根见',
+        liveTgt: 'Vi ses i København i morgen kl. <span style="opacity:0.5;">ti…</span>'
+      }
+    };
+
+    const SRC_LABEL = { MIC: '麦克风', PLAYBACK: '系统内录', CALL_SPEAKER: '免提通话' };
+
+    function resolvedTheme() {
+      return st.theme === 'fluid' ? (st.fluidPolarity === 'light' ? 'fluid-light' : 'fluid-dark') : st.theme;
+    }
+
+    function fmtTime(sec) {
+      return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+    }
+
+    function applyTheme() {
+      const t = resolvedTheme();
+      document.getElementById('phoneBezel').setAttribute('data-shell', t);
+      document.getElementById('phoneScreen').setAttribute('data-theme', t);
+      document.getElementById('labCanvas').setAttribute('data-theme', t);
+
+      document.querySelectorAll('.theme-tab').forEach(b => {
+        const on = b.dataset.themePick === st.theme;
+        b.className = `theme-tab px-2.5 py-1 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+          on ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
+        }`;
+      });
+
+      const pol = document.getElementById('fluidPolarityBox');
+      pol.classList.toggle('hidden', st.theme !== 'fluid');
+      document.getElementById('btnDay').className = `px-2 py-1 rounded-lg text-xs font-medium cursor-pointer ${st.fluidPolarity === 'light' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)]'}`;
+      document.getElementById('btnNight').className = `px-2 py-1 rounded-lg text-xs font-medium cursor-pointer ${st.fluidPolarity === 'dark' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)]'}`;
+
+      // Keep status bar legible over dark simulated overlay backdrop
+      const sb = document.getElementById('phoneStatusBar');
+      sb.style.color = (st.view === 'overlay-card' || st.view === 'overlay-minimal') ? '#f8fafc' : 'var(--dk-fg)';
+    }
+
+    function applyView() {
+      document.querySelectorAll('.screen-pane').forEach(p => p.classList.add('hidden'));
+      document.getElementById(`screen-${st.view}`).classList.remove('hidden');
+
+      document.querySelectorAll('.view-tab').forEach(b => {
+        const on = b.dataset.view === st.view;
+        b.className = `view-tab px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap cursor-pointer ${
+          on ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)] bg-[var(--background)] border border-[var(--border)]'
+        }`;
+      });
+      applyTheme();
+    }
+
+    function applyPairAndMode() {
+      const cfg = PAIR_CFG[st.pair];
+      document.getElementById('mainLangBadge').textContent = cfg.badge;
+      document.getElementById('ovLangPill').textContent = cfg.ovTitle;
+      document.getElementById('engineTelemetryLeft').textContent = st.isMeeting ? `会议·CAM++ 声纹聚类已挂载 · ${cfg.badge}` : cfg.telemetry;
+      document.getElementById('mainSourceLabel').textContent = st.isMeeting ? `${SRC_LABEL[st.audioSource]}·会议` : `${SRC_LABEL[st.audioSource]}·日常`;
+
+      document.getElementById('mainEntityStrip').classList.toggle('hidden', !cfg.showEntities && !st.isMeeting);
+      document.getElementById('heroEntityRow').classList.toggle('hidden', !cfg.showEntities);
+
+      document.querySelectorAll('.meeting-only').forEach(el => el.classList.toggle('hidden', !st.isMeeting));
+
+      document.getElementById('histSrc').textContent = cfg.histSrc;
+      document.getElementById('histTgt').textContent = cfg.histTgt;
+      document.getElementById('heroSrc').innerHTML = cfg.heroSrc;
+
+      const heroTgt = document.getElementById('heroTgt');
+      const sameTag = document.getElementById('heroSameLangTag');
+      if (cfg.sameLang) {
+        heroTgt.classList.add('hidden');
+        sameTag.classList.remove('hidden');
+      } else {
+        heroTgt.classList.remove('hidden');
+        heroTgt.textContent = cfg.heroTgt;
+        sameTag.classList.add('hidden');
+      }
+
+      document.getElementById('liveFixedPrefix').textContent = cfg.fixed;
+      document.getElementById('liveProvisionalTail').textContent = cfg.tail;
+      document.getElementById('liveTgtPreview').innerHTML = cfg.liveTgt;
+
+      // Pain Point #3: Dynamic bottom buttons
+      document.getElementById('dockLeftLabel').textContent = st.isMeeting ? '补拍白板' : '8秒慢放';
+      const rightLabel = st.isMeeting ? '停止复盘' : cfg.promptLabel;
+      document.getElementById('dockRightLabel').textContent = rightLabel;
+      document.getElementById('labRightLabel').textContent = rightLabel;
+
+      // Update drawer active chips
+      document.querySelectorAll('.src-pick-btn').forEach(b => {
+        const on = b.dataset.srcPick === st.audioSource;
+        b.style.background = on ? 'var(--dk-accent)' : 'var(--dk-soft-bg)';
+        b.style.color = on ? 'var(--dk-accent-fg)' : 'var(--dk-fg-src)';
+        b.style.borderColor = on ? 'transparent' : 'var(--dk-soft-bd)';
+      });
+
+      document.querySelectorAll('.pair-opt-btn').forEach(b => {
+        const on = b.dataset.pair === st.pair;
+        b.style.background = on ? 'var(--dk-cap-t-bg)' : 'var(--dk-soft-bg)';
+        b.style.color = on ? 'var(--dk-cap-t-fg)' : 'var(--dk-fg)';
+        b.style.borderColor = on ? 'var(--dk-cap-t-bd)' : 'var(--dk-soft-bd)';
+      });
+
+      document.getElementById('drawerMeetingSub').textContent = st.isMeeting ? '当前已在会议模式（点击切回日常）' : '挂载声纹聚类与白板OCR';
+      document.getElementById('drawerNrSub').textContent = st.outdoorNr ? '已开启防风滤波' : '已关闭';
+    }
+
+    function applyButtonState() {
+      const s = st.btnState;
+      ['dockLeftBtn', 'dockCenterBtn', 'dockRightBtn', 'labLeftBtn', 'labCenterBtn', 'labRightBtn'].forEach(id => {
+        document.getElementById(id).setAttribute('data-state', s);
+      });
+
+      const fgMap = { idle: 'var(--dk-btn-idle-fg)', recording: 'var(--dk-btn-rec-fg)', paused: 'var(--dk-btn-pause-fg)' };
+      const titleMap = { idle: '开始收音', recording: '收音中', paused: '已暂停' };
+      const subMap = { idle: '待机就绪', recording: fmtTime(st.elapsedSec), paused: `继续 · ${fmtTime(st.elapsedSec)}` };
+      const contrastMap = {
+        idle: '对比度核验：#F4F7FB on #101622 = 14.5:1 (WCAG AAA)',
+        recording: '对比度核验：#FFFFFF on #0B1B2B = 15.2:1 (WCAG AAA)',
+        paused: '对比度核验：#FFF1F2 on #2A0F16 = 13.8:1 (已根治旧版红底紫字 2.1:1)'
+      };
+
+      document.getElementById('dockCenterContent').style.color = fgMap[s];
+      document.getElementById('labCenterContent').style.color = fgMap[s];
+      document.getElementById('dockCenterTitle').textContent = titleMap[s];
+      document.getElementById('labCenterTitle').textContent = titleMap[s];
+      document.getElementById('dockCenterSub').textContent = subMap[s];
+      document.getElementById('labCenterSub').textContent = subMap[s];
+      document.getElementById('labContrastInfo').textContent = contrastMap[s];
+
+      document.getElementById('liveStreamBox').style.opacity = s === 'recording' ? '1' : '0.45';
+      document.getElementById('streamLabel').textContent = s === 'recording'
+        ? '实时流式预览 · 白字稳态 / 灰字尾段'
+        : (s === 'paused' ? '已暂停收音 · 轻触中键继续' : '待机就绪 · 轻触开始');
+
+      document.querySelectorAll('.state-pill').forEach(p => {
+        const on = p.dataset.btnState === s;
+        p.className = `state-pill px-2.5 py-2 rounded-xl border text-left cursor-pointer transition-all ${
+          on ? 'border-[var(--primary)] bg-[var(--primary)]/12 text-[var(--foreground)]' : 'border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)]'
+        }`;
+      });
+    }
+
+    function triggerSpring(el) {
+      if (!el) return;
+      el.classList.remove('is-rebounding');
+      void el.offsetWidth;
+      el.classList.add('is-rebounding');
+      setTimeout(() => el.classList.remove('is-rebounding'), st.slowMo ? 1650 : 680);
+    }
+
+    function applyMinimalPosition() {
+      const box = document.getElementById('minimalStripContainer');
+      const slider = document.getElementById('minimalYSlider');
+      const btn = document.getElementById('toggleMinimalPosBtn');
+      if (st.minimalModernPos) {
+        box.style.top = `${slider.value}%`;
+        box.classList.remove('items-start');
+        box.classList.add('items-center');
+        btn.textContent = '新版：居中+继承高度';
+      } else {
+        box.style.top = '5%';
+        box.classList.remove('items-center');
+        box.classList.add('items-start');
+        btn.textContent = '旧版：死贴屏幕左上角';
+      }
+    }
+
+    // ==================== EVENT WIRING ====================
+    document.querySelectorAll('.theme-tab').forEach(b => b.addEventListener('click', () => { st.theme = b.dataset.themePick; applyTheme(); }));
+    document.getElementById('btnDay').addEventListener('click', () => { st.fluidPolarity = 'light'; applyTheme(); });
+    document.getElementById('btnNight').addEventListener('click', () => { st.fluidPolarity = 'dark'; applyTheme(); });
+
+    document.querySelectorAll('.view-tab').forEach(b => b.addEventListener('click', () => { st.view = b.dataset.view; applyView(); }));
+    document.querySelectorAll('[data-jump-view]').forEach(b => b.addEventListener('click', () => { st.view = b.dataset.jumpView; applyView(); }));
+
+    // Find X9 Ultra Large Font Stress Test
+    document.getElementById('btnLargeFont').addEventListener('click', (e) => {
+      st.largeFont = !st.largeFont;
+      document.getElementById('appBody').classList.toggle('font-scale-large', st.largeFont);
+      document.getElementById('appBody').classList.toggle('font-scale-normal', !st.largeFont);
+      e.currentTarget.textContent = st.largeFont ? 'Aa+ Find X9 大字号测试：开 (1.18×)' : 'Aa Find X9 大字号测试：关';
+      e.currentTarget.classList.toggle('border-[var(--primary)]', st.largeFont);
+      e.currentTarget.classList.toggle('text-[var(--primary)]', st.largeFont);
+    });
+
+    // Main Top Bar actions
+    document.getElementById('btnCycleSource').addEventListener('click', () => {
+      const order = ['MIC', 'PLAYBACK', 'CALL_SPEAKER'];
+      st.audioSource = order[(order.indexOf(st.audioSource) + 1) % order.length];
+      applyPairAndMode();
+    });
+    document.getElementById('btnOpenLangSheet').addEventListener('click', () => document.getElementById('langDrawerSheet').classList.remove('hidden'));
+    document.getElementById('closeLangDrawer').addEventListener('click', () => document.getElementById('langDrawerSheet').classList.add('hidden'));
+    document.getElementById('btnOpenMoreDrawer').addEventListener('click', () => document.getElementById('moreDrawerSheet').classList.remove('hidden'));
+    document.getElementById('closeMoreDrawer').addEventListener('click', () => document.getElementById('moreDrawerSheet').classList.add('hidden'));
+    document.getElementById('btnTopOverlay').addEventListener('click', () => { st.view = 'overlay-card'; applyView(); });
+
+    document.querySelectorAll('.src-pick-btn').forEach(b => b.addEventListener('click', () => { st.audioSource = b.dataset.srcPick; applyPairAndMode(); }));
+    document.querySelectorAll('.pair-opt-btn').forEach(b => b.addEventListener('click', () => {
+      st.pair = b.dataset.pair;
+      applyPairAndMode();
+      document.getElementById('langDrawerSheet').classList.add('hidden');
+    }));
+
+    document.getElementById('drawerToggleMeeting').addEventListener('click', () => { st.isMeeting = !st.isMeeting; applyPairAndMode(); });
+    document.getElementById('drawerToggleNr').addEventListener('click', () => { st.outdoorNr = !st.outdoorNr; applyPairAndMode(); });
+    document.getElementById('drawerStarBtn').addEventListener('click', (e) => {
+      const starred = e.currentTarget.dataset.starred === '1';
+      e.currentTarget.dataset.starred = starred ? '0' : '1';
+      e.currentTarget.textContent = starred ? '☆ 标记本场重点' : '★ 已星标本场重点';
+      e.currentTarget.style.color = starred ? 'var(--dk-fg)' : 'var(--dk-warn)';
+    });
+    document.getElementById('drawerEndBtn').addEventListener('click', () => {
+      document.getElementById('moreDrawerSheet').classList.add('hidden');
+      st.btnState = 'idle';
+      applyButtonState();
+      st.view = 'review';
+      applyView();
+    });
+    document.getElementById('ovLangPill').addEventListener('click', () => {
+      const pairs = ['da-zh', 'en-zh', 'zhen-zh', 'zh-da'];
+      st.pair = pairs[(pairs.indexOf(st.pair) + 1) % pairs.length];
+      applyPairAndMode();
+    });
+    document.getElementById('btnTrigger7b').addEventListener('click', () => {
+      document.getElementById('toggle7bRunBtn').click();
+    });
+    document.getElementById('drawerGoReview').addEventListener('click', () => {
+      document.getElementById('moreDrawerSheet').classList.add('hidden');
+      st.view = 'review'; applyView();
+    });
+    document.getElementById('drawerGoSettings').addEventListener('click', () => {
+      document.getElementById('moreDrawerSheet').classList.add('hidden');
+      st.view = 'settings'; applyView();
+    });
+
+    // Main & Lab Center Button cycle (recording -> paused -> idle -> recording)
+    ['dockCenterBtn', 'labCenterBtn'].forEach(id => {
+      document.getElementById(id).addEventListener('click', () => {
+        const next = { recording: 'paused', paused: 'recording', idle: 'recording' };
+        st.btnState = next[st.btnState];
+        applyButtonState();
+        triggerSpring(document.getElementById('dockCenterBtn'));
+        triggerSpring(document.getElementById('labCenterBtn'));
+      });
+    });
+
+    // Motion Lab State Pills
+    document.querySelectorAll('.state-pill').forEach(p => {
+      p.addEventListener('click', () => {
+        const pick = p.dataset.btnState;
+        if (pick === 'rebound') {
+          ['dockLeftBtn', 'dockCenterBtn', 'dockRightBtn', 'labLeftBtn', 'labCenterBtn', 'labRightBtn'].forEach((id, i) => {
+            setTimeout(() => triggerSpring(document.getElementById(id)), i * 45);
+          });
+        } else {
+          st.btnState = pick;
+          applyButtonState();
+        }
+      });
+    });
+
+    // Slow Mo & Screen-Off Suspension Demo
+    document.getElementById('btnSlowMotion').addEventListener('click', (e) => {
+      st.slowMo = !st.slowMo;
+      document.getElementById('appBody').classList.toggle('motion-slow', st.slowMo);
+      document.getElementById('appBody').classList.toggle('motion-normal', !st.slowMo);
+      e.currentTarget.textContent = st.slowMo ? '0.4× 慢放中' : '1.0× 常速';
+    });
+
+    document.getElementById('btnScreenOffSim').addEventListener('click', (e) => {
+      st.screenOff = !st.screenOff;
+      document.getElementById('appBody').classList.toggle('anim-suspended', st.screenOff);
+      e.currentTarget.textContent = st.screenOff ? '息屏挂起：已冻结 (0fps)' : '息屏挂起：关';
+      e.currentTarget.classList.toggle('border-[var(--primary)]', st.screenOff);
+      e.currentTarget.classList.toggle('text-[var(--primary)]', st.screenOff);
+      document.getElementById('labAllocBadge').textContent = st.screenOff ? 'Animator = SUSPENDED' : 'Recomposition = 0';
+    });
+
+    // Pointer flare on all shimmer buttons
+    document.querySelectorAll('.shimmer-btn').forEach(btn => {
+      btn.addEventListener('pointerdown', (e) => {
+        btn.classList.add('is-pressed');
+        const flare = btn.querySelector('.press-flare');
+        if (flare) {
+          const r = btn.getBoundingClientRect();
+          flare.style.left = `${e.clientX - r.left}px`;
+          flare.style.top = `${e.clientY - r.top}px`;
+          flare.classList.add('burst');
+        }
+      });
+      const up = () => {
+        btn.classList.remove('is-pressed');
+        const flare = btn.querySelector('.press-flare');
+        if (flare) setTimeout(() => flare.classList.remove('burst'), 140);
+      };
+      btn.addEventListener('pointerup', up);
+      btn.addEventListener('pointerleave', up);
+    });
+
+    // Overlay Card interactions
+    document.getElementById('ovTtBtn').addEventListener('click', () => document.getElementById('ovTtPanel').classList.toggle('hidden'));
+    document.getElementById('ovPromptToggle').addEventListener('click', () => document.getElementById('ovPromptBar').classList.toggle('hidden'));
+    document.getElementById('ovCollapseBtn').addEventListener('click', () => { st.view = 'overlay-minimal'; applyView(); });
+    document.getElementById('ovReturnMainBtn').addEventListener('click', () => { st.view = 'main'; applyView(); });
+    document.getElementById('toggleSameLangDemo').addEventListener('click', (e) => {
+      st.sameLangAfter = !st.sameLangAfter;
+      document.getElementById('ovSameLangAfter').classList.toggle('hidden', !st.sameLangAfter);
+      document.getElementById('ovSameLangBefore').classList.toggle('hidden', st.sameLangAfter);
+      e.currentTarget.textContent = st.sameLangAfter ? '对比同语去重：当前「新版单行去重」· 点切旧版' : '对比同语去重：当前「旧版重复两行」· 点切新版';
+    });
+
+    // Overlay Minimal interactions
+    document.getElementById('edgeHandleBtn').addEventListener('click', () => { st.view = 'overlay-card'; applyView(); });
+    document.getElementById('minimalYSlider').addEventListener('input', () => { st.minimalModernPos = true; applyMinimalPosition(); });
+    document.getElementById('toggleMinimalPosBtn').addEventListener('click', () => { st.minimalModernPos = !st.minimalModernPos; applyMinimalPosition(); });
+
+    // Review 7B Shimmer & Attachments Lightbox
+    document.getElementById('toggle7bRunBtn').addEventListener('click', (e) => {
+      st.refine7bRunning = !st.refine7bRunning;
+      document.getElementById('refine7bStatus').textContent = st.refine7bRunning ? 'Hy-MT3-7B 上下文滑窗精校中 (14/18)' : 'Hy-MT3-7B 全篇精校完成 · 已释放 5.2GB 内存';
+      document.getElementById('refine7bFill').style.width = st.refine7bRunning ? '78%' : '100%';
+      document.getElementById('refine7bTok').textContent = st.refine7bRunning ? '6.7 tok/s' : '18/18 ✓';
+      e.currentTarget.textContent = st.refine7bRunning ? '切至完成态' : '重播精校流光';
+    });
+    document.querySelectorAll('.att-thumb').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.getElementById('attLbTitle').textContent = btn.dataset.attTitle;
+        document.getElementById('attLbTerms').textContent = `已注入术语：${btn.dataset.attTerms}`;
+        document.getElementById('attLightbox').classList.remove('hidden');
+      });
+    });
+    document.getElementById('closeAttLb').addEventListener('click', () => document.getElementById('attLightbox').classList.add('hidden'));
+
+    // Settings 5-second Voiceprint Acoustic Card
+    const vpContainer = document.getElementById('vpWaveContainer');
+    for (let i = 0; i < 22; i++) {
+      const bar = document.createElement('span');
+      bar.className = 'wave-bar';
+      bar.style.width = '3.5px';
+      bar.style.height = `${8 + Math.round(Math.sin(i * 0.65) * 8 + 8)}px`;
+      bar.style.background = i % 3 === 0 ? 'var(--dk-accent)' : (i % 3 === 1 ? 'var(--dk-accent-2)' : 'var(--dk-accent-3)');
+      vpContainer.appendChild(bar);
+    }
+
+    let vpTimer = null;
+    document.getElementById('btnStartVoiceprint').addEventListener('click', () => {
+      if (st.vpRecording) return;
+      st.vpRecording = true;
+      let rem = 50; // 5.0s in 0.1s ticks
+      document.getElementById('btnStartVoiceprint').setAttribute('data-state', 'recording');
+      document.getElementById('vpBtnLabel').textContent = '正在采集 5 秒本人声纹...';
+      document.getElementById('vpStatusPill').textContent = '采集中';
+      document.getElementById('vpPromptLine').textContent = '请自然朗读：“我正在录制本地声纹，仅用于免提弱化自声。”';
+      clearInterval(vpTimer);
+      vpTimer = setInterval(() => {
+        rem--;
+        document.getElementById('vpCountdown').textContent = `${(rem / 10).toFixed(1)}s`;
+        if (rem <= 0) {
+          clearInterval(vpTimer);
+          st.vpRecording = false;
+          st.vpEnrolled = true;
+          document.getElementById('btnStartVoiceprint').setAttribute('data-state', 'idle');
+          document.getElementById('vpBtnLabel').textContent = '重新录制 5 秒本人声纹';
+          document.getElementById('vpStatusPill').textContent = '已校准 ✓';
+          document.getElementById('vpPromptLine').textContent = '512 维声纹特征向量已锁定（余弦阈值 0.72）';
+          document.getElementById('vpCountdown').textContent = '5.0s';
+        }
+      }, 100);
+    });
+
+    document.getElementById('btnClearVoiceprint').addEventListener('click', () => {
+      st.vpEnrolled = false;
+      document.getElementById('vpStatusPill').textContent = '未录入';
+      document.getElementById('vpPromptLine').textContent = '尚未校准本人声纹，免提通话将保留全部发言人';
+      document.getElementById('vpBtnLabel').textContent = '录制 5 秒本人声纹';
+    });
+
+    // 5 Pain Point Audit Jump Buttons
+    document.querySelectorAll('.audit-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        const id = b.dataset.audit;
+        if (id === 'p1') {
+          st.view = 'main'; applyView();
+          if (!st.largeFont) document.getElementById('btnLargeFont').click();
+        } else if (id === 'p2') {
+          st.view = 'main'; st.btnState = 'paused'; applyView(); applyButtonState();
+          triggerSpring(document.getElementById('dockCenterBtn'));
+        } else if (id === 'p3') {
+          st.view = 'main'; st.isMeeting = false;
+          st.pair = st.pair === 'en-zh' ? 'zhen-zh' : 'en-zh';
+          applyView(); applyPairAndMode();
+          triggerSpring(document.getElementById('dockRightBtn'));
+        } else if (id === 'p4') {
+          st.view = 'overlay-card'; st.sameLangAfter = true;
+          document.getElementById('ovSameLangAfter').classList.remove('hidden');
+          document.getElementById('ovSameLangBefore').classList.add('hidden');
+          applyView();
+        } else if (id === 'p5') {
+          st.view = 'overlay-minimal'; st.minimalModernPos = true;
+          applyView(); applyMinimalPosition();
+        }
+      });
+    });
+
+    // Live Acoustic Bars & Elapsed Timer
+    setInterval(() => {
+      if (st.screenOff) return;
+      const isRec = st.btnState === 'recording';
+      ['dockWave', 'labWave'].forEach(id => {
+        const bars = document.getElementById(id).querySelectorAll('.wave-bar');
+        bars.forEach((bar, i) => {
+          bar.style.height = isRec ? `${4 + Math.round(Math.random() * (i % 2 ? 12 : 8))}px` : '4px';
+        });
+      });
+
+      const vpBars = vpContainer.querySelectorAll('.wave-bar');
+      vpBars.forEach((bar, i) => {
+        if (st.vpRecording) {
+          bar.style.height = `${6 + Math.round(Math.random() * 32)}px`;
+        } else {
+          bar.style.height = `${8 + Math.round(Math.sin(Date.now() / 650 + i * 0.5) * 6 + 6)}px`;
+        }
+      });
+    }, 150);
+
+    setInterval(() => {
+      if (st.btnState === 'recording' && !st.screenOff) {
+        st.elapsedSec += 1;
+        const t = fmtTime(st.elapsedSec);
+        document.getElementById('dockCenterSub').textContent = t;
+        document.getElementById('labCenterSub').textContent = t;
+      }
+    }, 1000);
+
+    // Init
+    applyTheme();
+    applyView();
+    applyPairAndMode();
+    applyButtonState();
+    applyMinimalPosition();
+  </script>
+</body>
+</html>

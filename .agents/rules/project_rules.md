@@ -66,3 +66,6 @@
     3. 执行清晰的 `git add` + `git commit` + `git push origin main`；
     4. 在回复中向用户回报本次提交的短哈希（short SHA）与推送状态。
   - 若某轮对话仅做纯只读问答、未产生任何工作区文件改动，则无需空提交。
+- **6.5 UI 重构方案文件唯一归档目录铁律**：
+  - 本次及后续所有与「高端典雅科技感 UI 重构方案」相关的文件（交互样机 HTML、视觉设计规范、设计令牌表、对比评审文档、分步重构计划等），**只能统一存放在项目根目录 `ui_redesign/`**（`F:\workspace\DKApp\ui_redesign\`），严禁散落到仓库根目录、子模块目录、Desktop 或其他临时路径。
+  - 若通过 `/generative_ui` 在对话 Artifact 目录生成新版交互样机或对比预览，在交付落盘仓库时必须同步整理归档至 `ui_redesign/` 并维护 `ui_redesign/README.md` 索引。

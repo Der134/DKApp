@@ -1,7 +1,7 @@
 # DKApp 项目活记忆文档（`PROJECT_MEMORY.md`）
 
 > **强制规则**：根据 [project_rules.md](.agents/rules/project_rules.md) 第 6.3 节，本文档为 DKApp 唯一权威实时项目记忆库。**每完成任意执行步骤**，必须同步更新本文档相关章节并在第 10 节「步进执行与验证流水日志」追加记录，严禁跳过或延后补记。  
-> **最后更新时间**：2026-12-06 23:06 (+08:00)
+> **最后更新时间**：2026-12-07 00:08 (+08:00)
 
 ---
 
@@ -48,6 +48,7 @@
    - **6.2 截图唯一落盘目录与手机零残留**：所有验证截图只能通过 `adb exec-out screencap -p` 二进制流直接写入根目录 [`verification_screenshots/`](verification_screenshots/README.md)（禁用 PowerShell `>` 重定向），严禁存在手机或任何其他目录；任何手机临时文件（如 `/sdcard/window_dump.xml`）用完当步立即 `rm -f` 删除。
    - **6.3 记忆文档每步必更新**：每步完成必须同步更新本文件 `PROJECT_MEMORY.md` 对应章节与第 10 节流水日志。
    - **6.4 每轮对话交付必提交并推送 GitHub**：凡本轮对话产生有效文件交付，在最终回复前必须更新 `PROJECT_MEMORY.md`、检查无敏感信息与超限二进制后提交并推送至 `https://github.com/Der134/DKApp`（`main`），并在回复汇报短哈希。
+   - **6.5 UI 重构方案唯一落盘目录 `ui_redesign/`**：所有 P3 UI 改版方案相关文件（交互样机 HTML、视觉规范、设计令牌、对比文档与重构计划）**只能统一存放在根目录 [`ui_redesign/`](ui_redesign/README.md)**，严禁散落到其他路径。
 
 ---
 
@@ -74,6 +75,9 @@
 - [export_pianissimo_da_sherpa.py](scripts/export_pianissimo_da_sherpa.py) & [push_pianissimo_da_int8.ps1](scripts/push_pianissimo_da_int8.ps1)（含 Colab 导出笔记本）：导出/推送 `pianissimo-da INT8`。
 - [download_and_push_zh_en_asr.ps1](scripts/download_and_push_zh_en_asr.ps1)：拉取并推送 `X-ASR 480ms INT8` 与 `SenseVoice INT8`（已设 `chmod -R 777`）。
 - [download_and_push_hymt3_7b.ps1](scripts/download_and_push_hymt3_7b.ps1)：从 Hugging Face `tencent/Hy-MT3-7B-GGUF` 拉取 `Q4_K_M`（默认 5.15 GB）/ `IQ2` / `Q8_0`（优先 `hf download`，异常自动回退 Python 断点续传，写入 `manifest.json` SHA-256 并以 `chmod -R 777` 推送至 `mt_hymt3_7b/`）。
+
+### 根目录方案资产目录
+- [`ui_redesign/`](ui_redesign/README.md)：高端典雅科技感 UI 重构方案**唯一归档目录**，包含全场景高保真交互样机 [dkapp_p3_full_prototype.html](ui_redesign/dkapp_p3_full_prototype.html)、初版对比预览台 [dkapp_ui_preview.html](ui_redesign/dkapp_ui_preview.html) 与方案总纲 [README.md](ui_redesign/README.md)。
 
 ---
 
@@ -201,3 +205,4 @@
 | 2026-12-06 22:55 | **Step 4：P3 `:feature-overlay` 模块与双态悬浮窗** | 1. 新建纯原生 [feature-overlay](feature-overlay/)（无 Compose、无 `RenderEffect`），注册 `:feature-overlay` 依赖与 `SYSTEM_ALERT_WINDOW`；<br>2. 实现 [OverlaySubtitleService.kt](feature-overlay/src/main/kotlin/com/dkapp/overlay/OverlaySubtitleService.kt)（展开操控卡 + `TT` 内联设置 + 动态焦点提词栏 + `RowPillTextView` 4 行穿透条 + `EdgeHandleView` 侧边唤醒把手）、[OverlayStreamFormatter.kt](feature-overlay/src/main/kotlin/com/dkapp/overlay/OverlayStreamFormatter.kt) 与 3 项格式化单测；<br>3. 实现 [DkOverlayTileService.kt](feature-overlay/src/main/kotlin/com/dkapp/overlay/DkOverlayTileService.kt)（`startActivityAndCollapse(PendingIntent)` 与同步 FGS 异常回退），并在 [DailySessionScreen.kt](feature-session/src/main/kotlin/com/dkapp/session/DailySessionScreen.kt) 与 [MainActivity.kt](app/src/main/kotlin/com/dkapp/MainActivity.kt) 打通「悬浮窗」入口与 `finish()` 释放 2K 图形缓冲重进无缝接管。 | Step 1–4 编码与防崩细节收尾完成，进入 Step 5 全量构建单测与二进制门禁验收。 |
 | 2026-12-06 23:02 | **Step 5：全量单测、构建与原生/权限门禁** | 修复 `OverlaySubtitleService.kt` Lambda 语法与 `OverlayStreamFormatter.kt` 英文词尾空格裁剪；执行 `.\gradlew.bat test --rerun-tasks assembleDebug` 并用 NDK `llvm-objdump`/`llvm-nm` 与 Manifest 检查全量门禁。 | **40/40 单测（11 套件）全部 PASS**；APK `57.75 MB` (`arm64-v8a`)；9 `.so` 16KB 对齐；`libllama_jni.so` 仅导出 6 个 `LlamaBridge` JNI 符号；`INTERNET/ACCESS_NETWORK_STATE = False`；`:feature-overlay` 零 Compose / 零 `RenderEffect`；已安装至 `3B1647011PA00000` 开启 Step 6 真机验证。 |
 | 2026-12-06 23:06 | **Step 6：Find X9 Ultra 真机全流程截屏读图核验与 UI 微调** | 1. 实机首次截屏发现 OPPO 大字号下 [DailySessionScreen.kt](feature-session/src/main/kotlin/com/dkapp/session/DailySessionScreen.kt) `DailyTopBar` 横向滚动裁切「悬浮窗」按钮，立即重构为 `FlowRow` 并在 [SettingsAndOnboardingScreens.kt](feature-session/src/main/kotlin/com/dkapp/session/SettingsAndOnboardingScreens.kt) 声纹卡补充实时听译禁用说明，重测 40/40 PASS + 重装验证；<br>2. 在 `3B1647011PA00000` 完成 A1 丹麦语 `Øresundsbroen` 复验、`SYSTEM_ALERT_WINDOW` 授权、悬浮窗展开卡 / `TT` 内联设置 / 4 行极简穿透态 / `EdgeHandleView` 唤醒 /「打开主界面」热接管与 `finish()` `Activities: 0` 验证。 | 全部 7 张真机截图落盘 [verification_screenshots/](verification_screenshots/) 并完成 `read_file` 读图核验（[p3_main_topbar_flowrow.png](verification_screenshots/p3_main_topbar_flowrow.png)、[p3_a1_danish_asr_verify.png](verification_screenshots/p3_a1_danish_asr_verify.png)、[p3_settings_voiceprint_ready.png](verification_screenshots/p3_settings_voiceprint_ready.png)、[p3_overlay_expanded_card.png](verification_screenshots/p3_overlay_expanded_card.png)、[p3_overlay_tt_panel.png](verification_screenshots/p3_overlay_tt_panel.png)、[p3_overlay_minimal_4line.png](verification_screenshots/p3_overlay_minimal_4line.png)、[p3_reopen_takeover.png](verification_screenshots/p3_reopen_takeover.png)）；`logcat` 零崩溃/ANR；手机 `/sdcard/window_dump.xml` 零残留。 |
+| 2026-12-07 00:08 | **UI 重构方案集中归档与目录铁律建档** | 1. 新建根目录唯一归档文件夹 [`ui_redesign/`](ui_redesign/README.md)，归档全场景高保真交互样机 [dkapp_p3_full_prototype.html](ui_redesign/dkapp_p3_full_prototype.html)、初版三主题动效预览台 [dkapp_ui_preview.html](ui_redesign/dkapp_ui_preview.html) 及方案总纲 [README.md](ui_redesign/README.md)；<br>2. 在 [.agents/rules/project_rules.md](.agents/rules/project_rules.md) 新增第 6.5 节「UI 重构方案文件唯一归档目录铁律」，限定以后相关方案文件只能放入 `ui_redesign/`；<br>3. 同步更新 `PROJECT_MEMORY.md` 并提交推送至 GitHub `origin/main`。 | **已核验**：`ui_redesign/` 含 3 个方案文件，规则与记忆文档已落盘并完成远端 `main` 推送。 |
