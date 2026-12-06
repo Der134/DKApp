@@ -69,3 +69,4 @@
 - **6.5 UI 重构方案文件唯一归档目录铁律**：
   - 本次及后续所有与「高端典雅科技感 UI 重构方案」相关的文件（交互样机 HTML、视觉设计规范、设计令牌表、对比评审文档、分步重构计划等），**只能统一存放在项目根目录 `ui_redesign/`**（`F:\workspace\DKApp\ui_redesign\`），严禁散落到仓库根目录、子模块目录、Desktop 或其他临时路径。
   - 若通过 `/generative_ui` 在对话 Artifact 目录生成新版交互样机或对比预览，在交付落盘仓库时必须同步整理归档至 `ui_redesign/` 并维护 `ui_redesign/README.md` 索引。
+  - 例外：真机验证截图仍按 6.2 只落盘 `verification_screenshots/`（P4 用 `p4_` 前缀），并在 `ui_redesign/README.md` 中建立索引链接。

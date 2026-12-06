@@ -11,6 +11,8 @@
 | --- | --- |
 | [`dkapp_p3_full_prototype.html`](./dkapp_p3_full_prototype.html) | **最新 P3 全场景高保真交互样机**（基于 `0bee6cd` 代码与真机截图），完整覆盖「日常/会议统一主舞台」「原生悬浮窗展开卡」「原生悬浮窗 4 行穿透条」「会后复盘（Hy-MT3-7B 精校流光进度 + 7B/1.8B 对照 + 白板原图图廊）」「设置（5 秒本人声纹声波卡）」，支持 3 套视觉气质一键切换与 OPPO Find X9 Ultra 大字号模拟测试。 |
 | [`dkapp_ui_preview.html`](./dkapp_ui_preview.html) | **初版三主题与底部流光按钮对比预览台**，聚焦日常双语听译页与大字提词页对比，以及底部主控流光渐变按钮三态动效打样。 |
+| [`dkapp_p4_ui_refresh.html`](./dkapp_p4_ui_refresh.html) | **P4 声学仪器级 UI 焕新方案（B&O 精密声学 + 编辑式双语排版）**。基于 `0bee6cd` 代码审阅与 `verification_screenshots/p3_*.png`，含主听译（单行顶栏 + ⋯ 控制抽屉 + 三语方向面板 + 丝光主键三态 + 8″ 慢放 / 随语种变化的大字提词入口）、复盘（7B 精校 / 1.8B 初译双层 + 白板胶片条）、5 秒声纹环、原生悬浮窗（统一底色 / TT 面板 / 同语去重 / 穿透字幕居中继承卡片 Y）与「工程落地」页（file:line 审阅发现、零分配 SilkOrb 代码、验收清单）；支持冷钛 / 暖金切换与 1.0/1.15/1.3× 系统字号模拟。 |
+| [`concept_v1_silk_orb_themes.html`](./concept_v1_silk_orb_themes.html) | P4 早期概念稿，包含丝光主键「静默呼吸 / 收音流动 / 按压回弹」与暗金曜石、北极冷钛、深海微光三色温打样，作为方案演进记录。 |
 | [`README.md`](./README.md) | 本方案总纲、文件索引、5 大真机截图痛点根因与零内存膨胀性能红线说明。 |
 
 ---
@@ -42,3 +44,38 @@
   1. 严禁触碰已通过 40 项单测的底层 JNI（`:core-mt`）、ASR 互斥（`:core-asr`）、音频路由与动态 FGS 时序（`:core-audio` / `AudioSessionService`）及 Room v2 Schema（`:core-data`）。
   2. `:feature-overlay` 保持零 Compose 依赖与零 `RenderEffect` 模糊。
   3. 严禁引入 Lottie 与位图纹理；Compose 渐变流光按钮必须使用 `Modifier.drawWithCache`（复用单一 `Shader` + `Matrix` 变换）或 Android 13+ AGSL `RuntimeShader` 在 Draw 阶段零分配实现（`Recomposition = 0`），且在 `isScreenOff == true` 或后台态自动挂起全部无限动画协程。
+
+---
+
+## P4 焕新方案补充（2026-12-07）
+
+### 1. 审阅发现摘要（基于 `commit 0bee6cd`）
+
+- `DailySessionScreen.kt:97`：根节点收集整颗 `uiState`，`waveformRms` 每帧、`elapsedMs` 每 250ms 更新，导致整页重组。
+- `DailySessionScreen.kt:426-549`：`FlowRow` 9 胶囊 + 固定 `height(30.dp)`，大字号折两行。
+- `DailySessionScreen.kt:1184-1263`：底栏固定 `54.dp` + 纯色大块按钮。
+- `DailySessionScreen.kt:944-949`、`SessionReviewScreen.kt:1107-1111`：实体胶囊 6 种饱和色。
+- `MainActivity.kt:111`：使用默认 `darkColorScheme()`。
+- `OverlayStreamFormatter.kt:157-163`：`SAME_LANG` 同语上下重复两行。
+- `RowPillTextView.kt:197` 穿透条贴左绘制，`OverlaySubtitleService.kt:731` 固定 Y 为状态栏 + `8.dp`。
+- `OverlaySubtitleService.kt:1113`：TT 面板选中项为纯白实底黑字。
+- `DailySessionCoordinator.kt:152`：`isScreenOff` 已在状态中维护，但 UI 动画未使用。
+
+### 2. 待用户确认 3 项决策
+
+1. **「结束本场」移入 ⋯ 抽屉**：改为底部低饱和暖色按钮，防止误触，但停止需多点一次。
+2. **拉丁衬线字体**：使用系统自带 `Noto Serif`（零 APK 增量），还是打包自定义字体（约 300KB）。
+3. **Coordinator 状态暴露**：是否允许 Coordinator 额外暴露 `rms: StateFlow<Float>`（仅 UI 暴露层，不碰音频逻辑），还是坚持纯 UI 侧切片。
+
+### 3. 落地验收清单
+
+- APK 体积 `< 60 MB`，40+ 项单测全绿并新增同语去重单测，Merged Manifest 保持零 `INTERNET` / `ACCESS_NETWORK_STATE`。
+- 开启 `font_scale = 1.3` 在 OPPO Find X9 Ultra（`1440×3168`）逐屏截屏落盘 `verification_screenshots/` 读图验收。
+- 计划截图清单：`p4_main_idle`、`p4_main_listening`、`p4_main_font130`、`p4_drawer`、`p4_lang_sheet`、`p4_review_refined`、`p4_settings_voiceprint`、`p4_overlay_card`、`p4_overlay_tt`、`p4_overlay_strip_centered`、`p4_overlay_samelang`。
+
+### 4. 验证截图索引
+
+- 真机验证截图按规则 6.2 仅落盘根目录 [`verification_screenshots/`](../verification_screenshots/README.md)（`p4_` 前缀），并在此列出索引链接：
+  - 尚未落地，暂无。
+
+> **浏览说明**：HTML 样机直接用浏览器打开即可；页面外框样式依赖 Tailwind CDN，离线时只影响外框排版，手机原型内部样式均使用自带 CSS，不受离线影响。
