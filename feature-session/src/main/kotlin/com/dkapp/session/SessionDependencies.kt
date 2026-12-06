@@ -15,6 +15,7 @@ import com.dkapp.mt.HyMt3Engine
 
 interface DailySessionDependenciesProvider {
     val dailySessionCoordinator: DailySessionCoordinator
+    val appPreferences: AppPreferences
 }
 
 data class SessionEngineDependencies(

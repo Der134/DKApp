@@ -1,6 +1,7 @@
 package com.dkapp.review
 
 import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.mt.HyMt3PromptBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -66,5 +67,23 @@ class RefinementContextBuilderTest {
         assertEquals("Øresundsbroen", pairs[0].sourceDanish)
         assertEquals("厄勒海峡大桥", pairs[0].targetChinese)
         assertEquals(0, RefinementContextBuilder.parseGlossarySnapshot("not-json").size)
+    }
+
+    @Test
+    fun `glossary snapshot injects into multilingual 7b refinement prompt`() {
+        val pairs = RefinementContextBuilder.parseGlossarySnapshot(
+            """[{"da":"Kubernetes","zh":"K8s 集群"},{"da":"Novo Nordisk","zh":"诺和诺德"}]"""
+        )
+        assertEquals(2, pairs.size)
+        val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+            sourceText = "Novo Nordisk will deploy the billing service to Kubernetes next sprint.",
+            backgroundContext = "[前文·Alice] Let's align the release schedule for EU clusters.",
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            glossary = pairs
+        )
+        assertTrue(prompt.contains("Novo Nordisk 翻译成 诺和诺德"))
+        assertTrue(prompt.contains("Kubernetes 翻译成 K8s 集群"))
+        assertTrue(prompt.contains("【背景信息】"))
+        assertTrue(prompt.contains("翻译为中文"))
     }
 }

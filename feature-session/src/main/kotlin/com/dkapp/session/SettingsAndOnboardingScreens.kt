@@ -54,6 +54,7 @@ fun SettingsScreen(
     onOpenBenchmarkLab: () -> Unit
 ) {
     val settings by preferences.settings.collectAsState()
+    val state by coordinator.uiState.collectAsState()
     val overview = remember(settings.preferredMtQuant, settings.preferredZhEnAsr) { registry.scanOverview() }
     var rateDraft by remember(settings.dkkToCnyRate) {
         mutableStateOf(String.format(java.util.Locale.US, "%.2f", settings.dkkToCnyRate))
@@ -216,6 +217,58 @@ fun SettingsScreen(
                 }
             }
 
+            // 2.5 本人声纹校准（免提通话弱化自声）
+            Card(shape = RoundedCornerShape(14.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("免提通话本人声纹校准（弱化自声）", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "切至「免提通话」模式时，若识别到本人声音（CAM++ 余弦 ≥ 0.72），将标记为「我 (本人)」并自动跳过翻译与 4 行穿透条带占位。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (state.selfVoiceEnrolled) "状态：已录入本人声纹" else "状态：未录入",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (state.selfVoiceEnrolled) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (state.isSessionRunning) {
+                        Text(
+                            text = "当前正在实时听译中，请先返回主界面点击「结束」后再录入 5 秒本人声纹。",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    state.selfVoiceEnrollStatus?.let { msg ->
+                        Text(msg, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = { coordinator.enrollSelfVoiceprint() },
+                            enabled = !state.isEnrollingSelfVoice && !state.isSessionRunning
+                        ) {
+                            Text(if (state.isEnrollingSelfVoice) "正在采集 5 秒..." else "录制 5 秒本人声纹")
+                        }
+                        if (state.selfVoiceEnrolled) {
+                            OutlinedButton(
+                                onClick = { coordinator.clearSelfVoiceprint() },
+                                enabled = !state.isEnrollingSelfVoice
+                            ) {
+                                Text("清除本人声纹")
+                            }
+                        }
+                    }
+                }
+            }
+
             // 3. 本地离线模型状态概览
             Card(shape = RoundedCornerShape(14.dp)) {
                 Column(
@@ -230,8 +283,15 @@ fun SettingsScreen(
                         fontSize = 13.sp
                     )
                     overview.slotStatuses.forEach { slot ->
+                        val statusLine = if (slot.ready) {
+                            "· ${slot.slot.displayName}：就绪（${slot.detailText}）"
+                        } else if (slot.detailText.startsWith("未导入")) {
+                            "· ${slot.slot.displayName}：${slot.detailText}"
+                        } else {
+                            "· ${slot.slot.displayName}：未导入（${slot.detailText}）"
+                        }
                         Text(
-                            text = "· ${slot.slot.displayName}：${if (slot.ready) "就绪" else "未导入"}（${slot.detailText}）",
+                            text = statusLine,
                             fontSize = 12.sp,
                             color = if (slot.ready) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant
                         )

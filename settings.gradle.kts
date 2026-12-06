@@ -31,6 +31,7 @@ include(":core-data")
 include(":feature-benchmark")
 include(":feature-session")
 include(":feature-review")
+include(":feature-overlay")
 include(":sherpa-onnx-aar")
 include(":piper-phonemize-aar")
 

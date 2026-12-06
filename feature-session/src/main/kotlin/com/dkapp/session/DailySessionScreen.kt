@@ -91,7 +91,8 @@ fun DailySessionScreen(
     onOpenPreMeeting: () -> Unit,
     onOpenHistory: () -> Unit,
     onFinishedToReview: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onLaunchOverlay: () -> Unit = {}
 ) {
     val state by coordinator.uiState.collectAsState()
     val listState = rememberLazyListState()
@@ -158,7 +159,8 @@ fun DailySessionScreen(
                 onOpenPreMeeting = onOpenPreMeeting,
                 onOpenHistory = onOpenHistory,
                 onOpenPromptSpeak = { coordinator.openPromptSpeak() },
-                onOpenSettings = onOpenSettings
+                onOpenSettings = onOpenSettings,
+                onLaunchOverlay = onLaunchOverlay
             )
         },
         bottomBar = {
@@ -358,6 +360,7 @@ fun DailySessionScreen(
             title = "会中补拍白板 / 注入新词",
             defaultSavePersistent = false,
             onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
+            onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
             onConfirmTerms = { entries, savePersistent ->
                 coordinator.injectSessionGlossaryTerms(entries)
                 if (savePersistent) {
@@ -400,6 +403,7 @@ fun DailySessionScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DailyTopBar(
     state: DailySessionUiState,
@@ -412,28 +416,23 @@ private fun DailyTopBar(
     onOpenPreMeeting: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenPromptSpeak: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onLaunchOverlay: () -> Unit
 ) {
     Surface(
         tonalElevation = 2.dp,
         color = MaterialTheme.colorScheme.surface
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Surface(
+            Surface(
                     shape = RoundedCornerShape(50),
                     color = if (state.isMeetingUpgraded) Color(0xFF0F766E).copy(alpha = 0.18f)
                     else MaterialTheme.colorScheme.primaryContainer
@@ -463,6 +462,14 @@ private fun DailyTopBar(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
+                }
+
+                OutlinedButton(
+                    onClick = onLaunchOverlay,
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text("悬浮窗", fontSize = 11.sp)
                 }
 
                 if (!state.isSessionRunning) {
@@ -507,7 +514,6 @@ private fun DailyTopBar(
                         label = { Text(if (state.isStarred) "已星标" else "星标", fontSize = 11.sp) }
                     )
                 }
-            }
 
             if (state.isSessionRunning) {
                 OutlinedButton(

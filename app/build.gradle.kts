@@ -54,6 +54,7 @@ dependencies {
     implementation(project(":feature-benchmark"))
     implementation(project(":feature-session"))
     implementation(project(":feature-review"))
+    implementation(project(":feature-overlay"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

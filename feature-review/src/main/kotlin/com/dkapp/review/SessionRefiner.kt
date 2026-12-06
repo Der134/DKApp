@@ -141,11 +141,7 @@ class OfflineSessionRefiner(
         val srcLang = SpokenLanguage.fromCode(session.sourceLang, SpokenLanguage.DA)
         val rawDstLang = SpokenLanguage.fromCode(session.targetLang, SpokenLanguage.ZH)
         val (_, dstLang) = TrilingualLanguageRouter.normalizePair(srcLang, rawDstLang)
-        val glossary = if (srcLang == SpokenLanguage.DA && dstLang == SpokenLanguage.ZH) {
-            RefinementContextBuilder.parseGlossarySnapshot(session.glossarySnapshotJson)
-        } else {
-            emptyList()
-        }
+        val glossary = RefinementContextBuilder.parseGlossarySnapshot(session.glossarySnapshotJson)
 
         var abortedForThermal = false
         var completedCount = 0

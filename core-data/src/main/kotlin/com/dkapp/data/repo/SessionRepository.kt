@@ -1,6 +1,7 @@
 package com.dkapp.data.repo
 
 import android.content.Context
+import android.net.Uri
 import androidx.room.withTransaction
 import com.dkapp.asr.HacRefinementResult
 import com.dkapp.asr.SpeakerClusterInput
@@ -14,6 +15,7 @@ import com.dkapp.data.db.QuickPhraseEntity
 import com.dkapp.data.db.SessionEntity
 import com.dkapp.data.db.SessionModes
 import com.dkapp.data.db.SpeakerEntity
+import com.dkapp.data.db.TranslationStates
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.nlp.DanishEntity
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +43,68 @@ class SessionRepository(
     private val quickPhraseDao = db.quickPhraseDao()
 
     fun recordingsDir(): File = File(appContext.filesDir, "recordings").apply { mkdirs() }
+
+    fun sessionAttachmentsDir(sessionId: String): File =
+        File(appContext.filesDir, "sessions/$sessionId/attachments").apply { mkdirs() }
+
+    fun preMeetingStagingDir(): File =
+        File(appContext.filesDir, "sessions/_premeeting_staging").apply { mkdirs() }
+
+    fun listSessionAttachments(sessionId: String): List<File> {
+        val dir = File(appContext.filesDir, "sessions/$sessionId/attachments")
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles()
+            ?.filter {
+                it.isFile && it.length() > 0L && it.extension.lowercase(Locale.US) in setOf("jpg", "jpeg", "png", "webp")
+            }
+            ?.sortedBy { it.name }
+            .orEmpty()
+    }
+
+    suspend fun saveSessionAttachmentFromUri(sessionId: String, uri: Uri): File? = withContext(Dispatchers.IO) {
+        copyImageUriToDir(uri, sessionAttachmentsDir(sessionId))
+    }
+
+    suspend fun stagePreMeetingAttachmentFromUri(uri: Uri): File? = withContext(Dispatchers.IO) {
+        copyImageUriToDir(uri, preMeetingStagingDir())
+    }
+
+    suspend fun commitStagedAttachmentsToSession(stagedFiles: List<File>, sessionId: String): List<File> =
+        withContext(Dispatchers.IO) {
+            if (stagedFiles.isEmpty()) return@withContext emptyList()
+            val dstDir = sessionAttachmentsDir(sessionId)
+            val saved = mutableListOf<File>()
+            for (src in stagedFiles) {
+                if (!src.exists() || !src.isFile || src.length() <= 0L) continue
+                val dst = File(dstDir, src.name)
+                runCatching {
+                    src.copyTo(dst, overwrite = true)
+                    src.delete()
+                    saved += dst
+                }
+            }
+            saved
+        }
+
+    private fun copyImageUriToDir(uri: Uri, targetDir: File): File? = runCatching {
+        val mime = appContext.contentResolver.getType(uri).orEmpty().lowercase(Locale.US)
+        val ext = when {
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            else -> "jpg"
+        }
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val outFile = File(targetDir, "ocr_${ts}_${UUID.randomUUID().toString().take(4)}.$ext")
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            outFile.outputStream().use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        } ?: return@runCatching null
+        if (outFile.exists() && outFile.length() > 0L) outFile else {
+            outFile.delete()
+            null
+        }
+    }.getOrNull()
 
     fun observeSession(sessionId: String): Flow<SessionEntity?> = sessionDao.observeSession(sessionId)
 
@@ -162,6 +226,13 @@ class SessionRepository(
 
     suspend fun listUtterances(sessionId: String): List<UtteranceEntity> = utteranceDao.listUtterances(sessionId)
 
+    suspend fun listPendingUtterances(sessionId: String): List<UtteranceEntity> =
+        utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.PENDING)
+
+    suspend fun updatePendingCatchUpCount(sessionId: String, count: Int) {
+        sessionDao.updatePendingCatchUpCount(sessionId, count.coerceAtLeast(0))
+    }
+
     suspend fun listPinnedEntities(sessionId: String): List<PinnedEntityRecord> =
         pinnedEntityDao.listPinnedEntities(sessionId)
 
@@ -264,6 +335,7 @@ class SessionRepository(
         if (!path.isNullOrBlank()) {
             File(path).takeIf { it.exists() }?.delete()
         }
+        File(appContext.filesDir, "sessions/$sessionId").takeIf { it.exists() }?.deleteRecursively()
         sessionDao.deleteSessionById(sessionId)
     }
 

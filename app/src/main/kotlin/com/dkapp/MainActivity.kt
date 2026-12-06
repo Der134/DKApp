@@ -1,9 +1,12 @@
 package com.dkapp
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +26,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.dkapp.benchmark.BenchmarkLabController
 import com.dkapp.benchmark.BenchmarkLabScreen
+import com.dkapp.overlay.DkOverlayTileService
+import com.dkapp.overlay.OverlaySubtitleService
 import com.dkapp.review.SessionHistoryScreen
 import com.dkapp.review.SessionReviewScreen
 import com.dkapp.session.DailySessionScreen
@@ -42,12 +47,65 @@ private enum class AppRoute {
 
 class MainActivity : ComponentActivity() {
 
+    private var pendingOverlayAfterConsent = false
+
+    private val overlayPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (Settings.canDrawOverlays(this)) {
+            if (pendingOverlayAfterConsent) {
+                pendingOverlayAfterConsent = false
+                launchFloatingOverlayAndTrimUi()
+            }
+        } else {
+            pendingOverlayAfterConsent = false
+        }
+    }
+
+    private fun launchFloatingOverlayAndTrimUi() {
+        val app = application as DkAppApplication
+        val coordinator = app.container.dailySessionCoordinator
+        if (!Settings.canDrawOverlays(this)) {
+            pendingOverlayAfterConsent = true
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            overlayPermLauncher.launch(intent)
+            return
+        }
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasMic && !coordinator.uiState.value.isSessionRunning) {
+            coordinator.startNewDailySession()
+        }
+        OverlaySubtitleService.startExpanded(this)
+        // Android 16 省内存红线：仅调用 finish() 释放 2K Compose/HWUI 缓冲，同时保留多任务卡片与 ColorOS 后台锁
+        finish()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(DkOverlayTileService.EXTRA_LAUNCH_OVERLAY, false)) {
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasMic && Settings.canDrawOverlays(this)) {
+                launchFloatingOverlayAndTrimUi()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as DkAppApplication
         val container = app.container
         val coordinator = container.dailySessionCoordinator
+
+        // 重回主界面时主动停止浮层视图，但保持活跃 sessionId 与录音服务无缝接管
+        OverlaySubtitleService.stop(this)
+        val launchedFromTileOverlay = intent?.getBooleanExtra(DkOverlayTileService.EXTRA_LAUNCH_OVERLAY, false) == true
 
         setContent {
             val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
@@ -59,7 +117,11 @@ class MainActivity : ComponentActivity() {
             }
             var route by remember {
                 mutableStateOf(
-                    if (coordinator.isCoreModelsReady()) AppRoute.DAILY_SESSION else AppRoute.MODEL_ONBOARDING
+                    if (coordinator.uiState.value.isSessionRunning || coordinator.isCoreModelsReady()) {
+                        AppRoute.DAILY_SESSION
+                    } else {
+                        AppRoute.MODEL_ONBOARDING
+                    }
                 )
             }
             var benchmarkReturnRoute by remember { mutableStateOf(AppRoute.SETTINGS) }
@@ -74,7 +136,9 @@ class MainActivity : ComponentActivity() {
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 hasMicPerm = granted
-                if (granted && route == AppRoute.DAILY_SESSION) {
+                if (granted && pendingOverlayAfterConsent) {
+                    launchFloatingOverlayAndTrimUi()
+                } else if (granted && route == AppRoute.DAILY_SESSION && !coordinator.uiState.value.isSessionRunning) {
                     coordinator.startNewDailySession()
                 }
             }
@@ -89,9 +153,16 @@ class MainActivity : ComponentActivity() {
                 permLauncher.launch(perms)
             }
 
-            // 冷启动直进日常模式且 1 秒内自动开录
+            // 冷启动直进日常模式且 1 秒内自动开录（若已有活跃会话则无缝接管同一 sessionId；来自快捷磁贴则直接转悬浮窗）
             LaunchedEffect(Unit) {
-                if (route == AppRoute.DAILY_SESSION) {
+                if (launchedFromTileOverlay) {
+                    if (hasMicPerm) {
+                        launchFloatingOverlayAndTrimUi()
+                    } else {
+                        pendingOverlayAfterConsent = true
+                        requestAudioPermissions()
+                    }
+                } else if (route == AppRoute.DAILY_SESSION && !coordinator.uiState.value.isSessionRunning) {
                     if (hasMicPerm) {
                         if (container.appPreferences.current().autoStartRecording) {
                             coordinator.startNewDailySession()
@@ -137,7 +208,15 @@ class MainActivity : ComponentActivity() {
                                 reviewReturnRoute = AppRoute.DAILY_SESSION
                                 route = AppRoute.REVIEW
                             },
-                            onOpenSettings = { route = AppRoute.SETTINGS }
+                            onOpenSettings = { route = AppRoute.SETTINGS },
+                            onLaunchOverlay = {
+                                if (!hasMicPerm) {
+                                    pendingOverlayAfterConsent = true
+                                    requestAudioPermissions()
+                                } else {
+                                    launchFloatingOverlayAndTrimUi()
+                                }
+                            }
                         )
                     }
 

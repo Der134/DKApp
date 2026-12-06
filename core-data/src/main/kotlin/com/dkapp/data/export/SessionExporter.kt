@@ -7,8 +7,6 @@ import com.dkapp.data.db.PinnedEntityRecord
 import com.dkapp.data.db.SessionEntity
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.UtteranceEntity
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -26,7 +24,7 @@ enum class SessionExportFormat(
     MARKDOWN("md", "text/markdown", "Markdown 纪要 (.md)"),
     TEXT("txt", "text/plain", "纯文本双语 (.txt)"),
     SRT("srt", "application/x-subrip", "双语字幕 (.srt)"),
-    ZIP("zip", "application/zip", "完整归档包 (.zip 含音频+实体)")
+    ZIP("zip", "application/zip", "完整归档包 (.zip 含音频+实体+附件)")
 }
 
 /**
@@ -43,7 +41,8 @@ object SessionExporter {
         session: SessionEntity,
         utterances: List<UtteranceEntity>,
         speakers: List<SpeakerEntity>,
-        pinnedEntities: List<PinnedEntityRecord>
+        pinnedEntities: List<PinnedEntityRecord>,
+        attachments: List<File>? = null
     ): File {
         val dir = File(context.filesDir, "exports").apply { mkdirs() }
         val stamp = fileTsFmt.format(Date(session.createdAt))
@@ -60,32 +59,63 @@ object SessionExporter {
                 outFile.writeText(renderSrt(utterances, speakers), Charsets.UTF_8)
             }
             SessionExportFormat.ZIP -> {
-                ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zip ->
-                    zip.putNextEntry(ZipEntry("transcript.md"))
-                    zip.write(renderMarkdown(session, utterances, speakers, pinnedEntities).toByteArray(Charsets.UTF_8))
-                    zip.closeEntry()
-
-                    zip.putNextEntry(ZipEntry("transcript.srt"))
-                    zip.write(renderSrt(utterances, speakers).toByteArray(Charsets.UTF_8))
-                    zip.closeEntry()
-
-                    zip.putNextEntry(ZipEntry("entities.json"))
-                    zip.write(renderEntitiesJson(session, pinnedEntities, speakers).toByteArray(Charsets.UTF_8))
-                    zip.closeEntry()
-
-                    val audioPath = session.audioPath
-                    if (!audioPath.isNullOrBlank()) {
-                        val audioFile = File(audioPath)
-                        if (audioFile.exists() && audioFile.length() > 0L) {
-                            zip.putNextEntry(ZipEntry("audio.m4a"))
-                            audioFile.inputStream().use { it.copyTo(zip, bufferSize = 64 * 1024) }
-                            zip.closeEntry()
-                        }
-                    }
-                }
+                val resolvedAttachments = attachments ?: scanSessionAttachments(context, session.id)
+                writeZipArchive(outFile, session, utterances, speakers, pinnedEntities, resolvedAttachments)
             }
         }
         return outFile
+    }
+
+    internal fun scanSessionAttachments(context: Context, sessionId: String): List<File> {
+        val attDir = File(context.filesDir, "sessions/$sessionId/attachments")
+        if (!attDir.exists() || !attDir.isDirectory) return emptyList()
+        return attDir.listFiles()
+            ?.filter { it.isFile && it.length() > 0L }
+            ?.sortedBy { it.name }
+            .orEmpty()
+    }
+
+    fun writeZipArchive(
+        outFile: File,
+        session: SessionEntity,
+        utterances: List<UtteranceEntity>,
+        speakers: List<SpeakerEntity>,
+        pinnedEntities: List<PinnedEntityRecord>,
+        attachments: List<File> = emptyList()
+    ) {
+        outFile.parentFile?.mkdirs()
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outFile))).use { zip ->
+            zip.putNextEntry(ZipEntry("transcript.md"))
+            zip.write(renderMarkdown(session, utterances, speakers, pinnedEntities).toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            zip.putNextEntry(ZipEntry("transcript.srt"))
+            zip.write(renderSrt(utterances, speakers).toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            zip.putNextEntry(ZipEntry("entities.json"))
+            zip.write(renderEntitiesJson(session, pinnedEntities, speakers).toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            val audioPath = session.audioPath
+            if (!audioPath.isNullOrBlank()) {
+                val audioFile = File(audioPath)
+                if (audioFile.exists() && audioFile.length() > 0L) {
+                    zip.putNextEntry(ZipEntry("audio.m4a"))
+                    audioFile.inputStream().use { it.copyTo(zip, bufferSize = 64 * 1024) }
+                    zip.closeEntry()
+                }
+            }
+
+            val seenNames = hashSetOf<String>()
+            for (att in attachments) {
+                if (!att.exists() || !att.isFile || att.length() <= 0L) continue
+                if (!seenNames.add(att.name)) continue
+                zip.putNextEntry(ZipEntry("attachments/${att.name}"))
+                att.inputStream().use { it.copyTo(zip, bufferSize = 64 * 1024) }
+                zip.closeEntry()
+            }
+        }
     }
 
     fun buildShareIntent(context: Context, file: File, format: SessionExportFormat): Intent {
@@ -201,35 +231,42 @@ object SessionExporter {
         pinnedEntities: List<PinnedEntityRecord>,
         speakers: List<SpeakerEntity>
     ): String {
-        val root = JSONObject().apply {
-            put("sessionId", session.id)
-            put("title", session.title)
-            put("mode", session.mode)
-            put("createdAt", session.createdAt)
-            put("durationMs", session.durationMs)
-            put("speakers", JSONArray().apply {
-                speakers.forEach { s ->
-                    put(JSONObject().apply {
-                        put("clusterId", s.clusterId)
-                        put("displayName", s.displayName)
-                        put("isUserLocked", s.isUserLocked)
-                    })
+        fun esc(v: String): String = buildString(v.length + 8) {
+            for (ch in v) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> append(ch)
                 }
-            })
-            put("pinnedEntities", JSONArray().apply {
-                pinnedEntities.forEach { p ->
-                    put(JSONObject().apply {
-                        put("id", p.id)
-                        put("utteranceId", p.utteranceId)
-                        put("entityType", p.entityType)
-                        put("rawDanish", p.rawDanish)
-                        put("normalizedDisplay", p.normalizedDisplay)
-                        if (p.cnyApprox != null) put("cnyApprox", p.cnyApprox)
-                    })
-                }
-            })
+            }
         }
-        return root.toString(2)
+        return buildString {
+            appendLine("{")
+            appendLine("  \"sessionId\": \"${esc(session.id)}\",")
+            appendLine("  \"title\": \"${esc(session.title)}\",")
+            appendLine("  \"mode\": \"${esc(session.mode)}\",")
+            appendLine("  \"sourceLang\": \"${esc(session.sourceLang)}\",")
+            appendLine("  \"targetLang\": \"${esc(session.targetLang)}\",")
+            appendLine("  \"createdAt\": ${session.createdAt},")
+            appendLine("  \"durationMs\": ${session.durationMs},")
+            appendLine("  \"speakers\": [")
+            speakers.forEachIndexed { i, s ->
+                val comma = if (i < speakers.lastIndex) "," else ""
+                appendLine("    {\"clusterId\": \"${esc(s.clusterId)}\", \"displayName\": \"${esc(s.displayName)}\", \"isUserLocked\": ${s.isUserLocked}, \"isSelfVoice\": ${s.isSelfVoice}}$comma")
+            }
+            appendLine("  ],")
+            appendLine("  \"pinnedEntities\": [")
+            pinnedEntities.forEachIndexed { i, p ->
+                val comma = if (i < pinnedEntities.lastIndex) "," else ""
+                val cnyPart = if (p.cnyApprox != null) ", \"cnyApprox\": \"${esc(p.cnyApprox)}\"" else ""
+                appendLine("    {\"id\": \"${esc(p.id)}\", \"utteranceId\": \"${esc(p.utteranceId)}\", \"entityType\": \"${esc(p.entityType)}\", \"rawDanish\": \"${esc(p.rawDanish)}\", \"normalizedDisplay\": \"${esc(p.normalizedDisplay)}\"$cnyPart}$comma")
+            }
+            appendLine("  ]")
+            append("}")
+        }
     }
 
     private fun formatMmSs(ms: Long): String {

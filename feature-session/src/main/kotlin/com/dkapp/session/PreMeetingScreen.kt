@@ -56,6 +56,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.dkapp.nlp.GlossaryEntry
+import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,6 +92,8 @@ fun PreMeetingScreen(
         mutableStateOf(state.settings.alertKeywordsRaw)
     }
     val tempSessionTerms = remember { mutableStateListOf<GlossaryEntry>() }
+    val stagedAttachments = remember { mutableStateListOf<File>() }
+    val ocrScope = androidx.compose.runtime.rememberCoroutineScope()
     var showOcrSheet by remember { mutableStateOf(false) }
     var showAddPersistentDialog by remember { mutableStateOf(false) }
 
@@ -148,6 +152,7 @@ fun PreMeetingScreen(
                                 selectedPersistentTerms = checkedPersistent,
                                 tempSessionTerms = tempSessionTerms.toList(),
                                 alertKeywordsRaw = alertKeywordsText,
+                                preMeetingAttachments = stagedAttachments.toList(),
                                 forceRestart = true
                             )
                             onMeetingStarted()
@@ -221,6 +226,13 @@ fun PreMeetingScreen(
                         }
                     }
 
+                    if (stagedAttachments.isNotEmpty()) {
+                        Text(
+                            text = "已归档白板/议程原图附件 ${stagedAttachments.size} 张（开会后随 ZIP 一并导出）",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (tempSessionTerms.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -412,6 +424,13 @@ fun PreMeetingScreen(
             title = "会前识图注入术语",
             defaultSavePersistent = false,
             onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
+            onImageCaptured = { uri ->
+                ocrScope.launch {
+                    coordinator.stagePreMeetingAttachment(uri)?.let { file ->
+                        stagedAttachments += file
+                    }
+                }
+            },
             onConfirmTerms = { entries, savePersistent ->
                 for (entry in entries) {
                     tempSessionTerms.removeAll { it.danishTerm.equals(entry.danishTerm, ignoreCase = true) }

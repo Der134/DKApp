@@ -1,45 +1,65 @@
 package com.dkapp.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Process
 import kotlin.math.sqrt
 
 /**
  * 低延迟高优先级麦克风采集器：
  * - 运行在 URGENT_AUDIO 线程，仅做 32ms PCM 读取、可选 80Hz 防风高通与电平计算；
- * - 严禁在采集线程内调用 JNI 或持重锁，确保 0 丢帧；
+ * - 支持常规麦克风 (MIC) 与免提通话模式 (CALL_SPEAKER，辅助路由免提扬声器并于停止时恢复)；
  * - 通过 [asrInputMuted] 门控在扬声器外放慢放/TTS 期间阻止回声进入识别管线。
  */
 class MicAudioCapturer(
     private val sampleRate: Int = 16_000,
-    private val frameSize: Int = 512
-) {
+    private val frameSize: Int = 512,
+    context: Context? = null,
+    private val speakerphoneMode: Boolean = false
+) : AudioCaptureSource {
+
+    private val appContext = context?.applicationContext
+
+    override val sourceType: String
+        get() = if (speakerphoneMode) "CALL_SPEAKER" else "MIC"
+
     @Volatile
-    var isCapturing: Boolean = false
+    override var isCapturing: Boolean = false
         private set
 
     @Volatile
-    var isPaused: Boolean = false
+    override var isPaused: Boolean = false
 
     @Volatile
-    var highPassEnabled: Boolean = false
+    override var highPassEnabled: Boolean = false
 
     @Volatile
-    var asrInputMuted: Boolean = false
+    override var asrInputMuted: Boolean = false
 
     private var recordThread: Thread? = null
     private var audioRecord: AudioRecord? = null
     private val highPassFilter = HighPassFilter80Hz(sampleRate = sampleRate, cutoffHz = 80.0)
 
+    private var savedAudioMode: Int? = null
+    @Suppress("DEPRECATION")
+    private var savedSpeakerphoneOn: Boolean? = null
+
     @SuppressLint("MissingPermission")
-    fun start(
+    override fun start(
         onFrame: (samples: FloatArray, rms: Float, inputMuted: Boolean) -> Unit,
-        onError: (Throwable) -> Unit = {}
+        onError: (Throwable) -> Unit
     ) {
         if (isCapturing) return
+        if (speakerphoneMode) {
+            enableSpeakerphoneRouting()
+        }
+
         val minBufBytes = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -56,6 +76,7 @@ class MicAudioCapturer(
         )
         check(ar.state == AudioRecord.STATE_INITIALIZED) {
             ar.release()
+            restoreAudioRouting()
             "AudioRecord 初始化失败 (state=${ar.state})"
         }
 
@@ -107,13 +128,16 @@ class MicAudioCapturer(
                     }
                 }
                 runCatching { ar.release() }
+                if (speakerphoneMode) {
+                    restoreAudioRouting()
+                }
             }
-        }, "dkapp-audio-capture")
+        }, if (speakerphoneMode) "dkapp-speaker-call-capture" else "dkapp-audio-capture")
         recordThread = t
         t.start()
     }
 
-    fun stop() {
+    override fun stop() {
         isCapturing = false
         val t = recordThread
         recordThread = null
@@ -128,5 +152,44 @@ class MicAudioCapturer(
             runCatching { t.join(500) }
         }
         audioRecord = null
+        if (speakerphoneMode) {
+            restoreAudioRouting()
+        }
+    }
+
+    private fun enableSpeakerphoneRouting() {
+        val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            savedAudioMode = am.mode
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val speaker = am.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speaker != null) {
+                    am.setCommunicationDevice(speaker)
+                    return
+                }
+            }
+            @Suppress("DEPRECATION")
+            savedSpeakerphoneOn = am.isSpeakerphoneOn
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = true
+        }
+    }
+
+    private fun restoreAudioRouting() {
+        val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                savedSpeakerphoneOn?.let { prev ->
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = prev
+                }
+            }
+            savedAudioMode?.let { am.mode = it }
+        }
+        savedSpeakerphoneOn = null
+        savedAudioMode = null
     }
 }

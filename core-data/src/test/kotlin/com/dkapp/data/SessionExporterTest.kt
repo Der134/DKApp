@@ -6,8 +6,12 @@ import com.dkapp.data.db.SessionModes
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.data.export.SessionExporter
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.zip.ZipFile
 
 class SessionExporterTest {
 
@@ -94,5 +98,45 @@ class SessionExporterTest {
 
         val srt = SessionExporter.renderSrt(utts, emptyList())
         assertTrue(srt.contains("This feature is scheduled to launch tomorrow."))
+    }
+
+    @Test
+    fun `zip export packages session attachments into attachments directory`() {
+        val tempDir = Files.createTempDirectory("dkapp_zip_test").toFile()
+        try {
+            val audioFile = File(tempDir, "audio.m4a").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val photoBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x11, 0x22, 0xFF.toByte(), 0xD9.toByte())
+            val photoFile = File(tempDir, "ocr_whiteboard.jpg").apply { writeBytes(photoBytes) }
+            val zipOut = File(tempDir, "archive.zip")
+            val session = SessionEntity(
+                id = "s_zip",
+                mode = SessionModes.MEETING,
+                audioSource = "MIC",
+                title = "附件测试会",
+                createdAt = 1_765_000_000_000L,
+                durationMs = 5_000L,
+                audioPath = audioFile.absolutePath
+            )
+
+            SessionExporter.writeZipArchive(
+                outFile = zipOut,
+                session = session,
+                utterances = emptyList(),
+                speakers = emptyList(),
+                pinnedEntities = emptyList(),
+                attachments = listOf(photoFile)
+            )
+
+            ZipFile(zipOut).use { zf ->
+                val attEntry = zf.getEntry("attachments/ocr_whiteboard.jpg")
+                assertTrue(attEntry != null)
+                assertTrue(zf.getEntry("transcript.md") != null)
+                assertTrue(zf.getEntry("audio.m4a") != null)
+                val extracted = zf.getInputStream(attEntry).readBytes()
+                assertArrayEquals(photoBytes, extracted)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

@@ -1,8 +1,12 @@
 package com.dkapp.review
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -23,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -52,17 +57,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.SpeakerClusteringEngine
 import com.dkapp.audio.AudioPlaybackState
@@ -191,6 +203,8 @@ fun SessionReviewScreen(
     val audioFile = remember(session?.audioPath) {
         session?.audioPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
     }
+    val attachments = remember(sessionId) { repository.listSessionAttachments(sessionId) }
+    var inspectedAttachment by remember { mutableStateOf<File?>(null) }
 
     fun runGlobalHacRefinement() {
         if (isRefining) return
@@ -445,6 +459,13 @@ fun SessionReviewScreen(
                 )
             }
 
+            if (attachments.isNotEmpty()) {
+                ReviewAttachmentsStrip(
+                    attachments = attachments,
+                    onClickAttachment = { inspectedAttachment = it }
+                )
+            }
+
             if (speakers.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -667,7 +688,8 @@ fun SessionReviewScreen(
                                             session = currentSession,
                                             utterances = utterances,
                                             speakers = speakers,
-                                            pinnedEntities = pinnedEntities
+                                            pinnedEntities = pinnedEntities,
+                                            attachments = attachments
                                         )
                                     }
                                     statusBanner = "已导出: ${file.name} (${(file.length() / 1024L).coerceAtLeast(1L)} KB)"
@@ -694,7 +716,154 @@ fun SessionReviewScreen(
             }
         }
     }
+
+    inspectedAttachment?.let { file ->
+        AttachmentPreviewDialog(
+            file = file,
+            onShare = {
+                runCatching {
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(intent, "分享原图 ${file.name}"))
+                }
+            },
+            onDismiss = { inspectedAttachment = null }
+        )
+    }
 }
+
+@Composable
+private fun ReviewAttachmentsStrip(
+    attachments: List<File>,
+    onClickAttachment: (File) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "会议白板 / 议程原图附件 (${attachments.size} 张 · 点击查看大图)",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(attachments, key = { it.absolutePath }) { file ->
+                    val thumb by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
+                        value = withContext(Dispatchers.IO) { decodeSampledBitmap(file, maxDimPx = 220) }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF1E293B))
+                            .clickable { onClickAttachment(file) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val bmp = thumb
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = file.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentPreviewDialog(
+    file: File,
+    onShare: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fullBmp by produceState<Bitmap?>(initialValue = null, key1 = file.absolutePath) {
+        value = withContext(Dispatchers.IO) { decodeSampledBitmap(file, maxDimPx = 1600) }
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color.Black.copy(alpha = 0.94f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = file.name,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onShare) { Text("分享原图", color = Color(0xFF93C5FD)) }
+                    TextButton(onClick = onDismiss) { Text("关闭", color = Color.White) }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = fullBmp
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = file.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        CircularProgressIndicator(color = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun decodeSampledBitmap(file: File, maxDimPx: Int): Bitmap? = runCatching {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+    var inSample = 1
+    while ((opts.outWidth / inSample) > maxDimPx || (opts.outHeight / inSample) > maxDimPx) {
+        inSample *= 2
+    }
+    BitmapFactory.decodeFile(
+        file.absolutePath,
+        BitmapFactory.Options().apply { inSampleSize = inSample }
+    )
+}.getOrNull()
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

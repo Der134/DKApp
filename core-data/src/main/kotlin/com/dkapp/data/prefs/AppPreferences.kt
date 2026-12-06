@@ -16,7 +16,15 @@ data class AppSettings(
     val alertKeywordsRaw: String = "",
     val sourceLangCode: String = "da",
     val targetLangCode: String = "zh",
-    val preferredZhEnAsr: String = "XASR"
+    val preferredZhEnAsr: String = "XASR",
+    val overlayFontSizeSp: Int = 16,
+    val overlayDisplayMode: String = "BILINGUAL",
+    val overlayAlphaPercent: Int = 83,
+    val overlaySideHandleEnabled: Boolean = true,
+    val overlayCardY: Int = 240,
+    val overlayHandleY: Int = 1100,
+    val overlayHandleSide: String = "RIGHT",
+    val selfVoiceEnrolled: Boolean = false
 )
 
 /**
@@ -86,6 +94,53 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(preferredZhEnAsr = norm)
     }
 
+    fun setOverlayFontSizeSp(sp: Int) {
+        val clamped = sp.coerceIn(13, 22)
+        prefs.edit().putInt(KEY_OVERLAY_FONT_SP, clamped).apply()
+        _settings.value = _settings.value.copy(overlayFontSizeSp = clamped)
+    }
+
+    fun setOverlayDisplayMode(mode: String) {
+        val norm = if (mode.equals("TARGET_ONLY", ignoreCase = true)) "TARGET_ONLY" else "BILINGUAL"
+        prefs.edit().putString(KEY_OVERLAY_DISPLAY_MODE, norm).apply()
+        _settings.value = _settings.value.copy(overlayDisplayMode = norm)
+    }
+
+    fun setOverlayAlphaPercent(percent: Int) {
+        val clamped = percent.coerceIn(65, 92)
+        prefs.edit().putInt(KEY_OVERLAY_ALPHA_PCT, clamped).apply()
+        _settings.value = _settings.value.copy(overlayAlphaPercent = clamped)
+    }
+
+    fun setOverlaySideHandleEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_OVERLAY_SIDE_HANDLE, enabled).apply()
+        _settings.value = _settings.value.copy(overlaySideHandleEnabled = enabled)
+    }
+
+    fun setOverlayCardY(yPx: Int) {
+        val clamped = yPx.coerceAtLeast(40)
+        prefs.edit().putInt(KEY_OVERLAY_CARD_Y, clamped).apply()
+        _settings.value = _settings.value.copy(overlayCardY = clamped)
+    }
+
+    fun setOverlayHandlePosition(side: String, yPx: Int) {
+        val normSide = if (side.equals("LEFT", ignoreCase = true)) "LEFT" else "RIGHT"
+        val clampedY = yPx.coerceAtLeast(80)
+        prefs.edit()
+            .putString(KEY_OVERLAY_HANDLE_SIDE, normSide)
+            .putInt(KEY_OVERLAY_HANDLE_Y, clampedY)
+            .apply()
+        _settings.value = _settings.value.copy(
+            overlayHandleSide = normSide,
+            overlayHandleY = clampedY
+        )
+    }
+
+    fun setSelfVoiceEnrolled(enrolled: Boolean) {
+        prefs.edit().putBoolean(KEY_SELF_VOICE_ENROLLED, enrolled).apply()
+        _settings.value = _settings.value.copy(selfVoiceEnrolled = enrolled)
+    }
+
     private fun readFromPrefs(): AppSettings {
         val rateStr = prefs.getString(KEY_DKK_CNY_RATE_STR, null)
         val rate = rateStr?.toDoubleOrNull()
@@ -103,7 +158,15 @@ class AppPreferences(context: Context) {
             alertKeywordsRaw = prefs.getString(KEY_ALERT_KEYWORDS, "") ?: "",
             sourceLangCode = prefs.getString(KEY_SOURCE_LANG, "da") ?: "da",
             targetLangCode = prefs.getString(KEY_TARGET_LANG, "zh") ?: "zh",
-            preferredZhEnAsr = prefs.getString(KEY_PREFERRED_ZH_EN_ASR, "XASR") ?: "XASR"
+            preferredZhEnAsr = prefs.getString(KEY_PREFERRED_ZH_EN_ASR, "XASR") ?: "XASR",
+            overlayFontSizeSp = prefs.getInt(KEY_OVERLAY_FONT_SP, 16).coerceIn(13, 22),
+            overlayDisplayMode = prefs.getString(KEY_OVERLAY_DISPLAY_MODE, "BILINGUAL") ?: "BILINGUAL",
+            overlayAlphaPercent = prefs.getInt(KEY_OVERLAY_ALPHA_PCT, 83).coerceIn(65, 92),
+            overlaySideHandleEnabled = prefs.getBoolean(KEY_OVERLAY_SIDE_HANDLE, true),
+            overlayCardY = prefs.getInt(KEY_OVERLAY_CARD_Y, 240).coerceAtLeast(40),
+            overlayHandleY = prefs.getInt(KEY_OVERLAY_HANDLE_Y, 1100).coerceAtLeast(80),
+            overlayHandleSide = prefs.getString(KEY_OVERLAY_HANDLE_SIDE, "RIGHT") ?: "RIGHT",
+            selfVoiceEnrolled = prefs.getBoolean(KEY_SELF_VOICE_ENROLLED, false)
         )
     }
 
@@ -120,5 +183,13 @@ class AppPreferences(context: Context) {
         private const val KEY_SOURCE_LANG = "source_lang_code"
         private const val KEY_TARGET_LANG = "target_lang_code"
         private const val KEY_PREFERRED_ZH_EN_ASR = "preferred_zh_en_asr"
+        private const val KEY_OVERLAY_FONT_SP = "overlay_font_size_sp"
+        private const val KEY_OVERLAY_DISPLAY_MODE = "overlay_display_mode"
+        private const val KEY_OVERLAY_ALPHA_PCT = "overlay_alpha_percent"
+        private const val KEY_OVERLAY_SIDE_HANDLE = "overlay_side_handle_enabled"
+        private const val KEY_OVERLAY_CARD_Y = "overlay_card_y"
+        private const val KEY_OVERLAY_HANDLE_Y = "overlay_handle_y"
+        private const val KEY_OVERLAY_HANDLE_SIDE = "overlay_handle_side"
+        private const val KEY_SELF_VOICE_ENROLLED = "self_voice_enrolled"
     }
 }

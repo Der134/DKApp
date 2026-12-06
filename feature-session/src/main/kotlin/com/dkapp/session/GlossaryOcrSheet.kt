@@ -63,6 +63,7 @@ fun GlossaryOcrSheet(
     title: String = "拍照 / 识图注入会议术语",
     defaultSavePersistent: Boolean = false,
     onRecognizeUri: suspend (Uri) -> OfflineOcrExtraction,
+    onImageCaptured: (Uri) -> Unit = {},
     onConfirmTerms: (entries: List<GlossaryEntry>, savePersistent: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -84,6 +85,7 @@ fun GlossaryOcrSheet(
     var savePersistent by remember { mutableStateOf(defaultSavePersistent) }
 
     fun processImageUri(uri: Uri) {
+        onImageCaptured(uri)
         scope.launch {
             isProcessing = true
             ocrError = null

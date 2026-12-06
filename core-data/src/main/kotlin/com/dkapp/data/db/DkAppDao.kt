@@ -46,6 +46,9 @@ interface SessionDao {
 
     @Query("UPDATE sessions SET isRefinedBy7b = :refined WHERE id = :sessionId")
     suspend fun updateSessionRefinedBy7b(sessionId: String, refined: Boolean)
+
+    @Query("UPDATE sessions SET pendingCatchUpCount = :count WHERE id = :sessionId")
+    suspend fun updatePendingCatchUpCount(sessionId: String, count: Int)
 }
 
 @Dao
@@ -58,6 +61,9 @@ interface UtteranceDao {
 
     @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC")
     suspend fun listUtterances(sessionId: String): List<UtteranceEntity>
+
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId AND translationState = :state ORDER BY seqIndex ASC")
+    suspend fun listUtterancesByTranslationState(sessionId: String, state: String): List<UtteranceEntity>
 
     @Query("SELECT * FROM utterances WHERE id = :utteranceId LIMIT 1")
     suspend fun getById(utteranceId: String): UtteranceEntity?

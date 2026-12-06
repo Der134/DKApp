@@ -1,6 +1,7 @@
 package com.dkapp.session
 
 import android.Manifest
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,11 +11,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.dkapp.data.db.AudioSources
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,14 +29,18 @@ import kotlinx.coroutines.launch
 
 /**
  * 日常 / 会议双模式统一音频会话前台服务：
- * - 严格遵守 Android 14/15/16+ 红线：启动时仅传入 FOREGROUND_SERVICE_TYPE_MICROPHONE。
- * - 持有 PARTIAL_WAKE_LOCK 并在状态栏实时展示计时、状态与最近一句中文译文。
+ * - 严格遵守 Android 14/15/16+ 动态 FGS Type 红线：
+ *   启动与麦克风/免提态仅传入 `FOREGROUND_SERVICE_TYPE_MICROPHONE`；
+ *   仅在持有 `MediaProjectionConsentActivity` 返回的有效 `resultCode + resultData` 后，
+ *   才先 `startForeground(..., MICROPHONE | MEDIA_PROJECTION)` 再调用 `getMediaProjection()`；
+ * - 通知栏始终提供「展开悬浮窗 / 暂停 / 结束」快捷按钮作为穿透态必达唤醒兜底。
  */
 class AudioSessionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var isProjectionForeground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -50,6 +58,53 @@ class AudioSessionService : Service() {
                 stopSelfCleanly()
                 return START_NOT_STICKY
             }
+            ACTION_EXPAND_OVERLAY -> {
+                OverlayControlBridge.requestExpandOverlay(this)
+                return START_NOT_STICKY
+            }
+            ACTION_DOWNGRADE_TO_MIC -> {
+                if (isProjectionForeground) {
+                    isProjectionForeground = false
+                    startForegroundCompat(includeMediaProjection = false, state = coordinator?.uiState?.value)
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_UPGRADE_MEDIA_PROJECTION -> {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    coordinator?.onMediaProjectionConsentDenied()
+                    return START_NOT_STICKY
+                }
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    coordinator?.onMediaProjectionConsentDenied()
+                    return START_NOT_STICKY
+                }
+                ensureChannel()
+                // 先升级 Foreground Service Type 再调用 getMediaProjection()，严防 Android 14–16 SecurityException
+                isProjectionForeground = true
+                startForegroundCompat(includeMediaProjection = true, state = coordinator?.uiState?.value)
+                acquireWakeLock()
+                observeCoordinatorState(coordinator)
+
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val projection = runCatching { mpm.getMediaProjection(resultCode, resultData) }.getOrNull()
+                if (projection == null) {
+                    isProjectionForeground = false
+                    startForegroundCompat(includeMediaProjection = false, state = coordinator?.uiState?.value)
+                    coordinator?.onMediaProjectionConsentDenied()
+                } else {
+                    coordinator?.attachMediaProjection(projection)
+                }
+                return START_NOT_STICKY
+            }
             ACTION_START, null -> {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED
@@ -57,17 +112,9 @@ class AudioSessionService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                isProjectionForeground = false
                 ensureChannel()
-                ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    buildNotification(
-                        title = "DKApp 离线听译已就绪",
-                        content = "正在采集丹麦语语音...",
-                        isPaused = false
-                    ),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
+                startForegroundCompat(includeMediaProjection = false, state = coordinator?.uiState?.value)
                 acquireWakeLock()
                 observeCoordinatorState(coordinator)
             }
@@ -75,13 +122,34 @@ class AudioSessionService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun startForegroundCompat(includeMediaProjection: Boolean, state: DailySessionUiState?) {
+        val fgsType = if (includeMediaProjection) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        val title = if (state != null && state.isSessionRunning) {
+            formatTitle(state)
+        } else {
+            "DKApp 离线听译已就绪"
+        }
+        val content = state?.let { formatContent(it) } ?: "正在采集语音..."
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildNotification(title = title, content = content, isPaused = state?.isPaused == true),
+            fgsType
+        )
+    }
+
     private fun observeCoordinatorState(coordinator: DailySessionCoordinator?) {
         if (coordinator == null) return
-        observerJob?.cancel()
+        if (observerJob?.isActive == true) return
         observerJob = scope.launch {
             var lastText = ""
             var lastSec = -1L
             var lastPaused: Boolean? = null
+            var lastSource = ""
             var wasRecording = false
             coordinator.uiState.collectLatest { state ->
                 if (state.isRecordingActive) {
@@ -91,26 +159,41 @@ class AudioSessionService : Service() {
                     return@collectLatest
                 }
                 val sec = state.elapsedMs / 1000L
-                val previewZh = state.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }
-                    ?: state.utterances.lastOrNull()?.entity?.chineseTranslation?.takeIf { it.isNotBlank() }
-                    ?: "等待丹麦语发言..."
-                if (sec != lastSec || previewZh != lastText || lastPaused != state.isPaused) {
+                val previewZh = formatContent(state)
+                if (sec != lastSec || previewZh != lastText || lastPaused != state.isPaused || lastSource != state.activeAudioSource) {
                     lastSec = sec
                     lastText = previewZh
                     lastPaused = state.isPaused
-                    val modeText = if (state.isMeetingUpgraded) "会议模式" else "日常听译"
-                    val pauseTag = if (state.isPaused) " · 已暂停" else ""
-                    val title = "$modeText · ${formatTimer(state.elapsedMs)}$pauseTag"
+                    lastSource = state.activeAudioSource
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(title, previewZh, state.isPaused))
+                    nm.notify(NOTIFICATION_ID, buildNotification(formatTitle(state), previewZh, state.isPaused))
                 }
             }
         }
     }
 
+    private fun formatTitle(state: DailySessionUiState): String {
+        val modeText = if (state.isMeetingUpgraded) "会议模式" else "日常听译"
+        val srcTag = when (state.activeAudioSource) {
+            AudioSources.PLAYBACK -> "系统内录"
+            AudioSources.CALL_SPEAKER -> "免提通话"
+            else -> "麦克风"
+        }
+        val pauseTag = if (state.isPaused) " · 已暂停" else ""
+        return "$modeText · $srcTag · ${formatTimer(state.elapsedMs)}$pauseTag"
+    }
+
+    private fun formatContent(state: DailySessionUiState): String {
+        return state.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }
+            ?: state.liveDraft?.danishPreview?.takeIf { it.isNotBlank() && it != "..." }
+            ?: state.utterances.lastOrNull()?.entity?.chineseTranslation?.takeIf { it.isNotBlank() }
+            ?: "等待${state.sourceLang.displayName}语音..."
+    }
+
     private fun stopSelfCleanly() {
         observerJob?.cancel()
         observerJob = null
+        isProjectionForeground = false
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -119,6 +202,7 @@ class AudioSessionService : Service() {
     override fun onDestroy() {
         observerJob?.cancel()
         scope.cancel()
+        isProjectionForeground = false
         releaseWakeLock()
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
@@ -131,7 +215,7 @@ class AudioSessionService : Service() {
             "DKApp 实时听译服务",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "用于保持日常对话与会议离线语音识别与 M4A 录盘不中断"
+            description = "用于保持日常对话与会议离线语音识别、系统内录与 M4A 录盘不中断"
         }
         nm.createNotificationChannel(channel)
     }
@@ -149,18 +233,22 @@ class AudioSessionService : Service() {
             )
         } else null
 
-        val pauseIntent = Intent(this, AudioSessionService::class.java).setAction(ACTION_PAUSE_RESUME)
         val pausePending = PendingIntent.getService(
             this,
             1,
-            pauseIntent,
+            Intent(this, AudioSessionService::class.java).setAction(ACTION_PAUSE_RESUME),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stopIntent = Intent(this, AudioSessionService::class.java).setAction(ACTION_STOP)
         val stopPending = PendingIntent.getService(
             this,
             2,
-            stopIntent,
+            Intent(this, AudioSessionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val overlayPending = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, AudioSessionService::class.java).setAction(ACTION_EXPAND_OVERLAY),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -172,6 +260,11 @@ class AudioSessionService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(contentPending)
+            .addAction(
+                android.R.drawable.ic_menu_view,
+                "展开悬浮窗",
+                overlayPending
+            )
             .addAction(
                 if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
                 if (isPaused) "继续" else "暂停",
@@ -210,10 +303,28 @@ class AudioSessionService : Service() {
         const val ACTION_START = "com.dkapp.session.ACTION_START"
         const val ACTION_PAUSE_RESUME = "com.dkapp.session.ACTION_PAUSE_RESUME"
         const val ACTION_STOP = "com.dkapp.session.ACTION_STOP"
+        const val ACTION_EXPAND_OVERLAY = "com.dkapp.session.ACTION_EXPAND_OVERLAY"
+        const val ACTION_UPGRADE_MEDIA_PROJECTION = "com.dkapp.session.ACTION_UPGRADE_MEDIA_PROJECTION"
+        const val ACTION_DOWNGRADE_TO_MIC = "com.dkapp.session.ACTION_DOWNGRADE_TO_MIC"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
 
         fun startService(context: Context) {
             val intent = Intent(context, AudioSessionService::class.java).setAction(ACTION_START)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun upgradeToMediaProjection(context: Context, resultCode: Int, resultData: Intent) {
+            val intent = Intent(context, AudioSessionService::class.java)
+                .setAction(ACTION_UPGRADE_MEDIA_PROJECTION)
+                .putExtra(EXTRA_RESULT_CODE, resultCode)
+                .putExtra(EXTRA_RESULT_DATA, resultData)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun downgradeToMic(context: Context) {
+            val intent = Intent(context, AudioSessionService::class.java).setAction(ACTION_DOWNGRADE_TO_MIC)
+            context.startService(intent)
         }
 
         fun stopService(context: Context) {
