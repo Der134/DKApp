@@ -21,4 +21,6 @@ pianissimo_da_sherpa_int8.zip
 *.part
 *.log
 *.hprof
+__pycache__/
+*.pyc
 !core-asr/src/main/assets/models/silero_vad.onnx
