@@ -56,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.dkapp.nlp.GlossaryEntry
+import com.dkapp.ui.DkTheme
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -83,9 +84,10 @@ fun PreMeetingScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val defaultTitle = remember {
+    val s = DkTheme.strings
+    val defaultTitle = remember(s) {
         val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-        "项目会议 ${fmt.format(Date())}"
+        "${s.preMeetingDefaultPrefix}${fmt.format(Date())}"
     }
     var meetingTitle by remember { mutableStateOf(defaultTitle) }
     var alertKeywordsText by remember(state.settings.alertKeywordsRaw) {
@@ -122,9 +124,9 @@ fun PreMeetingScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    TextButton(onClick = onBack) { Text("返回") }
+                    TextButton(onClick = onBack) { Text(s.back) }
                     Text(
-                        text = "会前准备 · 会议模式",
+                        text = s.preMeetingTitle,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -167,7 +169,7 @@ fun PreMeetingScreen(
                         )
                     ) {
                         Text(
-                            text = if (hasMicPermission) "开始会议实时听译（激活声纹聚类）" else "授予麦克风权限以开会",
+                            text = if (hasMicPermission) s.preMeetingStartBtn else s.preMeetingNeedMicBtn,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -188,7 +190,7 @@ fun PreMeetingScreen(
             OutlinedTextField(
                 value = meetingTitle,
                 onValueChange = { meetingTitle = it },
-                label = { Text("会议名称（将用于历史归档与导出文件名）") },
+                label = { Text(s.preMeetingTitleLabel) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -210,9 +212,9 @@ fun PreMeetingScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("白板 / 议程拍照取词", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            Text(s.preMeetingOcrTitle, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                             Text(
-                                "纯离线 ML Kit 提取人名/缩写并热注入 ASR 模糊纠错与 Hy-MT3 提示词",
+                                s.preMeetingOcrSub,
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -222,13 +224,13 @@ fun PreMeetingScreen(
                             onClick = { showOcrSheet = true },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            Text("拍照/识图", fontSize = 12.sp)
+                            Text(s.preMeetingOcrBtn, fontSize = 12.sp)
                         }
                     }
 
                     if (stagedAttachments.isNotEmpty()) {
                         Text(
-                            text = "已归档白板/议程原图附件 ${stagedAttachments.size} 张（开会后随 ZIP 一并导出）",
+                            text = s.preMeetingAttachmentsFmt.format(stagedAttachments.size),
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -272,18 +274,18 @@ fun PreMeetingScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "常用术语库 (${state.permanentGlossary.count { it.enabledByDefault }}/${state.permanentGlossary.size} 启用)",
+                            s.preMeetingGlossaryHeaderFmt.format(state.permanentGlossary.count { it.enabledByDefault }, state.permanentGlossary.size),
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 15.sp
                         )
                         TextButton(onClick = { showAddPersistentDialog = true }) {
-                            Text("+ 添加常用词")
+                            Text(s.preMeetingAddTermBtn)
                         }
                     }
 
                     if (state.permanentGlossary.isEmpty()) {
                         Text(
-                            "暂无自定义永久术语（默认已内置 Øresundsbroen、MitID、København 兜底）。",
+                            s.preMeetingGlossaryEmpty,
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -318,7 +320,7 @@ fun PreMeetingScreen(
                                     }
                                 }
                                 TextButton(onClick = { coordinator.deleteGlossaryTerm(term.id) }) {
-                                    Text("删", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                                    Text(s.delete, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                                 }
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
@@ -343,13 +345,13 @@ fun PreMeetingScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("点名轻震触发词", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text(s.preMeetingKeywordsTitle, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         OutlinedButton(
                             onClick = { coordinator.testKeywordHapticAlert() },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.height(32.dp)
                         ) {
-                            Text("试震一下", fontSize = 12.sp)
+                            Text(s.preMeetingTestVibrate, fontSize = 12.sp)
                         }
                     }
                     OutlinedTextField(
@@ -358,13 +360,13 @@ fun PreMeetingScreen(
                             alertKeywordsText = it
                             coordinator.updateAlertKeywords(it)
                         },
-                        label = { Text("输入名字、项目词或重点中文词（逗号/换行分隔）") },
-                        placeholder = { Text("例如: Wei, levering, budget, 交付") },
+                        label = { Text(s.preMeetingKeywordsLabel) },
+                        placeholder = { Text(s.preMeetingKeywordsPlaceholder) },
                         minLines = 2,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        "识别到任意触发词时自动发送柔和双脉冲轻震，并强制置顶提醒横幅（内置 8 秒防扰冷却）。",
+                        s.preMeetingKeywordsHint,
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -387,16 +389,16 @@ fun PreMeetingScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isBatteryUnrestricted) "后台保活就绪（已豁免电池优化）" else "建议关闭后台省电限制",
+                            text = if (isBatteryUnrestricted) s.preMeetingBatteryOkTitle else s.preMeetingBatteryWarnTitle,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = statusColor
                         )
                         Text(
                             text = if (isBatteryUnrestricted) {
-                                "长时间会议息屏期间将稳健持续录麦与本地推理。"
+                                s.preMeetingBatteryOkSub
                             } else {
-                                "OPPO / ColorOS 长会建议在电池优化中选择「不限制」，防止息屏后断流。"
+                                s.preMeetingBatteryWarnSub
                             },
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -412,7 +414,7 @@ fun PreMeetingScreen(
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Text(if (isBatteryUnrestricted) "查看" else "去放行", fontSize = 12.sp)
+                        Text(if (isBatteryUnrestricted) s.preMeetingBatteryView else s.preMeetingBatteryAllow, fontSize = 12.sp)
                     }
                 }
             }
@@ -421,7 +423,7 @@ fun PreMeetingScreen(
 
     if (showOcrSheet) {
         GlossaryOcrSheet(
-            title = "会前识图注入术语",
+            title = s.preMeetingOcrTitle,
             defaultSavePersistent = false,
             onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
             onImageCaptured = { uri ->
@@ -465,30 +467,31 @@ private fun AddPersistentTermDialog(
     onConfirm: (danish: String, chinese: String, aliases: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val s = DkTheme.strings
     var da by remember { mutableStateOf("") }
     var zh by remember { mutableStateOf("") }
     var aliases by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加常用丹麦语术语") },
+        title = { Text(s.addTermTitle) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = da,
                     onValueChange = { da = it },
-                    label = { Text("丹麦语词汇（如 Øresundsbroen）") },
+                    label = { Text(s.addTermDaLabel) },
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = zh,
                     onValueChange = { zh = it },
-                    label = { Text("首选中文翻译") },
+                    label = { Text(s.addTermZhLabel) },
                     singleLine = true
                 )
                 OutlinedTextField(
                     value = aliases,
                     onValueChange = { aliases = it },
-                    label = { Text("易识别错别名（逗号分隔，可选）") },
+                    label = { Text(s.addTermAliasLabel) },
                     singleLine = true
                 )
             }
@@ -498,11 +501,11 @@ private fun AddPersistentTermDialog(
                 onClick = { onConfirm(da, zh, aliases) },
                 enabled = da.isNotBlank()
             ) {
-                Text("保存")
+                Text(s.save)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
         }
     )
 }

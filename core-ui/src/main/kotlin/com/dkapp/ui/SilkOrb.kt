@@ -1,7 +1,10 @@
 package com.dkapp.ui
 
+import android.graphics.LinearGradient
 import android.graphics.Matrix
+import android.graphics.Shader
 import android.graphics.SweepGradient
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -330,14 +333,26 @@ fun AcousticLevelHairline(
             .drawWithCache {
                 val h = size.height
                 val w = size.width
-                val activeBrush = Brush.horizontalGradient(
-                    colors = listOf(Color.Transparent, accent.copy(alpha = 0.92f), Color.Transparent)
+                val accentArgb = accent.copy(alpha = 0.92f).toArgb()
+                val activeShader = LinearGradient(
+                    0f,
+                    0f,
+                    1f,
+                    0f,
+                    intArrayOf(0x00000000, accentArgb, 0x00000000),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
                 )
+                val activeBrush = ShaderBrush(activeShader)
+                val activeMatrix = Matrix()
                 onDrawBehind {
                     drawRect(color = track, size = Size(w, 1.dp.toPx()))
                     val lv = if (active) rms().coerceIn(0.05f, 1f) else 0.06f
                     val segW = w * (0.08f + 0.86f * lv)
                     val left = (w - segW) / 2f
+                    activeMatrix.setScale(segW.coerceAtLeast(1f), 1f)
+                    activeMatrix.postTranslate(left, 0f)
+                    activeShader.setLocalMatrix(activeMatrix)
                     drawRect(
                         brush = activeBrush,
                         topLeft = Offset(left, 0f),

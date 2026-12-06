@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top PH Copper-Rose Acoustic Shade Arc -->
+    <path
+        android:pathData="M 27,48 C 36,34 72,34 81,48 C 73,44 64,42.5 54,42.5 C 44,42.5 35,44 27,48 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="27"
+                android:startY="38"
+                android:endX="81"
+                android:endY="48"
+                android:startColor="#E0815D"
+                android:endColor="#B85A3A" />
+        </aapt:attr>
+    </path>
+    <!-- Middle Brushed Brass Louver Arc -->
+    <path
+        android:pathData="M 33,59 C 40,47 68,47 75,59 C 68,55.5 61,54 54,54 C 47,54 40,55.5 33,59 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="33"
+                android:startY="49"
+                android:endX="75"
+                android:endY="59"
+                android:startColor="#ECC67C"
+                android:endColor="#BD9044" />
+        </aapt:attr>
+    </path>
+    <!-- Inner Porcelain-White Acoustic Shade Arc -->
+    <path
+        android:fillColor="#F5F0E6"
+        android:pathData="M 40,69 C 45,60 63,60 68,69 C 63,66.5 58.5,65.5 54,65.5 C 49.5,65.5 45,66.5 40,69 Z" />
+    <!-- Glowing Core Emitter -->
+    <path
+        android:fillColor="#FFFDF9"
+        android:pathData="M 47.5,76.5 C 50,72.5 58,72.5 60.5,76.5 C 58,75.8 50,75.8 47.5,76.5 Z" />
+</vector>

@@ -25,7 +25,9 @@ data class AppSettings(
     val overlayHandleY: Int = 1100,
     val overlayHandleSide: String = "RIGHT",
     val selfVoiceEnrolled: Boolean = false,
-    val uiTheme: String = "TITANIUM"
+    val uiTheme: String = "TITANIUM",
+    val uiLanguage: String = "zh",
+    val appIcon: String = "MERMAID"
 )
 
 /**
@@ -152,6 +154,18 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(uiTheme = norm)
     }
 
+    fun setUiLanguage(lang: String) {
+        val norm = if (lang.equals("en", ignoreCase = true)) "en" else "zh"
+        prefs.edit().putString(KEY_UI_LANGUAGE, norm).apply()
+        _settings.value = _settings.value.copy(uiLanguage = norm)
+    }
+
+    fun setAppIcon(iconKey: String) {
+        val norm = normalizeAppIconKey(iconKey)
+        prefs.edit().putString(KEY_APP_ICON, norm).apply()
+        _settings.value = _settings.value.copy(appIcon = norm)
+    }
+
     private fun readFromPrefs(): AppSettings {
         val rateStr = prefs.getString(KEY_DKK_CNY_RATE_STR, null)
         val rate = rateStr?.toDoubleOrNull()
@@ -182,8 +196,15 @@ class AppPreferences(context: Context) {
                 "OBSIDIAN_GOLD" -> "OBSIDIAN_GOLD"
                 "DAYLIGHT" -> "DAYLIGHT"
                 else -> "TITANIUM"
-            }
+            },
+            uiLanguage = if (prefs.getString(KEY_UI_LANGUAGE, "zh").equals("en", ignoreCase = true)) "en" else "zh",
+            appIcon = normalizeAppIconKey(prefs.getString(KEY_APP_ICON, "MERMAID"))
         )
+    }
+
+    private fun normalizeAppIconKey(raw: String?): String = when (raw?.uppercase()) {
+        "GUARD", "ANDERSEN", "PH_LAMP", "NYHAVN", "SWAN", "VIKING", "MERMAID" -> raw.uppercase()
+        else -> "MERMAID"
     }
 
     companion object {
@@ -208,5 +229,7 @@ class AppPreferences(context: Context) {
         private const val KEY_OVERLAY_HANDLE_SIDE = "overlay_handle_side"
         private const val KEY_SELF_VOICE_ENROLLED = "self_voice_enrolled"
         private const val KEY_UI_THEME = "ui_theme"
+        private const val KEY_UI_LANGUAGE = "ui_language"
+        private const val KEY_APP_ICON = "app_icon"
     }
 }

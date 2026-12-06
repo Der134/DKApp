@@ -34,6 +34,7 @@ import com.dkapp.session.DailySessionScreen
 import com.dkapp.session.ModelOnboardingScreen
 import com.dkapp.session.PreMeetingScreen
 import com.dkapp.session.SettingsScreen
+import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeVariant
 
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appSettings by container.appPreferences.settings.collectAsState()
             val themeVariant = DkThemeVariant.fromKey(appSettings.uiTheme)
+            val uiLanguage = AppUiLanguage.fromCode(appSettings.uiLanguage)
             val view = LocalView.current
             SideEffect {
                 val controller = WindowCompat.getInsetsController(window, view)
@@ -183,7 +185,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            DkTheme(variant = themeVariant) {
+            DkTheme(variant = themeVariant, language = uiLanguage) {
                 when (route) {
                     AppRoute.MODEL_ONBOARDING -> {
                         ModelOnboardingScreen(
@@ -281,6 +283,11 @@ class MainActivity : ComponentActivity() {
                             registry = container.modelRegistry,
                             preferences = container.appPreferences,
                             coordinator = coordinator,
+                            appIcons = AppIconManager.previews,
+                            onSelectAppIcon = { key ->
+                                val applied = AppIconManager.applyIcon(this@MainActivity, key)
+                                container.appPreferences.setAppIcon(applied)
+                            },
                             onBack = { route = AppRoute.DAILY_SESSION },
                             onOpenBenchmarkLab = {
                                 if (coordinator.uiState.value.isSessionRunning) {

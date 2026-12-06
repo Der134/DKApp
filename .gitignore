@@ -23,4 +23,7 @@ pianissimo_da_sherpa_int8.zip
 *.hprof
 __pycache__/
 *.pyc
+keystore/
+*.jks
+*.keystore
 !core-asr/src/main/assets/models/silero_vad.onnx

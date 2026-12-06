@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Minimalist Danish 3-Point Crown Crest -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M 8.8,7.2 L 7.6,3.8 L 10.6,5.4 L 12,3 L 13.4,5.4 L 16.4,3.8 L 15.2,7.2 Z" />
+    <!-- 5 Crisp Rhythmic Live Caption Acoustic Wave Bars -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:pathData="M 4.5,13.5 L 4.5,16.5 M 8.2,11 L 8.2,19 M 12,9.5 L 12,20.5 M 15.8,11 L 15.8,19 M 19.5,13.5 L 19.5,16.5" />
+</vector>

@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.data.db.QuickPhraseEntity
 import com.dkapp.mt.SpokenLanguage
+import com.dkapp.ui.DkTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,6 +54,7 @@ fun PromptSpeakSheet(
     onPlayTts: (playToOtherPerson: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val s = DkTheme.strings
     val categories = listOf("全部", "日常", "出行", "餐饮", "就医", "会议")
     val filteredPhrases = if (prompt.selectedCategory == "全部") {
         quickPhrases
@@ -74,20 +76,20 @@ fun PromptSpeakSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "说${prompt.targetLang.displayName} · 大字提词",
+                    text = s.promptTitleFmt.format(s.langName(prompt.targetLang.code)),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onToggleFlip180) {
-                        Text(if (prompt.isFlipped180) "还原方向" else "180°翻转")
+                        Text(if (prompt.isFlipped180) s.promptRestoreFlip else s.promptFlip180)
                     }
-                    TextButton(onClick = onDismiss) { Text("关闭") }
+                    TextButton(onClick = onDismiss) { Text(s.close) }
                 }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(SpokenLanguage.DA to "中文 → 丹麦语", SpokenLanguage.EN to "中文 → 英语").forEach { (lang, label) ->
+                listOf(SpokenLanguage.DA to s.promptDirZhDa, SpokenLanguage.EN to s.promptDirZhEn).forEach { (lang, label) ->
                     FilterChip(
                         selected = prompt.targetLang == lang,
                         onClick = { onTargetLangSelected(lang) },
@@ -115,9 +117,9 @@ fun PromptSpeakSheet(
                 ) {
                     Text(
                         text = when {
-                            prompt.isTranslating && prompt.danishOutput.isBlank() -> "正在高优先级插队生成地道${prompt.targetLang.displayName}..."
+                            prompt.isTranslating && prompt.danishOutput.isBlank() -> s.promptGeneratingFmt.format(s.langName(prompt.targetLang.code))
                             prompt.danishOutput.isNotBlank() -> prompt.danishOutput
-                            else -> "在下方输入中文或点选常用短语"
+                            else -> s.promptEmptyHint
                         },
                         fontSize = 24.sp,
                         lineHeight = 32.sp,
@@ -144,7 +146,7 @@ fun PromptSpeakSheet(
                         enabled = !prompt.isSynthesizingOrPlaying,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("耳听跟读")
+                        Text(s.promptEarPractice)
                     }
                     Button(
                         onClick = { onPlayTts(true) },
@@ -152,12 +154,12 @@ fun PromptSpeakSheet(
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F766E))
                     ) {
-                        Text(if (prompt.isSynthesizingOrPlaying) "朗读中..." else "放给对方听")
+                        Text(if (prompt.isSynthesizingOrPlaying) s.promptReading else s.promptPlayToOther)
                     }
                 }
             } else if (prompt.targetLang != SpokenLanguage.DA && prompt.danishOutput.isNotBlank()) {
                 Text(
-                    text = "提示：离线 Piper 语音合成目前仅内置丹麦语发音库，英语可直接使用上方大字卡展示。",
+                    text = s.promptTtsDaOnlyHint,
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -186,7 +188,7 @@ fun PromptSpeakSheet(
                 OutlinedTextField(
                     value = prompt.chineseInput,
                     onValueChange = onChineseChange,
-                    placeholder = { Text("输入你想说的中文...") },
+                    placeholder = { Text(s.promptInputPlaceholder) },
                     singleLine = false,
                     maxLines = 3,
                     modifier = Modifier.weight(1f)
@@ -196,11 +198,11 @@ fun PromptSpeakSheet(
                         onClick = onTranslate,
                         enabled = prompt.chineseInput.isNotBlank() && !prompt.isTranslating
                     ) {
-                        Text("译${prompt.targetLang.displayName}")
+                        Text(s.promptTranslateBtnFmt.format(s.langShort(prompt.targetLang.code)))
                     }
                     if (prompt.danishOutput.isNotBlank()) {
                         TextButton(onClick = onSaveCustomPhrase) {
-                            Text("存为短语", fontSize = 11.sp)
+                            Text(s.promptSavePhraseBtn, fontSize = 11.sp)
                         }
                     }
                 }
@@ -217,7 +219,7 @@ fun PromptSpeakSheet(
                     FilterChip(
                         selected = prompt.selectedCategory == cat,
                         onClick = { onCategorySelected(cat) },
-                        label = { Text(cat, fontSize = 12.sp) }
+                        label = { Text(s.promptCategoryLabel(cat), fontSize = 12.sp) }
                     )
                 }
             }
@@ -238,7 +240,7 @@ fun PromptSpeakSheet(
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                             Text(
-                                text = "[${phrase.category}] ${phrase.chineseText}",
+                                text = "[${s.promptCategoryLabel(phrase.category)}] ${phrase.chineseText}",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )

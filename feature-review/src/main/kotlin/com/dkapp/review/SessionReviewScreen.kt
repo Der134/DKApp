@@ -136,6 +136,7 @@ fun SessionReviewScreen(
     onBack: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -254,9 +255,9 @@ fun SessionReviewScreen(
                 }
                 val hacRes = repository.refineSessionSpeakersWithHac(sessionId)
                 selectedSpeakerFilter = null
-                statusBanner = "全局声纹聚类完成：${hacRes.speakers.size} 位说话人（耗时 ${hacRes.elapsedMs} ms）"
+                statusBanner = s.reviewReclusterDoneFmt.format(hacRes.speakers.size, hacRes.elapsedMs)
             }.onFailure { err ->
-                statusBanner = "声纹重聚失败: ${err.message}"
+                statusBanner = "${s.reviewReclusterFailPrefix}${err.message}"
             }
             isRefining = false
         }
@@ -279,7 +280,7 @@ fun SessionReviewScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "← 历史",
+                        text = s.reviewBackHistory,
                         style = DkType.meta.copy(fontSize = 13.sp),
                         color = c.inkSecondary,
                         modifier = Modifier
@@ -289,7 +290,7 @@ fun SessionReviewScreen(
                     )
                     if (session?.isRefinedBy7b == true) {
                         Text(
-                            text = "7B 精校 $refinedCount/${utterances.size}",
+                            text = s.reviewRefinedBadgeFmt.format(refinedCount, utterances.size),
                             style = DkType.monoMeta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
                             color = c.accent
                         )
@@ -297,7 +298,7 @@ fun SessionReviewScreen(
                 }
 
                 Text(
-                    text = session?.title ?: "复盘加载中...",
+                    text = session?.title ?: s.reviewLoading,
                     fontFamily = FontFamily.Serif,
                     fontSize = 23.sp,
                     lineHeight = 29.sp,
@@ -310,7 +311,7 @@ fun SessionReviewScreen(
                 val sMeta = session
                 if (sMeta != null) {
                     Text(
-                        text = "时长 ${formatReviewMmSs(sMeta.durationMs)} · ${speakers.size.coerceAtLeast(1)} 位发言人 · ${utterances.size} 句",
+                        text = s.reviewMetaFmt.format(formatReviewMmSs(sMeta.durationMs), speakers.size.coerceAtLeast(1), utterances.size),
                         style = DkType.monoMeta.copy(fontSize = 12.sp),
                         color = c.inkMuted
                     )
@@ -321,17 +322,17 @@ fun SessionReviewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    session?.let { s ->
+                    session?.let { curSess ->
                         OutlinedButton(
-                            onClick = { scope.launch { repository.toggleStarred(s.id, !s.isStarred) } },
+                            onClick = { scope.launch { repository.toggleStarred(curSess.id, !curSess.isStarred) } },
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            border = BorderStroke(1.dp, if (s.isStarred) c.accent else c.pillBorder),
+                            border = BorderStroke(1.dp, if (curSess.isStarred) c.accent else c.pillBorder),
                             modifier = Modifier.heightIn(min = 38.dp)
                         ) {
                             Text(
-                                text = if (s.isStarred) "✦ 已星标" else "星标",
+                                text = if (curSess.isStarred) s.historyStarred else s.historyStar,
                                 fontSize = 12.sp,
-                                color = if (s.isStarred) c.accent else c.inkSecondary
+                                color = if (curSess.isStarred) c.accent else c.inkSecondary
                             )
                         }
                     }
@@ -342,7 +343,7 @@ fun SessionReviewScreen(
                         border = BorderStroke(1.dp, c.pillBorder),
                         modifier = Modifier.heightIn(min = 38.dp)
                     ) {
-                        Text(if (isRefining) "聚类中..." else "重聚声纹", fontSize = 12.sp, color = c.inkSecondary)
+                        Text(if (isRefining) s.reviewReclusteringBtn else s.reviewReclusterBtn, fontSize = 12.sp, color = c.inkSecondary)
                     }
                     OutlinedButton(
                         onClick = { showRefineConfirmDialog = true },
@@ -352,7 +353,7 @@ fun SessionReviewScreen(
                         modifier = Modifier.heightIn(min = 38.dp)
                     ) {
                         Text(
-                            text = if (refinementProgress.isRunning) "7B 精校中..." else "7B 离线精校",
+                            text = if (refinementProgress.isRunning) s.reviewRefining7bBtn else s.reviewRefine7bBtn,
                             fontSize = 12.sp,
                             color = c.accent
                         )
@@ -364,7 +365,7 @@ fun SessionReviewScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.bg),
                         modifier = Modifier.heightIn(min = 38.dp)
                     ) {
-                        Text("导出", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(s.reviewExportBtn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -417,7 +418,7 @@ fun SessionReviewScreen(
                         TextButton(
                             onClick = { statusBanner = null },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) { Text("关闭", fontSize = 12.sp, color = c.accent) }
+                        ) { Text(s.close, fontSize = 12.sp, color = c.accent) }
                     }
                 }
             }
@@ -431,7 +432,7 @@ fun SessionReviewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
-                    Text("正在执行全局声纹层次聚类...", fontSize = 12.sp, color = c.inkSecondary)
+                    Text(s.reviewReclusteringNotice, fontSize = 12.sp, color = c.inkSecondary)
                 }
             }
 
@@ -449,7 +450,11 @@ fun SessionReviewScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = refinementProgress.statusMessage.ifBlank { "Hy-MT3-7B 上下文精校执行中..." },
+                            text = if (s.isEnglish) {
+                                s.reviewRefineRunningDefault
+                            } else {
+                                refinementProgress.statusMessage.ifBlank { s.reviewRefineRunningDefault }
+                            },
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.ink,
@@ -467,11 +472,11 @@ fun SessionReviewScreen(
                             onClick = {
                                 refinementJob?.cancel()
                                 refinementProgress = RefinementProgress(isRunning = false)
-                                statusBanner = "已取消 7B 离线精校，已完成句已保留并释放内存"
+                                statusBanner = s.reviewRefineCancelled
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("取消", fontSize = 12.sp, color = c.warm)
+                            Text(s.cancel, fontSize = 12.sp, color = c.warm)
                         }
                     }
                     DkShimmerProgressBar(
@@ -521,7 +526,7 @@ fun SessionReviewScreen(
                     FilterChip(
                         selected = selectedSpeakerFilter == null,
                         onClick = { selectedSpeakerFilter = null },
-                        label = { Text("全部 (${utterances.size})", fontSize = 12.sp) },
+                        label = { Text(s.reviewAllSpeakersFmt.format(utterances.size), fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = c.accent.copy(alpha = 0.22f),
                             selectedLabelColor = c.ink
@@ -547,7 +552,7 @@ fun SessionReviewScreen(
                             onClick = { renamingSpeaker = cid to currentName },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("改名", fontSize = 12.sp, color = c.accent)
+                            Text(s.reviewRenameBtn, fontSize = 12.sp, color = c.accent)
                         }
                     }
                 }
@@ -562,7 +567,7 @@ fun SessionReviewScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "逐句对照",
+                        text = s.reviewLineByLineHeader,
                         style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.4.sp),
                         color = c.inkMuted
                     )
@@ -572,7 +577,7 @@ fun SessionReviewScreen(
                         modifier = Modifier.clickable { showInitialDraft = !showInitialDraft }
                     ) {
                         Text(
-                            text = "显示 1.8B 初译",
+                            text = s.reviewShowDraftToggle,
                             fontSize = 12.sp,
                             color = c.inkSecondary
                         )
@@ -592,7 +597,7 @@ fun SessionReviewScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (utterances.isEmpty()) "该会话暂无字幕内容" else "当前筛选下无发言段落",
+                        text = if (utterances.isEmpty()) s.reviewEmptySession else s.reviewEmptyFilter,
                         color = c.inkMuted
                     )
                 }
@@ -625,7 +630,7 @@ fun SessionReviewScreen(
                                 if (audioFile != null) {
                                     audioPlayer.seekAndPlay(audioFile, utt.startMs)
                                 } else {
-                                    statusBanner = "原声 M4A 文件不存在，仅支持文稿查阅与导出"
+                                    statusBanner = s.reviewNoAudioToast
                                 }
                             },
                             onSpeakerClick = { cid, name -> renamingSpeaker = cid to name },
@@ -648,7 +653,7 @@ fun SessionReviewScreen(
         var titleInput by remember(session!!.title) { mutableStateOf(session!!.title) }
         AlertDialog(
             onDismissRequest = { showTitleEditDialog = false },
-            title = { Text("修改会话标题") },
+            title = { Text(s.reviewEditTitleDialog) },
             text = {
                 OutlinedTextField(
                     value = titleInput,
@@ -664,10 +669,10 @@ fun SessionReviewScreen(
                         scope.launch { repository.updateSessionTitle(sessionId, titleInput) }
                     },
                     enabled = titleInput.isNotBlank()
-                ) { Text("保存") }
+                ) { Text(s.save) }
             },
             dismissButton = {
-                TextButton(onClick = { showTitleEditDialog = false }) { Text("取消") }
+                TextButton(onClick = { showTitleEditDialog = false }) { Text(s.cancel) }
             }
         )
     }
@@ -676,12 +681,12 @@ fun SessionReviewScreen(
         var nameInput by remember(cid) { mutableStateOf(currentName) }
         AlertDialog(
             onDismissRequest = { renamingSpeaker = null },
-            title = { Text("重命名并锁定说话人 ($cid)") },
+            title = { Text(s.reviewRenameSpeakerTitleFmt.format(cid)) },
             text = {
                 OutlinedTextField(
                     value = nameInput,
                     onValueChange = { nameInput = it },
-                    label = { Text("说话人姓名") },
+                    label = { Text(s.reviewSpeakerNameLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -693,10 +698,10 @@ fun SessionReviewScreen(
                         scope.launch { repository.renameSpeakerAndLock(sessionId, cid, nameInput) }
                     },
                     enabled = nameInput.isNotBlank()
-                ) { Text("保存锁定") }
+                ) { Text(s.reviewSaveLockBtn) }
             },
             dismissButton = {
-                TextButton(onClick = { renamingSpeaker = null }) { Text("取消") }
+                TextButton(onClick = { renamingSpeaker = null }) { Text(s.cancel) }
             }
         )
     }
@@ -704,19 +709,19 @@ fun SessionReviewScreen(
     if (showRefineConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showRefineConfirmDialog = false },
-            title = { Text("Hy-MT3-7B 离线上下文精校") },
+            title = { Text(s.reviewRefineDialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (detected7bVariant != null) {
-                        Text("检测到离线精校权重：${detected7bVariant.file.name}（${ModelRegistry.formatBytes(detected7bVariant.sizeBytes)}）")
+                        Text(s.reviewRefineDetectedFmt.format(detected7bVariant.file.name, ModelRegistry.formatBytes(detected7bVariant.sizeBytes)))
                         Text(
-                            "精校过程严格互斥：将先卸载所有常驻语音与 1.8B 翻译模型以腾出内存，再结合「前2句 + 后1句」语境与术语表重译全篇 ${utterances.size} 句，完成后立即自动释放 7B 内存。",
+                            s.reviewRefineExplainFmt.format(utterances.size),
                             fontSize = 12.sp,
                             color = c.inkMuted
                         )
                     } else {
                         Text(
-                            "未检测到 Hy-MT3-7B GGUF 模型。\n请在电脑终端运行 scripts/download_and_push_hymt3_7b.ps1 下载 Hy-MT3-7B-Q4_K_M.gguf（~5.1GB）并推送到设备 mt_hymt3_7b/ 目录。",
+                            s.reviewRefineMissing7b,
                             fontSize = 13.sp,
                             color = c.warm
                         )
@@ -730,11 +735,11 @@ fun SessionReviewScreen(
                             showRefineConfirmDialog = false
                             launch7bRefinement(targetUtteranceId = null)
                         }
-                    ) { Text("开始 7B 精校") }
+                    ) { Text(s.reviewStartRefineBtn) }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRefineConfirmDialog = false }) { Text("关闭") }
+                TextButton(onClick = { showRefineConfirmDialog = false }) { Text(s.close) }
             }
         )
     }
@@ -756,13 +761,13 @@ fun SessionReviewScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "离线导出会后记录",
+                    text = s.reviewExportTitle,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Medium,
                     color = c.ink
                 )
                 Text(
-                    text = "所有文件均生成在本地沙盒 exports/ 目录，无云端传输。",
+                    text = s.reviewExportSub,
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
@@ -782,14 +787,14 @@ fun SessionReviewScreen(
                                             attachments = attachments
                                         )
                                     }
-                                    statusBanner = "已导出: ${file.name} (${(file.length() / 1024L).coerceAtLeast(1L)} KB)"
+                                    statusBanner = s.reviewExportedFmt.format(file.name, (file.length() / 1024L).coerceAtLeast(1L))
                                     showExportSheet = false
                                     runCatching {
                                         val shareIntent = SessionExporter.buildShareIntent(context, file, format)
-                                        context.startActivity(Intent.createChooser(shareIntent, "分享/导出 ${file.name}"))
+                                        context.startActivity(Intent.createChooser(shareIntent, "${s.reviewShareTitlePrefix}${file.name}"))
                                     }
                                 }.onFailure { err ->
-                                    statusBanner = "导出失败: ${err.message}"
+                                    statusBanner = "${s.reviewExportFailPrefix}${err.message}"
                                     showExportSheet = false
                                 }
                             }
@@ -800,7 +805,8 @@ fun SessionReviewScreen(
                             .heightIn(min = 48.dp),
                         shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text(format.label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                        val fmtLabel = if (s.isEnglish) "${format.name} (.${format.extension})" else format.label
+                        Text(fmtLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
@@ -819,7 +825,7 @@ fun SessionReviewScreen(
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    context.startActivity(Intent.createChooser(intent, "分享原图 ${file.name}"))
+                    context.startActivity(Intent.createChooser(intent, "${s.reviewShareImagePrefix}${file.name}"))
                 }
             },
             onDismiss = { inspectedAttachment = null }
@@ -916,7 +922,7 @@ private fun ReviewAttachmentsStrip(
                             color = c.inkMuted
                         )
                         Text(
-                            text = "白板",
+                            text = DkTheme.strings.reviewWhiteboardTag,
                             fontSize = 11.sp,
                             color = c.inkMuted
                         )
@@ -965,8 +971,8 @@ private fun AttachmentPreviewDialog(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = onShare) { Text("分享原图", color = DkTheme.colors.accent) }
-                    TextButton(onClick = onDismiss) { Text("关闭", color = Color.White) }
+                    TextButton(onClick = onShare) { Text(DkTheme.strings.share, color = DkTheme.colors.accent) }
+                    TextButton(onClick = onDismiss) { Text(DkTheme.strings.close, color = Color.White) }
                 }
                 Box(
                     modifier = Modifier
@@ -1014,6 +1020,7 @@ private fun ReviewPinnedEntitiesBar(
     onDismiss: (String) -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1030,7 +1037,7 @@ private fun ReviewPinnedEntitiesBar(
                 .clickable(onClick = onToggleExpand)
         ) {
             Text(
-                text = if (expanded) "实参 ${pinned.size} ▾" else "实参 ${pinned.size} ▸",
+                text = if (expanded) "${s.pinnedBarLabel} ${pinned.size} ▾" else "${s.pinnedBarLabel} ${pinned.size} ▸",
                 style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
                 color = c.accent,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -1057,7 +1064,7 @@ private fun ReviewPinnedEntitiesBar(
             }
         } else {
             Text(
-                text = "已折叠 ${pinned.size} 条核心实参",
+                text = s.pinnedFoldedSuffix.format(pinned.size),
                 fontSize = 12.sp,
                 color = c.inkMuted
             )
@@ -1082,6 +1089,7 @@ private fun ReviewUtteranceRow(
     onRefineSingleClick: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val spkName = speaker?.displayName ?: SpeakerClusteringEngine.defaultDisplayName(utt.speakerClusterId)
     val configuredSource = remember(sourceLangCode) { SpokenLanguage.fromCode(sourceLangCode, SpokenLanguage.DA) }
     val isLatinSrc = remember(utt.danishCorrected, configuredSource) {
@@ -1137,14 +1145,14 @@ private fun ReviewUtteranceRow(
             )
             if (utt.isKeywordAlerted) {
                 Text(
-                    text = "点名",
+                    text = s.keywordBadge,
                     style = DkType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                     color = c.warm
                 )
             }
             if (isSameLang) {
                 Text(
-                    text = "同语 · 免译",
+                    text = s.sameLangBadge,
                     style = DkType.meta.copy(fontSize = 11.sp),
                     color = c.inkMuted
                 )
@@ -1152,13 +1160,13 @@ private fun ReviewUtteranceRow(
             Spacer(Modifier.weight(1f))
             if (hasAudio && isPlaying) {
                 Text(
-                    text = "播放中",
+                    text = s.reviewPlayingTag,
                     style = DkType.monoMeta.copy(fontSize = 11.5.sp),
                     color = c.accent
                 )
             }
             Text(
-                text = if (hasRefined) "7B · 重译" else "7B 精校",
+                text = if (hasRefined) s.reviewRefineAgain else s.reviewRefineSingle,
                 style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
                 color = if (canRefine7b) c.accent else c.inkMuted,
                 modifier = Modifier
@@ -1198,7 +1206,7 @@ private fun ReviewUtteranceRow(
                             color = c.inkMuted
                         )
                         Text(
-                            text = if (utt.chineseTranslation == utt.refinedTranslation) "与初译一致" else utt.chineseTranslation,
+                            text = if (utt.chineseTranslation == utt.refinedTranslation) s.reviewSameAsDraft else utt.chineseTranslation,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = c.inkMuted,
@@ -1210,7 +1218,7 @@ private fun ReviewUtteranceRow(
             isSameLang -> Unit
             else -> {
                 Text(
-                    text = utt.chineseTranslation.ifBlank { "（未完成翻译）" },
+                    text = utt.chineseTranslation.ifBlank { s.reviewIncompleteMt },
                     style = DkType.targetPrimary.copy(fontSize = 17.sp, lineHeight = 26.sp),
                     color = c.ink
                 )
@@ -1246,6 +1254,7 @@ private fun ReviewAudioPlaybackBar(
     onSpeedSelect: (Float) -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     Surface(color = c.s1) {
         Column(
             modifier = Modifier
@@ -1261,7 +1270,7 @@ private fun ReviewAudioPlaybackBar(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "当前记录仅保留文稿（M4A 原声已被清理或未生成）",
+                        text = s.reviewNoAudioFooter,
                         fontSize = 12.sp,
                         color = c.inkMuted
                     )
@@ -1310,7 +1319,7 @@ private fun ReviewAudioPlaybackBar(
                                 modifier = Modifier.heightIn(min = 38.dp)
                             ) {
                                 Text(
-                                    text = if (playback.isPlaying) "暂停" else "播放原声",
+                                    text = if (playback.isPlaying) s.reviewPauseAudio else s.reviewPlayAudio,
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,

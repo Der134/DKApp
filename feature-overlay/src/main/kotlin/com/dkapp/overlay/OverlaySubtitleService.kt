@@ -114,16 +114,33 @@ class OverlaySubtitleService : Service() {
     private lateinit var ttAlphaLabel: TextView
     private lateinit var ttAlphaSeek: SeekBar
     private lateinit var ttSideHandleSwitch: Switch
+    private lateinit var ttFontRowLabel: TextView
     private lateinit var ttFontSmallBtn: TextView
     private lateinit var ttFontMedBtn: TextView
     private lateinit var ttFontLargeBtn: TextView
+    private lateinit var ttModeRowLabel: TextView
     private lateinit var ttModeBiBtn: TextView
     private lateinit var ttModeTargetBtn: TextView
+    private lateinit var ttHandleLabel: TextView
+    private lateinit var ttSrcRowLabel: TextView
     private lateinit var ttSrcMicBtn: TextView
     private lateinit var ttSrcPlaybackBtn: TextView
     private lateinit var ttSrcCallBtn: TextView
     private lateinit var ttReturnBtn: TextView
     private lateinit var ttSeekFillDrawable: GradientDrawable
+
+    // 语言与提词内联面板动态文案引用
+    private lateinit var langSrcRowLabel: TextView
+    private lateinit var langTgtRowLabel: TextView
+    private val langSrcBtns = linkedMapOf<SpokenLanguage, TextView>()
+    private val langTgtBtns = linkedMapOf<SpokenLanguage, TextView>()
+    private lateinit var langSwapBtn: TextView
+    private lateinit var promptSendBtn: Button
+    private lateinit var collapseTopBtn: GlyphCircleButton
+    private lateinit var ttTopBtn: GlyphCircleButton
+    private lateinit var copyBottomBtn: GlyphCircleButton
+    private lateinit var promptBottomBtn: GlyphCircleButton
+    private lateinit var stopBottomBtn: GlyphCircleButton
 
     // Window 2: 4 行极简穿透条带
     private var minimalRoot: FrameLayout? = null
@@ -256,11 +273,11 @@ class OverlaySubtitleService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(38)
         }
-        val collapseBtn = GlyphCircleButton(this, GlyphKind.COLLAPSE, sizeDp = 34).apply {
+        collapseTopBtn = GlyphCircleButton(this, GlyphKind.COLLAPSE, sizeDp = 34).apply {
             contentDescription = "收起为四行穿透条"
             setOnClickListener { setMode(expanded = false) }
         }
-        val ttBtn = GlyphCircleButton(this, GlyphKind.TT, sizeDp = 34).apply {
+        ttTopBtn = GlyphCircleButton(this, GlyphKind.TT, sizeDp = 34).apply {
             contentDescription = "字幕设置"
             setOnClickListener {
                 isTtPanelOpen = !isTtPanelOpen
@@ -309,9 +326,9 @@ class OverlaySubtitleService : Service() {
             }
         }
 
-        topBar.addView(collapseBtn)
+        topBar.addView(collapseTopBtn)
         topBar.addView(spaceH(8))
-        topBar.addView(ttBtn)
+        topBar.addView(ttTopBtn)
         topBar.addView(dragContainer)
         topBar.addView(langCapsuleBtn)
         container.addView(topBar)
@@ -387,7 +404,7 @@ class OverlaySubtitleService : Service() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
         }
-        val copyBtn = GlyphCircleButton(this, GlyphKind.COPY, sizeDp = 42).apply {
+        copyBottomBtn = GlyphCircleButton(this, GlyphKind.COPY, sizeDp = 42).apply {
             contentDescription = "复制当前双语片段"
             setOnClickListener { copyCurrentSnippet() }
         }
@@ -395,8 +412,8 @@ class OverlaySubtitleService : Service() {
             contentDescription = "星标重点"
             setOnClickListener { coordinator?.toggleStarred() }
         }
-        val promptBtn = GlyphCircleButton(this, GlyphKind.PROMPT, sizeDp = 42).apply {
-            contentDescription = "中文输入提词"
+        promptBottomBtn = GlyphCircleButton(this, GlyphKind.PROMPT, sizeDp = 42).apply {
+            contentDescription = "输入提词"
             setOnClickListener {
                 if (isPromptPanelOpen) {
                     closePromptPanel()
@@ -405,7 +422,7 @@ class OverlaySubtitleService : Service() {
                 }
             }
         }
-        val stopBtn = GlyphCircleButton(this, GlyphKind.STOP, sizeDp = 48).apply {
+        stopBottomBtn = GlyphCircleButton(this, GlyphKind.STOP, sizeDp = 48).apply {
             contentDescription = "停止听译并归档"
             setOnClickListener {
                 closePromptPanel()
@@ -421,15 +438,15 @@ class OverlaySubtitleService : Service() {
             }
         }
 
-        bottomBar.addView(copyBtn)
+        bottomBar.addView(copyBottomBtn)
         bottomBar.addView(spaceH(10))
         bottomBar.addView(starBtn)
         bottomBar.addView(spaceH(10))
-        bottomBar.addView(promptBtn)
+        bottomBar.addView(promptBottomBtn)
         bottomBar.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        bottomBar.addView(stopBtn)
+        bottomBar.addView(stopBottomBtn)
         container.addView(bottomBar)
 
         root.addView(container, FrameLayout.LayoutParams(
@@ -467,7 +484,7 @@ class OverlaySubtitleService : Service() {
         }
 
         // 字号行
-        val fontRow = addChipRow(panel, "字号")
+        val fontRow = addChipRow(panel, "字号") { ttFontRowLabel = it }
         ttFontSmallBtn = chipTextButton("小") { preferences?.setOverlayFontSizeSp(14) }
         ttFontMedBtn = chipTextButton("中") { preferences?.setOverlayFontSizeSp(16) }
         ttFontLargeBtn = chipTextButton("大") { preferences?.setOverlayFontSizeSp(19) }
@@ -478,7 +495,7 @@ class OverlaySubtitleService : Service() {
         fontRow.addView(ttFontLargeBtn)
 
         // 显示模式行
-        val modeRow = addChipRow(panel, "显示", topMarginDp = 6)
+        val modeRow = addChipRow(panel, "显示", topMarginDp = 6) { ttModeRowLabel = it }
         ttModeBiBtn = chipTextButton("双语对照") { preferences?.setOverlayDisplayMode("BILINGUAL") }
         ttModeTargetBtn = chipTextButton("仅译文") { preferences?.setOverlayDisplayMode("TARGET_ONLY") }
         modeRow.addView(ttModeBiBtn)
@@ -547,7 +564,7 @@ class OverlaySubtitleService : Service() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         }
-        val handleLabel = TextView(this).apply {
+        ttHandleLabel = TextView(this).apply {
             text = "穿透态侧边唤醒把手"
             setTextColor(0xDDFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -559,12 +576,12 @@ class OverlaySubtitleService : Service() {
                 preferences?.setOverlaySideHandleEnabled(checked)
             }
         }
-        handleRow.addView(handleLabel)
+        handleRow.addView(ttHandleLabel)
         handleRow.addView(ttSideHandleSwitch)
         panel.addView(handleRow)
 
         // 音源切换行（麦克风 / 系统内录 / 免提通话）
-        val srcRow = addChipRow(panel, "音源", topMarginDp = 6)
+        val srcRow = addChipRow(panel, "音源", topMarginDp = 6) { ttSrcRowLabel = it }
         ttSrcMicBtn = chipTextButton("麦克风") { coordinator?.switchAudioSource(AudioSources.MIC) }
         ttSrcPlaybackBtn = chipTextButton("系统内录") {
             setMode(expanded = false)
@@ -605,35 +622,41 @@ class OverlaySubtitleService : Service() {
             ).apply { topMargin = dp(8) }
         }
 
-        val srcRow = addChipRow(panel, "听写")
+        val srcRow = addChipRow(panel, "听写") { langSrcRowLabel = it }
+        langSrcBtns.clear()
         listOf(
             SpokenLanguage.DA to "丹麦",
             SpokenLanguage.ZH_EN_AUTO to "中英",
             SpokenLanguage.ZH to "中文",
             SpokenLanguage.EN to "英语"
         ).forEach { (lang, label) ->
-            srcRow.addView(chipTextButton(label) {
+            val btn = chipTextButton(label) {
                 coordinator?.setLanguagePair(lang, latestState.targetLang)
                 isLangPanelOpen = false
                 updateSubPanelVisibility()
-            })
+            }
+            langSrcBtns[lang] = btn
+            srcRow.addView(btn)
             srcRow.addView(spaceH(6))
         }
 
-        val tgtRow = addChipRow(panel, "译为", topMarginDp = 6)
+        val tgtRow = addChipRow(panel, "译为", topMarginDp = 6) { langTgtRowLabel = it }
+        langTgtBtns.clear()
         listOf(
             SpokenLanguage.ZH to "中文",
             SpokenLanguage.EN to "英语",
             SpokenLanguage.DA to "丹麦"
         ).forEach { (lang, label) ->
-            tgtRow.addView(chipTextButton(label) {
+            val btn = chipTextButton(label) {
                 coordinator?.setLanguagePair(latestState.sourceLang, lang)
                 isLangPanelOpen = false
                 updateSubPanelVisibility()
-            })
+            }
+            langTgtBtns[lang] = btn
+            tgtRow.addView(btn)
             tgtRow.addView(spaceH(6))
         }
-        tgtRow.addView(chipTextButton("⇄ 互换") {
+        langSwapBtn = chipTextButton("⇄ 互换") {
             val swappedSrc = when (latestState.targetLang) {
                 SpokenLanguage.DA -> SpokenLanguage.DA
                 SpokenLanguage.EN -> SpokenLanguage.EN
@@ -647,7 +670,8 @@ class OverlaySubtitleService : Service() {
             coordinator?.setLanguagePair(swappedSrc, swappedTgt)
             isLangPanelOpen = false
             updateSubPanelVisibility()
-        })
+        }
+        tgtRow.addView(langSwapBtn)
 
         return panel
     }
@@ -687,9 +711,15 @@ class OverlaySubtitleService : Service() {
             val cur = coordinator?.uiState?.value?.promptSpeak?.targetLang ?: SpokenLanguage.DA
             val next = if (cur == SpokenLanguage.DA) SpokenLanguage.EN else SpokenLanguage.DA
             coordinator?.setPromptTargetLang(next)
-            promptTargetBtn.text = if (next == SpokenLanguage.EN) "→英语" else "→丹麦语"
+            val isEn = isEnglishUi()
+            promptTargetBtn.text = when {
+                isEn && next == SpokenLanguage.EN -> "→ EN"
+                isEn -> "→ DA"
+                next == SpokenLanguage.EN -> "→英语"
+                else -> "→丹麦语"
+            }
         }
-        val sendBtn = Button(this).apply {
+        promptSendBtn = Button(this).apply {
             text = "翻译"
             setTextColor(0xFF111316.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -723,7 +753,7 @@ class OverlaySubtitleService : Service() {
         inputRow.addView(spaceH(6))
         inputRow.addView(promptTargetBtn)
         inputRow.addView(spaceH(6))
-        inputRow.addView(sendBtn)
+        inputRow.addView(promptSendBtn)
         inputRow.addView(closeBtn)
         panel.addView(inputRow)
 
@@ -873,7 +903,13 @@ class OverlaySubtitleService : Service() {
         isLangPanelOpen = false
         updateSubPanelVisibility()
         val tgt = coordinator?.uiState?.value?.promptSpeak?.targetLang ?: SpokenLanguage.DA
-        promptTargetBtn.text = if (tgt == SpokenLanguage.EN) "→英语" else "→丹麦语"
+        val isEn = isEnglishUi()
+        promptTargetBtn.text = when {
+            isEn && tgt == SpokenLanguage.EN -> "→ EN"
+            isEn -> "→ DA"
+            tgt == SpokenLanguage.EN -> "→英语"
+            else -> "→丹麦语"
+        }
         setCardFocusable(true)
         promptInlinePanel.post {
             promptEditText.requestFocus()
@@ -923,6 +959,55 @@ class OverlaySubtitleService : Service() {
         promptInlinePanel.visibility = if (isPromptPanelOpen) View.VISIBLE else View.GONE
     }
 
+    private fun isEnglishUi(s: AppSettings = latestSettings): Boolean =
+        s.uiLanguage.equals("en", ignoreCase = true)
+
+    private fun applyOverlayLanguage(s: AppSettings) {
+        val isEn = isEnglishUi(s)
+        ttFontRowLabel.text = if (isEn) "Size" else "字号"
+        ttFontSmallBtn.text = if (isEn) "S" else "小"
+        ttFontMedBtn.text = if (isEn) "M" else "中"
+        ttFontLargeBtn.text = if (isEn) "L" else "大"
+        ttModeRowLabel.text = if (isEn) "View" else "显示"
+        ttModeBiBtn.text = if (isEn) "Bilingual" else "双语对照"
+        ttModeTargetBtn.text = if (isEn) "Target Only" else "仅译文"
+        ttAlphaLabel.text = if (isEn) "Opacity ${s.overlayAlphaPercent}%" else "背景透明度 ${s.overlayAlphaPercent}%"
+        ttHandleLabel.text = if (isEn) "Edge Wake Handle (Click-through)" else "穿透态侧边唤醒把手"
+        ttSrcRowLabel.text = if (isEn) "Audio" else "音源"
+        ttSrcMicBtn.text = if (isEn) "Mic" else "麦克风"
+        ttSrcPlaybackBtn.text = if (isEn) "System Audio" else "系统内录"
+        ttSrcCallBtn.text = if (isEn) "Speaker" else "免提通话"
+        ttReturnBtn.text = if (isEn) "Open Main App · Seamless Handoff ›" else "打开主界面 · 无缝接管当前会话 ›"
+
+        langSrcRowLabel.text = if (isEn) "From" else "听写"
+        langSrcBtns[SpokenLanguage.DA]?.text = if (isEn) "Danish" else "丹麦"
+        langSrcBtns[SpokenLanguage.ZH_EN_AUTO]?.text = if (isEn) "ZH/EN" else "中英"
+        langSrcBtns[SpokenLanguage.ZH]?.text = if (isEn) "Chinese" else "中文"
+        langSrcBtns[SpokenLanguage.EN]?.text = if (isEn) "English" else "英语"
+        langTgtRowLabel.text = if (isEn) "To" else "译为"
+        langTgtBtns[SpokenLanguage.ZH]?.text = if (isEn) "Chinese" else "中文"
+        langTgtBtns[SpokenLanguage.EN]?.text = if (isEn) "English" else "英语"
+        langTgtBtns[SpokenLanguage.DA]?.text = if (isEn) "Danish" else "丹麦"
+        langSwapBtn.text = if (isEn) "⇄ Swap" else "⇄ 互换"
+
+        promptEditText.hint = if (isEn) "Enter Chinese to translate..." else "输入中文生成提词..."
+        promptSendBtn.text = if (isEn) "Go" else "翻译"
+        val curTgt = coordinator?.uiState?.value?.promptSpeak?.targetLang ?: SpokenLanguage.DA
+        promptTargetBtn.text = when {
+            isEn && curTgt == SpokenLanguage.EN -> "→ EN"
+            isEn -> "→ DA"
+            curTgt == SpokenLanguage.EN -> "→英语"
+            else -> "→丹麦语"
+        }
+
+        collapseTopBtn.contentDescription = if (isEn) "Collapse overlay" else "收起为四行穿透条"
+        ttTopBtn.contentDescription = if (isEn) "Overlay settings" else "字幕设置"
+        copyBottomBtn.contentDescription = if (isEn) "Copy snippet" else "复制当前双语片段"
+        starBtn.contentDescription = if (isEn) "Star session" else "星标重点"
+        promptBottomBtn.contentDescription = if (isEn) "Quick prompt" else "输入提词"
+        stopBottomBtn.contentDescription = if (isEn) "Stop session" else "停止听译并归档"
+    }
+
     private fun applyOverlayStyle(s: AppSettings) {
         if (expandedRoot == null) return
         val isGold = s.uiTheme.equals("OBSIDIAN_GOLD", ignoreCase = true)
@@ -948,7 +1033,7 @@ class OverlaySubtitleService : Service() {
         styleChip(ttModeTargetBtn, targetOnly)
         sourceStreamTv.visibility = if (targetOnly) View.GONE else View.VISIBLE
 
-        ttAlphaLabel.text = "背景透明度 ${s.overlayAlphaPercent}%"
+        applyOverlayLanguage(s)
         if (ttAlphaSeek.progress != (s.overlayAlphaPercent - 65).coerceIn(0, 27)) {
             ttAlphaSeek.progress = (s.overlayAlphaPercent - 65).coerceIn(0, 27)
         }
@@ -962,8 +1047,9 @@ class OverlaySubtitleService : Service() {
         if (expandedRoot == null) return
         val prevTarget = lastLiveTargetForLcp
         val curLiveTgt = st.liveTargetText.trim()
+        val isEn = isEnglishUi()
 
-        langCapsuleBtn.text = formatFullPairTitle(st.sourceLang, st.targetLang)
+        langCapsuleBtn.text = formatFullPairTitle(st.sourceLang, st.targetLang, isEn)
         starBtn.setHighlighted(st.isStarred)
 
         styleChip(ttSrcMicBtn, st.activeAudioSource == AudioSources.MIC)
@@ -980,9 +1066,14 @@ class OverlaySubtitleService : Service() {
         }
 
         if (isExpanded) {
-            val (srcSeg, tgtSeg) = OverlayStreamFormatter.buildExpandedContent(st, prevTarget)
+            val (srcSeg, tgtSeg) = OverlayStreamFormatter.buildExpandedContent(st, prevTarget, isEnglish = isEn)
             val displaySrc = if (srcSeg.fullText.isBlank() && st.isSessionRunning) {
-                StreamingTextSegments("", "正在聆听${st.sourceLang.displayName}...")
+                val listeningText = if (isEn) {
+                    "Listening (${langNameNative(st.sourceLang, true)})..."
+                } else {
+                    "正在聆听${st.sourceLang.displayName}..."
+                }
+                StreamingTextSegments("", listeningText)
             } else {
                 srcSeg
             }
@@ -991,12 +1082,23 @@ class OverlaySubtitleService : Service() {
             targetStreamTv.visibility = if (tgtSeg.fullText.isBlank()) View.GONE else View.VISIBLE
 
             val note = flashStatusText ?: buildString {
-                append(st.activeSourceLabel)
+                val srcLabel = if (isEn) {
+                    when (st.activeAudioSource) {
+                        AudioSources.PLAYBACK -> "System Audio"
+                        AudioSources.CALL_SPEAKER -> "Speakerphone"
+                        else -> "Mic"
+                    }
+                } else {
+                    st.activeSourceLabel
+                }
+                append(srcLabel)
                 val sameLangNote = st.recentLines.lastOrNull()?.isSameLang == true && st.liveTargetText.isBlank()
                 if (sameLangNote) {
-                    append(" · 同语免译")
+                    append(if (isEn) " · Same Lang" else " · 同语免译")
                 }
-                if (st.engineStatusNote.isNotBlank()) {
+                if (st.isThermalMtPaused) {
+                    append(if (isEn) " · Thermal pause" else " · 高温保护")
+                } else if (!isEn && st.engineStatusNote.isNotBlank()) {
                     append(" · ").append(st.engineStatusNote)
                 }
             }
@@ -1006,24 +1108,53 @@ class OverlaySubtitleService : Service() {
             val minimal = OverlayStreamFormatter.buildMinimalContent(
                 state = st,
                 displayMode = latestSettings.overlayDisplayMode,
-                previousLiveTarget = prevTarget
+                previousLiveTarget = prevTarget,
+                isEnglish = isEn
             )
             minimalPillView.updateContent(minimal)
         }
         lastLiveTargetForLcp = curLiveTgt
     }
 
-    private fun formatFullPairTitle(src: SpokenLanguage, dst: SpokenLanguage): String {
-        val s = when (src) {
-            SpokenLanguage.DA -> "丹麦语"
-            SpokenLanguage.ZH -> "中文"
-            SpokenLanguage.EN -> "英语"
-            SpokenLanguage.ZH_EN_AUTO -> "中英"
+    private fun langNameNative(lang: SpokenLanguage, isEn: Boolean): String = if (isEn) {
+        when (lang) {
+            SpokenLanguage.DA -> "Danish"
+            SpokenLanguage.ZH -> "Chinese"
+            SpokenLanguage.EN -> "English"
+            SpokenLanguage.ZH_EN_AUTO -> "ZH/EN"
         }
-        val d = when (dst) {
-            SpokenLanguage.DA -> "丹麦语"
-            SpokenLanguage.EN -> "英语"
-            else -> "简体中文"
+    } else {
+        lang.displayName
+    }
+
+    private fun formatFullPairTitle(src: SpokenLanguage, dst: SpokenLanguage, isEn: Boolean): String {
+        val s = if (isEn) {
+            when (src) {
+                SpokenLanguage.DA -> "Danish"
+                SpokenLanguage.ZH -> "Chinese"
+                SpokenLanguage.EN -> "English"
+                SpokenLanguage.ZH_EN_AUTO -> "ZH/EN"
+            }
+        } else {
+            when (src) {
+                SpokenLanguage.DA -> "丹麦语"
+                SpokenLanguage.ZH -> "中文"
+                SpokenLanguage.EN -> "英语"
+                SpokenLanguage.ZH_EN_AUTO -> "中英"
+            }
+        }
+        val d = if (isEn) {
+            when (dst) {
+                SpokenLanguage.DA -> "Danish"
+                SpokenLanguage.EN -> "English"
+                else -> "Chinese"
+            }
+        } else {
+            when (dst) {
+                SpokenLanguage.DA -> "丹麦语"
+                SpokenLanguage.EN -> "英语"
+                else -> "简体中文"
+            }
         }
         return "$s → $d"
     }
@@ -1045,14 +1176,15 @@ class OverlaySubtitleService : Service() {
     }
 
     private fun copyCurrentSnippet() {
+        val isEn = isEnglishUi()
         val text = latestState.copySnippetText.trim()
         if (text.isEmpty()) {
-            flashMicroStatus("暂无可复制文本")
+            flashMicroStatus(if (isEn) "Nothing to copy yet" else "暂无可复制文本")
             return
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("DKApp 字幕片段", text))
-        flashMicroStatus("已复制当前片段到剪贴板")
+        cm.setPrimaryClip(ClipData.newPlainText(if (isEn) "DKApp Subtitles" else "DKApp 字幕片段", text))
+        flashMicroStatus(if (isEn) "Snippet copied" else "已复制当前片段到剪贴板")
     }
 
     private fun flashMicroStatus(msg: String) {
@@ -1106,7 +1238,12 @@ class OverlaySubtitleService : Service() {
         }
     }
 
-    private fun addChipRow(parent: LinearLayout, title: String, topMarginDp: Int = 0): LinearLayout {
+    private fun addChipRow(
+        parent: LinearLayout,
+        title: String,
+        topMarginDp: Int = 0,
+        titleOut: ((TextView) -> Unit)? = null
+    ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1121,8 +1258,9 @@ class OverlaySubtitleService : Service() {
             text = title
             setTextColor(0xAAFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            layoutParams = LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        titleOut?.invoke(titleTv)
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             background = pillDrawable(0x0DFFFFFF, radiusDp = 12)

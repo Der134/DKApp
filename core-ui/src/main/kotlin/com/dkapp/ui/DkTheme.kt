@@ -304,19 +304,31 @@ private fun toMaterialColorScheme(c: DkColors): ColorScheme = if (c.variant.isDa
 }
 
 val LocalDkColors = staticCompositionLocalOf { colorsForTheme(DkThemeVariant.TITANIUM) }
+val LocalDkStrings = staticCompositionLocalOf<DkStrings> { DkStringsZh }
+val LocalDkLanguage = staticCompositionLocalOf { AppUiLanguage.ZH }
 
 object DkTheme {
     val colors: DkColors
         @Composable get() = LocalDkColors.current
+    val strings: DkStrings
+        @Composable get() = LocalDkStrings.current
+    val language: AppUiLanguage
+        @Composable get() = LocalDkLanguage.current
 }
 
 @Composable
 fun DkTheme(
     variant: DkThemeVariant = DkThemeVariant.TITANIUM,
+    language: AppUiLanguage = AppUiLanguage.ZH,
     content: @Composable () -> Unit
 ) {
     val dkColors = colorsForTheme(variant)
-    CompositionLocalProvider(LocalDkColors provides dkColors) {
+    val dkStrings = stringsForLanguage(language)
+    CompositionLocalProvider(
+        LocalDkColors provides dkColors,
+        LocalDkStrings provides dkStrings,
+        LocalDkLanguage provides language
+    ) {
         MaterialTheme(
             colorScheme = toMaterialColorScheme(dkColors),
             typography = Typography(),

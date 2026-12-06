@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Tall Rounded Matte-Black Bearskin Cap Silhouette -->
+    <path
+        android:fillColor="#15181C"
+        android:pathData="M 38.5,40.5 C 38.5,28 44.5,23.5 54,23.5 C 63.5,23.5 69.5,28 69.5,40.5 L 68.5,53 C 68.5,56.8 65.8,58.8 62.8,57.8 C 61.8,54 58.8,52 54,52 C 49.2,52 46.2,54 45.2,57.8 C 42.2,58.8 39.5,56.8 39.5,53 Z" />
+    <!-- Minimalist Chinstrap Arc -->
+    <path
+        android:strokeColor="#15181C"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M 45.2,57 C 47.2,61.8 60.8,61.8 62.8,57" />
+    <!-- Brass Royal Cockade Dot -->
+    <path
+        android:fillColor="#E5BC74"
+        android:pathData="M 54,44.2 C 55.5,44.2 56.7,45.4 56.7,46.9 C 56.7,48.4 55.5,49.6 54,49.6 C 52.5,49.6 51.3,48.4 51.3,46.9 C 51.3,45.4 52.5,44.2 54,44.2 Z" />
+    <!-- 5 Crisp White Collar Acoustic Soundwave Bars -->
+    <path
+        android:strokeColor="#FFFDF9"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M 42,70.5 L 42,74.5 M 48,67 L 48,78 M 54,64 L 54,80.5 M 60,67 L 60,78 M 66,70.5 L 66,74.5" />
+</vector>

@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.audio.OutputRoute
+import com.dkapp.ui.DkTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -35,6 +36,7 @@ fun SlowReplaySheet(
     onReplayAgain: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val s = DkTheme.strings
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -49,14 +51,14 @@ fun SlowReplaySheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "8 秒慢放救急（${"%.1f".format(replay.durationMs / 1000f)} 秒原声）",
+                    text = s.slowReplayTitleFmt.format(replay.durationMs / 1000f),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
                 val routeText = when (replay.activeRoute) {
-                    OutputRoute.HEADSET -> "耳机直出 · 不停录"
-                    OutputRoute.EARPIECE -> "听筒贴耳 · 防串扰"
-                    OutputRoute.SPEAKER -> "外放中 · 识别已静音"
+                    OutputRoute.HEADSET -> s.routeHeadset
+                    OutputRoute.EARPIECE -> s.routeEarpiece
+                    OutputRoute.SPEAKER -> s.routeSpeaker
                 }
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -107,7 +109,7 @@ fun SlowReplaySheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("倍速:", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(s.speedLabel, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 listOf(0.65f, 0.78f, 1.0f).forEach { spd ->
                     FilterChip(
                         selected = kotlin.math.abs(replay.speed - spd) < 0.02f,
@@ -126,17 +128,17 @@ fun SlowReplaySheet(
                         onClick = onToggleSpeaker,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (replay.forceSpeaker) "切回听筒" else "切外放")
+                        Text(if (replay.forceSpeaker) s.switchEarpiece else s.switchSpeaker)
                     }
                 }
                 Button(
                     onClick = onReplayAgain,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(if (replay.isPlaying) "重头再听" else "再听一遍")
+                    Text(if (replay.isPlaying) s.replayAgainPlaying else s.replayAgainIdle)
                 }
                 OutlinedButton(onClick = onDismiss) {
-                    Text("收起")
+                    Text(s.collapseBtn)
                 }
             }
             Spacer(Modifier.height(14.dp))

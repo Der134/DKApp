@@ -78,10 +78,17 @@ class DkOverlayTileService : TileService() {
 
     private fun updateTileActive(active: Boolean) {
         val tile = qsTile ?: return
+        val provider = application as? DailySessionDependenciesProvider
+        val isEn = provider?.appPreferences?.current()?.uiLanguage.equals("en", ignoreCase = true)
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "DK 悬浮字幕"
+        tile.label = if (isEn) "DK Subtitles" else "DK 悬浮字幕"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (active) "听译运行中" else "点击开启"
+            tile.subtitle = when {
+                isEn && active -> "Listening"
+                isEn -> "Tap to start"
+                active -> "听译运行中"
+                else -> "点击开启"
+            }
         }
         tile.updateTile()
     }

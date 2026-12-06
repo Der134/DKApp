@@ -1,7 +1,9 @@
 package com.dkapp.session
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,8 +46,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -54,7 +61,8 @@ import androidx.lifecycle.compose.currentStateAsState
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.mt.SpokenLanguage
-import com.dkapp.mt.TrilingualLanguageRouter
+import com.dkapp.ui.AppIconPreview
+import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
@@ -68,10 +76,14 @@ fun SettingsScreen(
     registry: ModelRegistry,
     preferences: AppPreferences,
     coordinator: DailySessionCoordinator,
+    appIcons: List<AppIconPreview> = emptyList(),
+    onSelectAppIcon: (String) -> Unit = {},
     onBack: () -> Unit,
     onOpenBenchmarkLab: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
+    val currentLanguage = DkTheme.language
     val settings by preferences.settings.collectAsState()
     val state by remember(coordinator) {
         coordinator.uiState
@@ -110,7 +122,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "← 日常听译",
+                        text = s.settingsBackDaily,
                         style = DkType.meta.copy(fontSize = 13.sp),
                         color = c.inkSecondary,
                         modifier = Modifier
@@ -119,7 +131,7 @@ fun SettingsScreen(
                             .padding(horizontal = 6.dp, vertical = 6.dp)
                     )
                     Text(
-                        text = "设置与端侧引擎",
+                        text = s.settingsTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Medium,
                         color = c.ink
@@ -140,8 +152,119 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 0. 视觉与配色主题（北极冷钛 / 曜石暖金 / 户外日光）
-            SettingsGroupCard(title = "外观气质与室外可读性（零位图纯代码渲染）") {
+            // 0.0 界面语言零重启切换（中文 / English）
+            SettingsGroupCard(title = s.settingsLangCardTitle) {
+                Text(
+                    text = s.settingsLangCardSub,
+                    fontSize = 12.sp,
+                    color = c.inkMuted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    listOf(
+                        AppUiLanguage.ZH to "中文界面",
+                        AppUiLanguage.EN to "English"
+                    ).forEach { (lang, label) ->
+                        val selected = currentLanguage == lang
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) c.accent.copy(alpha = 0.20f) else c.s2,
+                            border = BorderStroke(1.dp, if (selected) c.accent else c.pillBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { preferences.setUiLanguage(lang.code) }
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = label,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) c.ink else c.inkSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0.1 7 款丹麦风动态桌面图标网格预览卡
+            if (appIcons.isNotEmpty()) {
+                SettingsGroupCard(title = s.settingsIconsCardTitle) {
+                    Text(
+                        text = s.settingsIconsCardSub,
+                        fontSize = 12.sp,
+                        color = c.inkMuted
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        appIcons.forEach { icon ->
+                            val selected = settings.appIcon.equals(icon.key, ignoreCase = true)
+                            Column(
+                                modifier = Modifier
+                                    .width(86.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(if (selected) c.accent.copy(alpha = 0.14f) else c.s2)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 0.75.dp,
+                                        color = if (selected) c.accent else c.divider,
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                    .clickable { onSelectAppIcon(icon.key) }
+                                    .padding(horizontal = 6.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .clip(RoundedCornerShape(14.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Image(
+                                        painter = painterResource(icon.bgResId),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Image(
+                                        painter = painterResource(icon.fgResId),
+                                        contentDescription = if (s.isEnglish) icon.enName else icon.zhName,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                scaleX = 1.38f
+                                                scaleY = 1.38f
+                                            }
+                                    )
+                                }
+                                Text(
+                                    text = if (s.isEnglish) icon.enName else icon.zhName,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 14.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) c.ink else c.inkSecondary,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0.2 视觉与配色主题（北极冷钛 / 曜石暖金 / 户外日光）
+            SettingsGroupCard(title = s.settingsThemeCardTitle) {
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -152,7 +275,7 @@ fun SettingsScreen(
                             selected = DkThemeVariant.fromKey(settings.uiTheme) == variant,
                             onClick = { preferences.setUiTheme(variant.key) },
                             modifier = Modifier.heightIn(min = 40.dp),
-                            label = { Text(variant.label, fontSize = 13.sp) },
+                            label = { Text(s.themeLabel(variant), fontSize = 13.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = c.accent.copy(alpha = 0.22f),
                                 selectedLabelColor = c.ink
@@ -163,7 +286,7 @@ fun SettingsScreen(
             }
 
             // 1. 本人声纹校准（免提通话弱化自声 · 72 根零分配声波环）
-            SettingsGroupCard(title = "本人声纹 · 免提通话") {
+            SettingsGroupCard(title = s.settingsVoiceprintTitle) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -177,9 +300,9 @@ fun SettingsScreen(
                     )
                     Text(
                         text = when {
-                            state.isEnrollingSelfVoice -> "正在采集 · 请以自然音量朗读 5 秒"
-                            state.selfVoiceEnrolled -> "已校准本人声纹（CAM++ 余弦 ≥ 0.72 跳过自声译文与穿透占位）"
-                            else -> "尚未录入（仅在「免提通话」模式下弱化本机发言）"
+                            state.isEnrollingSelfVoice -> s.voiceprintRecordingHint
+                            state.selfVoiceEnrolled -> s.voiceprintEnrolledHint
+                            else -> s.voiceprintIdleHint
                         },
                         fontSize = 12.5.sp,
                         lineHeight = 18.sp,
@@ -191,7 +314,7 @@ fun SettingsScreen(
                     }
                     if (state.isSessionRunning) {
                         Text(
-                            text = "当前正在实时听译中，请先返回主界面点击「结束本场」后再录入 5 秒本人声纹。",
+                            text = s.voiceprintBusySessionHint,
                             fontSize = 11.5.sp,
                             color = c.warm,
                             textAlign = TextAlign.Center
@@ -209,9 +332,9 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 text = when {
-                                    state.isEnrollingSelfVoice -> "采集中..."
-                                    state.selfVoiceEnrolled -> "重新录制 5 秒声纹"
-                                    else -> "录制 5 秒本人声纹"
+                                    state.isEnrollingSelfVoice -> s.voiceprintBtnRecording
+                                    state.selfVoiceEnrolled -> s.voiceprintBtnReenroll
+                                    else -> s.voiceprintBtnStart
                                 },
                                 fontSize = 13.sp
                             )
@@ -223,7 +346,7 @@ fun SettingsScreen(
                                 border = BorderStroke(1.dp, c.warm.copy(alpha = 0.4f)),
                                 modifier = Modifier.heightIn(min = 42.dp)
                             ) {
-                                Text("清除", fontSize = 13.sp, color = c.warm)
+                                Text(s.voiceprintBtnClear, fontSize = 13.sp, color = c.warm)
                             }
                         }
                     }
@@ -231,9 +354,9 @@ fun SettingsScreen(
             }
 
             // 2. Hy-MT3 量化切换
-            SettingsGroupCard(title = "Hy-MT3-1.8B 默认量化权重") {
+            SettingsGroupCard(title = s.settingsQuantTitle) {
                 Text(
-                    "OPPO Find X9 Ultra 真机实测 Q8_0 首字更低、生成更快；缺失时自动回退至 Q4_K_M。",
+                    s.settingsQuantSub,
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
@@ -242,7 +365,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("Q8_0" to "Q8_0 (推荐优先)", "Q4_K_M" to "Q4_K_M (省内存)").forEach { (tag, label) ->
+                    listOf("Q8_0" to s.settingsQuantQ8, "Q4_K_M" to s.settingsQuantQ4).forEach { (tag, label) ->
                         val hasFile = overview.ggufVariants.any { it.quantizationTag == tag }
                         FilterChip(
                             selected = settings.preferredMtQuant == tag,
@@ -260,9 +383,9 @@ fun SettingsScreen(
             }
 
             // 3. 中英 ASR 首选与三语方向
-            SettingsGroupCard(title = "中英听写默认引擎（与丹麦语严格互斥）") {
+            SettingsGroupCard(title = s.settingsAsrTitle) {
                 Text(
-                    "X-ASR 480ms 为真流式边说边出字（RTF ~0.06）；SenseVoice 为整段离线高精版（RTF ~0.03）。",
+                    s.settingsAsrSub,
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
@@ -272,8 +395,8 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(
-                        "XASR" to "X-ASR 480ms 真流式",
-                        "SENSEVOICE" to "SenseVoice INT8 高精"
+                        "XASR" to s.settingsAsrXasr,
+                        "SENSEVOICE" to s.settingsAsrSenseVoice
                     ).forEach { (key, label) ->
                         FilterChip(
                             selected = settings.preferredZhEnAsr.equals(key, ignoreCase = true),
@@ -287,15 +410,15 @@ fun SettingsScreen(
                         )
                     }
                 }
-                val curPair = TrilingualLanguageRouter.pairBadge(
-                    SpokenLanguage.fromCode(settings.sourceLangCode, SpokenLanguage.DA),
-                    SpokenLanguage.fromCode(settings.targetLangCode, SpokenLanguage.ZH)
+                val curPair = s.langPairBadge(
+                    SpokenLanguage.fromCode(settings.sourceLangCode, SpokenLanguage.DA).code,
+                    SpokenLanguage.fromCode(settings.targetLangCode, SpokenLanguage.ZH).code
                 )
-                Text("当前默认听译方向：$curPair", fontSize = 12.sp, color = c.accent)
+                Text("${s.settingsCurrentPairPrefix}$curPair", fontSize = 12.sp, color = c.accent)
             }
 
             // 4. 日常偏好
-            SettingsGroupCard(title = "日常换算与启动偏好") {
+            SettingsGroupCard(title = s.settingsPrefsTitle) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -304,7 +427,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = rateDraft,
                         onValueChange = { rateDraft = it },
-                        label = { Text("1 DKK 折合 CNY") },
+                        label = { Text(s.settingsRateLabel) },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -313,7 +436,7 @@ fun SettingsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.bg),
                         modifier = Modifier.heightIn(min = 42.dp)
                     ) {
-                        Text("保存")
+                        Text(s.save)
                     }
                 }
 
@@ -325,8 +448,8 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("冷启动直进日常即开即录", fontSize = 14.5.sp, color = c.ink)
-                        Text("跳过首屏菜单，1 秒内开始采集与识别", fontSize = 12.sp, color = c.inkMuted)
+                        Text(s.settingsAutoStartTitle, fontSize = 14.5.sp, color = c.ink)
+                        Text(s.settingsAutoStartSub, fontSize = 12.sp, color = c.inkMuted)
                     }
                     Switch(
                         checked = settings.autoStartRecording,
@@ -342,8 +465,8 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("默认启用「户外抗噪」", fontSize = 14.5.sp, color = c.ink)
-                        Text("80Hz 高通防风滤波 + 抬高 VAD 门限", fontSize = 12.sp, color = c.inkMuted)
+                        Text(s.settingsDefaultNrTitle, fontSize = 14.5.sp, color = c.ink)
+                        Text(s.settingsDefaultNrSub, fontSize = 12.sp, color = c.inkMuted)
                     }
                     Switch(
                         checked = settings.outdoorNoiseReduction,
@@ -353,17 +476,17 @@ fun SettingsScreen(
             }
 
             // 5. 端侧离线模型清单（精简点 + 等宽右对齐容量）
-            SettingsGroupCard(title = "端侧离线模型状态（100% 物理零联网）") {
+            SettingsGroupCard(title = s.settingsModelsTitle) {
                 ModelStatusLine(
                     name = "Silero VAD v5",
                     ready = overview.sileroVadBuiltIn,
-                    detail = if (overview.sileroVadBuiltIn) "已内置" else "缺失"
+                    detail = if (overview.sileroVadBuiltIn) s.builtIn else s.missing
                 )
                 overview.slotStatuses.forEach { slot ->
                     val detail = when {
-                        slot.ready -> "就绪 · ${slot.detailText}"
-                        slot.detailText.startsWith("未导入") -> slot.detailText
-                        else -> "未导入 · ${slot.detailText}"
+                        slot.ready -> "${s.okReady} · ${slot.detailText}"
+                        slot.detailText.startsWith("未导入") -> if (s.isEnglish) "${s.notImported}" else slot.detailText
+                        else -> "${s.notImported} · ${slot.detailText}"
                     }
                     ModelStatusLine(
                         name = slot.slot.displayName,
@@ -374,9 +497,9 @@ fun SettingsScreen(
             }
 
             // 6. Benchmark Lab 永久保留入口
-            SettingsGroupCard(title = "性能体检与压测实验室（Benchmark Lab）") {
+            SettingsGroupCard(title = s.settingsBenchmarkTitle) {
                 Text(
-                    "完整保留 M1 单体体检、Q4/Q8 同屏对比、SAF 模型导入、15 分钟模拟会议温控压测与报告导出功能。",
+                    s.settingsBenchmarkSub,
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
@@ -387,7 +510,7 @@ fun SettingsScreen(
                         .fillMaxWidth()
                         .heightIn(min = 44.dp)
                 ) {
-                    Text("进入性能体检（Benchmark Lab）", fontWeight = FontWeight.Medium)
+                    Text(s.settingsBenchmarkBtn, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -464,6 +587,7 @@ fun ModelOnboardingScreen(
     onOpenBenchmarkModels: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val overview = remember(registry) { registry.scanOverview() }
     Column(
         modifier = Modifier
@@ -476,7 +600,7 @@ fun ModelOnboardingScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "欢迎使用 DKApp 纯离线丹麦语听译",
+            text = s.onboardingTitle,
             fontSize = 20.sp,
             fontWeight = FontWeight.Medium,
             color = c.ink,
@@ -484,7 +608,7 @@ fun ModelOnboardingScreen(
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "本应用严守零联网隐私红线，核心大模型需先存放至本机专属目录或通过 SAF 导入（ASR INT8、Hy-MT3 GGUF、CAM++）。",
+            text = s.onboardingSub,
             fontSize = 14.sp,
             color = c.inkMuted,
             textAlign = TextAlign.Center
@@ -497,11 +621,11 @@ fun ModelOnboardingScreen(
             border = BorderStroke(0.5.dp, c.divider)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                overview.slotStatuses.forEach { s ->
+                overview.slotStatuses.forEach { slotSt ->
                     ModelStatusLine(
-                        name = s.slot.displayName,
-                        ready = s.ready,
-                        detail = if (s.ready) "就绪" else "缺失"
+                        name = slotSt.slot.displayName,
+                        ready = slotSt.ready,
+                        detail = if (slotSt.ready) s.okReady else s.missing
                     )
                 }
             }
@@ -514,7 +638,7 @@ fun ModelOnboardingScreen(
                 .fillMaxWidth()
                 .heightIn(min = 46.dp)
         ) {
-            Text("前往模型管理（SAF 一键导入模型）")
+            Text(s.onboardingImportBtn)
         }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(
@@ -525,7 +649,7 @@ fun ModelOnboardingScreen(
                 .fillMaxWidth()
                 .heightIn(min = 44.dp)
         ) {
-            Text("已放好模型 · 重新检测进入", color = c.ink)
+            Text(s.onboardingRecheckBtn, color = c.ink)
         }
     }
 }

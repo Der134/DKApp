@@ -30,6 +30,7 @@ dependencies {
     implementation(project(":core-mt"))
     implementation(project(":core-danish-nlp"))
     implementation(project(":core-data"))
+    implementation(project(":core-ui"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

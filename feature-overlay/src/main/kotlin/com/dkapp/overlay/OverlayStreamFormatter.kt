@@ -74,7 +74,8 @@ object OverlayStreamFormatter {
         displayMode: String,
         previousLiveTarget: String,
         maxSourceChars: Int = 110,
-        maxTargetChars: Int = 90
+        maxTargetChars: Int = 90,
+        isEnglish: Boolean = false
     ): MinimalOverlayContent {
         val showSource = !displayMode.equals("TARGET_ONLY", ignoreCase = true)
         val nonSelfUtterances = state.recentLines.filterNot { it.isSelfVoice }
@@ -115,7 +116,7 @@ object OverlayStreamFormatter {
             val fallbackText = if (lastDone.isNotEmpty()) {
                 lastDone
             } else if (state.isThermalMtPaused) {
-                "高温暂停翻译（录音保底中）"
+                if (isEnglish) "Thermal pause (recording active)" else "高温暂停翻译（录音保底中）"
             } else {
                 ""
             }
@@ -134,12 +135,14 @@ object OverlayStreamFormatter {
      */
     fun buildExpandedContent(
         state: OverlaySubtitleState,
-        previousLiveTarget: String
+        previousLiveTarget: String,
+        isEnglish: Boolean = false
     ): Pair<StreamingTextSegments, StreamingTextSegments> {
         val history = state.recentLines.takeLast(2)
         val activeSrc = (state.fixedSourceDraft + state.provisionalSourceDraft).trim()
+        val selfTag = if (isEnglish) "[Me] " else "[本人] "
         val committedSrc = history.joinToString("\n") { line ->
-            if (line.isSelfVoice) "[本人] ${line.sourceText}" else line.sourceText
+            if (line.isSelfVoice) "$selfTag${line.sourceText}" else line.sourceText
         }
         val fixedSrc = buildString {
             if (committedSrc.isNotEmpty()) append(committedSrc)

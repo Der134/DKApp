@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.dkapp.data.ocr.OfflineGlossaryOcr
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.nlp.GlossaryEntry
+import com.dkapp.ui.DkTheme
 import kotlinx.coroutines.launch
 
 /**
@@ -60,13 +61,14 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun GlossaryOcrSheet(
-    title: String = "拍照 / 识图注入会议术语",
+    title: String? = null,
     defaultSavePersistent: Boolean = false,
     onRecognizeUri: suspend (Uri) -> OfflineOcrExtraction,
     onImageCaptured: (Uri) -> Unit = {},
     onConfirmTerms: (entries: List<GlossaryEntry>, savePersistent: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val s = DkTheme.strings
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -96,7 +98,7 @@ fun GlossaryOcrSheet(
                     selectedCandidates.addAll(res.candidateProperNouns.take(12))
                 }
                 .onFailure { err ->
-                    ocrError = "离线 OCR 识别失败: ${err.message}"
+                    ocrError = "${s.ocrFailPrefix}${err.message}"
                 }
             isProcessing = false
         }
@@ -152,11 +154,11 @@ fun GlossaryOcrSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = title,
+                    text = title ?: s.ocrDefaultTitle,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(onClick = onDismiss) { Text(s.cancel) }
             }
 
             Row(
@@ -172,14 +174,14 @@ fun GlossaryOcrSheet(
                     modifier = Modifier.weight(1f),
                     enabled = !isProcessing
                 ) {
-                    Text("拍照识词（支持长焦）", fontSize = 13.sp)
+                    Text(s.ocrTakePhoto, fontSize = 13.sp)
                 }
                 OutlinedButton(
                     onClick = { galleryLauncher.launch(arrayOf("image/*")) },
                     modifier = Modifier.weight(1f),
                     enabled = !isProcessing
                 ) {
-                    Text("相册选图识别", fontSize = 13.sp)
+                    Text(s.ocrPickGallery, fontSize = 13.sp)
                 }
             }
 
@@ -189,7 +191,7 @@ fun GlossaryOcrSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Text("正在离线识别图像中的丹麦语术语...", fontSize = 13.sp)
+                    Text(s.ocrProcessing, fontSize = 13.sp)
                 }
             }
 
@@ -210,12 +212,12 @@ fun GlossaryOcrSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "离线 OCR 用时 ${"%.0f".format(res.elapsedMs)} ms · 点选要注入的候选词（点按可填入下方精修中文释义）",
+                            text = s.ocrDoneHintFmt.format(res.elapsedMs),
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.primary
                         )
                         if (res.candidateProperNouns.isEmpty()) {
-                            Text("未提取到大写专名/缩写，可在下方手动补录。", fontSize = 12.sp)
+                            Text(s.ocrNoNouns, fontSize = 12.sp)
                         } else {
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -240,7 +242,7 @@ fun GlossaryOcrSheet(
                         }
                         if (res.fullText.isNotBlank()) {
                             Text(
-                                text = "原始文本摘录: ${res.fullText.take(180).replace("\n", " ")}",
+                                text = "${s.ocrRawExcerptPrefix}${res.fullText.take(180).replace("\n", " ")}",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -250,7 +252,7 @@ fun GlossaryOcrSheet(
             }
 
             HorizontalDivider()
-            Text("精修术语 / 别名绑定（可选）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(s.ocrRefineHeader, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -259,14 +261,14 @@ fun GlossaryOcrSheet(
                 OutlinedTextField(
                     value = draftDanish,
                     onValueChange = { draftDanish = it },
-                    label = { Text("丹麦语词条", fontSize = 12.sp) },
+                    label = { Text(s.ocrTermLabel, fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedTextField(
                     value = draftChinese,
                     onValueChange = { draftChinese = it },
-                    label = { Text("指定中文译法", fontSize = 12.sp) },
+                    label = { Text(s.ocrZhLabel, fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -280,7 +282,7 @@ fun GlossaryOcrSheet(
                 OutlinedTextField(
                     value = draftAliases,
                     onValueChange = { draftAliases = it },
-                    label = { Text("ASR 易混错别名（逗号分隔）", fontSize = 12.sp) },
+                    label = { Text(s.ocrAliasLabel, fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -289,7 +291,7 @@ fun GlossaryOcrSheet(
                     enabled = draftDanish.isNotBlank(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp)
                 ) {
-                    Text("+ 添加", fontSize = 12.sp)
+                    Text(s.ocrAddManual, fontSize = 12.sp)
                 }
             }
 
@@ -318,7 +320,7 @@ fun GlossaryOcrSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("同时保存到永久常用术语库", fontSize = 13.sp)
+                Text(s.ocrSavePersistent, fontSize = 13.sp)
                 Switch(
                     checked = savePersistent,
                     onCheckedChange = { savePersistent = it }
@@ -353,7 +355,7 @@ fun GlossaryOcrSheet(
                     .fillMaxWidth()
                     .height(50.dp)
             ) {
-                Text("确认注入词表 ($totalMergedCount 项)", fontWeight = FontWeight.Bold)
+                Text(s.ocrConfirmInjectFmt.format(totalMergedCount), fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(8.dp))
         }

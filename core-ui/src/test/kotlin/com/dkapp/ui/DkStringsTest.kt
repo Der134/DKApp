@@ -1,0 +1,45 @@
+package com.dkapp.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DkStringsTest {
+
+    @Test
+    fun `language normalization handles en zh and invalid values`() {
+        assertEquals(AppUiLanguage.EN, AppUiLanguage.fromCode("en"))
+        assertEquals(AppUiLanguage.EN, AppUiLanguage.fromCode("EN"))
+        assertEquals(AppUiLanguage.ZH, AppUiLanguage.fromCode("zh"))
+        assertEquals(AppUiLanguage.ZH, AppUiLanguage.fromCode(null))
+        assertEquals(AppUiLanguage.ZH, AppUiLanguage.fromCode("da"))
+    }
+
+    @Test
+    fun `both ZH and EN dictionaries have non-blank entries`() {
+        listOf(DkStringsZh, DkStringsEn).forEach { dict ->
+            assertTrue(dict.settingsTitle.isNotBlank())
+            assertTrue(dict.drawerLanguageSection.isNotBlank())
+            assertTrue(dict.emptySubtitleOffline.isNotBlank())
+            assertTrue(dict.reviewExportTitle.isNotBlank())
+            assertTrue(dict.benchTitle.isNotBlank())
+        }
+        assertNotEquals(DkStringsZh.sourceMic, DkStringsEn.sourceMic)
+        assertNotEquals(DkStringsZh.statusListening, DkStringsEn.statusListening)
+        assertNotEquals(DkStringsZh.settingsIconsCardTitle, DkStringsEn.settingsIconsCardTitle)
+    }
+
+    @Test
+    fun `language pair badge and source labels map cleanly in both languages`() {
+        assertEquals("丹 → 中", DkStringsZh.langPairBadge("da", "zh"))
+        assertEquals("DA → ZH", DkStringsEn.langPairBadge("da", "zh"))
+        assertEquals("中/英 → 英", DkStringsZh.langPairBadge("zh_en", "en"))
+        assertEquals("ZH/EN → EN", DkStringsEn.langPairBadge("zh_en", "en"))
+
+        assertEquals("系统内录", DkStringsZh.audioSourceLabel("PLAYBACK"))
+        assertEquals("System Audio", DkStringsEn.audioSourceLabel("PLAYBACK"))
+        assertEquals("免提通话", DkStringsZh.audioSourceLabel("CALL_SPEAKER"))
+        assertEquals("Speakerphone", DkStringsEn.audioSourceLabel("CALL_SPEAKER"))
+    }
+}

@@ -63,6 +63,7 @@ import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
+import com.dkapp.ui.DkTheme
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,6 +74,7 @@ fun BenchmarkLabScreen(
     initialTab: Int = 0,
     onBack: (() -> Unit)? = null
 ) {
+    val s = DkTheme.strings
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val stressState by StressTestCoordinator.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -120,13 +122,13 @@ fun BenchmarkLabScreen(
                 navigationIcon = {
                     if (onBack != null) {
                         TextButton(onClick = onBack) {
-                            Text("← 返回")
+                            Text(s.back)
                         }
                     }
                 },
                 title = {
                     Column {
-                        Text("DKApp M1 Benchmark Lab", fontWeight = FontWeight.Bold)
+                        Text(s.benchTitle, fontWeight = FontWeight.Bold)
                         val mem = stressState.latestMemory ?: uiState.currentMemory
                         val therm = stressState.latestThermal ?: uiState.currentThermal
                         val sub = buildString {
@@ -148,7 +150,7 @@ fun BenchmarkLabScreen(
                         },
                         modifier = Modifier.padding(end = 8.dp)
                     ) {
-                        Text("刷新")
+                        Text(s.refresh)
                     }
                 }
             )
@@ -163,17 +165,17 @@ fun BenchmarkLabScreen(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("模型管理") }
+                    text = { Text(s.benchTabModels) }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("单体体检") }
+                    text = { Text(s.benchTabSingle) }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    text = { Text("并发压测") }
+                    text = { Text(s.benchTabStress) }
                 )
             }
 
@@ -247,6 +249,7 @@ private fun ModelsTab(
     onImportFolder: () -> Unit,
     onComputeSha: () -> Unit
 ) {
+    val s = DkTheme.strings
     val overview = uiState.overview
     LazyColumn(
         modifier = Modifier
@@ -257,17 +260,17 @@ private fun ModelsTab(
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("纯离线模型状态与目录（零 INTERNET 权限）", fontWeight = FontWeight.SemiBold)
-                    val vadLabel = if (overview?.sileroVadBuiltIn == true) "已内置 APK (silero_vad.onnx)" else "缺失"
+                    Text(s.benchModelsCardTitle, fontWeight = FontWeight.SemiBold)
+                    val vadLabel = if (overview?.sileroVadBuiltIn == true) s.benchVadBuiltIn else s.missing
                     Text("• Silero VAD v5: $vadLabel", style = MaterialTheme.typography.bodySmall)
                     Text(
-                        "• ADB 推入目录: ${overview?.externalModelsRoot?.absolutePath ?: "-"}",
+                        "• ADB Dir: ${overview?.externalModelsRoot?.absolutePath ?: "-"}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = onImportFolder) {
-                            Text("SAF 导入整个 models 目录")
+                            Text(s.benchImportFolderBtn)
                         }
                     }
                     uiState.importStatusText?.let {
@@ -304,7 +307,7 @@ private fun ModelsTab(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                if (st.ready) "就绪" else if (st.slot.requiredForCore) "缺失" else "可选",
+                                if (st.ready) s.okReady else if (st.slot.requiredForCore) s.missing else s.optional,
                                 color = if (st.ready) Color(0xFF1B5E20) else MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
@@ -312,13 +315,13 @@ private fun ModelsTab(
                         }
                         Text(st.detailText, style = MaterialTheme.typography.bodySmall)
                         Text(
-                            "目录: ${st.activeDir.absolutePath}",
+                            "${st.activeDir.absolutePath}",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { onImportSlotFiles(st.slot) }) {
-                                Text("选择文件导入")
+                                Text(s.benchImportFilesBtn)
                             }
                         }
                     }
@@ -329,7 +332,7 @@ private fun ModelsTab(
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Hy-MT3-1.8B GGUF 量化切换", fontWeight = FontWeight.SemiBold)
+                            Text(s.benchQuantTitle, fontWeight = FontWeight.SemiBold)
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -346,7 +349,7 @@ private fun ModelsTab(
                                 }
                             }
                             OutlinedButton(onClick = onComputeSha) {
-                                Text("校验当前 GGUF SHA-256")
+                                Text(s.benchVerifyShaBtn)
                             }
                             uiState.sha256Preview?.let {
                                 Text(it, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
@@ -381,6 +384,7 @@ private fun SingleSuiteTab(
     onRunZhEnCompare: () -> Unit,
     onPlayPiper: () -> Unit
 ) {
+    val s = DkTheme.strings
     val busy = uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning || uiState.isZhEnRunning
     LazyColumn(
         modifier = Modifier
@@ -391,23 +395,23 @@ private fun SingleSuiteTab(
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("全模型单体体检（当前默认 ASR=${asrThreads}核, MT=${mtThreads}核）", fontWeight = FontWeight.SemiBold)
+                    Text(s.benchSingleTitleFmt.format(asrThreads, mtThreads), fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedButton(onClick = onPickAudio) {
-                            Text(if (uiState.customAudioUri == null) "换丹麦语音频" else "已选丹麦语音频")
+                            Text(if (uiState.customAudioUri == null) s.benchPickDaAudio else s.benchPickedDaAudio)
                         }
                         if (uiState.customAudioUri != null) {
-                            OutlinedButton(onClick = onResetAudio) { Text("恢复丹麦样本") }
+                            OutlinedButton(onClick = onResetAudio) { Text(s.benchResetDaAudio) }
                         }
                         OutlinedButton(onClick = onPickImage) {
-                            Text(if (uiState.customImageUri == null) "换自定义图片" else "已选自定义图")
+                            Text(if (uiState.customImageUri == null) s.benchPickImage else s.benchPickedImage)
                         }
                         if (uiState.customImageUri != null) {
-                            OutlinedButton(onClick = onResetImage) { Text("恢复内置PNG") }
+                            OutlinedButton(onClick = onResetImage) { Text(s.benchResetImage) }
                         }
                     }
                     FlowRow(
@@ -419,19 +423,19 @@ private fun SingleSuiteTab(
                             onClick = onRunAll,
                             enabled = !busy
                         ) {
-                            Text(if (uiState.isSingleRunning) "体检运行中..." else "一键全量 8 模块体检")
+                            Text(if (uiState.isSingleRunning) s.benchRunAllRunning else s.benchRunAllBtn)
                         }
                         OutlinedButton(
                             onClick = onRunCompare,
                             enabled = !busy
                         ) {
-                            Text(if (uiState.isComparisonRunning) "对比运行中..." else "Hy-MT3 Q4/Q8 对比")
+                            Text(if (uiState.isComparisonRunning) s.benchCompareRunning else s.benchCompareQ4Q8Btn)
                         }
                         OutlinedButton(
                             onClick = onRunRefine7b,
                             enabled = !busy
                         ) {
-                            Text(if (uiState.isRefine7bRunning) "7B 精校单测中..." else "单测 Hy-MT3-7B 精校")
+                            Text(if (uiState.isRefine7bRunning) s.benchRun7bRunning else s.benchRun7bBtn)
                         }
                     }
                     if (uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning) {
@@ -492,14 +496,15 @@ private fun ZhEnBenchmarkCard(
     onRunSenseVoiceBench: () -> Unit,
     onRunZhEnCompare: () -> Unit
 ) {
+    val s = DkTheme.strings
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("中英轻量化 ASR 专项跑分（sherpa-onnx INT8 · ${asrThreads} 核）", fontWeight = FontWeight.Bold)
+            Text(s.benchZhEnTitleFmt.format(asrThreads), fontWeight = FontWeight.Bold)
             Text(
                 text = if (uiState.customZhEnAudioUri == null) {
-                    "当前测试音频: 内置中英混说样本 (sample_r2t2_zh_en.m4a)"
+                    "sample_r2t2_zh_en.m4a"
                 } else {
-                    "当前测试音频: 自定义中英导入音频"
+                    s.benchPickedZhEnAudio
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.secondary
@@ -510,11 +515,11 @@ private fun ZhEnBenchmarkCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 OutlinedButton(onClick = onPickZhEnAudio, enabled = !busy) {
-                    Text(if (uiState.customZhEnAudioUri == null) "换中英音频" else "已选中英音频")
+                    Text(if (uiState.customZhEnAudioUri == null) s.benchPickZhEnAudio else s.benchPickedZhEnAudio)
                 }
                 if (uiState.customZhEnAudioUri != null) {
                     OutlinedButton(onClick = onResetZhEnAudio, enabled = !busy) {
-                        Text("恢复内置中英样本")
+                        Text(s.benchResetZhEnAudio)
                     }
                 }
             }
@@ -551,21 +556,21 @@ private fun ZhEnBenchmarkCard(
                     enabled = !busy,
                     contentPadding = btnPadding
                 ) {
-                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.XASR) "X-ASR 运行中..." else "单跑 X-ASR")
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.XASR) "..." else s.benchRunXAsr)
                 }
                 OutlinedButton(
                     onClick = onRunSenseVoiceBench,
                     enabled = !busy,
                     contentPadding = btnPadding
                 ) {
-                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.SENSEVOICE) "SenseVoice 运行中..." else "单跑 SenseVoice")
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.SENSEVOICE) "..." else s.benchRunSenseVoice)
                 }
                 OutlinedButton(
                     onClick = onRunZhEnCompare,
                     enabled = !busy,
                     contentPadding = btnPadding
                 ) {
-                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.COMPARE) "对比运行中..." else "X-ASR vs SenseVoice 对比")
+                    Text(if (uiState.activeZhEnAction == ZhEnBenchAction.COMPARE) "..." else s.benchRunZhEnCompare)
                 }
             }
 
@@ -810,16 +815,17 @@ private fun StressTab(
 
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val s = DkTheme.strings
                         if (!stressState.isRunning) {
                             Button(onClick = onStartStress) {
-                                Text("开始 ${cfg.targetMinutes} 分钟并发压测")
+                                Text(s.benchStressStart)
                             }
                         } else {
                             Button(
                                 onClick = onStopStress,
                                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                             ) {
-                                Text("立即停止压测")
+                                Text(s.benchStressStop)
                             }
                         }
                     }
@@ -843,13 +849,14 @@ private fun StressTab(
                     stressState.errorMessage?.let {
                         Text("错误: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
+                    val s = DkTheme.strings
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        OutlinedButton(onClick = onExportJson) { Text("导出 JSON 报告") }
-                        OutlinedButton(onClick = onExportMd) { Text("导出 Markdown 报告") }
+                        OutlinedButton(onClick = onExportJson) { Text(s.benchExportJson) }
+                        OutlinedButton(onClick = onExportMd) { Text(s.benchExportMd) }
                     }
                     uiState.exportedFiles?.let { files ->
                         Text(

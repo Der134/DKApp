@@ -1,5 +1,8 @@
 package com.dkapp.ui
 
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Shader
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -25,8 +28,8 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
@@ -156,15 +159,17 @@ fun DkShimmerProgressBar(
             .drawWithCache {
                 val radius = CornerRadius(size.height / 2f, size.height / 2f)
                 val highlightWidth = (size.width * 0.28f).coerceAtLeast(36.dp.toPx())
-                val shimmerBrush = Brush.horizontalGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        Color.White.copy(alpha = 0.55f),
-                        Color.Transparent
-                    ),
-                    startX = 0f,
-                    endX = highlightWidth
+                val shimmerShader = LinearGradient(
+                    0f,
+                    0f,
+                    highlightWidth,
+                    0f,
+                    intArrayOf(0x00FFFFFF, 0x8CFFFFFF.toInt(), 0x00FFFFFF),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
                 )
+                val shimmerBrush = ShaderBrush(shimmerShader)
+                val shimmerMatrix = Matrix()
                 onDrawBehind {
                     drawRoundRect(color = track, size = size, cornerRadius = radius)
                     val fillFraction = progress?.coerceIn(0.04f, 1f)
@@ -182,6 +187,8 @@ fun DkShimmerProgressBar(
                             val drawLeft = xOffset.coerceAtLeast(0f)
                             val drawRight = clipRight.coerceAtMost(fillW)
                             if (drawRight > drawLeft) {
+                                shimmerMatrix.setTranslate(xOffset, 0f)
+                                shimmerShader.setLocalMatrix(shimmerMatrix)
                                 drawRoundRect(
                                     brush = shimmerBrush,
                                     topLeft = Offset(drawLeft, 0f),
@@ -198,6 +205,14 @@ fun DkShimmerProgressBar(
                         if (drawRight > drawLeft) {
                             drawRoundRect(
                                 color = accent,
+                                topLeft = Offset(drawLeft, 0f),
+                                size = Size(drawRight - drawLeft, size.height),
+                                cornerRadius = radius
+                            )
+                            shimmerMatrix.setTranslate(x, 0f)
+                            shimmerShader.setLocalMatrix(shimmerMatrix)
+                            drawRoundRect(
+                                brush = shimmerBrush,
                                 topLeft = Offset(drawLeft, 0f),
                                 size = Size(drawRight - drawLeft, size.height),
                                 cornerRadius = radius
@@ -351,7 +366,7 @@ fun VoiceprintCalibrationRing(
             )
         } else if (!isEnrolled) {
             Text(
-                text = "5 秒",
+                text = DkTheme.strings.voiceprintFiveSec,
                 style = DkType.meta.copy(fontSize = 13.sp),
                 color = c.inkMuted
             )

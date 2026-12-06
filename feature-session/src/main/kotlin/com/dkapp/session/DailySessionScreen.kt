@@ -100,7 +100,10 @@ import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
 import com.dkapp.nlp.DanishEntity
 import com.dkapp.ui.AcousticLevelHairline
+import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkEntityPill
+import com.dkapp.ui.DkStrings
+import com.dkapp.ui.DkStringsZh
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
 import com.dkapp.ui.SilkOrb
@@ -118,19 +121,20 @@ internal data class PromptDockSpec(
 
 internal fun resolvePromptDockAction(
     sourceLang: SpokenLanguage,
-    targetLang: SpokenLanguage
+    targetLang: SpokenLanguage,
+    strings: DkStrings = DkStringsZh
 ): PromptDockSpec {
     return if (sourceLang == SpokenLanguage.DA || targetLang == SpokenLanguage.DA) {
         PromptDockSpec(
             targetLang = SpokenLanguage.DA,
             glyphText = "Da",
-            labelText = "说丹麦语\n大字提词"
+            labelText = strings.dockPromptDaLabel
         )
     } else {
         PromptDockSpec(
             targetLang = SpokenLanguage.EN,
             glyphText = "En",
-            labelText = "说英语\n大字提词"
+            labelText = strings.dockPromptEnLabel
         )
     }
 }
@@ -170,6 +174,7 @@ fun DailySessionScreen(
     val isAnimFrozen = state.isScreenOff || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
@@ -375,7 +380,7 @@ fun DailySessionScreen(
                     contentColor = c.ink
                 ) {
                     Text(
-                        text = if (unseenCount > 0) "回到底部 ($unseenCount)" else "回到底部",
+                        text = if (unseenCount > 0) s.scrollToBottomUnseen.format(unseenCount) else s.scrollToBottom,
                         modifier = Modifier.padding(horizontal = 14.dp),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
@@ -388,6 +393,8 @@ fun DailySessionScreen(
     if (showControlDrawer) {
         SessionControlDrawerSheet(
             state = state,
+            currentLanguage = DkTheme.language,
+            onSelectLanguage = { lang -> coordinator.setUiLanguage(lang.code) },
             onSelectAudioSource = { src ->
                 showControlDrawer = false
                 coordinator.switchAudioSource(src)
@@ -463,21 +470,21 @@ fun DailySessionScreen(
     inspectedEntity?.let { ent ->
         AlertDialog(
             onDismissRequest = { inspectedEntity = null },
-            title = { Text("丹麦语确定性解析 (${ent.type.name})") },
+            title = { Text(s.entityDialogTitlePrefix.format(ent.type.name)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("原始识别表达: ${ent.rawDanish}")
+                    Text(s.entityRawLabel.format(ent.rawDanish))
                     Text(
-                        "标准换算结果: ${ent.normalizedDisplay}",
+                        s.entityNormalizedLabel.format(ent.normalizedDisplay),
                         fontWeight = FontWeight.Bold,
                         color = c.accent
                     )
                     if (!ent.cnyApprox.isNullOrBlank()) {
-                        Text("离线参考折算: ${ent.cnyApprox}（1 DKK ≈ ${state.settings.dkkToCnyRate} CNY）")
+                        Text(s.entityCnyApproxLabel.format(ent.cnyApprox, state.settings.dkkToCnyRate.toString()))
                     }
                     if (ent.isClockTrap) {
                         Text(
-                            "时钟规则提示：丹麦语 halv <N> 指「(N-1):30」，送入 Hy-MT3 前已在内部副本自动预归一化以防直译偏差。",
+                            s.entityClockTrapHint,
                             fontSize = 12.sp,
                             color = c.inkMuted
                         )
@@ -485,14 +492,14 @@ fun DailySessionScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { inspectedEntity = null }) { Text("知道了") }
+                TextButton(onClick = { inspectedEntity = null }) { Text(s.gotIt) }
             }
         )
     }
 
     if (showRuntimeOcrSheet) {
         GlossaryOcrSheet(
-            title = "会中补拍白板 / 注入新词",
+            title = s.runtimeOcrTitle,
             defaultSavePersistent = false,
             onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
             onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
@@ -534,14 +541,11 @@ private fun DailyTopBar(
     onOpenDrawer: () -> Unit
 ) {
     val c = DkTheme.colors
-    val sourceShort = when (state.activeAudioSource) {
-        AudioSources.PLAYBACK -> "系统内录"
-        AudioSources.CALL_SPEAKER -> "免提通话"
-        else -> "麦克风"
-    }
+    val s = DkTheme.strings
+    val sourceShort = s.audioSourceLabel(state.activeAudioSource)
     val modeShort = when {
-        state.isMeetingUpgraded -> if (state.isCamppLoaded) "会议 · CAM++" else "会议 · 挂载中"
-        else -> "日常"
+        state.isMeetingUpgraded -> if (state.isCamppLoaded) s.modeMeetingCampp else s.modeMeetingLoading
+        else -> s.modeDailyShort
     }
     val statusDotColor = when {
         state.isRecordingActive && !state.isPaused -> c.accent
@@ -585,7 +589,7 @@ private fun DailyTopBar(
             )
             if (state.outdoorNoiseReduction) {
                 Text(
-                    text = "抗噪",
+                    text = s.nrShortBadge,
                     fontSize = 11.sp,
                     color = c.accent,
                     maxLines = 1
@@ -617,7 +621,7 @@ private fun DailyTopBar(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
-                    text = TrilingualLanguageRouter.pairBadge(state.sourceLang, state.targetLang),
+                    text = s.langPairBadge(state.sourceLang.code, state.targetLang.code),
                     style = DkType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     color = c.ink,
                     maxLines = 1
@@ -640,7 +644,7 @@ private fun DailyTopBar(
                 .clickable(onClick = onLaunchOverlay)
                 .semantics {
                     role = Role.Button
-                    contentDescription = "悬浮窗"
+                    contentDescription = s.cdOverlayButton
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -672,7 +676,7 @@ private fun DailyTopBar(
                 .clickable(onClick = onOpenDrawer)
                 .semantics {
                     role = Role.Button
-                    contentDescription = "更多控制"
+                    contentDescription = s.cdMoreControls
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -698,11 +702,12 @@ private fun TransientStatusNotice(
     onDismissError: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val noticeText = when {
         !errorMessage.isNullOrBlank() -> errorMessage
-        isAsrMuted -> "外放播放中 · 实时识别已自动静音防回录"
-        isThermalMtPaused -> "设备温控保护中 · 已保底 M4A 录音并暂存 $pendingCatchUpCount 句待降温补译"
-        isWarming -> "离线声学/翻译引擎预热中..."
+        isAsrMuted -> s.noticeAsrMuted
+        isThermalMtPaused -> "${s.thermalPausePrefix}$pendingCatchUpCount${s.thermalPauseSuffix}"
+        isWarming -> s.noticeWarmingModels
         else -> null
     } ?: return
 
@@ -739,7 +744,7 @@ private fun TransientStatusNotice(
                     onClick = onDismissError,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 ) {
-                    Text("关闭", fontSize = 12.sp, color = c.ink)
+                    Text(s.close, fontSize = 12.sp, color = c.ink)
                 }
             }
         }
@@ -756,6 +761,7 @@ private fun EmptyBilingualStage(
     onOpenPreMeeting: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -768,9 +774,9 @@ private fun EmptyBilingualStage(
         ) {
             Text(
                 text = when {
-                    !hasMicPermission -> "需要麦克风权限以开启日常听译"
-                    isRecording -> "正在聆听${sourceLang.displayName}..."
-                    else -> "准备就绪 · 轻触下方丝光球开始"
+                    !hasMicPermission -> s.emptyNeedMicTitle
+                    isRecording -> s.emptyListeningPrefix.format(s.langName(sourceLang.code))
+                    else -> s.emptyIdleReady
                 },
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Medium,
@@ -778,7 +784,7 @@ private fun EmptyBilingualStage(
                 textAlign = TextAlign.Center
             )
             Text(
-                text = "100% 纯离线端侧推理 · 中/英/丹三语互译 · halv 时钟陷阱 · uge 周数与 DKK 折算",
+                text = s.emptySubtitleOffline,
                 fontSize = 13.sp,
                 lineHeight = 20.sp,
                 color = c.inkMuted,
@@ -790,7 +796,7 @@ private fun EmptyBilingualStage(
                     modifier = Modifier.heightIn(min = 44.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
                 ) {
-                    Text("授予麦克风权限并开录")
+                    Text(s.emptyGrantMicButton)
                 }
             } else if (!isRecording) {
                 Spacer(Modifier.height(4.dp))
@@ -800,14 +806,14 @@ private fun EmptyBilingualStage(
                         modifier = Modifier.heightIn(min = 42.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
                     ) {
-                        Text("开始日常听译", fontSize = 13.sp)
+                        Text(s.emptyStartDailyButton, fontSize = 13.sp)
                     }
                     OutlinedButton(
                         onClick = onOpenPreMeeting,
                         modifier = Modifier.heightIn(min = 42.dp),
                         border = BorderStroke(1.dp, c.pillBorder)
                     ) {
-                        Text("会前准备", fontSize = 13.sp, color = c.inkSecondary)
+                        Text(s.emptyPreMeetingButton, fontSize = 13.sp, color = c.inkSecondary)
                     }
                 }
             }
@@ -825,6 +831,7 @@ private fun PinnedEntitiesBar(
     onDismissEntity: (String) -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -841,7 +848,7 @@ private fun PinnedEntitiesBar(
                 .clickable(onClick = onToggleExpand)
         ) {
             Text(
-                text = if (expanded) "实参 ${pinned.size} ▾" else "实参 ${pinned.size} ▸",
+                text = if (expanded) "${s.pinnedBarLabel} ${pinned.size} ▾" else "${s.pinnedBarLabel} ${pinned.size} ▸",
                 style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
                 color = c.accent,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -869,7 +876,7 @@ private fun PinnedEntitiesBar(
             }
         } else {
             Text(
-                text = "已折叠 ${pinned.size} 条会议重点",
+                text = s.pinnedFoldedSuffix.format(pinned.size),
                 fontSize = 12.sp,
                 color = c.inkMuted,
                 maxLines = 1,
@@ -882,6 +889,7 @@ private fun PinnedEntitiesBar(
 @Composable
 private fun KeywordAlertBanner(keyword: String, onDismiss: () -> Unit) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     Surface(
         color = c.warm.copy(alpha = 0.14f),
         border = BorderStroke(1.dp, c.warm.copy(alpha = 0.45f)),
@@ -898,7 +906,7 @@ private fun KeywordAlertBanner(keyword: String, onDismiss: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "点名提醒 · 「$keyword」",
+                text = s.keywordAlertPrefix.format(keyword),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = c.warm,
@@ -908,7 +916,7 @@ private fun KeywordAlertBanner(keyword: String, onDismiss: () -> Unit) {
                 onClick = onDismiss,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
             ) {
-                Text("知道了", fontSize = 12.sp, color = c.warm)
+                Text(s.gotIt, fontSize = 12.sp, color = c.warm)
             }
         }
     }
@@ -929,6 +937,7 @@ private fun BilingualUtteranceRow(
     onRedecodeClick: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val utt = item.entity
     val spkName = speaker?.displayName ?: SpeakerClusteringEngine.defaultDisplayName(utt.speakerClusterId)
     val isSameLang = utt.translationState == TranslationStates.SAME_LANG
@@ -982,14 +991,14 @@ private fun BilingualUtteranceRow(
             )
             if (isSameLang) {
                 Text(
-                    text = "同语 · 免译",
+                    text = s.sameLangBadge,
                     style = DkType.meta.copy(fontSize = 11.sp),
                     color = c.inkMuted
                 )
             }
             if (utt.isKeywordAlerted) {
                 Text(
-                    text = "点名",
+                    text = s.keywordBadge,
                     style = DkType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
                     color = c.warm
                 )
@@ -997,7 +1006,7 @@ private fun BilingualUtteranceRow(
             Spacer(Modifier.weight(1f))
             if (utt.isLowConfidence) {
                 Text(
-                    text = if (isRedecoding) "扩窗精解中..." else "重解此句",
+                    text = if (isRedecoding) s.redecodingLabel else s.redecodeLabel,
                     fontSize = 11.5.sp,
                     color = c.warm,
                     modifier = Modifier.clickable(enabled = !isRedecoding, onClick = onRedecodeClick)
@@ -1050,7 +1059,7 @@ private fun BilingualUtteranceRow(
                         color = c.accent
                     )
                     Text(
-                        text = if (utt.chineseTranslation.isNotBlank()) utt.chineseTranslation else "离线翻译中...",
+                        text = if (utt.chineseTranslation.isNotBlank()) utt.chineseTranslation else s.pendingTranslation,
                         style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
                         color = c.inkMuted
                     )
@@ -1058,7 +1067,7 @@ private fun BilingualUtteranceRow(
             }
             else -> {
                 Text(
-                    text = utt.chineseTranslation.ifBlank { "（无译文输出）" },
+                    text = utt.chineseTranslation.ifBlank { s.emptyTranslationPlaceholder },
                     style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
                     color = if (isCurrentFocus) c.ink else c.inkHistoryTgt,
                     modifier = Modifier.padding(top = 2.dp)
@@ -1091,6 +1100,7 @@ private fun LiveDraftRow(
     sourceLang: SpokenLanguage
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val fullSrc = (draft.fixedPreview + draft.provisionalSuffix).ifBlank { draft.danishPreview }
     val isLatinSrc = remember(fullSrc, sourceLang) {
         TrilingualLanguageRouter.detectDominantLanguage(fullSrc, sourceLang) != SpokenLanguage.ZH
@@ -1104,7 +1114,7 @@ private fun LiveDraftRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "实时 · 进行中",
+                text = s.liveDraftBadge,
                 style = DkType.meta.copy(fontSize = 11.5.sp),
                 color = c.accent
             )
@@ -1158,6 +1168,7 @@ private fun DailyBottomDock(
     onStopOrFinish: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val isMeetingBar = state.isMeetingUpgraded && state.isSessionRunning
     val isListening = hasMicPermission && state.isRecordingActive && !state.isPaused
     val orbMode = when {
@@ -1166,12 +1177,12 @@ private fun DailyBottomDock(
         else -> SilkOrbMode.LISTENING
     }
     val orbDesc = when (orbMode) {
-        SilkOrbMode.IDLE -> if (!hasMicPermission) "授权并开始" else "开始听译"
-        SilkOrbMode.LISTENING -> "暂停听译"
-        SilkOrbMode.PAUSED -> "继续听译"
+        SilkOrbMode.IDLE -> if (!hasMicPermission) s.orbCdGrantStart else s.orbCdStart
+        SilkOrbMode.LISTENING -> s.orbCdPause
+        SilkOrbMode.PAUSED -> s.orbCdResume
     }
-    val promptDock = remember(state.sourceLang, state.targetLang) {
-        resolvePromptDockAction(state.sourceLang, state.targetLang)
+    val promptDock = remember(state.sourceLang, state.targetLang, s) {
+        resolvePromptDockAction(state.sourceLang, state.targetLang, s)
     }
 
     Surface(color = c.bg) {
@@ -1196,8 +1207,8 @@ private fun DailyBottomDock(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DockSideActionButton(
-                    glyph = if (isMeetingBar) "OCR" else "8″",
-                    label = if (isMeetingBar) "补拍\n白板" else "慢放\n救急",
+                    glyph = if (isMeetingBar) s.dockOcrGlyph else s.dockSlowGlyph,
+                    label = if (isMeetingBar) s.dockOcrLabel else s.dockSlowLabel,
                     onClick = if (isMeetingBar) onOpenRuntimeOcr else onSlowReplay,
                     modifier = Modifier.weight(1f)
                 )
@@ -1224,9 +1235,9 @@ private fun DailyBottomDock(
                         SessionElapsedText(coordinator = coordinator, color = c.inkSecondary)
                         Text(
                             text = when (orbMode) {
-                                SilkOrbMode.LISTENING -> "聆听"
-                                SilkOrbMode.PAUSED -> "暂停"
-                                SilkOrbMode.IDLE -> if (!hasMicPermission) "待授权" else "待机"
+                                SilkOrbMode.LISTENING -> s.statusListening
+                                SilkOrbMode.PAUSED -> s.statusPaused
+                                SilkOrbMode.IDLE -> if (!hasMicPermission) s.statusWaitPerm else s.statusStandby
                             },
                             style = DkType.meta.copy(fontSize = 12.sp),
                             color = if (orbMode == SilkOrbMode.PAUSED) c.warm else c.inkMuted
@@ -1248,7 +1259,7 @@ private fun DailyBottomDock(
                                 .clickable(onClick = onStopOrFinish)
                         ) {
                             Text(
-                                text = if (state.isMeetingUpgraded) "结束并复盘" else "结束本场",
+                                text = if (state.isMeetingUpgraded) s.endAndReviewBtn else s.endSessionBtn,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = c.warm,
@@ -1259,10 +1270,10 @@ private fun DailyBottomDock(
                 }
 
                 DockSideActionButton(
-                    glyph = if (isMeetingBar) "Fin" else promptDock.glyphText,
+                    glyph = if (isMeetingBar) s.dockFinishGlyph else promptDock.glyphText,
                     label = when {
-                        state.isRefiningSpeakers -> "聚类\n精修中"
-                        isMeetingBar -> "完成\n复盘"
+                        state.isRefiningSpeakers -> s.dockClusteringLabel
+                        isMeetingBar -> s.dockFinishLabel
                         else -> promptDock.labelText
                     },
                     enabled = !state.isRefiningSpeakers,
@@ -1333,6 +1344,8 @@ private fun SessionElapsedText(
 @Composable
 private fun SessionControlDrawerSheet(
     state: DailySessionUiState,
+    currentLanguage: AppUiLanguage,
+    onSelectLanguage: (AppUiLanguage) -> Unit,
     onSelectAudioSource: (String) -> Unit,
     onUpgradeMeeting: () -> Unit,
     onOpenPreMeeting: () -> Unit,
@@ -1344,6 +1357,7 @@ private fun SessionControlDrawerSheet(
     onDismiss: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1359,8 +1373,56 @@ private fun SessionControlDrawerSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = s.drawerLanguageSection,
+                    style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
+                    color = c.inkMuted,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = c.pillBg,
+                    border = BorderStroke(1.dp, c.pillBorder)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        listOf(
+                            AppUiLanguage.ZH to s.drawerLangZh,
+                            AppUiLanguage.EN to s.drawerLangEn
+                        ).forEach { (lang, label) ->
+                            val selected = currentLanguage == lang
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 32.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) c.accent.copy(alpha = 0.24f) else Color.Transparent)
+                                    .clickable { onSelectLanguage(lang) }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) c.ink else c.inkMuted,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Text(
-                text = "采集音源",
+                text = s.drawerAudioSection,
                 style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
                 color = c.inkMuted,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
@@ -1377,9 +1439,9 @@ private fun SessionControlDrawerSheet(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     listOf(
-                        AudioSources.MIC to "麦克风",
-                        AudioSources.PLAYBACK to "系统内录",
-                        AudioSources.CALL_SPEAKER to "免提通话"
+                        AudioSources.MIC to s.sourceMic,
+                        AudioSources.PLAYBACK to s.sourcePlayback,
+                        AudioSources.CALL_SPEAKER to s.sourceCallSpeaker
                     ).forEach { (srcKey, label) ->
                         val selected = state.activeAudioSource == srcKey
                         Surface(
@@ -1395,10 +1457,11 @@ private fun SessionControlDrawerSheet(
                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)) {
                                 Text(
                                     text = label,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                     color = if (selected) c.ink else c.inkMuted,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -1408,7 +1471,7 @@ private fun SessionControlDrawerSheet(
 
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "本场",
+                text = s.drawerSessionSection,
                 style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
                 color = c.inkMuted,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
@@ -1416,15 +1479,15 @@ private fun SessionControlDrawerSheet(
 
             if (!state.isSessionRunning) {
                 DrawerRowItem(
-                    title = "会前准备 · 新建会议",
-                    subtitle = "拍照提取议程术语，预设发言人与提醒词",
+                    title = s.drawerPreMeetingTitle,
+                    subtitle = s.drawerPreMeetingSub,
                     trailing = "›",
                     onClick = onOpenPreMeeting
                 )
             } else if (!state.isMeetingUpgraded) {
                 DrawerRowItem(
-                    title = "转为会议",
-                    subtitle = "挂载 CAM++ 声纹聚类，底栏切换为补拍 / 复盘",
+                    title = s.drawerUpgradeMeetingTitle,
+                    subtitle = s.drawerUpgradeMeetingSub,
                     trailing = "›",
                     onClick = onUpgradeMeeting
                 )
@@ -1440,7 +1503,7 @@ private fun SessionControlDrawerSheet(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("星标本场", fontSize = 15.sp, color = c.ink, modifier = Modifier.weight(1f))
+                    Text(s.drawerStarSession, fontSize = 15.sp, color = c.ink, modifier = Modifier.weight(1f))
                     Switch(checked = state.isStarred, onCheckedChange = { onToggleStar() })
                 }
             }
@@ -1455,25 +1518,25 @@ private fun SessionControlDrawerSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("户外抗噪", fontSize = 15.sp, color = c.ink)
-                    Text("80 Hz 高通防风 · 抬高 VAD 门限", fontSize = 12.sp, color = c.inkMuted)
+                    Text(s.drawerOutdoorNrTitle, fontSize = 15.sp, color = c.ink)
+                    Text(s.drawerOutdoorNrSub, fontSize = 12.sp, color = c.inkMuted)
                 }
                 Switch(checked = state.outdoorNoiseReduction, onCheckedChange = { onToggleOutdoorNr() })
             }
 
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "前往",
+                text = s.drawerNavSection,
                 style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
                 color = c.inkMuted,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
             )
-            DrawerRowItem(title = "历史与复盘", subtitle = null, trailing = "›", onClick = onOpenHistory)
-            DrawerRowItem(title = "设置与端侧引擎", subtitle = null, trailing = "›", onClick = onOpenSettings)
+            DrawerRowItem(title = s.drawerHistoryRow, subtitle = null, trailing = "›", onClick = onOpenHistory)
+            DrawerRowItem(title = s.drawerSettingsRow, subtitle = null, trailing = "›", onClick = onOpenSettings)
 
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "引擎",
+                text = s.drawerEngineSection,
                 style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
                 color = c.inkMuted,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
@@ -1481,10 +1544,21 @@ private fun SessionControlDrawerSheet(
             val asrDesc = when (state.activeAsrKind) {
                 ActiveAsrKind.PIANISSIMO_DA -> "pianissimo-da INT8"
                 ActiveAsrKind.SENSEVOICE_ZH_EN -> "SenseVoice INT8"
-                ActiveAsrKind.XASR_ZH_EN -> "X-ASR 流式 480ms"
+                ActiveAsrKind.XASR_ZH_EN -> s.xasrStreamLabel
+            }
+            val localizedStatus = if (s.isEnglish) {
+                when {
+                    state.isWarmingModels -> s.noticeWarmingModels
+                    state.isThermalMtPaused -> s.statusPaused
+                    state.isPaused -> s.statusPaused
+                    state.isRecordingActive -> "${s.statusListening} · ${s.okReady}"
+                    else -> s.statusStandby
+                }
+            } else {
+                state.engineReadyStatus
             }
             Text(
-                text = "$asrDesc · Hy-MT3-1.8B ${state.activeQuantTag}\n${state.engineReadyStatus} · 0 网络权限",
+                text = "$asrDesc · Hy-MT3-1.8B ${state.activeQuantTag}\n$localizedStatus · ${s.drawerZeroNetTag}",
                 style = DkType.monoMeta.copy(fontSize = 12.sp, lineHeight = 18.sp),
                 color = c.inkMuted,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
@@ -1504,9 +1578,9 @@ private fun SessionControlDrawerSheet(
                 ) {
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 12.dp)) {
                         Text(
-                            text = if (state.isMeetingUpgraded) "停止并复盘" else "结束本场",
+                            text = if (state.isMeetingUpgraded) s.drawerEndAndReview else s.drawerEndSession,
                             fontSize = 15.sp,
-                            letterSpacing = 1.5.sp,
+                            letterSpacing = if (s.isEnglish) 0.6.sp else 1.5.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.warm
                         )
@@ -1554,6 +1628,7 @@ private fun LanguagePairBottomSheet(
     onDismiss: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedSrc by remember { mutableStateOf(currentSource) }
     var selectedDst by remember { mutableStateOf(currentTarget) }
@@ -1572,9 +1647,9 @@ private fun LanguagePairBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text("三语听译方向（中 · 英 · 丹）", fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.ink)
+            Text(s.langSheetTitle, fontSize = 18.sp, fontWeight = FontWeight.Medium, color = c.ink)
 
-            Text("源语言（自动互斥切换 ASR 引擎）", style = DkType.meta.copy(fontSize = 12.sp), color = c.inkMuted)
+            Text(s.langSheetSrcHeader, style = DkType.meta.copy(fontSize = 12.sp), color = c.inkMuted)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1589,7 +1664,7 @@ private fun LanguagePairBottomSheet(
                             selectedDst = nDst
                         },
                         modifier = Modifier.heightIn(min = 40.dp),
-                        label = { Text(src.displayName, fontSize = 13.sp) },
+                        label = { Text(s.langName(src.code), fontSize = 13.sp) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = c.accent.copy(alpha = 0.22f),
                             selectedLabelColor = c.ink
@@ -1598,7 +1673,7 @@ private fun LanguagePairBottomSheet(
                 }
             }
 
-            Text("目标语言（同语时自动跳过 MT）", style = DkType.meta.copy(fontSize = 12.sp), color = c.inkMuted)
+            Text(s.langSheetDstHeader, style = DkType.meta.copy(fontSize = 12.sp), color = c.inkMuted)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1613,7 +1688,7 @@ private fun LanguagePairBottomSheet(
                             selectedDst = nDst
                         },
                         modifier = Modifier.heightIn(min = 40.dp),
-                        label = { Text(dst.displayName, fontSize = 13.sp) },
+                        label = { Text(s.langName(dst.code), fontSize = 13.sp) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = c.accent.copy(alpha = 0.22f),
                             selectedLabelColor = c.ink
@@ -1632,7 +1707,11 @@ private fun LanguagePairBottomSheet(
                     modifier = Modifier.heightIn(min = 40.dp),
                     border = BorderStroke(1.dp, c.pillBorder)
                 ) {
-                    Text("⇄ 互换方向 (${selectedDst.shortLabel} → ${selectedSrc.shortLabel})", fontSize = 12.5.sp, color = c.inkSecondary)
+                    Text(
+                        s.langSheetSwapPrefix.format(s.langShort(selectedDst.code), s.langShort(selectedSrc.code)),
+                        fontSize = 12.5.sp,
+                        color = c.inkSecondary
+                    )
                 }
             }
 
@@ -1646,7 +1725,7 @@ private fun LanguagePairBottomSheet(
                 colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.bg)
             ) {
                 Text(
-                    text = "切换为 ${TrilingualLanguageRouter.pairBadge(selectedSrc, selectedDst)}",
+                    text = s.langSheetApplyPrefix.format(s.langPairBadge(selectedSrc.code, selectedDst.code)),
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium
                 )
@@ -1664,21 +1743,22 @@ private fun SpeakerRenameDialog(
     onDismiss: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     var input by remember { mutableStateOf(currentName) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("标记说话人真实姓名 ($clusterId)") },
+        title = { Text(s.renameSpeakerTitlePrefix.format(clusterId)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "改名后将锁定该声纹簇与全部历史句归属，会后 HAC 全局声纹精修亦不会覆盖。",
+                    s.renameSpeakerHint,
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    label = { Text("发言人名称") },
+                    label = { Text(s.renameSpeakerLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1689,11 +1769,11 @@ private fun SpeakerRenameDialog(
                 onClick = { onConfirm(input) },
                 enabled = input.isNotBlank()
             ) {
-                Text("确认并锁定")
+                Text(s.renameSpeakerConfirm)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(s.cancel) }
         }
     )
 }

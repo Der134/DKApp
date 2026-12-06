@@ -39,8 +39,14 @@ class AudioSessionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    private var settingsObserverJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isProjectionForeground = false
+
+    private fun isEnglishUi(): Boolean {
+        val provider = application as? DailySessionDependenciesProvider
+        return provider?.appPreferences?.current()?.uiLanguage.equals("en", ignoreCase = true)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -128,28 +134,49 @@ class AudioSessionService : Service() {
         } else {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
+        val isEn = isEnglishUi()
         val title = if (state != null && state.isSessionRunning) {
-            formatTitle(state)
+            formatTitle(state, isEn)
         } else {
-            "DKApp 离线听译已就绪"
+            if (isEn) "DKApp Offline Ready" else "DKApp 离线听译已就绪"
         }
-        val content = state?.let { formatContent(it) } ?: "正在采集语音..."
+        val content = state?.let { formatContent(it, isEn) }
+            ?: if (isEn) "Capturing audio..." else "正在采集语音..."
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildNotification(title = title, content = content, isPaused = state?.isPaused == true),
+            buildNotification(title = title, content = content, isPaused = state?.isPaused == true, isEn = isEn),
             fgsType
         )
     }
 
     private fun observeCoordinatorState(coordinator: DailySessionCoordinator?) {
         if (coordinator == null) return
+        val provider = application as? DailySessionDependenciesProvider
+        if (settingsObserverJob?.isActive != true && provider != null) {
+            settingsObserverJob = scope.launch {
+                var lastEn = isEnglishUi()
+                provider.appPreferences.settings.collectLatest { s ->
+                    val curEn = s.uiLanguage.equals("en", ignoreCase = true)
+                    if (curEn != lastEn) {
+                        lastEn = curEn
+                        val st = coordinator.uiState.value
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(
+                            NOTIFICATION_ID,
+                            buildNotification(formatTitle(st, curEn), formatContent(st, curEn), st.isPaused, curEn)
+                        )
+                    }
+                }
+            }
+        }
         if (observerJob?.isActive == true) return
         observerJob = scope.launch {
             var lastText = ""
             var lastSec = -1L
             var lastPaused: Boolean? = null
             var lastSource = ""
+            var lastEn = isEnglishUi()
             var wasRecording = false
             coordinator.uiState.collectLatest { state ->
                 if (state.isRecordingActive) {
@@ -158,41 +185,57 @@ class AudioSessionService : Service() {
                     stopSelfCleanly()
                     return@collectLatest
                 }
+                val isEn = isEnglishUi()
                 val sec = state.elapsedMs / 1000L
-                val previewZh = formatContent(state)
-                if (sec != lastSec || previewZh != lastText || lastPaused != state.isPaused || lastSource != state.activeAudioSource) {
+                val previewZh = formatContent(state, isEn)
+                if (sec != lastSec || previewZh != lastText || lastPaused != state.isPaused || lastSource != state.activeAudioSource || isEn != lastEn) {
                     lastSec = sec
                     lastText = previewZh
                     lastPaused = state.isPaused
                     lastSource = state.activeAudioSource
+                    lastEn = isEn
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    nm.notify(NOTIFICATION_ID, buildNotification(formatTitle(state), previewZh, state.isPaused))
+                    nm.notify(NOTIFICATION_ID, buildNotification(formatTitle(state, isEn), previewZh, state.isPaused, isEn))
                 }
             }
         }
     }
 
-    private fun formatTitle(state: DailySessionUiState): String {
-        val modeText = if (state.isMeetingUpgraded) "会议模式" else "日常听译"
-        val srcTag = when (state.activeAudioSource) {
-            AudioSources.PLAYBACK -> "系统内录"
-            AudioSources.CALL_SPEAKER -> "免提通话"
-            else -> "麦克风"
+    private fun formatTitle(state: DailySessionUiState, isEn: Boolean): String {
+        val modeText = if (isEn) {
+            if (state.isMeetingUpgraded) "Meeting" else "Daily"
+        } else {
+            if (state.isMeetingUpgraded) "会议模式" else "日常听译"
         }
-        val pauseTag = if (state.isPaused) " · 已暂停" else ""
+        val srcTag = if (isEn) {
+            when (state.activeAudioSource) {
+                AudioSources.PLAYBACK -> "System Audio"
+                AudioSources.CALL_SPEAKER -> "Speakerphone"
+                else -> "Mic"
+            }
+        } else {
+            when (state.activeAudioSource) {
+                AudioSources.PLAYBACK -> "系统内录"
+                AudioSources.CALL_SPEAKER -> "免提通话"
+                else -> "麦克风"
+            }
+        }
+        val pauseTag = if (state.isPaused) (if (isEn) " · Paused" else " · 已暂停") else ""
         return "$modeText · $srcTag · ${formatTimer(state.elapsedMs)}$pauseTag"
     }
 
-    private fun formatContent(state: DailySessionUiState): String {
+    private fun formatContent(state: DailySessionUiState, isEn: Boolean): String {
         return state.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }
             ?: state.liveDraft?.danishPreview?.takeIf { it.isNotBlank() && it != "..." }
             ?: state.utterances.lastOrNull()?.entity?.chineseTranslation?.takeIf { it.isNotBlank() }
-            ?: "等待${state.sourceLang.displayName}语音..."
+            ?: if (isEn) "Listening (${state.sourceLang.code.uppercase()})..." else "等待${state.sourceLang.displayName}语音..."
     }
 
     private fun stopSelfCleanly() {
         observerJob?.cancel()
         observerJob = null
+        settingsObserverJob?.cancel()
+        settingsObserverJob = null
         isProjectionForeground = false
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -201,6 +244,7 @@ class AudioSessionService : Service() {
 
     override fun onDestroy() {
         observerJob?.cancel()
+        settingsObserverJob?.cancel()
         scope.cancel()
         isProjectionForeground = false
         releaseWakeLock()
@@ -220,7 +264,7 @@ class AudioSessionService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(title: String, content: String, isPaused: Boolean): Notification {
+    private fun buildNotification(title: String, content: String, isPaused: Boolean, isEn: Boolean): Notification {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -262,15 +306,15 @@ class AudioSessionService : Service() {
             .setContentIntent(contentPending)
             .addAction(
                 android.R.drawable.ic_menu_view,
-                "展开悬浮窗",
+                if (isEn) "Overlay" else "展开悬浮窗",
                 overlayPending
             )
             .addAction(
                 if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
-                if (isPaused) "继续" else "暂停",
+                if (isEn) (if (isPaused) "Resume" else "Pause") else (if (isPaused) "继续" else "暂停"),
                 pausePending
             )
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "结束", stopPending)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, if (isEn) "Stop" else "结束", stopPending)
             .build()
     }
 

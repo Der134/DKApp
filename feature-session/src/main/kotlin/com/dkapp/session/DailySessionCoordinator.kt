@@ -402,6 +402,10 @@ class DailySessionCoordinator(
         }
     }
 
+    fun setUiLanguage(lang: String) {
+        deps.preferences.setUiLanguage(lang)
+    }
+
     fun setPreferredZhEnAsr(engineName: String) {
         deps.preferences.setPreferredZhEnAsr(engineName)
         val st = _uiState.value

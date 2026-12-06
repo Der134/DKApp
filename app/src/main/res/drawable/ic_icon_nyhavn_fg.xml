@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- House 1: Ochre Amber Gable -->
+    <path android:fillColor="#E59E28" android:pathData="M 29,55 L 29,43 L 34.5,37 L 40,43 L 40,55 Z" />
+    <!-- House 2: Tall Dannebrog Crimson Gable -->
+    <path android:fillColor="#D42238" android:pathData="M 41.5,55 L 41.5,34 L 47.2,26.5 L 53,34 L 53,55 Z" />
+    <!-- House 3: Cream White Stepped Kamgavle Gable -->
+    <path android:fillColor="#F5EEE0" android:pathData="M 54.5,55 L 54.5,39 L 56.5,39 L 56.5,35.5 L 58.5,35.5 L 58.5,32 L 62,32 L 62,35.5 L 64,35.5 L 64,39 L 66,39 L 66,55 Z" />
+    <!-- House 4: Harbor Sky Blue Gable with Chimney -->
+    <path android:fillColor="#299BE0" android:pathData="M 67.5,55 L 67.5,43.5 L 73.2,37.5 L 76,40.5 L 76,38 L 77.8,38 L 77.8,42.3 L 79,43.5 L 79,55 Z" />
+    <!-- Warm Hygge Lit Windows -->
+    <path
+        android:fillColor="#FFB74D"
+        android:pathData="M 31.3,46 h2.1 v3.4 h-2.1 z M 35.6,46 h2.1 v3.4 h-2.1 z M 44,38.5 h2.1 v3.6 h-2.1 z M 48.4,38.5 h2.1 v3.6 h-2.1 z M 57,43.5 h2.1 v3.6 h-2.1 z M 61.4,43.5 h2.1 v3.6 h-2.1 z M 70,46.5 h2.1 v3.4 h-2.1 z M 74.4,46.5 h2.1 v3.4 h-2.1 z" />
+    <!-- Golden Harbor Waterline -->
+    <path
+        android:strokeColor="#E2A83E"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M 26.5,56.5 L 81.5,56.5" />
+    <!-- Water Reflections Morphing into 12 Pulsing Audio Soundwave Bars -->
+    <path android:strokeColor="#DDA02E" android:strokeWidth="2.3" android:strokeLineCap="round" android:pathData="M 31.2,60 L 31.2,67 M 34.5,60 L 34.5,72 M 37.8,60 L 37.8,66" />
+    <path android:strokeColor="#DE354A" android:strokeWidth="2.3" android:strokeLineCap="round" android:pathData="M 43.8,60 L 43.8,72 M 47.2,60 L 47.2,79.5 M 50.6,60 L 50.6,71" />
+    <path android:strokeColor="#F3ECDE" android:strokeWidth="2.3" android:strokeLineCap="round" android:pathData="M 56.8,60 L 56.8,71 M 60.2,60 L 60.2,76 M 63.6,60 L 63.6,70" />
+    <path android:strokeColor="#38AEF2" android:strokeWidth="2.3" android:strokeLineCap="round" android:pathData="M 69.8,60 L 69.8,67 M 73.2,60 L 73.2,71.5 M 76.6,60 L 76.6,65.5" />
+</vector>

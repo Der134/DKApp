@@ -115,4 +115,32 @@ class OverlayStreamFormatterTest {
         assertEquals("", srcSeg.provisionalTail)
         assertEquals("", tgtSeg.fullText)
     }
+
+    @Test
+    fun `english overlay mode formats self tag and thermal fallback in English`() {
+        val state = OverlaySubtitleState(
+            isSessionRunning = true,
+            isThermalMtPaused = true,
+            recentLines = listOf(
+                OverlayUtteranceLine(
+                    id = "s1",
+                    sourceText = "Hej alle sammen",
+                    targetText = "",
+                    speakerLabel = "Me",
+                    isSelfVoice = true,
+                    isSameLang = false
+                )
+            )
+        )
+        val (srcSeg, _) = OverlayStreamFormatter.buildExpandedContent(state, "", isEnglish = true)
+        assertEquals("[Me] Hej alle sammen", srcSeg.fixedPrefix)
+
+        val minimal = OverlayStreamFormatter.buildMinimalContent(
+            state = state,
+            displayMode = "BILINGUAL",
+            previousLiveTarget = "",
+            isEnglish = true
+        )
+        assertEquals("Thermal pause (recording active)", minimal.targetSegments.fixedPrefix)
+    }
 }

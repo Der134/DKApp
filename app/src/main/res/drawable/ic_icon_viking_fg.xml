@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Astern & Sail-Top Pulsing Soundwave Equalizer Extensions -->
+    <path
+        android:strokeColor="#E8243C"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M 29,48.5 L 29,55.5 M 33.5,43.5 L 33.5,59.5 M 44,29 L 44,36 M 49.5,25 L 49.5,36" />
+    <path
+        android:strokeColor="#FFFDF9"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M 55,28 L 55,36 M 60.5,31.5 L 60.5,36" />
+    <!-- Billowing Striped Dannebrog Crimson & Porcelain-White Viking Sail -->
+    <path
+        android:fillColor="#E8243C"
+        android:pathData="M 36,36 L 42.5,36 C 46,45 46,55 41,63.5 L 35,64.5 C 39.5,55.5 39.5,45 36,36 Z M 48,36 L 54.5,36 C 58,45 58,54 53.5,61.5 L 47,62.5 C 51.5,54 51.5,45 48,36 Z M 60,36 L 65,36 C 68,44 68,52 64.5,58.5 L 59.5,60 C 63,52.5 63,44 60,36 Z" />
+    <path
+        android:fillColor="#FFFDF9"
+        android:pathData="M 42.5,36 L 48,36 C 51.5,45 51.5,54 47,62.5 L 41,63.5 C 46,55 46,45 42.5,36 Z M 54.5,36 L 60,36 C 63,44 63,52.5 59.5,60 L 53.5,61.5 C 58,54 58,45 54.5,36 Z" />
+    <!-- Golden Spiral Dragon Prow & Sweeping Longship Hull -->
+    <path
+        android:strokeColor="#F5B83D"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M 31,62.5 C 30,68 37.5,71.5 51,71 C 65.5,70.5 74.5,62 75,47.5 C 75.2,40 73.5,34.5 77.5,34.5 C 80.8,34.5 81.2,39.2 78.2,40.2 C 76.5,40.8 75.8,39.2 76.5,38" />
+    <!-- 3 Minimalist Golden Viking Round Shields on Gunwale -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M 42,69 a2.7,2.7 0 1,0 5.4,0 a2.7,2.7 0 1,0 -5.4,0 M 51,68.5 a2.7,2.7 0 1,0 5.4,0 a2.7,2.7 0 1,0 -5.4,0 M 60,66.5 a2.7,2.7 0 1,0 5.4,0 a2.7,2.7 0 1,0 -5.4,0" />
+    <!-- Parallel Harmonious White & Gold Øresund Wave Crests (No Crossover) -->
+    <path
+        android:strokeColor="#FFFDF9"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M 28.5,76.5 C 40,78.5 52,74.5 64,73 C 70,72.2 75,73.5 78.5,75.5" />
+    <path
+        android:strokeColor="#EAB308"
+        android:strokeWidth="2.1"
+        android:strokeLineCap="round"
+        android:pathData="M 44,80 C 54,78.8 64,76.5 75,78" />
+</vector>

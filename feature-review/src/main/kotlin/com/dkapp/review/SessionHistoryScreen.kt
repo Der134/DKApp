@@ -56,15 +56,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class HistoryFilterTab(val label: String) {
-    ALL("全部"),
-    MEETING("会议"),
-    DAILY("日常"),
-    STARRED("星标")
+private enum class HistoryFilterTab {
+    ALL,
+    MEETING,
+    DAILY,
+    STARRED;
+
+    fun label(s: com.dkapp.ui.DkStrings): String = when (this) {
+        ALL -> s.historyTabAll
+        MEETING -> s.historyTabMeeting
+        DAILY -> s.historyTabDaily
+        STARRED -> s.historyTabStarred
+    }
 }
 
 /**
- * 历史会话与会议归档列表页（适配 DkTheme 三套主题与 tabular numerals）。
+ * 历史会话与会议归档列表页（适配 DkTheme 三套主题、双语及 tabular numerals）。
  */
 @Composable
 fun SessionHistoryScreen(
@@ -74,6 +81,7 @@ fun SessionHistoryScreen(
     onOpenPreMeeting: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val sessions by repository.observeAllSessions().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
 
@@ -114,7 +122,7 @@ fun SessionHistoryScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "← 返回",
+                        text = s.back,
                         style = DkType.meta.copy(fontSize = 13.sp),
                         color = c.inkSecondary,
                         modifier = Modifier
@@ -123,7 +131,7 @@ fun SessionHistoryScreen(
                             .padding(horizontal = 6.dp, vertical = 6.dp)
                     )
                     Text(
-                        text = "历史会话",
+                        text = s.historyTitle,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Medium,
                         color = c.ink
@@ -134,7 +142,7 @@ fun SessionHistoryScreen(
                         border = BorderStroke(1.dp, c.pillBorder),
                         modifier = Modifier.heightIn(min = 38.dp)
                     ) {
-                        Text("新建会议", fontSize = 12.sp, color = c.ink)
+                        Text(s.historyNewMeeting, fontSize = 12.sp, color = c.ink)
                     }
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = c.divider)
@@ -153,7 +161,7 @@ fun SessionHistoryScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("按会议/对话标题搜索...", fontSize = 13.sp, color = c.inkMuted) },
+                placeholder = { Text(s.historySearchPlaceholder, fontSize = 13.sp, color = c.inkMuted) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -166,7 +174,7 @@ fun SessionHistoryScreen(
                     FilterChip(
                         selected = selectedTab == tab,
                         onClick = { selectedTab = tab },
-                        label = { Text(tab.label, fontSize = 12.sp) },
+                        label = { Text(tab.label(s), fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = c.accent.copy(alpha = 0.22f),
                             selectedLabelColor = c.ink
@@ -187,13 +195,13 @@ fun SessionHistoryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = if (sessions.isEmpty()) "暂无本地会话记录" else "没有匹配的记录",
+                            text = if (sessions.isEmpty()) s.historyEmptyNoData else s.historyEmptyNoMatch,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Medium,
                             color = c.ink
                         )
                         Text(
-                            text = "开始日常听译或新建会议后，所有双语文本与 M4A 录音均将永久归档于本地。",
+                            text = s.historyEmptyHint,
                             fontSize = 12.sp,
                             color = c.inkMuted
                         )
@@ -231,8 +239,8 @@ fun SessionHistoryScreen(
     sessionPendingDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { sessionPendingDelete = null },
-            title = { Text("确认删除会话？") },
-            text = { Text("将永久删除「${target.title}」的字幕、实体记录与关联 M4A 原声文件，此操作不可恢复。") },
+            title = { Text(s.historyDeleteTitle) },
+            text = { Text(s.historyDeleteBodyFmt.format(target.title)) },
             confirmButton = {
                 Button(
                     onClick = {
@@ -240,10 +248,10 @@ fun SessionHistoryScreen(
                         scope.launch { repository.deleteSession(target.id) }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.warm, contentColor = c.onAccent)
-                ) { Text("确认删除") }
+                ) { Text(s.historyDeleteConfirm) }
             },
             dismissButton = {
-                TextButton(onClick = { sessionPendingDelete = null }) { Text("取消") }
+                TextButton(onClick = { sessionPendingDelete = null }) { Text(s.cancel) }
             }
         )
     }
@@ -259,6 +267,7 @@ private fun SessionHistoryCard(
     onDeleteClick: () -> Unit
 ) {
     val c = DkTheme.colors
+    val s = DkTheme.strings
     val isMeeting = session.mode == SessionModes.MEETING
     Surface(
         modifier = Modifier
@@ -294,7 +303,7 @@ private fun SessionHistoryCard(
                         )
                     ) {
                         Text(
-                            text = if (isMeeting) "会议" else "日常",
+                            text = if (isMeeting) s.historyBadgeMeeting else s.historyBadgeDaily,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (isMeeting) c.accent else c.inkSecondary,
@@ -313,7 +322,7 @@ private fun SessionHistoryCard(
 
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = if (hasAudio) "M4A" else "仅文本",
+                    text = if (hasAudio) "M4A" else s.historyTextOnly,
                     style = DkType.monoMeta.copy(fontSize = 11.sp),
                     color = if (hasAudio) c.accent else c.inkMuted
                 )
@@ -335,7 +344,7 @@ private fun SessionHistoryCard(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = if (session.isStarred) "✦ 已星标" else "星标",
+                            text = if (session.isStarred) s.historyStarred else s.historyStar,
                             fontSize = 12.sp,
                             color = if (session.isStarred) c.accent else c.inkSecondary
                         )
@@ -344,7 +353,7 @@ private fun SessionHistoryCard(
                         onClick = onDeleteClick,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                     ) {
-                        Text("删除", fontSize = 12.sp, color = c.warm)
+                        Text(s.delete, fontSize = 12.sp, color = c.warm)
                     }
                 }
             }
