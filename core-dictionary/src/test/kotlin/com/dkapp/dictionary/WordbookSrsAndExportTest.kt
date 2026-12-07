@@ -182,4 +182,16 @@ class WordbookSrsAndExportTest {
         val step4High = fresh.copy(reviewCount = 3, intervalDays = 7.5, easeFactor = 2.8)
         assertEquals("21d", WordbookSrsScheduler.previewNextIntervalLabel(step4High, WordbookReviewGrade.GOOD))
     }
+
+    @Test
+    fun `english tts builds deterministic locale fallback order`() {
+        assertEquals(
+            listOf(java.util.Locale.UK, java.util.Locale.US, java.util.Locale.ENGLISH),
+            OfflineEnglishTtsPlayer.buildLocaleFallbackOrder(EnglishAccent.UK)
+        )
+        assertEquals(
+            listOf(java.util.Locale.US, java.util.Locale.UK, java.util.Locale.ENGLISH),
+            OfflineEnglishTtsPlayer.buildLocaleFallbackOrder(EnglishAccent.US)
+        )
+    }
 }

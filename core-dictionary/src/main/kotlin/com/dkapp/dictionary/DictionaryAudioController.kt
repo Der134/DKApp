@@ -113,7 +113,10 @@ class DictionaryAudioController(
                             onMuteAsrChanged = onMuteAsrChanged
                         )
                         if (fallbackOutcome is EnglishTtsOutcome.MissingVoicePack) {
-                            _uiState.update { it.copy(noticeMessage = fallbackOutcome.messageZh) }
+                            val isEn = preferences.current().uiLanguage.equals("en", ignoreCase = true)
+                            _uiState.update {
+                                it.copy(noticeMessage = if (isEn) fallbackOutcome.messageEn else fallbackOutcome.messageZh)
+                            }
                         }
                         return@runCatching
                     }
@@ -147,7 +150,10 @@ class DictionaryAudioController(
                     onMuteAsrChanged = onMuteAsrChanged
                 )
                 if (outcome is EnglishTtsOutcome.MissingVoicePack) {
-                    _uiState.update { it.copy(noticeMessage = outcome.messageZh) }
+                    val isEn = preferences.current().uiLanguage.equals("en", ignoreCase = true)
+                    _uiState.update {
+                        it.copy(noticeMessage = if (isEn) outcome.messageEn else outcome.messageZh)
+                    }
                 } else if (outcome is EnglishTtsOutcome.Error && outcome.reason != "Cancelled") {
                     _uiState.update { it.copy(noticeMessage = outcome.reason) }
                 }
