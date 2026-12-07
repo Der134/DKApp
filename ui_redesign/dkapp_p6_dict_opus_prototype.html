@@ -1,0 +1,1706 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DKApp P6 · 离线丹英中词典工作台样机</title>
+<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+<style>
+@property --ang { syntax:'<angle>'; inherits:false; initial-value:0deg; }
+
+/* ───────── DkTheme 3 色温 Tokens ───────── */
+.t-ti {
+  --bg:#050607; --s1:#0C0E10; --s2:#131619; --s3:#1B1F23;
+  --ink:236 239 242; --acc:178 192 204; --warm:196 150 126;
+  --en:143 184 200; --et:210 160 106;
+  --a2:.72; --a3:.56; --ah1:.54; --ah2:.62; --div:.09; --pbg:.06; --pbd:.12;
+  --k1:#171B1F; --k2:#A9B6C0; --k3:#46515A; --k4:#EEF3F6; --f1:#3A3E43; --f2:#101214;
+  --btn-bg:rgba(236,239,242,.92); --btn-fg:#050607;
+}
+.t-gold {
+  --bg:#060504; --s1:#0E0C0A; --s2:#16130F; --s3:#1E1A15;
+  --ink:242 236 226; --acc:201 169 110; --warm:200 140 112;
+  --en:150 186 196; --et:214 164 104;
+  --a2:.72; --a3:.56; --ah1:.54; --ah2:.62; --div:.09; --pbg:.07; --pbd:.13;
+  --k1:#211A12; --k2:#C4A36A; --k3:#58472F; --k4:#EFE1C2; --f1:#2D2822; --f2:#0B0A08;
+  --btn-bg:rgba(242,236,226,.92); --btn-fg:#060504;
+}
+.t-day {
+  --bg:#F5F7FB; --s1:#FFFFFF; --s2:#EDF1F7; --s3:#E2E8F0;
+  --ink:15 23 42; --acc:29 78 216; --warm:180 83 9;
+  --en:14 110 133; --et:154 91 18;
+  --a2:.76; --a3:.64; --ah1:.60; --ah2:.70; --div:.10; --pbg:.05; --pbd:.12;
+  --k1:#17253B; --k2:#60A5FA; --k3:#334E7B; --k4:#E0F2FE; --f1:#CBD5E1; --f2:#94A3B8;
+  --btn-bg:#0F172A; --btn-fg:#FFFFFF;
+}
+
+.ph-root {
+  --serif:"Noto Serif","Iowan Old Style","Palatino Linotype","Book Antiqua",Georgia,serif;
+  --sans:"PingFang SC","HarmonyOS Sans SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  --mono:"Roboto Mono","SF Mono","JetBrains Mono","Cascadia Mono",Consolas,monospace;
+  --fs:1;
+}
+.stage { background:radial-gradient(80% 50% at 50% 0%, #151515, transparent 70%), #050505; }
+.ph {
+  width:384px; height:845px; border-radius:56px; padding:9px; flex-shrink:0;
+  background:linear-gradient(150deg,var(--f1),var(--f2) 44%,var(--f1));
+  box-shadow:0 0 0 1px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.12), 0 44px 80px -28px rgba(0,0,0,.85);
+}
+.sc {
+  position:relative; width:100%; height:100%; border-radius:47px; overflow:hidden; isolation:isolate;
+  background:radial-gradient(130% 40% at 50% -6%, var(--s2), var(--bg) 58%);
+  color:rgb(var(--ink)); font-family:var(--sans); -webkit-font-smoothing:antialiased; --lvl:0; --sp:1;
+}
+:where(.sc button) { all:unset; cursor:pointer; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+.island { position:absolute; top:11px; left:50%; transform:translateX(-50%); width:108px; height:31px; border-radius:20px; background:#000; z-index:50; }
+.sbar { position:absolute; top:15px; left:0; right:0; padding:0 30px; display:flex; justify-content:space-between; font-size:14px; font-weight:600; color:rgb(var(--ink)/.86); z-index:49; }
+.sbar .r { font-size:12px; display:flex; gap:6px; align-items:center; }
+.batt { width:22px; height:11px; border-radius:3.5px; box-shadow:inset 0 0 0 1px rgb(var(--ink)/.45); padding:2px; display:block; }
+.batt b { display:block; height:100%; width:100%; background:rgb(var(--ink)/.85); border-radius:1.5px; }
+.home { position:absolute; bottom:8px; left:50%; transform:translateX(-50%); width:122px; height:4px; border-radius:3px; background:rgb(var(--ink)/.3); z-index:60; }
+.col { position:absolute; inset:0; padding-top:46px; display:flex; flex-direction:column; }
+
+/* Type scale */
+.f12{font-size:calc(var(--fs)*12px)} .f13{font-size:calc(var(--fs)*13px)} .f14{font-size:calc(var(--fs)*14px)}
+.f15{font-size:calc(var(--fs)*15px)} .f17{font-size:calc(var(--fs)*17px)} .f19{font-size:calc(var(--fs)*19px)}
+.f22{font-size:calc(var(--fs)*22px)} .f26{font-size:calc(var(--fs)*26px)} .f30{font-size:calc(var(--fs)*30px)}
+.mono{font-family:var(--mono); font-variant-numeric:tabular-nums}
+.serif{font-family:var(--serif)}
+.c2{color:rgb(var(--ink)/var(--a2))}
+.c3{color:rgb(var(--ink)/var(--a3))}
+.hr{height:1px; background:rgb(var(--ink)/var(--div)); flex-shrink:0}
+
+/* Gender badges (only 2 colored semantic badges across the app) */
+.g-en, .g-et {
+  display:inline-flex; align-items:center; justify-content:center;
+  font-family:var(--mono); font-size:calc(var(--fs)*12px); line-height:1.25;
+  padding:1px 6px; border-radius:6px; vertical-align:baseline; flex-shrink:0;
+}
+.g-en { color:rgb(var(--en)); box-shadow:inset 0 0 0 1px rgb(var(--en)/.72); }
+.g-et { color:rgb(var(--et)); box-shadow:inset 0 0 0 1px rgb(var(--et)/.72); }
+.pos-tag { font-family:var(--mono); font-size:calc(var(--fs)*12px); color:rgb(var(--ink)/var(--a3)); padding:1px 6px; border-radius:6px; box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd)); }
+
+/* ───────── Layer 1 & Layer 2 Ultra-thin Top Bar ───────── */
+.l1 { display:flex; align-items:center; gap:8px; padding:6px 14px 4px 16px; min-height:52px; flex-shrink:0; }
+.segs {
+  flex:1; min-width:0; display:flex; align-items:stretch; padding:3px; border-radius:999px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+}
+.seg-b {
+  flex:1 1 0; min-width:0; min-height:40px; padding:4px 6px; border-radius:999px;
+  display:flex !important; align-items:center; justify-content:center; gap:5px;
+  white-space:nowrap; overflow:hidden; color:rgb(var(--ink)/var(--a3)); transition:background .25s, color .25s;
+}
+.seg-b.on { background:var(--s1); color:rgb(var(--ink)); box-shadow:0 1px 3px rgba(0,0,0,.18), inset 0 0 0 1px rgb(var(--ink)/var(--div)); font-weight:500; }
+.seg-b.compact .seg-lbl { display:none; }
+.rdot { width:6px; height:6px; border-radius:50%; background:rgb(var(--warm)); flex-shrink:0; animation:pulse 1.5s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity:.32 } }
+.icon1 {
+  flex-shrink:0; width:44px; height:44px; border-radius:50%;
+  display:flex !important; align-items:center; justify-content:center;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div));
+  color:rgb(var(--ink)/.86);
+}
+.icon1:active { background:rgb(var(--ink)/.12); }
+
+.tb2 { display:flex; align-items:center; gap:8px; padding:4px 14px 6px 18px; min-height:46px; flex-shrink:0; }
+.tb-st { flex:1; min-width:0; display:flex; align-items:center; gap:8px; min-height:40px; }
+.tb-st .tx { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:rgb(var(--ink)/var(--a2)); }
+.sdot { width:6px; height:6px; border-radius:50%; background:rgb(var(--ink)/.28); flex-shrink:0; }
+.listening .sdot { background:rgb(var(--acc)); animation:pulse 1.6s ease-in-out infinite; }
+.lang-cap {
+  flex-shrink:0; display:inline-flex; align-items:center; gap:6px; min-height:40px; padding:0 12px; border-radius:999px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd)); color:rgb(var(--ink)/.92);
+}
+.lang-cap .ar { width:10px; height:1px; background:rgb(var(--ink)/.5); position:relative; }
+.lang-cap .ar::after { content:""; position:absolute; right:0; top:-2px; width:4px; height:4px; border-top:1px solid rgb(var(--ink)/.5); border-right:1px solid rgb(var(--ink)/.5); transform:rotate(45deg); }
+.icb { flex-shrink:0; width:40px; height:40px; border-radius:50%; display:flex !important; align-items:center; justify-content:center; background:rgb(var(--ink)/var(--pbg)); }
+.g-ov { width:15px; height:12px; border-radius:3px; box-shadow:inset 0 0 0 1.4px rgb(var(--ink)/.82); position:relative; }
+.g-ov::after { content:""; position:absolute; right:2px; bottom:2px; width:6px; height:4.5px; border-radius:1px; background:rgb(var(--ink)/.82); }
+.g-more { display:flex; gap:3px; } .g-more b { width:3.5px; height:3.5px; border-radius:50%; background:rgb(var(--ink)/.82); }
+
+/* ───────── Live Subtitle Stream ───────── */
+.stream {
+  flex:1; min-height:0; overflow:auto; scrollbar-width:none;
+  display:flex; flex-direction:column; justify-content:flex-end; gap:20px; padding:8px 22px 12px 24px;
+}
+.it { position:relative; flex-shrink:0; }
+.it .meta { display:flex; align-items:baseline; gap:10px; margin-bottom:5px; }
+.it .spk { color:rgb(var(--ink)/var(--a3)); }
+.it.last .spk { color:rgb(var(--acc)); }
+.it.past .src { font-size:calc(var(--fs)*14.5px); line-height:1.45; color:rgb(var(--ink)/var(--ah1)); }
+.it.past .tr  { font-size:calc(var(--fs)*14px); line-height:1.55; color:rgb(var(--ink)/var(--ah2)); margin-top:4px; }
+.it.last .src { font-size:calc(var(--fs)*18px); line-height:1.45; color:rgb(var(--ink)/.90); }
+.it.last .tr  { font-size:calc(var(--fs)*19px); line-height:1.58; font-weight:500; color:rgb(var(--ink)); margin-top:7px; letter-spacing:.015em; }
+.tail { color:rgb(var(--ink)/var(--a3)); }
+.tok { cursor:pointer; border-radius:4px; padding:0 1px; transition:background .15s; }
+.tok:hover { background:rgb(var(--acc)/.14); }
+.tok.hit { background:rgb(var(--acc)/.20); border-bottom:1.5px solid rgb(var(--acc)); }
+.zh-tok { cursor:pointer; border-bottom:1px dashed rgb(var(--acc)/.55); padding-bottom:1px; }
+.zh-tok.hit { background:rgb(var(--acc)/.18); }
+
+/* ───────── SilkOrb Dock (reused P4) ───────── */
+.dock { position:relative; padding:12px 0 26px; display:flex; flex-direction:column; align-items:center;
+  background:linear-gradient(to bottom, transparent, var(--bg) 28%); flex-shrink:0; }
+.lvl { position:relative; width:58%; height:1px; background:rgb(var(--ink)/var(--div)); }
+.lvl::after { content:""; position:absolute; left:50%; top:0; height:1px; transform:translateX(-50%); width:calc(5% + var(--lvl)*72%);
+  background:linear-gradient(90deg,transparent,rgb(var(--acc)/.9),transparent); }
+.drow { width:100%; display:grid; grid-template-columns:1fr auto 1fr; align-items:center; padding:16px 16px 0; gap:6px; }
+.side { display:flex !important; flex-direction:column; align-items:center; gap:3px; padding:8px 4px; min-height:48px; border-radius:16px; text-align:center; }
+.side:active { background:rgb(var(--ink)/.06); }
+.side .sg { font-family:var(--serif); font-size:calc(var(--fs)*21px); line-height:1.1; color:rgb(var(--ink)/.92); }
+.side .sl { font-size:calc(var(--fs)*12px); color:rgb(var(--ink)/var(--a3)); line-height:1.3; }
+.orbcol { display:flex; flex-direction:column; align-items:center; gap:10px; }
+.otime { font-family:var(--mono); font-size:calc(var(--fs)*13px); color:rgb(var(--ink)/var(--a2)); display:flex; gap:8px; align-items:baseline; }
+.orb-wrap { position:relative; width:74px; height:74px; }
+.orb-spring { position:absolute; inset:0; transform:scale(var(--sp)); }
+.halo { position:absolute; inset:-24px; border-radius:50%; pointer-events:none;
+  background:radial-gradient(circle, rgb(var(--acc)/.28), rgb(var(--acc)/.07) 42%, transparent 66%); animation:haloB 5.2s ease-in-out infinite; }
+@keyframes haloB { 0%,100% { opacity:.25; transform:scale(.94) } 50% { opacity:.55; transform:scale(1.04) } }
+.listening .halo { animation:none; opacity:calc(.45 + var(--lvl)*.55); transform:scale(calc(1 + var(--lvl)*.38)); }
+.ring { position:absolute; inset:-7px; border-radius:50%; pointer-events:none; opacity:0; transition:opacity .9s;
+  background:conic-gradient(from var(--ang), transparent, rgb(var(--acc)/.75) 60deg, transparent 150deg, transparent 200deg, rgb(var(--ink)/.3) 250deg, transparent 320deg);
+  -webkit-mask:radial-gradient(farthest-side, transparent calc(100% - 1px), #000 calc(100% - 1px)); mask:radial-gradient(farthest-side, transparent calc(100% - 1px), #000 calc(100% - 1px));
+  animation:spin 3.6s linear infinite; }
+.ring0 { position:absolute; inset:-7px; border-radius:50%; box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div)); pointer-events:none; }
+.listening .ring { opacity:1; }
+.orb { position:absolute !important; inset:0; border-radius:50%; animation:breathe 5.2s ease-in-out infinite; }
+.listening .orb { animation:none; }
+@keyframes breathe { 0%,100% { transform:scale(1) } 50% { transform:scale(1.024) } }
+.shell { position:absolute; inset:0; border-radius:50%; overflow:hidden; background:var(--k1); box-shadow:0 12px 26px -10px rgba(0,0,0,.85), 0 0 0 1px rgb(var(--ink)/var(--pbd)); }
+.silk { position:absolute; inset:-28%;
+  background:conic-gradient(from var(--ang), var(--k1), var(--k3) 14%, var(--k2) 28%, var(--k4) 40%, var(--k2) 52%, var(--k3) 68%, var(--k1) 84%, var(--k3) 94%, var(--k1));
+  opacity:.58; animation:spin 48s linear infinite; transition:opacity 1.1s; }
+.listening .silk { opacity:1; animation-duration:6.5s; }
+@keyframes spin { to { --ang:360deg } }
+.drift { position:absolute; inset:-15%; mix-blend-mode:soft-light; opacity:.55;
+  background:radial-gradient(40% 36% at 32% 28%, rgba(255,255,255,.55), transparent 72%), radial-gradient(46% 42% at 70% 74%, rgba(0,0,0,.55), transparent 72%);
+  animation:drift 11s ease-in-out infinite alternate; }
+.listening .drift { opacity:.9; animation-duration:4.8s; }
+@keyframes drift { 0% { transform:translate(-7%,-5%) rotate(0) } 100% { transform:translate(7%,6%) rotate(40deg) } }
+.vig { position:absolute; inset:0; border-radius:50%; background:radial-gradient(circle at 50% 38%, transparent 38%, rgba(0,0,0,.52) 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.24), inset 0 -10px 18px rgba(0,0,0,.45); }
+.glyph { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; gap:3px; }
+.glyph .dg { width:7px; height:7px; border-radius:50%; background:#FFF; opacity:.92; }
+.glyph .bar { display:none; width:2.5px; border-radius:2px; background:#FFF; height:calc(5px + var(--lvl)*var(--f)*16px); }
+.listening .glyph .dg { display:none } .listening .glyph .bar { display:block }
+.ripple { position:absolute; inset:0; border-radius:50%; pointer-events:none; box-shadow:0 0 0 1px rgb(var(--acc)/.55); animation:rip 1s cubic-bezier(.2,.7,.2,1) forwards; }
+@keyframes rip { to { transform:scale(1.85); opacity:0 } }
+
+/* ───────── Sheets & Controls ───────── */
+.sheet-wrap { position:absolute; inset:0; z-index:40; pointer-events:none; }
+.sheet-wrap .scrim { position:absolute; inset:0; background:rgba(0,0,0,.5); opacity:0; transition:opacity .3s; }
+.sheet-wrap .sheet {
+  position:absolute; left:0; right:0; bottom:0; background:var(--s2); border-radius:28px 28px 0 0; padding:10px 20px 34px;
+  transform:translateY(105%); transition:transform .38s cubic-bezier(.2,.8,.2,1);
+  box-shadow:0 -1px 0 rgb(var(--ink)/var(--div)); max-height:66%; overflow:auto; scrollbar-width:none;
+}
+.sheet-wrap.open { pointer-events:auto; } .sheet-wrap.open .scrim { opacity:1 } .sheet-wrap.open .sheet { transform:none }
+.grab { width:36px; height:4px; border-radius:3px; background:rgb(var(--ink)/.22); margin:0 auto 14px; }
+.toast {
+  position:absolute; left:50%; top:104px; transform:translate(-50%,-8px); padding:8px 16px; border-radius:999px;
+  background:var(--s3); box-shadow:0 8px 20px rgba(0,0,0,.28), inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+  color:rgb(var(--ink)); opacity:0; transition:all .25s; z-index:55; white-space:nowrap; pointer-events:none;
+}
+.toast.show { opacity:1; transform:translate(-50%,0); }
+
+.pill-btn {
+  display:inline-flex !important; align-items:center; gap:6px; min-height:40px; padding:4px 12px; border-radius:999px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+  color:rgb(var(--ink)/var(--a2)); transition:all .2s;
+}
+.pill-btn.on { background:var(--s1); color:rgb(var(--ink)); box-shadow:inset 0 0 0 1.2px rgb(var(--acc)); font-weight:500; }
+.pbtn {
+  display:inline-flex !important; align-items:center; justify-content:center; text-align:center;
+  min-height:46px; padding:10px 18px; border-radius:16px; background:var(--btn-bg); color:var(--btn-fg); font-weight:500;
+}
+.qbtn {
+  display:inline-flex !important; align-items:center; justify-content:center; gap:6px;
+  min-height:42px; padding:8px 14px; border-radius:14px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div)); color:rgb(var(--ink));
+}
+
+/* ───────── Dictionary Workbench ───────── */
+.scroll-body { flex:1; min-height:0; overflow:auto; scrollbar-width:none; padding:4px 20px 32px; }
+.sbox {
+  display:flex; align-items:center; gap:10px; min-height:48px; padding:6px 14px; border-radius:16px;
+  background:var(--s1); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+}
+.sbox input {
+  all:unset; flex:1; min-width:0; color:rgb(var(--ink)); font-size:calc(var(--fs)*15px);
+}
+.sbox input::placeholder { color:rgb(var(--ink)/var(--a3)); }
+.row-item {
+  display:flex !important; align-items:center; gap:10px; width:100%; min-height:48px; padding:11px 2px;
+  border-bottom:1px solid rgb(var(--ink)/var(--div)); text-align:left;
+}
+.row-item:last-child { border-bottom:none; }
+.morpheme {
+  display:inline-flex; flex-direction:column; align-items:center; padding:6px 10px; border-radius:10px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div));
+}
+.morpheme.conn { background:transparent; box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div)); opacity:.72; }
+.cor-tbl { width:100%; border-collapse:collapse; }
+.cor-tbl td { padding:8px 4px; border-bottom:1px solid rgb(var(--ink)/var(--div)); vertical-align:baseline; }
+.cor-tbl tr:last-child td { border-bottom:none; }
+
+/* ───────── 3D Flip Flashcard ───────── */
+.card-stage { perspective:1200px; flex:1; min-height:260px; display:flex; align-items:stretch; padding:8px 0 12px; }
+.flip-wrap { position:relative; width:100%; transform-style:preserve-3d; transform:rotateY(var(--rot,0deg)); cursor:pointer; }
+.face {
+  position:absolute; inset:0; backface-visibility:hidden; -webkit-backface-visibility:hidden;
+  background:var(--s1); border-radius:26px; padding:22px 20px;
+  box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd)), 0 18px 40px -24px rgba(0,0,0,.45);
+  display:flex; flex-direction:column; overflow:auto; scrollbar-width:none;
+}
+.face.back { transform:rotateY(180deg); }
+.audio-btn {
+  flex:1; min-width:0; min-height:62px; padding:10px 12px; border-radius:16px;
+  background:rgb(var(--ink)/var(--pbg)); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+  display:flex !important; flex-direction:column; gap:5px; text-align:left;
+}
+.audio-btn.playing { box-shadow:inset 0 0 0 1.4px rgb(var(--acc)); background:rgb(var(--acc)/.10); }
+.wave-row { display:flex; align-items:center; gap:2px; height:16px; }
+.wave-row i { flex:1; height:100%; border-radius:2px; background:rgb(var(--acc)); transform-origin:center; transform:scaleY(var(--wy,.25)); }
+
+/* ───────── OCR Canvas & Global Lookup ───────── */
+.ocr-photo {
+  position:relative; width:100%; aspect-ratio:4/3; border-radius:18px; overflow:hidden; flex-shrink:0;
+  background:linear-gradient(155deg,#F3EFE6 0%, #E7E1D3 65%, #DFD8C8 100%);
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);
+  container-type:inline-size;
+}
+.ocr-photo .hdr {
+  position:absolute; left:6%; top:6%; font-family:var(--serif); font-size:4.8cqw; letter-spacing:.2em;
+  color:rgba(28,25,23,.82); font-weight:600; border-bottom:1px solid rgba(28,25,23,.25); padding-bottom:1cqw; width:88%;
+}
+.ocr-box {
+  position:absolute; display:flex !important; align-items:center; justify-content:center;
+  font-family:var(--serif); font-size:4.1cqw; line-height:1; color:#1C1917;
+  border:1px solid rgba(0,0,0,.18); border-radius:4px; white-space:nowrap;
+  transition:border-color .15s, background .15s;
+}
+.ocr-box.line-on { border-color:rgba(0,0,0,.38); background:rgba(0,0,0,.04); }
+.ocr-box.sel { border:2px solid rgb(var(--acc)); background:rgb(var(--acc)/.12); font-weight:600; }
+.rail { display:flex; gap:8px; overflow-x:auto; padding:10px 0 6px; scrollbar-width:none; }
+.rail-chip {
+  flex-shrink:0; min-height:44px; padding:6px 14px; border-radius:999px;
+  background:var(--s1); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+  color:rgb(var(--ink)); font-family:var(--serif); font-size:calc(var(--fs)*17px);
+}
+.rail-chip.sel { box-shadow:inset 0 0 0 1.5px rgb(var(--acc)); background:rgb(var(--acc)/.14); }
+
+/* External app mockup for ACTION_PROCESS_TEXT (intentionally light page, independent of DkTheme) */
+.ext-app {
+  position:absolute; inset:0; padding-top:46px; background:#F8FAFC; color:#0F172A; display:flex; flex-direction:column;
+}
+.ext-sel { background:rgba(37,99,235,.22); padding:1px 2px; border-radius:3px; position:relative; }
+.ext-sel::before, .ext-sel::after {
+  content:""; position:absolute; bottom:-10px; width:9px; height:9px; background:#2563EB; border-radius:0 50% 50% 50%;
+}
+.ext-sel::before { left:-5px; transform:rotate(45deg); }
+.ext-sel::after { right:-5px; transform:rotate(45deg); }
+.ext-menu {
+  display:inline-flex; align-items:center; border-radius:12px; background:#1E293B; color:#F8FAFC;
+  box-shadow:0 10px 24px rgba(15,23,42,.28); overflow:hidden; margin-bottom:10px;
+}
+.ext-menu button { padding:10px 12px; min-height:42px; font-size:calc(var(--fs)*13px); color:#F8FAFC; border-right:1px solid rgba(255,255,255,.12); }
+.ext-menu button:last-child { border-right:none; color:#93C5FD; font-weight:600; }
+.proc-card {
+  position:absolute; left:0; right:0; bottom:0; border-radius:28px 28px 0 0; padding:12px 20px 32px;
+  background:rgb(var(--s2)/.94); color:rgb(var(--ink));
+  box-shadow:0 -12px 32px rgba(0,0,0,.35), inset 0 0 0 1px rgb(var(--ink)/var(--pbd));
+}
+
+/* Host UI helpers (inline fallbacks so standalone browser & Antigravity iframe both look crisp) */
+.pchip { padding:6px 12px; border-radius:999px; font-size:12px; color:var(--muted-foreground,#64748b); border:1px solid var(--border,#cbd5e1); white-space:nowrap; transition:all .2s; }
+.pchip.on { background:var(--foreground,#0f172a); color:var(--background,#f8fafc); border-color:var(--foreground,#0f172a); font-weight:500; }
+.ann h3 { font-weight:600; font-size:15px; }
+.ann li { margin-left:1.1em; list-style:disc; }
+.ann code, .eng code { font-family:ui-monospace,Consolas,monospace; font-size:12px; padding:1px 5px; border-radius:5px; background:var(--content,#f1f5f9); border:1px solid var(--border,#cbd5e1); }
+.eng pre { font-family:ui-monospace,Consolas,monospace; font-size:12px; line-height:1.55; padding:12px 14px; border-radius:12px; background:var(--content,#f1f5f9); border:1px solid var(--border,#cbd5e1); overflow:auto; white-space:pre; }
+.tbl { width:100%; border-collapse:collapse; font-size:12px; }
+.tbl td, .tbl th { padding:7px 8px; border-bottom:1px solid var(--border); text-align:left; vertical-align:top; }
+.tbl th { color:var(--muted-foreground); font-weight:500; }
+</style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-0 m-0">
+<div id="errBanner" class="hidden fixed top-0 left-0 right-0 z-50 bg-red-700 text-white text-xs px-4 py-2 font-mono"></div>
+
+<div class="p-4 space-y-4 min-w-0">
+  <header class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 flex flex-col gap-3">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <div>
+        <div class="text-xs tracking-[0.18em] text-[var(--muted-foreground)]">DKAPP P6 · 丹麦经典红词典编辑排版 × B&amp;O 声学仪器克制感</div>
+        <h1 class="text-lg font-semibold">DKApp P6 · 离线丹英中词典工作台样机（基线 e6c0f13）</h1>
+      </div>
+      <div class="text-xs text-[var(--muted-foreground)] font-mono">URL Hash 可直达任意状态</div>
+    </div>
+    <div class="flex flex-wrap gap-2 items-center">
+      <div id="viewTabs" class="flex flex-wrap gap-1.5"></div>
+      <span class="w-px h-5 bg-[var(--border)] mx-1 hidden sm:block"></span>
+      <div id="themeTabs" class="flex flex-wrap gap-1.5"></div>
+      <span class="w-px h-5 bg-[var(--border)] mx-1 hidden sm:block"></span>
+      <div id="langTabs" class="flex gap-1.5"></div>
+      <div id="fsTabs" class="flex flex-wrap gap-1.5 items-center"></div>
+      <div id="recTab" class="flex gap-1.5"></div>
+    </div>
+  </header>
+  <div id="mainBody"></div>
+</div>
+
+<script>
+window.addEventListener('error', e => {
+  const b = document.getElementById('errBanner');
+  if (b) { b.textContent = 'JS ERROR: ' + (e.message || e.error); b.classList.remove('hidden'); }
+});
+window.addEventListener('unhandledrejection', e => {
+  const b = document.getElementById('errBanner');
+  if (b) { b.textContent = 'PROMISE ERROR: ' + e.reason; b.classList.remove('hidden'); }
+});
+
+/* ═════════════ I18N (zero Chinese UI strings in EN mode) ═════════════ */
+const T = {
+  zh: {
+    live:'听译', dict:'词典', hist:'历史',
+    micDaily:'麦克风 · 日常', openSettings:'设置（占位入口）',
+    slow:'慢放救急', promptDa:'说丹麦语', promptLabel:'大字提词',
+    listening:'聆听', paused:'暂停', alignedClip:'（已对齐时间片）',
+    tapHint:'点击上方丹麦短语 / 变位词 / 中文「火车」「公交」体验点词吸附',
+    searchPh:'搜索丹 / 英 / 中，支持 smorrebrod',
+    dueTitle:'今日待复习', dueUnit:'词', dueGo:'开始',
+    wbTitle:'生词本', wbBatch:'批量入术语表', wbAnki:'导出 Anki .tsv',
+    scenesTitle:'丹麦五大实战场景', scenesSub:'92 词内置引导表',
+    recentTitle:'最近查词', importTitle:'外置词库流式导入',
+    importBtn:'选择 .db / .db.gz（SAF）', importSub:'未导入时仍可使用内置 92 词引导表',
+    importWait:'流式解压', importDone:'校验通过 163c6a2b…',
+    noHit:'未在词库中命中整词', fallbackTitle:'整句兜底 · Hy-MT3 离线翻译', fallbackBtn:'运行 Hy-MT3 翻译',
+    ctxTitle:'当前句语境译义 · Hy-MT3 官方翻译模板',
+    earpiece:'听筒 · 防外放', save:'收藏', saved:'已收藏',
+    phraseTag:'短语', wordTag:'单字',
+    hymtBtn:'Hy-MT3 一键中译', hymtCached:'Hy-MT3 · 已缓存',
+    corTitle:'COR 官方变位矩阵', etymTitle:'词源', derivTitle:'派生与相关词',
+    flipHint:'轻点卡片翻面', origAudio:'原声 M4A · 01:14–01:17', origSpk:'Mette 真声',
+    piperAudio:'Piper 标准音', backSession:'回到复盘会话 · Budgetmøde 01:14',
+    again:'重记', hard:'模糊', good:'掌握',
+    ocrHint:'点框或下方放大词块条精准选词', railTitle:'选中行放大词块轨道',
+    allergen:'过敏原', copy:'Kopiér', selAll:'Vælg alt', lookup:'DKApp 查词',
+    openInApp:'在 DKApp 中打开',
+    revHistory:'历史会话', spotTitle:'Spotlight 速查',
+    toastNotCovered:'演示数据未覆盖该词',
+    toastPlay:'听筒播放', toastSaved:'已收藏 · 绑定原声 01:14–01:17',
+    toastBatch:'已批量同步生词至术语表', toastAnki:'已导出 Anki .tsv（86 词）',
+    toastBack:'跳转复盘会话 Budgetmøde 01:14', toastSettings:'设置页（沿用 P5 双语网格）',
+    toastOverlay:'已切入原生悬浮窗（:feature-overlay 零改动）', toastDrawer:'更多设置请见 P4 控制抽屉',
+  },
+  en: {
+    live:'Live', dict:'Dict', hist:'History',
+    micDaily:'Mic · Daily', openSettings:'Settings',
+    slow:'Slow Replay', promptDa:'Danish', promptLabel:'Teleprompter',
+    listening:'Listening', paused:'Paused', alignedClip:' (M4A synced)',
+    tapHint:'Tap any Danish phrase, inflected word, or "火车" / "公交" above',
+    searchPh:'Search DA / EN / ZH, try smorrebrod',
+    dueTitle:'Due Today', dueUnit:'words', dueGo:'Start',
+    wbTitle:'Wordbook', wbBatch:'Sync to Glossary', wbAnki:'Export Anki .tsv',
+    scenesTitle:'5 Danish Field Wordlists', scenesSub:'92-word built-in starter',
+    recentTitle:'Recent Lookups', importTitle:'External Lexicon Streaming Import',
+    importBtn:'Pick .db / .db.gz (SAF)', importSub:'Built-in 92-word starter stays active offline',
+    importWait:'Streaming gunzip', importDone:'SHA-256 verified 163c6a2b…',
+    noHit:'No exact lexicon entry matched', fallbackTitle:'Sentence Fallback · Hy-MT3 Offline', fallbackBtn:'Translate via Hy-MT3',
+    ctxTitle:'In-Sentence Meaning · Hy-MT3 Template',
+    earpiece:'Earpiece · Private', save:'Save', saved:'Saved',
+    phraseTag:'Phrase', wordTag:'Word',
+    hymtBtn:'Translate via Hy-MT3', hymtCached:'Hy-MT3 · Cached',
+    corTitle:'COR Inflection Matrix', etymTitle:'Etymology', derivTitle:'Derived & Related',
+    flipHint:'Tap card to flip', origAudio:'Original M4A · 01:14–01:17', origSpk:'Mette Voice',
+    piperAudio:'Piper Danish', backSession:'Jump to Review · Budgetmøde 01:14',
+    again:'Again', hard:'Hard', good:'Good',
+    ocrHint:'Tap box or zoomed rail below for precision', railTitle:'Zoomed Line Word Rail',
+    allergen:'Allergen', copy:'Copy', selAll:'Select all', lookup:'Look up in DKApp',
+    openInApp:'Open in DKApp',
+    revHistory:'Session History', spotTitle:'Spotlight Lookup',
+    toastNotCovered:'Word outside demo dataset',
+    toastPlay:'Earpiece playing', toastSaved:'Saved · Linked M4A 01:14–01:17',
+    toastBatch:'Synced wordbook terms to glossary', toastAnki:'Exported Anki .tsv (86 entries)',
+    toastBack:'Opening review · Budgetmøde 01:14', toastSettings:'Settings (P5 bilingual screen)',
+    toastOverlay:'Switched to native overlay (:feature-overlay untouched)', toastDrawer:'More controls in P4 drawer',
+  }
+};
+
+/* ═════════════ Lexicon & Scene Data ═════════════ */
+const WORDS = {
+  i_stedet_for: {
+    id:'i_stedet_for', lemma:'i stedet for', ipa:'/i ˈsdɛðˀəð fʌ/', pos:'phrase', gender:null,
+    zh:'代替；而不是', en:'instead of',
+    ctxZh:'而不是（坐公交）', ctxEn:'instead of (taking the bus)',
+    tier:'T0 · 短语吸附', tierEn:'T0 · Phrase Snap',
+    senses:[{ pos:'phrase', zh:'代替，而不是（后接名词或不定式）', en:'instead of; in place of', ex:[{ da:'Vi tager toget i stedet for bussen.', zh:'我们坐火车而不坐公交。', en:'We take the train instead of the bus.' }] }],
+    cor:[], etym:'i + stedet (sted 的定指形) + for', related:['sted','erstatte']
+  },
+  sted: {
+    id:'sted', lemma:'sted', ipa:'/sdɛð/', pos:'noun', gender:'et', formNote:'stedet · bestemt ental',
+    zh:'地方；位置；场所', en:'place; spot; location',
+    ctxZh:'位置（构成短语 i stedet for）', ctxEn:'place (in phrase i stedet for)',
+    tier:'T1 · 变位回溯', tierEn:'T1 · Inflection',
+    senses:[{ pos:'noun', zh:'地方，地点，位置', en:'place, spot, location', ex:[{ da:'Et godt sted at spise.', zh:'一个吃饭的好地方。', en:'A good place to eat.' }] }],
+    cor:[['ubestemt ental','et sted'],['bestemt ental','stedet'],['ubestemt flertal','steder'],['bestemt flertal','stederne']],
+    etym:'古诺尔斯语 staðr', related:['i_stedet_for','afsted']
+  },
+  oresundsbro: {
+    id:'oresundsbro', lemma:'Øresundsbro', ipa:'/øːɐsɔnsˈbʁoːˀ/', pos:'noun', gender:'en', formNote:'Øresundsbroen · best. ental',
+    zh:'厄勒海峡大桥', en:'the Øresund Bridge',
+    ctxZh:'连接哥本哈根与马尔默的厄勒跨海大桥', ctxEn:'The Øresund Bridge linking Copenhagen and Malmö',
+    tier:'T1 · 变位回溯 Øresundsbroen → Øresundsbro (best. ental)', tierEn:'T1 · Inflection Øresundsbroen → Øresundsbro',
+    compound:[{t:'Øresund',m:'厄勒海峡',g:'et',c:false},{t:'s',m:'连接音',g:'',c:true},{t:'bro',m:'桥',g:'en',c:false}],
+    senses:[{ pos:'noun', zh:'厄勒海峡大桥（丹麦与瑞典跨海通道）', en:'Øresund Bridge connecting Denmark and Sweden', ex:[{ da:'Toget kører over Øresundsbroen på 10 minutter.', zh:'火车 10 分钟驶过厄勒海峡大桥。', en:'The train crosses the Øresund Bridge in 10 minutes.' }] }],
+    cor:[['ubestemt ental','en Øresundsbro'],['bestemt ental','Øresundsbroen']],
+    etym:'Øresund + -s- + bro', related:['bro','tog']
+  },
+  tog: {
+    id:'tog', lemma:'tog', ipa:'/tɔw/', pos:'noun', gender:'et', formNote:'toget · bestemt ental',
+    zh:'火车；列车', en:'train',
+    ctxZh:'本句指驶往马尔默方向的区域列车', ctxEn:'Regional train in this utterance',
+    tier:'T4 · 中文反查', tierEn:'T4 · Reverse CJK',
+    senses:[{ pos:'noun', zh:'火车，列车', en:'train', ex:[{ da:'Toget går fra spor 4.', zh:'火车从 4 号站台发车。', en:'The train departs from track 4.' }] }],
+    cor:[['ubestemt ental','et tog'],['bestemt ental','toget'],['ubestemt flertal','tog'],['bestemt flertal','togene']],
+    etym:'源自古诺尔斯语 tog（行进）', related:['perron','lufthavnsbus']
+  },
+  bus: {
+    id:'bus', lemma:'bus', ipa:'/bus/', pos:'noun', gender:'en', formNote:'bussen · bestemt ental',
+    zh:'公共汽车；巴士', en:'bus',
+    ctxZh:'本句对比中被放弃的公交方式', ctxEn:'Bus alternative in this utterance',
+    tier:'T4 · 中文反查', tierEn:'T4 · Reverse CJK',
+    senses:[{ pos:'noun', zh:'公共汽车，巴士', en:'bus', ex:[{ da:'Bussen holder ved hovedindgangen.', zh:'公交车停在正门外。', en:'The bus stops at the main entrance.' }] }],
+    cor:[['ubestemt ental','en bus'],['bestemt ental','bussen'],['ubestemt flertal','busser'],['bestemt flertal','busserne']],
+    etym:'源自拉丁语 omnibus', related:['lufthavnsbus','tog']
+  },
+  modes: {
+    id:'modes', lemma:'mødes', ipa:'/ˈmøːðəs/', pos:'verb', gender:null, formNote:'mødtes · præteritum (过去时)',
+    zh:'会面；碰头；集合', en:'to meet (each other)',
+    ctxZh:'（双方）约好碰面', ctxEn:'to meet up',
+    tier:'T1 · 变位回溯 mødtes → mødes (præt.)', tierEn:'T1 · Inflection mødtes → mødes (præt.)',
+    senses:[{ pos:'verb', zh:'见面，碰面，会晤（反身/交互动词）', en:'to meet up, encounter each other', ex:[{ da:'Vi mødtes foran hovedbanegården.', zh:'我们在中央车站前见了面。', en:'We met in front of the central station.' }] }],
+    cor:[['infinitiv','mødes'],['præsens','mødes'],['præteritum','mødtes'],['perfektum participium','mødtes'],['imperativ','mødes']],
+    etym:'møde + -s（交互后缀）', related:['mode','afgang']
+  },
+  ga: {
+    id:'ga', lemma:'gå', ipa:'/ɡɔˀ/', pos:'verb', gender:null, formNote:'gik · præteritum (过去时)',
+    zh:'走，步行；开行（车次）', en:'go; walk; run (of transit)',
+    ctxZh:'步行或发车', ctxEn:'walk / depart',
+    tier:'T1 · 变位回溯 gik → gå (præt.)', tierEn:'T1 · Inflection gik → gå (præt.)',
+    senses:[
+      { pos:'verb', zh:'走，步行', en:'walk, go on foot', ex:[{ da:'Jeg går til stationen hver morgen.', zh:'我每天早上步行去车站。', en:'I walk to the station every morning.' }] },
+      { pos:'verb', zh:'（车次）开行；（时间）流逝', en:'go, run, depart (train/bus); pass (time)', ex:[
+        { da:'Toget går kl. 8.', zh:'火车八点开。', en:'The train leaves at 8.' },
+        { da:'Hvordan går det?', zh:'', en:'How is it going?', mt:'最近怎么样？' }
+      ]}
+    ],
+    cor:[['infinitiv','gå'],['præsens','går'],['præteritum','gik'],['perfektum participium','gået'],['imperativ','gå']],
+    etym:'古丹麦语 gā', related:['afgang','forsinket']
+  },
+  smorrebrod: {
+    id:'smorrebrod', lemma:'smørrebrød', ipa:'/ˈsmɶɐ̯ʌˌbʁœðˀ/', pos:'noun', gender:'et',
+    zh:'丹麦开放式三明治', en:'Danish open-faced sandwich',
+    ctxZh:'黑麦面包配黄油与冷盘的经典丹麦午餐', ctxEn:'Traditional Danish buttered rye-bread sandwich',
+    tier:'T2 / T3 · ASCII & 双变体召回', tierEn:'T2 / T3 · ASCII & Digraph',
+    compound:[{t:'smør',m:'黄油',g:'et',c:false},{t:'re',m:'连接',g:'',c:true},{t:'brød',m:'面包',g:'et',c:false}],
+    senses:[{ pos:'noun', zh:'丹麦开放式三明治（以涂黄油的黑麦面包为底，配鱼虾/肉冻/蛋等）', en:'open sandwich on buttered rye bread', ex:[{ da:'Vi spiser smørrebrød til frokost.', zh:'我们午餐吃开放式三明治。', en:'We eat smørrebrød for lunch.' }] }],
+    cor:[['ubestemt ental','et smørrebrød'],['bestemt ental','smørrebrødet'],['ubestemt flertal','smørrebrød'],['bestemt flertal','smørrebrødene']],
+    etym:'smør（黄油）+ brød（面包）', related:['rugbrod','frikadelle','frokost']
+  },
+  sandwich: {
+    id:'sandwich', lemma:'sandwich', ipa:'/ˈsanwɪtʃ/', pos:'noun', gender:'en', lang:'en',
+    zh:'三明治；夹心面包', en:'sandwich',
+    ctxZh:'双片夹心三明治', ctxEn:'two-slice sandwich',
+    tier:'T4 · 中文包含反查 (en)', tierEn:'T4 · Reverse CJK (en)',
+    senses:[{ pos:'noun', zh:'三明治，夹心面包', en:'two slices of bread with filling between them', ex:[{ da:'Would you like a sandwich?', zh:'你要来一份三明治吗？', en:'' }] }],
+    cor:[], etym:'源自 18 世纪第四代桑威奇伯爵', related:['smorrebrod']
+  },
+  lufthavnsbus: {
+    id:'lufthavnsbus', lemma:'lufthavnsbus', ipa:'/ˈlofdhɑwnsˌbus/', pos:'noun', gender:'en',
+    zh:'机场巴士；机场接驳大巴', en:'airport shuttle bus',
+    ctxZh:'往返机场的专线巴士（词性随末词根 bus → en）', ctxEn:'airport bus (gender follows final root bus → en)',
+    tier:'T5 · 复合词拆解', tierEn:'T5 · Compound Split',
+    compound:[{t:'lufthavn',m:'机场',g:'en',c:false},{t:'s',m:'连接音',g:'',c:true},{t:'bus',m:'公交',g:'en',c:false}],
+    senses:[{ pos:'noun', zh:'机场巴士（往返市区与机场的接驳车）', en:'airport bus / shuttle', ex:[{ da:'Lufthavnsbussen kører hvert 15. minut.', zh:'机场巴士每 15 分钟一班。', en:'The airport bus runs every 15 minutes.' }] }],
+    cor:[['ubestemt ental','en lufthavnsbus'],['bestemt ental','lufthavnsbussen'],['ubestemt flertal','lufthavnsbusser']],
+    etym:'lufthavn + -s- + bus（末词根决定共性 en）', related:['bus','tog']
+  },
+  uafhaengighed: {
+    id:'uafhaengighed', lemma:'uafhængighed', ipa:'/uɑwˈhɛŋˀihɛðˀ/', pos:'noun', gender:'en',
+    zh:'独立；自主；独立性', en:'independence; autonomy',
+    ctxZh:'政治或财务上的独立性', ctxEn:'independence / autonomy',
+    tier:'T5 · 词缀分析', tierEn:'T5 · Affix Analysis',
+    affix:[{t:'u-',m:'否定前缀',c:true},{t:'afhængig',m:'依赖的',c:false},{t:'-hed',m:'名词化 (-en)',c:true}],
+    senses:[{ pos:'noun', zh:'独立，自主性（-hed 派生词固定为共性 en）', en:'independence, self-reliance', ex:[{ da:'Danmark værner om sin uafhængighed.', zh:'丹麦维护自身的独立。', en:'Denmark safeguards its independence.' }] }],
+    cor:[['ubestemt ental','en uafhængighed'],['bestemt ental','uafhængigheden']],
+    etym:'u- + afhængig + -hed', related:['modes']
+  },
+  forsinket: {
+    id:'forsinket', lemma:'forsinket', ipa:'/fʌˈseŋˀɡəð/', pos:'adj', gender:null,
+    zh:'晚点的，延误的，推迟的', en:'delayed, late',
+    ctxZh:'列车或会议因故推迟', ctxEn:'delayed due to signal fault',
+    tier:'T0 · 全局划词直达', tierEn:'T0 · ProcessText',
+    senses:[{ pos:'adj', zh:'晚点的，延误的，迟到的', en:'delayed, running late', ex:[{ da:'Toget er forsinket ca. 10 minutter.', zh:'火车晚点约 10 分钟。', en:'The train is delayed by approx. 10 minutes.' }] }],
+    cor:[['grundform','forsinket'],['flertal / bestemt','forsinkede']],
+    etym:'for- + sinke（耽搁）', related:['ga','tog']
+  },
+  rugbrod: {
+    id:'rugbrod', lemma:'rugbrød', ipa:'/ˈʁuˌbʁœðˀ/', pos:'noun', gender:'et',
+    zh:'丹麦黑麦面包', en:'dark rye bread',
+    ctxZh:'丹麦饮食主食黑麦面包', ctxEn:'dense Danish rye bread',
+    tier:'OCR · 菜单识词', tierEn:'OCR · Menu',
+    senses:[{ pos:'noun', zh:'黑麦面包（丹麦传统主食）', en:'Danish dark rye bread', ex:[{ da:'Friskbagt rugbrød med kerner.', zh:'带谷粒的新鲜黑麦面包。', en:'Freshly baked rye bread with seeds.' }] }],
+    cor:[['ubestemt ental','et rugbrød'],['bestemt ental','rugbrødet']],
+    etym:'rug（黑麦）+ brød（面包）', related:['smorrebrod']
+  },
+  reje: {
+    id:'reje', lemma:'reje', ipa:'/ˈʁɑjə/', pos:'noun', gender:'en', formNote:'rejer · ubestemt flertal',
+    zh:'虾，小海虾', en:'shrimp, prawn',
+    ctxZh:'鸡蛋鲜虾开放三明治配料', ctxEn:'peeled shrimp topping',
+    tier:'OCR · T1 复数还原 rejer → reje', tierEn:'OCR · T1 Plural rejer → reje',
+    senses:[{ pos:'noun', zh:'虾（常见于丹麦午餐三明治）', en:'shrimp, prawn', ex:[{ da:'Æg og rejer på rugbrød.', zh:'黑麦面包配鸡蛋与鲜虾。', en:'Eggs and shrimp on rye bread.' }] }],
+    cor:[['ubestemt ental','en reje'],['bestemt ental','rejen'],['ubestemt flertal','rejer'],['bestemt flertal','rejerne']],
+    etym:'中古低地德语 rēge', related:['rugbrod','smorrebrod']
+  },
+  frikadelle: {
+    id:'frikadelle', lemma:'frikadelle', ipa:'/fʁiɡaˈdɛlə/', pos:'noun', gender:'en', formNote:'frikadeller · ubestemt flertal',
+    zh:'丹麦煎肉丸（猪肉/牛肉末）', en:'Danish pan-fried meatball',
+    ctxZh:'搭配土豆沙拉的传统煎肉丸', ctxEn:'pan-fried meatball with potato salad',
+    tier:'OCR · T1 复数还原 frikadeller → frikadelle', tierEn:'OCR · T1 Plural frikadeller → frikadelle',
+    senses:[{ pos:'noun', zh:'丹麦传统煎肉丸', en:'pan-fried Danish meatball', ex:[{ da:'Frikadeller med kartoffelsalat.', zh:'煎肉丸配土豆沙拉。', en:'Meatballs with potato salad.' }] }],
+    cor:[['ubestemt ental','en frikadelle'],['ubestemt flertal','frikadeller']],
+    etym:'源自法语 fricandeau', related:['smorrebrod']
+  },
+  pariserbof: {
+    id:'pariserbof', lemma:'pariserbøf', ipa:'/paˈʁiːˀsɐˌbøf/', pos:'noun', gender:'en',
+    zh:'丹麦巴黎风牛肉饼配酸豆辣根', en:'Danish minced beef patty on toast with capers & horseradish',
+    ctxZh:'经典午餐热食配生蛋黄、酸豆与甜菜根', ctxEn:'Classic lunch minced beef steak on toasted bread',
+    tier:'OCR · 菜单精查', tierEn:'OCR · Menu Hit',
+    senses:[{ pos:'noun', zh:'丹麦巴黎风牛肉饼（配酸豆、辣根、甜菜根与蛋黄）', en:'pan-fried minced beef patty on bread with toppings', ex:[{ da:'Pariserbøf med kapers og peberrod.', zh:'巴黎风牛肉饼配酸豆与辣根。', en:'Beef patty with capers and horseradish.' }] }],
+    cor:[['ubestemt ental','en pariserbøf'],['bestemt ental','pariserbøffen']],
+    etym:'pariser（巴黎式）+ bøf（牛排）', related:['frikadelle']
+  },
+  kapers: {
+    id:'kapers', lemma:'kapers', ipa:'/ˈkæˀbɐs/', pos:'noun', gender:'en',
+    zh:'刺山柑花蕾，酸豆', en:'capers',
+    ctxZh:'点缀牛肉饼的腌渍酸豆', ctxEn:'pickled capers',
+    tier:'OCR · 菜单词', tierEn:'OCR · Menu',
+    senses:[{ pos:'noun', zh:'酸豆（腌渍风味配菜）', en:'pickled flower buds (capers)', ex:[] }],
+    cor:[['ubestemt ental','en kapers']], etym:'拉丁语 capparis', related:['pariserbof']
+  },
+  sesam: {
+    id:'sesam', lemma:'sesam', ipa:'/ˈseːsam/', pos:'noun', gender:'en', allergen:true,
+    zh:'芝麻（欧盟法定常见过敏原）', en:'sesame (EU allergen)',
+    ctxZh:'配料表微量过敏原提示', ctxEn:'Allergen trace warning on packaging',
+    tier:'OCR · 过敏原标示', tierEn:'OCR · Allergen',
+    senses:[{ pos:'noun', zh:'芝麻（超市食品标签常见过敏原标注）', en:'sesame seed', ex:[{ da:'Kan indeholde spor af sesam.', zh:'可能含有微量芝麻。', en:'May contain traces of sesame.' }] }],
+    cor:[['ubestemt ental','en sesam']], etym:'希腊语 sēsamon', related:['nod']
+  },
+  nod: {
+    id:'nod', lemma:'nød', ipa:'/nøðˀ/', pos:'noun', gender:'en', formNote:'nødder · ubestemt flertal', allergen:true,
+    zh:'坚果（过敏原）', en:'nut (allergen)',
+    ctxZh:'复数 nødder · 坚果过敏提示', ctxEn:'Plural nødder · nut allergen warning',
+    tier:'OCR · T1 过敏原 nødder → nød', tierEn:'OCR · T1 Allergen nødder → nød',
+    senses:[{ pos:'noun', zh:'坚果，果仁', en:'nut', ex:[{ da:'Allergi: indeholder nødder.', zh:'过敏原：含有坚果。', en:'Allergy: contains nuts.' }] }],
+    cor:[['ubestemt ental','en nød'],['ubestemt flertal','nødder']], etym:'古诺尔斯语 hnot', related:['sesam']
+  },
+  pant: {
+    id:'pant', lemma:'pant', ipa:'/panˀd/', pos:'noun', gender:'en',
+    zh:'瓶罐回收押金（丹麦环保制度）', en:'bottle & can deposit',
+    ctxZh:'超市收银小票中的饮品回收押金', ctxEn:'Refundable container deposit',
+    tier:'OCR · 超市高频', tierEn:'OCR · Supermarket',
+    senses:[{ pos:'noun', zh:'瓶罐回收押金（Pant A/B/C 三档，可在超市退瓶机退款）', en:'refundable bottle/can deposit', ex:[{ da:'Pant 1 kr. per flaske.', zh:'每瓶押金 1 克朗。', en:'1 kr. deposit per bottle.' }] }],
+    cor:[['ubestemt ental','en pant'],['bestemt ental','panten']], etym:'中古低地德语 pant', related:['sesam']
+  },
+  spor_phrase: {
+    id:'spor_phrase', lemma:'kan indeholde spor af', ipa:'/kan ˈenəhʌlə ˈsboːɐ̯ af/', pos:'phrase', gender:null,
+    zh:'可能含有微量……', en:'may contain traces of',
+    ctxZh:'丹麦食品包装过敏原固定句式', ctxEn:'Standard EU food allergen trace phrasing',
+    tier:'OCR · 短语吸附', tierEn:'OCR · Phrase Snap',
+    senses:[{ pos:'phrase', zh:'可能含有微量（过敏原）', en:'may contain traces of', ex:[{ da:'Kan indeholde spor af sesam og nødder.', zh:'可能含有微量芝麻和坚果。', en:'May contain traces of sesame and nuts.' }] }],
+    cor:[], etym:'inde + holde + spor', related:['spor','sesam','nod']
+  },
+  spor: {
+    id:'spor', lemma:'spor', ipa:'/sboːɐ̯/', pos:'noun', gender:'et',
+    zh:'微量；痕迹；站台股道', en:'trace; track (railway)',
+    ctxZh:'此处指包装上的「微量」成分', ctxEn:'trace amount in food label',
+    tier:'OCR · 单字切换', tierEn:'OCR · Single Word',
+    senses:[{ pos:'noun', zh:'痕迹，微量；火车站台轨道', en:'trace; railway track', ex:[] }],
+    cor:[['ubestemt ental','et spor'],['bestemt ental','sporet']], etym:'古诺尔斯语 spor', related:['spor_phrase','tog']
+  }
+};
+
+const SCENES = [
+  { key:'TRANSIT', da:'DSB · Transport', zh:'铁路与公共交通', en:'Rail & Transit', count:18,
+    items:[['rejsekort','et','交通储值卡','transit card'],['perron','en','火车站台','platform'],['afgang','en','发车班次','departure'],['forsinket',null,'晚点的','delayed'],['aflyst',null,'已取消的','cancelled']] },
+  { key:'DINING', da:'Smørrebrød & frokost', zh:'丹麦餐厅与点菜', en:'Dining & Lunch', count:20,
+    items:[['smørrebrød','et','开放式三明治','open sandwich'],['rugbrød','et','黑麦面包','rye bread'],['frikadelle','en','丹麦煎肉丸','meatball'],['stjerneskud','et','流星炸鱼排三明治','fried plaice sandwich'],['regning','en','账单','bill']] },
+  { key:'SHOPPING', da:'Supermarked · Pant & allergener', zh:'超市购物与过敏原', en:'Grocery & Pant', count:20,
+    items:[['pant','en','瓶罐押金','deposit'],['udsalg','et','打折清仓','sale'],['tilbud','et','本周特价','offer'],['sesam','en','芝麻（过敏原）','sesame'],['nød','en','坚果（复数 nødder）','nut']] },
+  { key:'ACADEMIC', da:'Aarhus · Konference', zh:'奥胡斯学术会议', en:'Academic & Conf', count:18,
+    items:[['oplæg','et','主题发言','talk / presentation'],['reception','en','招待会 / 前台','reception'],['afhandling','en','学位论文','thesis'],['deltager','en','参会者','participant']] },
+  { key:'EMERGENCY', da:'Lægevagten 1813', zh:'医疗急诊与挂号', en:'Medical & 1813', count:16,
+    items:[['lægevagt','en','急诊值班医生热线','out-of-hours doctor'],['skadestue','en','医院急诊室','emergency room'],['recept','en','医生处方','prescription'],['smerte','en','疼痛（复数 smerter）','pain']] }
+];
+
+const QUERY_MAP = {
+  modtes:       { input:'mødtes',       hits:['modes'] },
+  gik:          { input:'gik',          hits:['ga'] },
+  smorrebrod:   { input:'smorrebrod',   hits:['smorrebrod'] },
+  smoerrebroed: { input:'smoerrebroed', hits:['smorrebrod'] },
+  sandwich_zh:  { input:'三明治',        hits:['smorrebrod','sandwich'] },
+  lufthavnsbus: { input:'lufthavnsbus', hits:['lufthavnsbus'] },
+  uafhaengighed:{ input:'uafhængighed', hits:['uafhaengighed'] },
+};
+
+const DECK = [
+  { id:'i_stedet_for', blank:'Vi tager toget ______ bussen over Øresundsbroen.', fullDa:'Vi tager toget <u>i stedet for</u> bussen over Øresundsbroen.', fullZh:'我们坐火车经厄勒海峡大桥过去，而不是坐公交。', fullEn:'We take the train instead of the bus across the Øresund Bridge.' },
+  { id:'forsinket', blank:'Regionaltog 1045 er ______ ca. 10 minutter.', fullDa:'Regionaltog 1045 er <u>forsinket</u> ca. 10 minutter.', fullZh:'区域列车 1045 晚点约 10 分钟。', fullEn:'Regional train 1045 is delayed by approx. 10 minutes.' },
+  { id:'smorrebrod', blank:'Vi spiser ______ til frokost på kontoret.', fullDa:'Vi spiser <u>smørrebrød</u> til frokost på kontoret.', fullZh:'我们午餐在办公室吃丹麦开放式三明治。', fullEn:'We eat smørrebrød for lunch at the office.' },
+];
+
+const OCR_MENUS = {
+  menu: {
+    title: 'FROKOST · KØBENHAVN',
+    rows: [
+      { y:0.20, h:0.11, words:['Æg','&','rejer','på','rugbrød','89,-'], map:{'rejer':'reje','rugbrød':'rugbrod'} },
+      { y:0.37, h:0.11, words:['Stjerneskud','med','remoulade','115,-'], map:{} },
+      { y:0.54, h:0.11, words:['Frikadeller','med','kartoffelsalat','98,-'], map:{'Frikadeller':'frikadelle'} },
+      { y:0.71, h:0.11, words:['Pariserbøf','med','kapers','og','peberrod','125,-'], map:{'Pariserbøf':'pariserbof','kapers':'kapers'} },
+    ]
+  },
+  label: {
+    title: 'RUGBRØD · INGREDIENSER',
+    rows: [
+      { y:0.22, h:0.11, words:['Ingredienser:','hvedemel,','rugmel,','salt'], map:{} },
+      { y:0.43, h:0.11, words:['Kan','indeholde','spor','af','sesam','og','nødder.'], map:{'spor':'spor','sesam':'sesam','nødder.':'nod'} },
+      { y:0.64, h:0.11, words:['Pant','1 kr.','·','Opbevares','køligt.'], map:{'Pant':'pant'} },
+    ]
+  }
+};
+
+function layoutOcrBoxes(spec) {
+  const out = [];
+  spec.rows.forEach((row, ri) => {
+    let x = 0.055;
+    row.words.forEach((w, wi) => {
+      const boxW = Math.min(0.42, w.length * 0.0205 + 0.022);
+      if (x + boxW > 0.96) x = 0.055;
+      out.push({ text:w, left:x, top:row.y, right:x + boxW, bottom:row.y + row.h, line:ri, wi, wordId:row.map[w] || null });
+      x += boxW + 0.015;
+    });
+  });
+  return out;
+}
+
+/* ═════════════ State & URL Hash ═════════════ */
+const S = {
+  v:'live', app:'live', theme:'ti', lang:'zh', fs:1, rec:false,
+  sub:'home', q:'lufthavnsbus', freeQ:'', w:'smorrebrod', sheet:null, snap:'phrase',
+  saved:{}, mtCached:false, fallbackOut:false, corOpen:true, sceneOpen:null,
+  impPct:60, cardIdx:0, flip:false, dueCount:12, audioPlay:null, piperSpd:'1.0×',
+  ocrSub:'menu', selLine:3, selWord:'Pariserbøf', ocrSnap:'phrase', globalOpen:true,
+  secs:138 // 02:18
+};
+
+function parseHash() {
+  const h = (location.hash || '').replace(/^#/, '');
+  if (!h) return;
+  const p = new URLSearchParams(h);
+  if (p.has('v') && ['live','dict','card','ocr','eng'].includes(p.get('v'))) S.v = p.get('v');
+  if (p.has('theme') && ['ti','gold','day'].includes(p.get('theme'))) S.theme = p.get('theme');
+  if (p.has('lang') && ['zh','en'].includes(p.get('lang'))) S.lang = p.get('lang');
+  if (p.has('fs') && ['1','1.15','1.3'].includes(p.get('fs'))) S.fs = parseFloat(p.get('fs'));
+  if (p.has('rec')) S.rec = p.get('rec') === '1';
+  if (p.has('sub')) {
+    const sb = p.get('sub');
+    if (S.v === 'ocr') { S.ocrSub = ['menu','label','global'].includes(sb) ? sb : 'menu'; }
+    else { S.sub = ['home','search','detail','import','history'].includes(sb) ? sb : 'home'; }
+  }
+  if (p.has('q')) { S.q = p.get('q'); S.freeQ = (QUERY_MAP[S.q]?.input || S.q); }
+  if (p.has('w') && WORDS[p.get('w')]) S.w = p.get('w');
+  if (p.has('sheet')) S.sheet = p.get('sheet');
+  if (p.has('flip')) S.flip = p.get('flip') === '1';
+  if (p.has('sel')) {
+    const idx = parseInt(p.get('sel'), 10);
+    if (!Number.isNaN(idx)) {
+      const spec = OCR_MENUS[S.ocrSub === 'label' ? 'label' : 'menu'];
+      S.selLine = Math.max(0, Math.min(spec.rows.length - 1, idx));
+      const row = spec.rows[S.selLine];
+      const firstMapped = row.words.find(wd => row.map[wd]) || row.words[0];
+      S.selWord = firstMapped;
+      if (!p.has('w') && row.map[firstMapped]) S.w = row.map[firstMapped];
+    }
+  }
+  if (S.v === 'live') S.app = 'live';
+  else if (S.v === 'dict') S.app = S.sub === 'history' ? 'history' : 'dict';
+  else if (S.v === 'card') S.app = 'dict';
+}
+function syncHash() {
+  const p = new URLSearchParams();
+  p.set('v', S.v); p.set('theme', S.theme); p.set('lang', S.lang); p.set('fs', String(S.fs));
+  if (S.rec) p.set('rec', '1');
+  if (S.v === 'dict') p.set('sub', S.app === 'history' ? 'history' : S.sub);
+  if (S.v === 'dict' && S.sub === 'search') p.set('q', S.q);
+  if (S.v === 'dict' && S.sub === 'detail') p.set('w', S.w);
+  if (S.v === 'card' && S.flip) p.set('flip', '1');
+  if (S.v === 'ocr') { p.set('sub', S.ocrSub); if (S.ocrSub !== 'global') p.set('sel', String(S.selLine)); }
+  if (S.sheet) p.set('sheet', S.sheet);
+  try { history.replaceState(null, '', '#' + p.toString()); } catch (_) {}
+}
+
+/* ═════════════ Helpers ═════════════ */
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const t = k => T[S.lang][k] || k;
+const mmss = n => `${String(Math.floor(n/60)).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;
+const badge = g => g === 'en' ? '<span class="g-en">en</span>' : g === 'et' ? '<span class="g-et">et</span>' : '';
+function meaningPair(obj, compact=false) {
+  if (S.lang === 'en') {
+    return compact ? `${esc(obj.en)} · ${esc(obj.zh)}` : `<div class="f15" style="font-weight:500">${esc(obj.en)}</div><div class="f13 c2" style="margin-top:2px">${esc(obj.zh)}</div>`;
+  }
+  return compact ? `${esc(obj.zh)} · ${esc(obj.en)}` : `<div class="f15" style="font-weight:500">${esc(obj.zh)}</div><div class="f13 c2" style="margin-top:2px">${esc(obj.en)}</div>`;
+}
+let toastTimer = null;
+function showToast(msg) {
+  const el = $('#toast'); if (!el) return;
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 1900);
+}
+
+/* ═════════════ Shared Top Navigation Bar ═════════════ */
+function topNavHTML(activeApp, isLivePage) {
+  const recBadge = (S.rec && !isLivePage)
+    ? `<span class="rec-pill inline-flex items-center gap-1"><i class="rdot"></i><span class="mono f12" data-elapsed>${mmss(S.secs)}</span></span>`
+    : '';
+  const iconBtn = isLivePage
+    ? `<button class="icon1" data-act="open-spot" aria-label="Search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>`
+    : `<button class="icon1" data-act="toast-settings" aria-label="Settings"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>`;
+  return `
+    <div class="l1">
+      <div class="segs" role="tablist">
+        <button class="seg-b f13 ${activeApp==='live'?'on':''}" data-app="live" aria-label="${t('live')}${S.rec?' recording':''}"><span class="seg-lbl">${t('live')}</span>${recBadge}</button>
+        <button class="seg-b f13 ${activeApp==='dict'?'on':''}" data-app="dict"><span class="seg-lbl">${t('dict')}</span></button>
+        <button class="seg-b f13 ${activeApp==='history'?'on':''}" data-app="history"><span class="seg-lbl">${t('hist')}</span></button>
+      </div>
+      ${iconBtn}
+    </div>`;
+}
+
+/* ═════════════ Word Half-Sheet (shared by Live & OCR) ═════════════ */
+function lookupSheetHTML() {
+  if (!S.sheet) return `<div class="sheet-wrap"><div class="scrim"></div><div class="sheet"></div></div>`;
+  let body = '';
+  if (S.sheet === 'spot') {
+    body = `
+      <div class="grab"></div>
+      <div class="f17" style="font-weight:600; margin-bottom:10px">${t('spotTitle')}</div>
+      <div class="sbox" style="margin-bottom:12px">
+        <input id="spotInput" value="${esc(S.freeQ || 'mødtes')}" placeholder="${t('searchPh')}" />
+      </div>
+      ${renderSearchList(S.freeQ || 'mødtes')}`;
+  } else if (S.sheet === 'reverse') {
+    const revWord = S.w === 'bus' ? WORDS.bus : WORDS.tog;
+    body = `
+      <div class="grab"></div>
+      <div class="mono f12 c3" style="margin-bottom:6px">${revWord.tier}</div>
+      <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap">
+        <span class="serif f26">${esc(revWord.lemma)}</span>
+        <span class="mono f13 c3">${esc(revWord.ipa)}</span>
+        ${badge(revWord.gender)}
+      </div>
+      <div class="f12 mono c3" style="margin-top:4px">${esc(revWord.formNote || '')}</div>
+      <div class="hr" style="margin:12px 0"></div>
+      ${meaningPair(revWord)}
+      ${sheetContextAndActions(revWord)}`;
+  } else if (S.sheet === 'phrase') {
+    const active = S.snap === 'word' ? WORDS.sted : WORDS.i_stedet_for;
+    body = `
+      <div class="grab"></div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px">
+        <button class="pill-btn f13 ${S.snap==='phrase'?'on':''}" data-act="snap:phrase">i stedet for · ${t('phraseTag')}</button>
+        <button class="pill-btn f13 ${S.snap==='word'?'on':''}" data-act="snap:word">stedet → sted · ${t('wordTag')}</button>
+      </div>
+      <div class="mono f12 c3">${S.lang==='en' ? active.tierEn : active.tier}</div>
+      <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-top:4px">
+        <span class="serif f26">${esc(active.lemma)}</span>
+        <span class="mono f13 c3">${esc(active.ipa)}</span>
+        ${active.gender ? badge(active.gender) : `<span class="pos-tag">${active.pos}</span>`}
+      </div>
+      ${active.formNote ? `<div class="mono f12 c3" style="margin-top:4px">${esc(active.formNote)}</div>` : ''}
+      <div class="hr" style="margin:12px 0"></div>
+      ${meaningPair(active)}
+      ${sheetContextAndActions(active)}`;
+  } else {
+    // sheet === 'word' (Live Øresundsbroen OR OCR word)
+    let active = WORDS[S.w] || WORDS.oresundsbro;
+    let snapBar = '';
+    if (S.v === 'ocr' && S.selWord === 'spor') {
+      active = S.ocrSnap === 'phrase' ? WORDS.spor_phrase : WORDS.spor;
+      snapBar = `
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px">
+          <button class="pill-btn f13 ${S.ocrSnap==='phrase'?'on':''}" data-act="ocrsnap:phrase">kan indeholde spor af · ${t('phraseTag')}</button>
+          <button class="pill-btn f13 ${S.ocrSnap==='word'?'on':''}" data-act="ocrsnap:word">spor · ${t('wordTag')}</button>
+        </div>`;
+    }
+    body = `
+      <div class="grab"></div>
+      ${snapBar}
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
+        <span class="mono f12 c3">${S.lang==='en' ? active.tierEn : active.tier}</span>
+        ${active.allergen ? `<span class="pos-tag" style="color:rgb(var(--warm)); box-shadow:inset 0 0 0 1px rgb(var(--warm)/.7)">${t('allergen')}</span>` : ''}
+      </div>
+      <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-top:4px">
+        <span class="serif f26">${esc(active.lemma)}</span>
+        <span class="mono f13 c3">${esc(active.ipa)}</span>
+        ${active.gender ? badge(active.gender) : `<span class="pos-tag">${active.pos}</span>`}
+      </div>
+      ${active.formNote ? `<div class="mono f12 c3" style="margin-top:4px">${esc(active.formNote)}</div>` : ''}
+      ${active.compound ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:10px">${active.compound.map(c => `<span class="morpheme ${c.c?'conn':''}"><span class="serif f14">${esc(c.t)}</span><span class="f12 c3">${esc(c.m)}${c.g?' · '+c.g:''}</span></span>`).join('<span class="c3 f12">+</span>')}</div>` : ''}
+      <div class="hr" style="margin:12px 0"></div>
+      ${meaningPair(active)}
+      ${sheetContextAndActions(active)}`;
+  }
+  return `<div class="sheet-wrap open"><div class="scrim" data-act="close-sheet"></div><div class="sheet" style="${S.v==='ocr'?'max-height:52%':''}">${body}</div></div>`;
+}
+
+function sheetContextAndActions(w) {
+  const isSaved = !!S.saved[w.id];
+  const ctx = S.lang === 'en' ? w.ctxEn : w.ctxZh;
+  return `
+    <div style="margin-top:12px; padding:10px 12px; border-radius:14px; background:var(--s1); box-shadow:inset 0 0 0 1px rgb(var(--ink)/var(--div))">
+      <div class="mono f12 c3">${t('ctxTitle')}</div>
+      <div class="f14" style="margin-top:4px; line-height:1.5">${esc(ctx)}</div>
+    </div>
+    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:14px">
+      <button class="qbtn f13" data-act="play:1.0">🔊 1.0×</button>
+      <button class="qbtn f13" data-act="play:0.72">🔊 0.72×</button>
+      <span class="f12 c3">${t('earpiece')}</span>
+      <button class="pill-btn f13 ${isSaved?'on':''}" style="margin-left:auto" data-act="save:${w.id}">${isSaved ? '★ ' + t('saved') : '☆ ' + t('save')}</button>
+    </div>`;
+}
+
+/* ═════════════ 1. Live Collaborative View ═════════════ */
+function livePhone() {
+  const tok = (txt, kind, hitMatch) => {
+    const isHit = hitMatch && S.sheet && ((kind === 'phrase' && S.sheet === 'phrase') || (kind === 'word' && S.sheet === 'word' && S.w === 'oresundsbro'));
+    return `<span class="tok ${isHit?'hit':''}" data-tok="${kind}">${esc(txt)}</span>`;
+  };
+  const zhTok = (txt, id) => {
+    const isHit = S.sheet === 'reverse' && S.w === id;
+    return `<span class="zh-tok ${isHit?'hit':''}" data-zh="${id}">${esc(txt)}</span>`;
+  };
+  const daLine = `${tok('Vi','other')} ${tok('tager','other')} ${tok('toget','other')} ${tok('i','phrase',1)} ${tok('stedet','phrase',1)} ${tok('for','phrase',1)} ${tok('bussen','other')} ${tok('over','other')} ${tok('Øresundsbroen','word',1)}.`;
+  const zhLine = `我们坐${zhTok('火车','tog')}经厄勒海峡大桥过去，而不是坐${zhTok('公交','bus')}。`;
+  return phoneShell(`
+    <div class="col">
+      ${topNavHTML('live', true)}
+      <div class="tb2">
+        <button class="tb-st" data-act="toast-drawer"><i class="sdot"></i><span class="tx f13">${t('micDaily')}</span></button>
+        <button class="lang-cap f13" data-act="toast-drawer">DA<i class="ar"></i>${S.lang==='en'?'ZH':'中'}</button>
+        <button class="icb" data-act="toast-overlay" aria-label="Overlay"><i class="g-ov"></i></button>
+        <button class="icb" data-act="toast-drawer" aria-label="More"><span class="g-more"><b></b><b></b><b></b></span></button>
+      </div>
+      <div class="hr"></div>
+      <div class="stream">
+        <div class="it past">
+          <div class="meta f12"><span class="spk">Mette</span><span class="mono c3">01:02</span></div>
+          <div class="src serif">Godmorgen, vi er snart ved perronen.</div>
+          <div class="tr">早上好，我们快到站台了。</div>
+        </div>
+        <div class="it past">
+          <div class="meta f12"><span class="spk">Søren</span><span class="mono c3">01:08</span></div>
+          <div class="src serif">Skal vi tage bussen herfra?</div>
+          <div class="tr">我们要从这儿坐公交吗？</div>
+        </div>
+        <div class="it last">
+          <div class="meta f12"><span class="spk">Mette</span><span class="mono c3">01:14</span></div>
+          <div class="src serif">${daLine}</div>
+          <div class="tr">${zhLine}<span class="tail">${t('alignedClip')}</span></div>
+          <div class="f12 c3" style="margin-top:8px">${t('tapHint')}</div>
+        </div>
+      </div>
+      <div class="dock">
+        <div class="lvl"></div>
+        <div class="drow">
+          <button class="side" data-act="toast-drawer"><span class="sg">8″</span><span class="sl">${t('slow')}</span></button>
+          <div class="orbcol">
+            <div class="orb-wrap"><div class="orb-spring">
+              <div class="halo"></div><div class="ring0"></div><div class="ring"></div>
+              <button class="orb" data-orb aria-label="Record"><span class="shell"><span class="silk"></span><span class="drift"></span><span class="vig"></span>
+                <span class="glyph"><i class="dg"></i><i class="bar" style="--f:.6"></i><i class="bar" style="--f:1"></i><i class="bar" style="--f:.8"></i><i class="bar" style="--f:.5"></i></span></span></button>
+            </div></div>
+            <div class="otime"><span data-elapsed>${mmss(S.secs)}</span><span class="c3 f12">${S.rec ? t('listening') : t('paused')}</span></div>
+          </div>
+          <button class="side" data-act="toast-drawer"><span class="sg">Da</span><span class="sl">${t('promptDa')}<br>${t('promptLabel')}</span></button>
+        </div>
+      </div>
+    </div>
+    ${lookupSheetHTML()}
+  `, S.rec ? 'listening' : '');
+}
+
+/* ═════════════ 2. Dictionary Workbench & History ═════════════ */
+function renderSearchList(rawQ) {
+  const ql = (rawQ || '').trim().toLowerCase();
+  let items = [];
+  if (QUERY_MAP[S.q] && rawQ === (QUERY_MAP[S.q].input)) {
+    items = QUERY_MAP[S.q].hits.map(id => WORDS[id]);
+  } else {
+    items = Object.values(WORDS).filter(w =>
+      w.lemma.toLowerCase().includes(ql) || w.zh.includes(ql) || w.en.toLowerCase().includes(ql) ||
+      (ql === 'smorrebrod' && w.id === 'smorrebrod') || (ql === 'smoerrebroed' && w.id === 'smorrebrod') ||
+      (ql === 'mødtes' && w.id === 'modes') || (ql === 'gik' && w.id === 'ga')
+    );
+  }
+  if (!items.length) {
+    return `
+      <div style="padding:18px 0">
+        <div class="f14 c2">${t('noHit')}: “${esc(rawQ)}”</div>
+        <div class="hr" style="margin:12px 0"></div>
+        <div class="mono f12 c3">${t('fallbackTitle')}</div>
+        ${S.fallbackOut
+          ? `<div class="f15" style="margin-top:8px; font-weight:500">「${esc(rawQ)}」→ 离线直译：请稍候，我正在核对时刻表。</div>`
+          : `<button class="qbtn f13" style="margin-top:10px" data-act="fallback">${t('fallbackBtn')}</button>`}
+      </div>`;
+  }
+  return items.map(w => `
+    <button class="row-item" style="flex-direction:column; align-items:stretch; gap:6px" data-act="open-word:${w.id}">
+      <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap">
+        <span class="mono f12 c3">${S.lang==='en' ? w.tierEn : w.tier}</span>
+      </div>
+      <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap">
+        <span class="serif f19">${esc(w.lemma)}</span>
+        <span class="mono f12 c3">${esc(w.ipa)}</span>
+        ${w.gender ? badge(w.gender) : `<span class="pos-tag">${w.pos}</span>`}
+      </div>
+      <div class="f14 c2">${meaningPair(w, true)}</div>
+      ${w.compound ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:4px">${w.compound.map(c => `<span class="morpheme ${c.c?'conn':''}"><span class="serif f13">${esc(c.t)}</span><span class="f12 c3">${esc(c.m)}${c.g?' · '+c.g:''}</span></span>`).join('<span class="c3 f12">+</span>')}</div>` : ''}
+      ${w.affix ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:4px">${w.affix.map(c => `<span class="morpheme ${c.c?'conn':''}"><span class="serif f13">${esc(c.t)}</span><span class="f12 c3">${esc(c.m)}</span></span>`).join('<span class="c3 f12">+</span>')}</div>` : ''}
+    </button>`).join('');
+}
+
+function dictPhone() {
+  if (S.app === 'history') {
+    const sess = [
+      ['Budgetmøde ✦','12/07','42:10','7B 精校 41/41'],
+      ['Lægevagten 1813','12/06','06:32','DA → 中'],
+      ['DSB billetkontor','12/05','03:18','DA → 中']
+    ];
+    return phoneShell(`
+      <div class="col">
+        ${topNavHTML('history', false)}
+        <div class="scroll-body">
+          <div class="serif f26" style="margin:10px 0 14px">${t('revHistory')}</div>
+          ${sess.map(([title,dt,dur,meta]) => `
+            <button class="row-item" style="justify-content:space-between" data-act="toast-drawer">
+              <div style="min-width:0">
+                <div class="serif f17">${esc(title)}</div>
+                <div class="mono f12 c3" style="margin-top:3px">${dt} · ${dur} · ${esc(meta)}</div>
+              </div>
+              <span class="c3 f17">›</span>
+            </button>`).join('')}
+        </div>
+      </div>`);
+  }
+
+  let content = '';
+  if (S.sub === 'home') {
+    content = `
+      <div class="sbox" style="margin-top:6px">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="dictSearch" value="${esc(S.freeQ)}" placeholder="${t('searchPh')}" />
+      </div>
+
+      <button class="row-item" style="margin-top:14px; flex-direction:column; align-items:stretch; gap:8px" data-go="card">
+        <div style="display:flex; align-items:baseline; justify-content:space-between; gap:8px">
+          <span class="f15" style="font-weight:500">${t('dueTitle')} <span class="mono">${S.dueCount}</span> ${t('dueUnit')}</span>
+          <span class="f13" style="color:rgb(var(--acc))">${t('dueGo')} ›</span>
+        </div>
+        <div style="height:2px; background:rgb(var(--ink)/var(--div)); border-radius:2px"><div style="height:100%; width:32%; background:rgb(var(--acc)); border-radius:2px"></div></div>
+      </button>
+
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:12px 2px; border-bottom:1px solid rgb(var(--ink)/var(--div))">
+        <span class="f14" style="font-weight:500">${t('wbTitle')} <span class="mono c3">86</span></span>
+        <div style="margin-left:auto; display:flex; gap:8px; flex-wrap:wrap">
+          <button class="qbtn f12" data-act="wb-batch">${t('wbBatch')}</button>
+          <button class="qbtn f12" data-act="wb-anki">${t('wbAnki')}</button>
+        </div>
+      </div>
+
+      <div style="display:flex; align-items:baseline; justify-content:space-between; margin:16px 2px 6px">
+        <span class="f13 c3">${t('scenesTitle')}</span>
+        <span class="mono f12 c3">${t('scenesSub')}</span>
+      </div>
+      ${SCENES.map(sc => {
+        const open = S.sceneOpen === sc.key;
+        return `
+          <div style="border-bottom:1px solid rgb(var(--ink)/var(--div))">
+            <button class="row-item" style="border-bottom:none" data-act="scene:${sc.key}">
+              <div style="flex:1; min-width:0">
+                <div class="serif f17">${esc(sc.da)}</div>
+                <div class="f13 c3">${S.lang==='en' ? esc(sc.en) : esc(sc.zh)}</div>
+              </div>
+              <span class="mono f12 c3">${sc.count}</span>
+              <span class="c3 f15">${open ? '⌄' : '›'}</span>
+            </button>
+            ${open ? `<div style="padding:2px 4px 12px; display:flex; flex-direction:column; gap:8px">${sc.items.map(([w,g,zh,en]) => `
+              <div style="display:flex; align-items:baseline; gap:8px">
+                <span class="serif f15">${esc(w)}</span>
+                ${badge(g)}
+                <span class="f13 c2" style="margin-left:auto">${S.lang==='en' ? esc(en) : esc(zh)}</span>
+              </div>`).join('')}</div>` : ''}
+          </div>`;
+      }).join('')}
+
+      <div class="f13 c3" style="margin:18px 2px 6px">${t('recentTitle')}</div>
+      ${[['04:01','smørrebrød'],['03:54','Øresundsbro'],['03:42','i stedet for'],['03:20','forsinket']].map(([tm,w]) => `
+        <button class="row-item" data-act="open-recent:${w}">
+          <span class="mono f12 c3">${tm}</span>
+          <span class="serif f15">${esc(w)}</span>
+        </button>`).join('')}`;
+  } else if (S.sub === 'import') {
+    const done = S.impPct >= 100;
+    content = `
+      <div class="f13 c3" style="margin-top:10px">${t('importTitle')}</div>
+      <div class="serif f22" style="margin-top:8px">dk_lexicon_full.db.gz</div>
+      <div class="mono f13 c2" style="margin-top:4px">60.45 MB → 187.84 MB · SQLite FTS5</div>
+      <div style="height:2px; background:rgb(var(--ink)/var(--div)); margin:18px 0 10px; border-radius:2px">
+        <div style="height:100%; width:${S.impPct}%; background:rgb(var(--acc)); transition:width .12s"></div>
+      </div>
+      <div class="mono f12 c2">${done ? t('importDone') : `${t('importWait')} ${(S.impPct*1.878).toFixed(1)} / 187.8 MB · SHA-256…`}</div>
+      <div class="f13 c3" style="margin:16px 0 18px; line-height:1.55">${t('importSub')}</div>
+      <button class="pbtn f14" style="width:100%" data-act="restart-imp">${t('importBtn')}</button>`;
+  } else if (S.sub === 'search') {
+    content = `
+      <div class="sbox" style="margin-top:6px">
+        <button class="f15 c2" data-act="dict-home" style="padding:4px 6px">‹</button>
+        <input id="dictSearch" value="${esc(S.freeQ || (QUERY_MAP[S.q]?.input || S.q))}" placeholder="${t('searchPh')}" />
+      </div>
+      <div style="margin-top:8px">${renderSearchList(S.freeQ || (QUERY_MAP[S.q]?.input || S.q))}</div>`;
+  } else if (S.sub === 'detail') {
+    const w = WORDS[S.w] || WORDS.smorrebrod;
+    const isSaved = !!S.saved[w.id];
+    content = `
+      <button class="f13 c3" style="display:inline-flex; align-items:center; gap:6px; min-height:40px" data-act="dict-home">‹ ${t('dict')}</button>
+      <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-top:4px">
+        <span class="serif f30">${esc(w.lemma)}</span>
+        <span class="mono f13 c3">${esc(w.ipa)}</span>
+        ${w.gender ? badge(w.gender) : `<span class="pos-tag">${w.pos}</span>`}
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px">
+        <button class="qbtn f13" data-act="play:1.0">🔊 1.0×</button>
+        <button class="qbtn f13" data-act="play:0.72">🔊 0.72×</button>
+        <span class="f12 c3">${t('earpiece')}</span>
+        <button class="pill-btn f13 ${isSaved?'on':''}" style="margin-left:auto" data-act="save:${w.id}">${isSaved ? '★ ' + t('saved') : '☆ ' + t('save')}</button>
+      </div>
+      <div class="hr" style="margin:14px 0"></div>
+
+      ${w.senses.map((s, si) => `
+        <div style="padding:10px 0; ${si<w.senses.length-1 ? 'border-bottom:1px solid rgb(var(--ink)/var(--div))' : ''}">
+          <div style="display:flex; gap:8px; align-items:baseline">
+            <span class="mono f12 c3">${si+1}.</span>
+            <div style="flex:1; min-width:0">
+              ${S.lang === 'en'
+                ? `<div class="f15" style="font-weight:500">${esc(s.en)} <span class="mono f12 c3">Kaikki</span></div><div class="f13 c2" style="margin-top:2px">${esc(s.zh)} <span class="mono f12 c3">Seed-X</span></div>`
+                : `<div class="f15" style="font-weight:500">${esc(s.zh)} <span class="mono f12 c3">Seed-X</span></div><div class="f13 c2" style="margin-top:2px">${esc(s.en)} <span class="mono f12 c3">Kaikki</span></div>`}
+              ${s.ex.map(ex => `
+                <div style="margin-top:10px; padding-left:10px; border-left:1.5px solid rgb(var(--ink)/var(--div))">
+                  <div style="display:flex; align-items:baseline; gap:8px">
+                    <span class="serif italic f14" style="color:rgb(var(--ink)/.86)">${esc(ex.da)}</span>
+                    <button class="f12 c3" style="margin-left:auto; flex-shrink:0" data-act="play:1.0">🔊</button>
+                  </div>
+                  ${ex.zh ? `<div class="f13 c2" style="margin-top:2px">${esc(ex.zh)}</div>`
+                    : (S.mtCached
+                        ? `<div class="f13 c2" style="margin-top:3px">${esc(ex.mt)} <span class="mono f12 c3" style="margin-left:6px">${t('hymtCached')}</span></div>`
+                        : `<button class="qbtn f12" style="margin-top:6px; min-height:36px" data-act="mt-ex">${t('hymtBtn')}</button>`)}
+                </div>`).join('')}
+            </div>
+          </div>
+        </div>`).join('')}
+
+      ${w.cor && w.cor.length ? `
+        <div class="hr" style="margin:10px 0"></div>
+        <button class="f13 c2" style="width:100%; display:flex; justify-content:space-between; min-height:42px; align-items:center" data-act="toggle-cor">
+          <span>${t('corTitle')}</span><span>${S.corOpen ? '−' : '+'}</span>
+        </button>
+        ${S.corOpen ? `<table class="cor-tbl f13">${w.cor.map(([k,v]) => `<tr><td class="mono f12 c3">${esc(k)}</td><td class="serif f14">${esc(v)}</td></tr>`).join('')}</table>` : ''}` : ''}
+
+      <div class="hr" style="margin:12px 0"></div>
+      <div class="f12 c3">${t('etymTitle')}</div>
+      <div class="f13 c2" style="margin-top:4px">${esc(w.etym)}</div>
+      <div class="f12 c3" style="margin-top:14px">${t('derivTitle')}</div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px">
+        ${(w.related || []).map(rid => `<button class="pill-btn f13 serif" data-act="jump-rel:${rid}">${esc(WORDS[rid]?.lemma || rid)}</button>`).join('')}
+      </div>`;
+  }
+
+  return phoneShell(`
+    <div class="col">
+      ${topNavHTML('dict', false)}
+      <div class="scroll-body">${content}</div>
+    </div>`);
+}
+
+/* ═════════════ 3. SRS 3D Flip Flashcard ═════════════ */
+function cardPhone() {
+  const d = DECK[S.cardIdx % DECK.length];
+  const w = WORDS[d.id];
+  const origBars = Array.from({length:24}, () => `<i style="--wy:.28"></i>`).join('');
+  const pipBars  = Array.from({length:24}, () => `<i style="--wy:.28"></i>`).join('');
+  const corLine = w.cor && w.cor.length ? w.cor.map(c => c[1]).join(' · ') : (w.formNote || w.pos);
+  return phoneShell(`
+    <div class="col">
+      ${topNavHTML('dict', false)}
+      <div style="padding:4px 20px 6px; display:flex; align-items:center; gap:10px">
+        <button class="f14 c2" style="min-height:40px; padding:0 6px" data-go="dict">‹</button>
+        <span class="f14">${t('dueTitle')} <span class="mono" style="color:rgb(var(--acc))">${S.dueCount}</span></span>
+        <div style="flex:1; height:2px; background:rgb(var(--ink)/var(--div)); border-radius:2px"><div style="height:100%; width:${((3 - S.dueCount%3)/3*100)}%; background:rgb(var(--acc))"></div></div>
+      </div>
+      <div style="padding:0 20px; flex:1; min-height:0; display:flex; flex-direction:column">
+        <div class="card-stage">
+          <div class="flip-wrap" id="flipCard" style="--rot:${S.flip ? '180deg' : '0deg'}">
+            <div class="face front" data-act="flip">
+              <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap">
+                <span class="serif f30">${esc(w.lemma)}</span>
+                ${w.gender ? badge(w.gender) : `<span class="pos-tag">${w.pos}</span>`}
+              </div>
+              <div class="mono f13 c3" style="margin-top:4px">${esc(w.ipa)}</div>
+              <div class="serif f17" style="margin-top:22px; line-height:1.55; color:rgb(var(--ink)/.88)">${esc(d.blank)}</div>
+              <div style="display:flex; gap:10px; margin-top:auto; padding-top:16px">
+                <button class="audio-btn ${S.audioPlay==='orig'?'playing':''}" data-act="card-audio:orig">
+                  <div class="f12" style="font-weight:500">🎙️ ${t('origAudio')}</div>
+                  <div class="f12 c3">${t('origSpk')}</div>
+                  ${S.audioPlay==='orig' ? `<div class="wave-row" id="waveOrig">${origBars}</div><div class="mono f12" id="waveProg" style="color:rgb(var(--acc))">01:14.0 → 01:17</div>` : ''}
+                </button>
+                <button class="audio-btn ${S.audioPlay==='piper'?'playing':''}" data-act="card-audio:piper">
+                  <div class="f12" style="font-weight:500">🔊 ${t('piperAudio')}</div>
+                  <div style="display:flex; gap:6px; margin-top:2px">
+                    <span class="mono f12 ${S.piperSpd==='1.0×'?'':'c3'}" data-act="piper-spd:1.0×">1.0×</span>
+                    <span class="mono f12 ${S.piperSpd==='0.72×'?'':'c3'}" data-act="piper-spd:0.72×">0.72×</span>
+                  </div>
+                  ${S.audioPlay==='piper' ? `<div class="wave-row" id="wavePip">${pipBars}</div><div class="mono f12" id="waveProg" style="color:rgb(var(--acc))">${S.piperSpd} · ${t('earpiece')}</div>` : ''}
+                </button>
+              </div>
+              <div class="f12 c3" style="text-align:center; margin-top:14px">${t('flipHint')}</div>
+            </div>
+
+            <div class="face back" data-act="flip">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap">
+                <span class="serif f22">${esc(w.lemma)}</span>
+                ${w.gender ? badge(w.gender) : `<span class="pos-tag">${w.pos}</span>`}
+              </div>
+              <div class="mono f12 c3" style="margin-top:6px">${esc(corLine)}</div>
+              <div class="hr" style="margin:12px 0"></div>
+              ${meaningPair(w)}
+              <div class="hr" style="margin:12px 0"></div>
+              <div class="serif f15" style="line-height:1.5">${d.fullDa}</div>
+              <div class="f13 c2" style="margin-top:6px">${S.lang==='en' ? esc(d.fullEn) : esc(d.fullZh)}</div>
+              <button class="f12" style="margin-top:auto; padding-top:12px; color:rgb(var(--acc)); text-align:left; min-height:40px" data-act="back-sess">↩ ${t('backSession')}</button>
+            </div>
+          </div>
+        </div>
+
+        ${S.flip ? `
+          <div style="display:flex; gap:8px; padding-bottom:10px">
+            <button class="qbtn" style="flex:1; flex-direction:column; gap:2px; min-height:52px" data-act="srs:again"><span class="f14">${t('again')}</span><span class="mono f12 c3">10m</span></button>
+            <button class="qbtn" style="flex:1; flex-direction:column; gap:2px; min-height:52px" data-act="srs:hard"><span class="f14">${t('hard')}</span><span class="mono f12 c3">1d</span></button>
+            <button class="qbtn" style="flex:1; flex-direction:column; gap:2px; min-height:52px; background:rgb(var(--acc)/.16); box-shadow:inset 0 0 0 1px rgb(var(--acc)/.6)" data-act="srs:good"><span class="f14" style="font-weight:600">${t('good')}</span><span class="mono f12">4d</span></button>
+          </div>` : ''}
+        <div style="display:flex; align-items:center; gap:8px; padding:8px 0 24px; border-top:1px solid rgb(var(--ink)/var(--div)); flex-wrap:wrap">
+          <span class="f12 c3">${t('wbTitle')} <span class="mono">86</span></span>
+          <button class="f12" style="margin-left:auto; color:rgb(var(--acc))" data-act="wb-batch">${t('wbBatch')}</button>
+          <button class="f12 c2" data-act="wb-anki">${t('wbAnki')}</button>
+        </div>
+      </div>
+    </div>`);
+}
+
+/* ═════════════ 4. OCR & Global ProcessText ═════════════ */
+function ocrPhone() {
+  if (S.ocrSub === 'global') {
+    const w = WORDS.forsinket;
+    const isSaved = !!S.saved[w.id];
+    return phoneShell(`
+      <div class="ext-app">
+        <div style="padding:10px 18px; border-bottom:1px solid #E2E8F0; display:flex; align-items:center; justify-content:space-between">
+          <span class="f14" style="font-weight:600; color:#1E293B">DSB Trafikinformation</span>
+          <span class="mono f12" style="color:#64748B">16:40</span>
+        </div>
+        <div style="padding:18px 20px; font-family:var(--serif); font-size:calc(var(--fs)*17px); line-height:1.65; color:#0F172A">
+          <div class="ext-menu">
+            <button data-act="toast-copy">${t('copy')}</button>
+            <button data-act="toast-copy">${t('selAll')}</button>
+            <button data-act="open-global">${t('lookup')}</button>
+          </div>
+          <div>Regionaltog 1045 mod Helsingør er <span class="ext-sel">forsinket</span> ca. 10 minutter på grund af signalfejl.</div>
+        </div>
+        ${S.globalOpen ? `
+          <div class="proc-card">
+            <div class="grab"></div>
+            <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap">
+              <span class="serif f26">${esc(w.lemma)}</span>
+              <span class="mono f13 c3">${esc(w.ipa)}</span>
+              <span class="pos-tag">${w.pos}</span>
+            </div>
+            <div style="margin-top:10px">${meaningPair(w)}</div>
+            <div class="serif italic f14 c2" style="margin-top:10px">Toget er forsinket ca. 10 minutter.</div>
+            <div class="f13 c3" style="margin-top:2px">${S.lang==='en'?'The train is delayed by approx. 10 minutes.':'火车晚点约 10 分钟。'}</div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:14px">
+              <button class="qbtn f13" data-act="play:1.0">🔊 1.0×</button>
+              <button class="qbtn f13" data-act="play:0.72">🔊 0.72×</button>
+              <button class="pill-btn f13 ${isSaved?'on':''}" data-act="save:${w.id}">${isSaved?'★ '+t('saved'):'☆ '+t('save')}</button>
+              <button class="f13" style="margin-left:auto; color:rgb(var(--acc))" data-go="dict">${t('openInApp')} ›</button>
+            </div>
+            <div class="mono f12 c3" style="margin-top:12px">ProcessTextLookupActivity · transparent · excludeFromRecents</div>
+          </div>` : ''}
+      </div>`);
+  }
+
+  const spec = OCR_MENUS[S.ocrSub === 'label' ? 'label' : 'menu'];
+  const boxes = layoutOcrBoxes(spec);
+  const lineBoxes = boxes.filter(b => b.line === S.selLine);
+  return phoneShell(`
+    <div class="col">
+      ${topNavHTML('dict', false)}
+      <div class="scroll-body">
+        <div class="ocr-photo">
+          <div class="hdr">${esc(spec.title)}</div>
+          ${boxes.map(b => `
+            <button class="ocr-box ${b.line===S.selLine?'line-on':''} ${b.text===S.selWord && b.line===S.selLine?'sel':''}"
+              style="left:${(b.left*100).toFixed(2)}%; top:${(b.top*100).toFixed(2)}%; width:${((b.right-b.left)*100).toFixed(2)}%; height:${((b.bottom-b.top)*100).toFixed(2)}%"
+              data-ocr-line="${b.line}" data-ocr-word="${esc(b.text)}" data-ocr-id="${b.wordId || ''}">${esc(b.text)}</button>`).join('')}
+        </div>
+        <div class="f12 c3" style="margin-top:10px">${t('railTitle')} · ${t('ocrHint')}</div>
+        <div class="rail">
+          ${lineBoxes.map(b => `<button class="rail-chip ${b.text===S.selWord?'sel':''}"
+            data-ocr-line="${b.line}" data-ocr-word="${esc(b.text)}" data-ocr-id="${b.wordId || ''}">${esc(b.text)}</button>`).join('')}
+        </div>
+      </div>
+    </div>
+    ${lookupSheetHTML()}`);
+}
+
+/* ═════════════ 5. Engineering Tab ═════════════ */
+function engHTML() {
+  return `<div class="eng grid grid-cols-1 xl:grid-cols-2 gap-4 text-sm leading-relaxed">
+  <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 xl:col-span-2">
+    <h3 class="font-semibold text-base">A. 样机元素 → 工程模块与文件映射（基线 Commit e6c0f13）</h3>
+    <div class="overflow-x-auto"><table class="tbl">
+      <tr><th>样机区域</th><th>Compose / 原生组件</th><th>模块与文件</th><th>说明</th></tr>
+      <tr><td>双层超薄顶栏</td><td><code>DkTopNavBar</code></td><td><code>:core-ui</code> / <code>MainActivity</code> / <code>DailySessionScreen</code></td><td><code>SaveableStateHolder</code> 保活三页；秒表复用 <code>SessionElapsedText</code> 叶子节点</td></tr>
+      <tr><td>Spotlight 速查</td><td><code>DictionaryQuickLookupSheet</code></td><td><code>:feature-dictionary</code></td><td>听译页右上角单一图标 <code>🔍</code> 呼出半屏搜索</td></tr>
+      <tr><td>字幕点词 + 短语吸附</td><td><code>TappableSubtitleText</code> + <code>PhraseSnapper</code></td><td><code>:core-ui</code> / <code>:core-dictionary</code></td><td>探测左右 2–3 词，顶栏并排 <code>[短语]/[单字]</code> 切换</td></tr>
+      <tr><td>词典首页 &amp; 详情</td><td><code>DictionaryScreen</code> / <code>DictionaryEntryDetailView</code></td><td><code>:feature-dictionary</code></td><td>92 词内置引导表 + COR 矩阵 + Hy-MT3 例句缓存</td></tr>
+      <tr><td>流式词库导入</td><td><code>GZIPInputStream</code> + <code>DigestInputStream(SHA-256)</code></td><td><code>:core-dictionary</code> / <code>ModelRegistry</code></td><td><code>ModelSlot.DICTIONARY</code>；<code>OPEN_READONLY | NO_LOCALIZED_COLLATORS</code></td></tr>
+      <tr><td>SRS 翻转闪卡 &amp; 原声</td><td><code>WordbookAndFlashcardSheet</code> + <code>FlipFlashcard</code></td><td><code>:feature-dictionary</code> / <code>:core-audio</code></td><td><code>SessionAudioPlayer.playSegment(file,startMs,endMs,speed)</code>（-120/+180ms 补偿）；Piper <code>playTtsAudio(speed)</code></td></tr>
+      <tr><td>拍图识词 &amp; 全局划词</td><td><code>OcrWordLookupSheet</code> / <code>ProcessTextLookupActivity</code></td><td><code>:feature-dictionary</code> / <code>:core-data</code></td><td><code>OfflineGlossaryOcr.extractLayoutFromImageUri</code>；独立透明 Activity 不停悬浮窗</td></tr>
+      <tr><td>持久化扩展</td><td><code>MIGRATION_2_3</code></td><td><code>:core-data</code></td><td>新增 <code>wordbook_entries</code>（含 M4A 切片定位）与 <code>dict_search_history</code></td></tr>
+    </table></div>
+  </section>
+
+  <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3">
+    <h3 class="font-semibold text-base">B. T0–T5 多级召回与演示词表</h3>
+    <table class="tbl">
+      <tr><th>层级</th><th>SQLite / 算法</th><th>样机演示词</th></tr>
+      <tr><td>T0</td><td><code>entries(lang, lemma_lower)</code> 精确</td><td><code>i stedet for</code> · <code>forsinket</code></td></tr>
+      <tr><td>T1</td><td><code>inflections(form_lower, lang, entry_id)</code></td><td><code>mødtes → mødes</code> · <code>gik → gå</code> · <code>Øresundsbroen</code></td></tr>
+      <tr><td>T2</td><td><code>search_ascii</code> / <code>form_ascii</code> 区间前缀</td><td><code>smorrebrod → smørrebrød</code></td></tr>
+      <tr><td>T3</td><td><code>entries_fts MATCH 'search_ascii : &lt;q&gt;*'</code></td><td><code>smoerrebroed → smørrebrød</code></td></tr>
+      <tr><td>T4</td><td><code>zh_tokens</code> (1-gram + 2-gram) / <code>en_summary</code></td><td><code>三明治 → smørrebrød (da), sandwich (en)</code> · <code>火车 → tog</code></td></tr>
+      <tr><td>T5</td><td><code>DanishCompoundSplitter</code> + <code>DanishAffixAnalyzer</code></td><td><code>lufthavnsbus</code> · <code>uafhængighed</code></td></tr>
+    </table>
+    <h3 class="font-semibold text-base pt-2">D. DkTheme Token 与户外日光对比度</h3>
+    <table class="tbl">
+      <tr><th>Token</th><th>北极冷钛</th><th>曜石暖金</th><th>户外日光（对比度）</th></tr>
+      <tr><td>bg / ink</td><td class="font-mono">#050607 / #ECEFF2</td><td class="font-mono">#060504 / #F2ECE2</td><td class="font-mono">#F5F7FB / #0F172A (17.1:1)</td></tr>
+      <tr><td>accent</td><td class="font-mono">#B2C0CC</td><td class="font-mono">#C9A96E</td><td class="font-mono">#1D4ED8 (6.7:1)</td></tr>
+      <tr><td>inkMuted</td><td class="font-mono">0.56 α</td><td class="font-mono">0.56 α</td><td class="font-mono">0.64 α (~5.2:1 ≥ 4.5)</td></tr>
+      <tr><td>en 共性徽章</td><td class="font-mono">#8FB8C8</td><td class="font-mono">#96BAC4</td><td class="font-mono">#0E6E85 (~5.8:1)</td></tr>
+      <tr><td>et 中性徽章</td><td class="font-mono">#D2A06A</td><td class="font-mono">#D6A468</td><td class="font-mono">#9A5B12 (~5.5:1)</td></tr>
+    </table>
+  </section>
+
+  <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3">
+    <h3 class="font-semibold text-base">E. Hy-MT3 严格边界与 F. 性能红线</h3>
+    <ul class="ann space-y-1 text-[var(--muted-foreground)]">
+      <li>仅三类合法用途：① 原版例句 / 英文原义中译并缓存；② 结合原句语境的词义直译；③ 查无整词时的整句兜底。</li>
+      <li><b>严禁</b>开放式聊天、自由造句、语法长篇解释。</li>
+      <li>模板原文：<code>将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}</code></li>
+      <li><b>性能与边界</b>：零 <code>RenderEffect</code>、零模糊、零 Lottie/位图；<code>:feature-overlay</code> 零改动；翻转与弹簧只在 <code>graphicsLayer</code> / <code>draw</code> 读取状态；秒表是叶子节点；<code>isScreenOff</code> 冻结全部动画协程；APK &lt; 60MB（全量词库外置）。</li>
+    </ul>
+    <h3 class="font-semibold text-base pt-2">④ 双层顶栏防挤压约束（1.3× 英文实测）</h3>
+    <ol class="list-decimal ml-5 space-y-1 text-xs text-[var(--muted-foreground)]">
+      <li>第一层为 <code>Row(heightIn(min = 52.dp))</code>，结构是 <code>[DkSegmentedTabs(Modifier.weight(1f))][IconButton 44.dp 固定]</code>；</li>
+      <li>每段 <code>Modifier.weight(1f)</code>，<code>Text(maxLines = 1, softWrap = false)</code>，并用 <code>BasicText(autoSize = TextAutoSize.StepBased(minFontSize = 12.sp))</code> 防溢出；</li>
+      <li>录音态下，Live 段通过 <code>SubcomposeLayout</code> 测量「标签 + ● + 秒表」：放不下时降级为只显示 <code>● 02:18</code>，并设 <code>semantics { contentDescription = "Live, recording 02:18" }</code>；</li>
+      <li>秒表是独立叶子 Composable（复用 <code>SessionElapsedText</code> 的 <code>map { it / 1000 }.distinctUntilChanged()</code>），只有它每秒重组；</li>
+      <li>第二层沿用 4 元素：状态 <code>weight(1f)</code> + Ellipsis，其余固定；</li>
+      <li>所有触控件用 <code>heightIn(min = 40–48.dp)</code>，禁止固定 height。</li>
+    </ol>
+  </section>
+
+  <section class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 xl:col-span-2">
+    <h3 class="font-semibold text-base">C. Compose 零分配关键实现</h3>
+<pre>// ① 精确点词：只消费单击，拖动超过 touchSlop 时不消费，LazyColumn 照常滚动
+@Composable
+fun TappableSubtitleText(
+    text: AnnotatedString,
+    style: TextStyle,
+    onWordTap: (WordHit) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var layout by remember { mutableStateOf&lt;TextLayoutResult?&gt;(null) } // 只在手势回调中读取 → 写入不触发重组
+    val onTap by rememberUpdatedState(onWordTap)
+    Text(
+        text = text, style = style, onTextLayout = { layout = it },
+        modifier = modifier.pointerInput(text) {
+            detectTapGestures { pos -&gt;
+                val l = layout ?: return@detectTapGestures
+                if (pos.y &lt; 0f || pos.y &gt; l.size.height) return@detectTapGestures
+                val line = l.getLineForVerticalPosition(pos.y)
+                if (pos.x &lt; l.getLineLeft(line) || pos.x &gt; l.getLineRight(line)) return@detectTapGestures
+                val offset = l.getOffsetForPosition(pos)
+                val range = l.getWordBoundary(offset)
+                if (range.collapsed) return@detectTapGestures
+                onTap(WordHit(text.text, range, l.getBoundingBox(offset))) // 交给 PhraseSnapper 探测左右 2–3 词
+            }
+        }
+    )
+}
+
+// ② 闪卡翻转：rotation 只在 graphicsLayer 中读取 → 动画全程零重组；背面预旋 180° 消除镜像
+@Composable
+fun FlipFlashcard(flipped: Boolean, front: @Composable () -&gt; Unit, back: @Composable () -&gt; Unit, modifier: Modifier = Modifier) {
+    val rotation = remember { Animatable(0f) }
+    LaunchedEffect(flipped) {
+        rotation.animateTo(if (flipped) 180f else 0f, spring(dampingRatio = 0.62f, stiffness = 260f))
+    }
+    val cam = 12f * LocalDensity.current.density
+    Box(modifier) {
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            rotationY = rotation.value; cameraDistance = cam
+            alpha = if (rotation.value &lt;= 90f) 1f else 0f
+        }) { front() }
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            rotationY = rotation.value - 180f; cameraDistance = cam
+            alpha = if (rotation.value &gt; 90f) 1f else 0f
+        }) { back() }
+    }
+}
+
+// ③ OCR：ContentScale.Fit 映射与命中（坐标相对已按 EXIF 摆正的原图归一化到 0..1）
+data class OcrWordBox(val text: String, val left: Float, val top: Float, val right: Float, val bottom: Float, val line: Int)
+data class FitXf(val dx: Float, val dy: Float, val dw: Float, val dh: Float)
+
+fun fitTransform(iw: Float, ih: Float, cw: Float, ch: Float): FitXf {
+    val s = min(cw / iw, ch / ih)
+    val dw = iw * s; val dh = ih * s
+    return FitXf(dx = (cw - dw) / 2f, dy = (ch - dh) / 2f, dw = dw, dh = dh)
+}
+fun OcrWordBox.toViewRect(f: FitXf) =
+    Rect(f.dx + left * f.dw, f.dy + top * f.dh, f.dx + right * f.dw, f.dy + bottom * f.dh)
+
+fun hitTest(tap: Offset, boxes: List&lt;OcrWordBox&gt;, f: FitXf, slopPx: Float): OcrWordBox? {
+    val nx = (tap.x - f.dx) / f.dw; val ny = (tap.y - f.dy) / f.dh   // 视图 → 归一化（逆映射）
+    if (nx !in 0f..1f || ny !in 0f..1f) return null                    // 落在留白区
+    val sx = slopPx / f.dw; val sy = slopPx / f.dh                     // 小字扩展热区
+    return boxes.asSequence()
+        .filter { nx in (it.left - sx)..(it.right + sx) &amp;&amp; ny in (it.top - sy)..(it.bottom + sy) }
+        .minByOrNull { val cx = (it.left + it.right) / 2 - nx; val cy = (it.top + it.bottom) / 2 - ny; cx * cx + cy * cy }
+}
+// 绘制：Modifier.drawWithCache { val rects = boxes.map { it.toViewRect(fitTransform(...)) }; onDrawWithContent { drawContent(); rects.forEach { drawRoundRect(...) } } }</pre>
+  </section>
+  </div>`;
+}
+
+/* ═════════════ Annotations Panel ═════════════ */
+function annHTML() {
+  if (S.v === 'live') {
+    return `
+      <h3>① 双层超薄顶栏 + 字幕短语吸附</h3>
+      <ul class="text-[var(--muted-foreground)] space-y-1">
+        <li>第一层固定 <code>听译 | 词典 | 历史</code> + 右侧单一图标（Live 页 <code>🔍</code> 呼出 Spotlight，其余页 <code>⚙</code>）。</li>
+        <li>切离 Live 页时若后台正在录音，Live 段内显示 <code>● 02:18</code> 叶子计时器；<code>1.3×</code> 英文溢出时自动降级为紧凑 <code>● 02:18</code>。</li>
+        <li>点击字幕「<code>i stedet for</code>」滑出半屏词卡，支持 <code>[短语] / [单字]</code> 吸附互切；点「<code>Øresundsbroen</code>」展示 COR 回溯与复合词拆解；点中文「火车」「公交」体验反查。</li>
+      </ul>
+      <div class="flex flex-wrap gap-1.5 pt-2">
+        <button class="pchip ${S.sheet==='phrase'?'on':''}" data-act="demo-sheet:phrase">点词：i stedet for</button>
+        <button class="pchip ${S.sheet==='word'?'on':''}" data-act="demo-sheet:word">点词：Øresundsbroen</button>
+        <button class="pchip ${S.sheet==='reverse'?'on':''}" data-act="demo-sheet:reverse">反查：火车</button>
+        <button class="pchip ${S.sheet==='spot'?'on':''}" data-act="open-spot">Spotlight 🔍</button>
+      </div>`;
+  }
+  if (S.v === 'dict') {
+    const qBtns = Object.entries(QUERY_MAP).map(([k,v]) =>
+      `<button class="pchip ${S.sub==='search'&&S.q===k?'on':''}" data-act="dq:${k}">${esc(v.input)}</button>`).join('');
+    return `
+      <h3>② 词典工作台：首页 / 多级召回 / 百科详情</h3>
+      <div class="flex flex-wrap gap-1.5">
+        <button class="pchip ${S.app==='dict'&&S.sub==='home'?'on':''}" data-act="dsub:home">首页</button>
+        <button class="pchip ${S.app==='dict'&&S.sub==='search'?'on':''}" data-act="dsub:search">搜索演示</button>
+        <button class="pchip ${S.app==='dict'&&S.sub==='detail'?'on':''}" data-act="dsub:detail">词条详情</button>
+        <button class="pchip ${S.app==='dict'&&S.sub==='import'?'on':''}" data-act="dsub:import">流式导入态</button>
+      </div>
+      <div class="text-xs text-[var(--muted-foreground)] pt-1">多级召回演示查询</div>
+      <div class="flex flex-wrap gap-1.5">${qBtns}</div>
+      <div class="text-xs text-[var(--muted-foreground)] pt-1">详情词条切换</div>
+      <div class="flex gap-1.5">
+        <button class="pchip ${S.sub==='detail'&&S.w==='smorrebrod'?'on':''}" data-act="dw:smorrebrod">smørrebrød (et)</button>
+        <button class="pchip ${S.sub==='detail'&&S.w==='ga'?'on':''}" data-act="dw:ga">gå (verb · Hy-MT3例句)</button>
+      </div>
+      <ul class="text-[var(--muted-foreground)] space-y-1 pt-2">
+        <li>仅 <code>en</code>（冷钛青）与 <code>et</code>（暖琥珀铜）两枚彩色词性徽章，其余依靠 Serif / Sans / Mono 字重与发丝线建立秩序。</li>
+        <li>打开 <code>gå</code> 详情可点「Hy-MT3 一键中译」查看单句翻译缓存。</li>
+      </ul>`;
+  }
+  if (S.v === 'card') {
+    return `
+      <h3>③ SRS 零分配 3D 翻转闪卡 &amp; 原声对比</h3>
+      <ul class="text-[var(--muted-foreground)] space-y-1">
+        <li>阻尼弹簧翻转（<code>ζ=0.62, k=260</code>），背面预旋 180° 消除镜像；仅在 <code>graphicsLayer</code> 阶段读取旋转角。</li>
+        <li>正面并排 <b>🎙️ 原声 M4A 切片</b>（当时说话人真声）与 <b>🔊 Piper 标准音 (1.0× / 0.72×)</b>，两者互斥播放并驱动 24 根声波条。</li>
+        <li>翻面后展示 <code>重记 10m / 模糊 1d / 掌握 4d</code> 决策键，以及跳回原复盘会话 <code>Budgetmøde 01:14</code> 的入口。</li>
+      </ul>
+      <div class="flex gap-2 pt-2">
+        <button class="pchip ${!S.flip?'on':''}" data-act="set-flip:0">正面</button>
+        <button class="pchip ${S.flip?'on':''}" data-act="set-flip:1">背面 + 决策键</button>
+      </div>`;
+  }
+  return `
+    <h3>④ 拍图 OCR 框选 &amp; 全局划词</h3>
+    <div class="flex flex-wrap gap-1.5">
+      <button class="pchip ${S.ocrSub==='menu'?'on':''}" data-act="osub:menu">餐厅菜单</button>
+      <button class="pchip ${S.ocrSub==='label'?'on':''}" data-act="osub:label">超市配料单</button>
+      <button class="pchip ${S.ocrSub==='global'?'on':''}" data-act="osub:global">ACTION_PROCESS_TEXT</button>
+    </div>
+    <ul class="text-[var(--muted-foreground)] space-y-1 pt-2">
+      <li><code>menu / label</code>：文字与框共用归一化 <code>OcrWordBox</code> 坐标，缩放等比对齐；1.3× 系统字号时用下方<b>放大单行词块轨道</b>精准点选。</li>
+      <li>在配料单点击 <code>spor</code> 可体验 <code>[kan indeholde spor af · 短语]</code> 与 <code>[spor · 单字]</code> 吸附；点击 <code>sesam</code> / <code>nødder</code> 显示过敏原标示。</li>
+      <li><code>ACTION_PROCESS_TEXT</code>：模拟 DSB 外部网页选中 <code>forsinket</code> 弹出透明半屏速查卡，无模糊，直接跟随当前 <code>DkTheme</code>。</li>
+    </ul>`;
+}
+
+/* ═════════════ Render Shell & Top Chrome ═════════════ */
+function phoneShell(inner, cls='') {
+  const cTheme = S.theme === 'day' ? 't-day' : S.theme === 'gold' ? 't-gold' : 't-ti';
+  return `<div class="ph ph-root ${cTheme}" style="--fs:${S.fs}"><div class="sc ${cls}" id="sc">
+    <div class="island"></div>
+    <div class="sbar"><span>04:05</span><span class="r">5G <i class="batt"><b></b></i></span></div>
+    ${inner}
+    <div class="toast f13" id="toast"></div>
+    <div class="home"></div>
+  </div></div>`;
+}
+
+function renderChrome() {
+  const vs = [['live','Live 协同'],['dict','词典工作台'],['card','闪卡 & 生词本'],['ocr','OCR & 全局划词'],['eng','工程落地']];
+  const ths = [['ti','北极冷钛'],['gold','曜石暖金'],['day','户外日光']];
+  const lns = [['zh','中文'],['en','English']];
+  const fss = [[1,'1.0×'],[1.15,'1.15×'],[1.3,'1.3×']];
+  $('#viewTabs').innerHTML  = vs.map(([k,n]) => `<button class="pchip ${S.v===k?'on':''}" data-go="${k}">${n}</button>`).join('');
+  $('#themeTabs').innerHTML = ths.map(([k,n]) => `<button class="pchip ${S.theme===k?'on':''}" data-theme="${k}">${n}</button>`).join('');
+  $('#langTabs').innerHTML  = lns.map(([k,n]) => `<button class="pchip ${S.lang===k?'on':''}" data-lang="${k}">${n}</button>`).join('');
+  $('#fsTabs').innerHTML    = `<span class="text-xs text-[var(--muted-foreground)] ml-1">字号</span>` + fss.map(([v,n]) => `<button class="pchip ${S.fs===v?'on':''}" data-fs="${v}">${n}</button>`).join('');
+  $('#recTab').innerHTML    = `<button class="pchip ${S.rec?'on':''}" data-act="toggle-rec">后台录音 ● ${mmss(S.secs)}</button>`;
+}
+
+function fitTopBarCompact() {
+  document.querySelectorAll('.seg-b').forEach(btn => {
+    btn.classList.remove('compact');
+    const pill = btn.querySelector('.rec-pill');
+    if (!pill) return;
+    let totalW = 12;
+    for (const ch of btn.children) totalW += ch.getBoundingClientRect().width + 5;
+    if (totalW > btn.clientWidth + 1 || btn.scrollWidth > btn.clientWidth + 1) {
+      btn.classList.add('compact');
+    }
+  });
+}
+
+function render() {
+  syncHash();
+  renderChrome();
+  const body = $('#mainBody');
+  if (S.v === 'eng') {
+    body.innerHTML = engHTML();
+    return;
+  }
+  const phone = S.v === 'live' ? livePhone() : S.v === 'dict' ? dictPhone() : S.v === 'card' ? cardPhone() : ocrPhone();
+  body.innerHTML = `
+    <div class="flex flex-col lg:flex-row gap-4 min-w-0">
+      <main class="stage rounded-2xl border border-[var(--border)] flex justify-center py-8 px-4 overflow-x-auto lg:flex-1 min-w-0">${phone}</main>
+      <aside class="ann w-full lg:w-[390px] shrink-0 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 text-sm leading-relaxed">${annHTML()}</aside>
+    </div>`;
+  fitTopBarCompact();
+  bindInputs();
+}
+
+function bindInputs() {
+  const ds = $('#dictSearch');
+  if (ds) {
+    ds.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        S.freeQ = ds.value; S.q = '__free__'; S.sub = 'search'; S.fallbackOut = false; render();
+      }
+    });
+  }
+  const sp = $('#spotInput');
+  if (sp) {
+    sp.addEventListener('input', () => { S.freeQ = sp.value; S.q = '__free__'; render(); const ns = $('#spotInput'); if (ns) { ns.focus(); ns.setSelectionRange(ns.value.length, ns.value.length); } });
+  }
+}
+
+/* ═════════════ Physics Engines (Orb Spring + Card Flip + Timers) ═════════════ */
+let sx = 1, sv = 0, pressed = false, lvl = 0, last = performance.now(), downOrb = false;
+const K = 420, C = 2 * .32 * Math.sqrt(K);
+let rotCur = S.flip ? 180 : 0, rotVel = 0, rotAnim = false;
+
+function frame(now) {
+  const dt = Math.min(.033, (now - last) / 1000); last = now;
+  const target = pressed ? .9 : 1, k = pressed ? 1400 : K, c = pressed ? 2*Math.sqrt(1400) : C;
+  for (let i = 0; i < 6; i++) { const h = dt/6; const a = -k*(sx - target) - c*sv; sv += a*h; sx += sv*h; }
+  const goal = (S.v === 'live' && S.rec) ? .28 + .72*Math.abs(Math.sin(now/190)*Math.sin(now/480 + 1.3)) : 0;
+  lvl += (goal - lvl) * Math.min(1, dt * (goal > lvl ? 14 : 5));
+  const sc = $('#sc');
+  if (sc) { sc.style.setProperty('--sp', sx.toFixed(4)); sc.style.setProperty('--lvl', lvl.toFixed(3)); }
+
+  if (rotAnim) {
+    const rt = S.flip ? 180 : 0, rk = 260, rc = 2 * .62 * Math.sqrt(rk);
+    for (let i = 0; i < 6; i++) { const h = dt/6; const a = -rk*(rotCur - rt) - rc*rotVel; rotVel += a*h; rotCur += rotVel*h; }
+    const fc = $('#flipCard');
+    if (fc) fc.style.setProperty('--rot', rotCur.toFixed(2) + 'deg');
+    if (Math.abs(rotCur - rt) < 0.15 && Math.abs(rotVel) < 0.5) {
+      rotCur = rt; rotVel = 0; rotAnim = false;
+      if (fc) fc.style.setProperty('--rot', rt + 'deg');
+    }
+  }
+
+  if (S.audioPlay) {
+    const wr = document.querySelectorAll('.wave-row i');
+    wr.forEach((b, idx) => b.style.setProperty('--wy', (.22 + .78*Math.abs(Math.sin(now/140 + idx*0.5))).toFixed(2)));
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+setInterval(() => {
+  if (S.rec) {
+    S.secs++;
+    const txt = mmss(S.secs);
+    document.querySelectorAll('[data-elapsed]').forEach(el => { el.textContent = txt; });
+    const rb = document.querySelector('[data-act="toggle-rec"]');
+    if (rb) rb.textContent = `后台录音 ● ${txt}`;
+  }
+  if (S.v === 'dict' && S.sub === 'import' && S.impPct < 100) {
+    S.impPct = Math.min(100, S.impPct + 4);
+    if (S.impPct === 100 || S.impPct % 8 === 0) render();
+  }
+}, 1000);
+
+function ripple() { const w = document.querySelector('.orb-spring'); if (!w) return; const r = document.createElement('span'); r.className = 'ripple'; w.appendChild(r); setTimeout(() => r.remove(), 1050); }
+
+/* ═════════════ Events ═════════════ */
+document.addEventListener('pointerdown', e => { if (e.target.closest('[data-orb]')) { downOrb = true; pressed = true; e.preventDefault(); } });
+window.addEventListener('pointerup', () => {
+  if (!downOrb) return; downOrb = false; pressed = false; ripple();
+  S.rec = !S.rec; render();
+});
+
+let audioTimeout = null;
+function startCardAudio(kind) {
+  S.audioPlay = S.audioPlay === kind ? null : kind;
+  clearTimeout(audioTimeout);
+  if (S.audioPlay) audioTimeout = setTimeout(() => { S.audioPlay = null; render(); }, 3000);
+  render();
+}
+
+document.addEventListener('click', e => {
+  const tokEl = e.target.closest('[data-tok]');
+  if (tokEl) {
+    const k = tokEl.dataset.tok;
+    if (k === 'phrase') { S.sheet = 'phrase'; S.snap = 'phrase'; render(); }
+    else if (k === 'word') { S.sheet = 'word'; S.w = 'oresundsbro'; render(); }
+    else { showToast(t('toastNotCovered')); }
+    return;
+  }
+  const zhEl = e.target.closest('[data-zh]');
+  if (zhEl) { S.sheet = 'reverse'; S.w = zhEl.dataset.zh; render(); return; }
+
+  const ocrEl = e.target.closest('[data-ocr-line]');
+  if (ocrEl) {
+    S.selLine = parseInt(ocrEl.dataset.ocrLine, 10);
+    S.selWord = ocrEl.dataset.ocrWord;
+    const wid = ocrEl.dataset.ocrId;
+    if (wid) { S.w = wid; S.sheet = 'word'; S.ocrSnap = 'phrase'; render(); }
+    else { render(); showToast(t('toastNotCovered')); }
+    return;
+  }
+
+  const el = e.target.closest('[data-go],[data-theme],[data-lang],[data-fs],[data-app],[data-act]');
+  if (!el) return;
+  if (el.dataset.go) {
+    S.v = el.dataset.go; S.sheet = null;
+    if (S.v === 'live') S.app = 'live';
+    if (S.v === 'dict' || S.v === 'card') S.app = 'dict';
+    if (S.v === 'card') rotCur = S.flip ? 180 : 0;
+    render(); return;
+  }
+  if (el.dataset.theme) { S.theme = el.dataset.theme; render(); return; }
+  if (el.dataset.lang) { S.lang = el.dataset.lang; render(); return; }
+  if (el.dataset.fs) { S.fs = parseFloat(el.dataset.fs); render(); return; }
+  if (el.dataset.app) {
+    const a = el.dataset.app; S.app = a; S.sheet = null;
+    if (a === 'live') S.v = 'live';
+    else if (a === 'dict') { S.v = 'dict'; if (S.sub === 'history') S.sub = 'home'; }
+    else { S.v = 'dict'; S.sub = 'history'; }
+    render(); return;
+  }
+
+  const act = el.dataset.act;
+  if (act.startsWith('demo-sheet:')) { const sh = act.slice(11); S.sheet = sh; if (sh==='word') S.w='oresundsbro'; if (sh==='reverse') S.w='tog'; render(); return; }
+  if (act.startsWith('snap:')) { S.snap = act.slice(5); render(); return; }
+  if (act.startsWith('ocrsnap:')) { S.ocrSnap = act.slice(8); render(); return; }
+  if (act.startsWith('save:')) { const id = act.slice(5); S.saved[id] = !S.saved[id]; render(); if (S.saved[id]) showToast(t('toastSaved')); return; }
+  if (act.startsWith('play:')) { showToast(`${t('toastPlay')} ${act.slice(5)}×`); return; }
+  if (act.startsWith('dsub:')) { S.app='dict'; S.sub = act.slice(5); if (S.sub==='import') S.impPct=45; render(); return; }
+  if (act.startsWith('dq:')) { S.app='dict'; S.sub='search'; S.q=act.slice(3); S.freeQ=QUERY_MAP[S.q].input; S.fallbackOut=false; render(); return; }
+  if (act.startsWith('dw:')) { S.app='dict'; S.sub='detail'; S.w=act.slice(3); render(); return; }
+  if (act.startsWith('open-word:')) { S.sheet=null; S.v='dict'; S.app='dict'; S.sub='detail'; S.w=act.slice(10); render(); return; }
+  if (act.startsWith('open-recent:')) { const name=act.slice(12); const found=Object.values(WORDS).find(w=>w.lemma===name); if (found) { S.sub='detail'; S.w=found.id; render(); } return; }
+  if (act.startsWith('scene:')) { const k=act.slice(6); S.sceneOpen = S.sceneOpen===k ? null : k; render(); return; }
+  if (act.startsWith('jump-rel:')) { const rid=act.slice(9); if (WORDS[rid]) { S.w=rid; render(); } else showToast(t('toastNotCovered')); return; }
+  if (act.startsWith('card-audio:')) { e.stopPropagation(); startCardAudio(act.slice(11)); return; }
+  if (act.startsWith('piper-spd:')) { e.stopPropagation(); S.piperSpd = act.slice(10); render(); return; }
+  if (act.startsWith('srs:')) { S.dueCount = Math.max(0, S.dueCount - 1); S.cardIdx = (S.cardIdx + 1) % DECK.length; S.flip = false; rotCur = 0; S.audioPlay = null; render(); return; }
+  if (act.startsWith('set-flip:')) { S.flip = act.slice(9) === '1'; rotAnim = true; render(); return; }
+  if (act.startsWith('osub:')) { S.ocrSub = act.slice(5); S.sheet = null; if (S.ocrSub==='global') S.globalOpen=true; render(); return; }
+
+  switch (act) {
+    case 'toggle-rec': S.rec = !S.rec; render(); break;
+    case 'open-spot': S.sheet = 'spot'; render(); break;
+    case 'close-sheet': S.sheet = null; render(); break;
+    case 'dict-home': S.sub = 'home'; S.freeQ = ''; render(); break;
+    case 'restart-imp': S.impPct = 10; render(); break;
+    case 'toggle-cor': S.corOpen = !S.corOpen; render(); break;
+    case 'mt-ex': S.mtCached = true; render(); break;
+    case 'fallback': S.fallbackOut = true; render(); break;
+    case 'flip': S.flip = !S.flip; rotAnim = true; render(); break;
+    case 'back-sess': e.stopPropagation(); showToast(t('toastBack')); break;
+    case 'open-global': S.globalOpen = true; render(); break;
+    case 'wb-batch': showToast(t('toastBatch')); break;
+    case 'wb-anki': showToast(t('toastAnki')); break;
+    case 'toast-settings': showToast(t('toastSettings')); break;
+    case 'toast-overlay': showToast(t('toastOverlay')); break;
+    case 'toast-drawer': showToast(t('toastDrawer')); break;
+    case 'toast-copy': showToast(t('copy')); break;
+  }
+});
+
+parseHash();
+rotCur = S.flip ? 180 : 0;
+render();
+</script>
+</body>
+</html>
