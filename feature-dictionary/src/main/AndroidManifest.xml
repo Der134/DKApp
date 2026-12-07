@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <activity
+            android:name="com.dkapp.dictionary.ProcessTextLookupActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.dkapp.process_text"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.DkApp.TranslucentLookup"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter android:label="@string/dk_process_text_label">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

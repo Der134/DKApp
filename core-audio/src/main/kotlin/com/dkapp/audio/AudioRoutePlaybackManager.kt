@@ -71,6 +71,15 @@ class AudioRoutePlaybackManager(context: Context) {
         restoreAudioRouting()
     }
 
+    /** 供外部播放器（如 M4A 原声切片与离线英语 TTS）复用统一的听筒/耳机/外放声学路由。 */
+    fun applyExternalOutputRoute(route: OutputRoute) {
+        applyOutputRouting(route)
+    }
+
+    fun restoreExternalOutputRoute() {
+        restoreAudioRouting()
+    }
+
     /**
      * 播放「8 秒慢放救急」或任意 16kHz Float 片段（变速不变调，支持实时门控）。
      */
@@ -93,12 +102,14 @@ class AudioRoutePlaybackManager(context: Context) {
     /**
      * 播放 Piper 丹麦语 TTS 音频：
      * - [playToOtherPerson] == false -> 有耳机走耳机，无耳机走听筒；
-     * - [playToOtherPerson] == true -> 强制外放并静音 ASR 输入门控。
+     * - [playToOtherPerson] == true -> 强制外放并静音 ASR 输入门控；
+     * - [speed] 支持 1.0f 常规与 0.72f 慢速清晰切换。
      */
     suspend fun playTtsAudio(
         samples: FloatArray,
         sampleRate: Int,
         playToOtherPerson: Boolean,
+        speed: Float = 1.0f,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit = {}
     ): OutputRoute {
@@ -112,7 +123,7 @@ class AudioRoutePlaybackManager(context: Context) {
         return playInternal(
             samples = samples,
             sampleRate = sampleRate,
-            speed = 1.0f,
+            speed = speed.coerceIn(0.65f, 1.25f),
             route = route,
             onMuteAsrChanged = onMuteAsrChanged,
             onFinished = onFinished

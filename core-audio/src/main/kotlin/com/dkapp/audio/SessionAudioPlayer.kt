@@ -1,7 +1,9 @@
 package com.dkapp.audio
 
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +40,131 @@ class SessionAudioPlayer {
     private var player: MediaPlayer? = null
     private var loadedPath: String? = null
     private var tickerJob: Job? = null
+    private var segmentJob: Job? = null
+    private var activeSegmentMuteCallback: ((Boolean) -> Unit)? = null
+    private var activeSegmentRouteManager: AudioRoutePlaybackManager? = null
+    private var activeSegmentDidMute: Boolean = false
+    private var activeSegmentFinishCallback: (() -> Unit)? = null
+
+    /**
+     * 句子级 M4A 原声时间片精准起止播放（用于词典/SRS 闪卡回听原句）：
+     * - 自动前伸 120ms / 后延 180ms 补偿 AAC-LC 帧边界；
+     * - 录音进行中未戴耳机且未强制外放时默认走听筒私密播报；外放时自动置位 ASR 静音门控并保留 250ms 残响保护。
+     */
+    fun playSegment(
+        file: File,
+        startMs: Long,
+        endMs: Long,
+        speed: Float = 1.0f,
+        routeManager: AudioRoutePlaybackManager,
+        isRecordingActive: Boolean,
+        forceSpeaker: Boolean = false,
+        onMuteAsrChanged: (Boolean) -> Unit = {},
+        onFinished: () -> Unit = {}
+    ): OutputRoute {
+        val route = when {
+            routeManager.isHeadsetConnected() && !forceSpeaker -> OutputRoute.HEADSET
+            isRecordingActive && !forceSpeaker -> OutputRoute.EARPIECE
+            else -> OutputRoute.SPEAKER
+        }
+        if (!file.exists() || file.length() <= 0L) {
+            _state.update { it.copy(errorMessage = "录音文件不存在或为空: ${file.name}") }
+            onFinished()
+            return route
+        }
+        val targetSpeed = speed.coerceIn(0.65f, 1.5f)
+        stopSegmentInternal(waitTail = false)
+        tickerJob?.cancel()
+        releaseInternal()
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(
+                if (route == OutputRoute.EARPIECE) {
+                    AudioAttributes.USAGE_VOICE_COMMUNICATION
+                } else {
+                    AudioAttributes.USAGE_MEDIA
+                }
+            )
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
+        var didMute = false
+        try {
+            routeManager.applyExternalOutputRoute(route)
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(attrs)
+                setDataSource(file.absolutePath)
+                prepare()
+            }
+            val dur = mp.duration.toLong().coerceAtLeast(1L)
+            val effStart = (startMs - 120L).coerceIn(0L, dur)
+            var effEnd = (endMs + 180L).coerceIn(0L, dur)
+            if (effEnd <= effStart + 250L) {
+                effEnd = (effStart + 1500L).coerceAtMost(dur)
+            }
+            player = mp
+            loadedPath = file.absolutePath
+
+            mp.setOnCompletionListener {
+                cleanupAfterSegment(waitTail = true)
+            }
+
+            runCatching {
+                mp.seekTo(effStart, MediaPlayer.SEEK_CLOSEST)
+            }.onFailure {
+                runCatching { mp.seekTo(effStart, MediaPlayer.SEEK_PREVIOUS_SYNC) }
+                    .onFailure { mp.seekTo(effStart.toInt()) }
+            }
+            runCatching {
+                mp.playbackParams = PlaybackParams().setSpeed(targetSpeed).setPitch(1.0f)
+            }
+
+            if (route == OutputRoute.SPEAKER && isRecordingActive) {
+                onMuteAsrChanged(true)
+                didMute = true
+            }
+            activeSegmentRouteManager = routeManager
+            activeSegmentMuteCallback = onMuteAsrChanged
+            activeSegmentDidMute = didMute
+            activeSegmentFinishCallback = onFinished
+
+            mp.start()
+            _state.update {
+                it.copy(
+                    isPlaying = true,
+                    positionMs = effStart,
+                    durationMs = dur,
+                    speed = targetSpeed,
+                    activeFilePath = file.absolutePath,
+                    errorMessage = null
+                )
+            }
+
+            val expectedSpanMs = ((effEnd - effStart) / targetSpeed).toLong().coerceAtLeast(250L)
+            val wallDeadline = SystemClock.elapsedRealtime() + expectedSpanMs + 450L
+            segmentJob = scope.launch {
+                while (isActive) {
+                    val curPlayer = player ?: break
+                    val curPos = runCatching { curPlayer.currentPosition.toLong() }.getOrDefault(effEnd)
+                    _state.update { st -> st.copy(positionMs = curPos) }
+                    if (!curPlayer.isPlaying || curPos >= effEnd || SystemClock.elapsedRealtime() >= wallDeadline) {
+                        break
+                    }
+                    delay(25L)
+                }
+                cleanupAfterSegment(waitTail = true)
+            }
+        } catch (t: Throwable) {
+            if (didMute) {
+                onMuteAsrChanged(false)
+            }
+            routeManager.restoreExternalOutputRoute()
+            releaseInternal()
+            _state.update { it.copy(isPlaying = false, errorMessage = "原声切片播放失败: ${t.message}") }
+            onFinished()
+        }
+        return route
+    }
 
     fun seekAndPlay(file: File, positionMs: Long, speed: Float = _state.value.speed) {
         if (!file.exists() || file.length() <= 0L) {
@@ -141,9 +268,49 @@ class SessionAudioPlayer {
     }
 
     fun stop() {
+        stopSegmentInternal(waitTail = false)
         tickerJob?.cancel()
         releaseInternal()
         _state.value = AudioPlaybackState(speed = _state.value.speed)
+    }
+
+    private fun stopSegmentInternal(waitTail: Boolean) {
+        segmentJob?.cancel()
+        segmentJob = null
+        cleanupAfterSegment(waitTail = waitTail)
+    }
+
+    private fun cleanupAfterSegment(waitTail: Boolean) {
+        val mp = player
+        if (mp != null) {
+            runCatching {
+                if (mp.isPlaying) {
+                    mp.pause()
+                }
+            }
+        }
+        val rm = activeSegmentRouteManager
+        val muteCb = activeSegmentMuteCallback
+        val didMute = activeSegmentDidMute
+        val finishCb = activeSegmentFinishCallback
+        activeSegmentRouteManager = null
+        activeSegmentMuteCallback = null
+        activeSegmentDidMute = false
+        activeSegmentFinishCallback = null
+
+        rm?.restoreExternalOutputRoute()
+        _state.update { it.copy(isPlaying = false) }
+        finishCb?.invoke()
+        if (didMute && muteCb != null) {
+            if (waitTail) {
+                scope.launch {
+                    delay(250L)
+                    muteCb(false)
+                }
+            } else {
+                muteCb(false)
+            }
+        }
     }
 
     private fun startTicker() {

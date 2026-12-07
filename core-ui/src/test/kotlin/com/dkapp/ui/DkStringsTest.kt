@@ -24,6 +24,10 @@ class DkStringsTest {
             assertTrue(dict.emptySubtitleOffline.isNotBlank())
             assertTrue(dict.reviewExportTitle.isNotBlank())
             assertTrue(dict.benchTitle.isNotBlank())
+            assertTrue(dict.navTabLive.isNotBlank())
+            assertTrue(dict.navTabDict.isNotBlank())
+            assertTrue(dict.navTabHistory.isNotBlank())
+            assertTrue(dict.processTextTitle.isNotBlank())
         }
         assertNotEquals(DkStringsZh.sourceMic, DkStringsEn.sourceMic)
         assertNotEquals(DkStringsZh.statusListening, DkStringsEn.statusListening)

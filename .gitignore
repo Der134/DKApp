@@ -27,3 +27,9 @@ keystore/
 *.jks
 *.keystore
 !core-asr/src/main/assets/models/silero_vad.onnx
+
+# P6 离线全量词典产出（>200MB/.gz）与蒸馏检查点，严禁提交至 Git
+dkapp_p6_lexicon/
+*.db
+*.db.gz
+*.jsonl*

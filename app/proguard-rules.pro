@@ -20,3 +20,10 @@
 
 # Room entities & DAOs
 -keep class com.dkapp.data.db.** { *; }
+
+# P6: System ACTION_PROCESS_TEXT translucent lookup Activity
+-keep class com.dkapp.dictionary.ProcessTextLookupActivity { *; }
+
+# P6: Explicit ComponentName handoff target (MainActivity) & offline English TTS callbacks
+-keep class com.dkapp.MainActivity { *; }
+-keep class com.dkapp.dictionary.OfflineEnglishTtsPlayer$* { *; }

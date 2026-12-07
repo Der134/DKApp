@@ -78,7 +78,8 @@ fun SessionHistoryScreen(
     repository: SessionRepository,
     onBack: () -> Unit,
     onOpenSession: (String) -> Unit,
-    onOpenPreMeeting: () -> Unit
+    onOpenPreMeeting: () -> Unit,
+    embeddedInMainTabs: Boolean = false
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -112,24 +113,26 @@ fun SessionHistoryScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.s1)
-                    .statusBarsPadding()
+                    .then(if (embeddedInMainTabs) Modifier else Modifier.statusBarsPadding())
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = if (embeddedInMainTabs) 8.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = s.back,
-                        style = DkType.meta.copy(fontSize = 13.sp),
-                        color = c.inkSecondary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onBack)
-                            .padding(horizontal = 6.dp, vertical = 6.dp)
-                    )
+                    if (!embeddedInMainTabs) {
+                        Text(
+                            text = s.back,
+                            style = DkType.meta.copy(fontSize = 13.sp),
+                            color = c.inkSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onBack)
+                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                        )
+                    }
                     Text(
                         text = s.historyTitle,
                         fontSize = 17.sp,

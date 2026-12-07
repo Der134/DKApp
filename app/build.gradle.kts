@@ -103,10 +103,12 @@ dependencies {
     implementation(project(":core-mt"))
     implementation(project(":core-danish-nlp"))
     implementation(project(":core-data"))
+    implementation(project(":core-dictionary"))
     implementation(project(":core-ui"))
     implementation(project(":feature-benchmark"))
     implementation(project(":feature-session"))
     implementation(project(":feature-review"))
+    implementation(project(":feature-dictionary"))
     implementation(project(":feature-overlay"))
 
     implementation(libs.androidx.core.ktx)

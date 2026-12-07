@@ -183,3 +183,53 @@ data class QuickPhraseEntity(
     val cachedDanishText: String,
     val sortOrder: Int
 )
+
+@Entity(
+    tableName = "wordbook_entries",
+    indices = [
+        Index(value = ["lang", "lemma"], unique = true),
+        Index(value = ["nextReviewAtMs"]),
+        Index(value = ["sourceSessionId"])
+    ]
+)
+data class WordbookEntryEntity(
+    @PrimaryKey val id: String,
+    val entryId: Long = 0L,
+    val lang: String,
+    val lemma: String,
+    val pos: String = "",
+    val gender: String? = null,
+    val ipa: String? = null,
+    val zhSummary: String = "",
+    val enSummary: String = "",
+    val contextTranslation: String = "",
+    val exampleTranslationsJson: String = "{}",
+    val sourceSessionId: String? = null,
+    val sourceUtteranceId: String? = null,
+    val sourceStartMs: Long = -1L,
+    val sourceEndMs: Long = -1L,
+    val sourceSentence: String = "",
+    val masteryState: Int = 0,
+    val intervalDays: Double = 0.0,
+    val easeFactor: Double = 2.5,
+    val reviewCount: Int = 0,
+    val lastReviewedAtMs: Long = 0L,
+    val nextReviewAtMs: Long = 0L,
+    val createdAtMs: Long
+)
+
+@Entity(
+    tableName = "dict_search_history",
+    indices = [
+        Index(value = ["lang", "lemma"], unique = true),
+        Index(value = ["queriedAtMs"])
+    ]
+)
+data class DictSearchHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val lemma: String,
+    val lang: String,
+    val entryId: Long = 0L,
+    val summary: String = "",
+    val queriedAtMs: Long
+)

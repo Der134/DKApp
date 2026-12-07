@@ -11,6 +11,7 @@ room = "2.8.5"
 mlkitTextRecognition = "16.0.1"
 junit = "4.13.2"
 androidxJunit = "1.2.1"
+sqliteJdbc = "3.49.1.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -38,6 +39,7 @@ mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition"
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }
+sqlite-jdbc = { group = "org.xerial", name = "sqlite-jdbc", version.ref = "sqliteJdbc" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

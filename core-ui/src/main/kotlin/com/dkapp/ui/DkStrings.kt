@@ -351,6 +351,87 @@ interface DkStrings {
     val benchStressStop: String
     val benchExportJson: String
     val benchExportMd: String
+    // P6 Navigation Tabs & Dictionary / Flashcards / OCR / ProcessText
+    val navTabLive: String
+    val navTabDict: String
+    val navTabHistory: String
+    val cdQuickLookup: String
+    val cdOpenSettings: String
+    val dictSearchPlaceholder: String
+    val dictFilterAll: String
+    val dictFilterDa: String
+    val dictFilterEn: String
+    val dictFilterSaved: String
+    val dictWordbookTitle: String
+    val dictWordbookMetaFmt: String
+    val dictFlashcardTitle: String
+    val dictFlashcardDueFmt: String
+    val dictFlashcardAllDone: String
+    val dictTopicsHeader: String
+    val dictTopicTransit: String
+    val dictTopicDining: String
+    val dictTopicShopping: String
+    val dictTopicAcademic: String
+    val dictTopicEmergency: String
+    val dictHistoryHeader: String
+    val dictClearHistory: String
+    val dictStarterBannerTitle: String
+    val dictStarterBannerBody: String
+    val dictImportDbBtn: String
+    val dictCopyAdbBtn: String
+    val dictImportingHint: String
+    val dictImportSuccessFmt: String
+    val dictLoadedBannerFmt: String
+    val dictNoResultHint: String
+    val dictFallbackMtBtn: String
+    val dictFallbackMtTitle: String
+    val dictInflectionBannerFmt: String
+    val dictCompoundTitle: String
+    val dictAffixTitle: String
+    val dictInflectionTableTitle: String
+    val dictEtymologyTitle: String
+    val dictRelatedTitle: String
+    val dictSensesTitle: String
+    val dictTranslateToZh: String
+    val dictTranslatingZh: String
+    val dictContextMeaningTitle: String
+    val dictContextTranslateBtn: String
+    val dictSpeedNormal: String
+    val dictSpeedSlow: String
+    val dictSpeakBtn: String
+    val dictOriginalClipBtn: String
+    val dictEarpieceNotice: String
+    val dictSwitchSpeakerBtn: String
+    val dictSaveWord: String
+    val dictSavedWord: String
+    val dictAddGlossaryBtn: String
+    val dictGlossaryDialogTitle: String
+    val dictGlossaryTargetLabel: String
+    val dictGlossaryConfirm: String
+    val dictGlossaryAddedFmt: String
+    val dictFullEntryBtn: String
+    val dictPhrasePillPrefix: String
+    val dictCjkSpanHint: String
+    val dictOcrLookupBtn: String
+    val dictOcrLookupTitle: String
+    val dictOcrHint: String
+    val dictOcrLinesHeader: String
+    val dictOcrNoText: String
+    val wordbookFilterDue: String
+    val wordbookFilterAll: String
+    val wordbookFilterFromSession: String
+    val wordbookBatchGlossaryBtn: String
+    val wordbookExportBtn: String
+    val wordbookExportedFmt: String
+    val wordbookJumpSessionBtn: String
+    val wordbookEmpty: String
+    val flashcardTapReveal: String
+    val flashcardAgainBtn: String
+    val flashcardHardBtn: String
+    val flashcardGoodBtn: String
+    val ocrSaveWordShort: String
+    val ocrSavedWordShort: String
+    val processTextTitle: String
     val isEnglish: Boolean get() = language == AppUiLanguage.EN
 
     fun langShort(code: String): String = when (code.lowercase()) {
@@ -718,6 +799,86 @@ object DkStringsZh : DkStrings {
     override val benchStressStop = "停止压测"
     override val benchExportJson = "导出 JSON"
     override val benchExportMd = "导出 Markdown"
+    override val navTabLive = "听译"
+    override val navTabDict = "词典"
+    override val navTabHistory = "历史"
+    override val cdQuickLookup = "半屏极速查词"
+    override val cdOpenSettings = "打开设置"
+    override val dictSearchPlaceholder = "查丹麦语、英语、变位或中文释义..."
+    override val dictFilterAll = "全部"
+    override val dictFilterDa = "丹麦语"
+    override val dictFilterEn = "英语"
+    override val dictFilterSaved = "生词本"
+    override val dictWordbookTitle = "生词本"
+    override val dictWordbookMetaFmt = "共 %d 词 · 待复习 %d"
+    override val dictFlashcardTitle = "SRS 闪卡"
+    override val dictFlashcardDueFmt = "今日待复习 %d 词"
+    override val dictFlashcardAllDone = "今日待复习已全部完成"
+    override val dictTopicsHeader = "丹麦实战五大场景词单"
+    override val dictTopicTransit = "交通 DSB"
+    override val dictTopicDining = "餐饮菜单"
+    override val dictTopicShopping = "超市退税"
+    override val dictTopicAcademic = "学术会议"
+    override val dictTopicEmergency = "急诊应急"
+    override val dictHistoryHeader = "最近查词"
+    override val dictClearHistory = "清空"
+    override val dictStarterBannerTitle = "内置 92 词丹麦场景引导表已就绪"
+    override val dictStarterBannerBody = "支持导入全量只读离线库（28.5 万词 · 19 万变位 · Seed-X 精译），可直选 .db 或自动解压 .db.gz。"
+    override val dictImportDbBtn = "导入 .db / .db.gz"
+    override val dictCopyAdbBtn = "复制推库命令"
+    override val dictImportingHint = "正在校验并导入词库..."
+    override val dictImportSuccessFmt = "已导入全量词库：%d 丹麦语 + %d 英语"
+    override val dictLoadedBannerFmt = "全量离线库已挂载 · 丹 %d / 英 %d"
+    override val dictNoResultHint = "词库未收录该整句或新造词，可使用端侧 Hy-MT3 离线直译"
+    override val dictFallbackMtBtn = "✨ Hy-MT3 离线翻译"
+    override val dictFallbackMtTitle = "Hy-MT3 端侧离线直译"
+    override val dictInflectionBannerFmt = "变位还原：%s → %s（%s）"
+    override val dictCompoundTitle = "复合词结构拆解"
+    override val dictAffixTitle = "高频词缀辅助记忆"
+    override val dictInflectionTableTitle = "完整词形变位表"
+    override val dictEtymologyTitle = "词源演变"
+    override val dictRelatedTitle = "派生与关联词"
+    override val dictSensesTitle = "双语释义与例句"
+    override val dictTranslateToZh = "✨ 译中文"
+    override val dictTranslatingZh = "翻译中..."
+    override val dictContextMeaningTitle = "当前语境精译（Hy-MT3）"
+    override val dictContextTranslateBtn = "✨ 结合原句译出句中含义"
+    override val dictSpeedNormal = "1.0×"
+    override val dictSpeedSlow = "0.72× 慢"
+    override val dictSpeakBtn = "发音"
+    override val dictOriginalClipBtn = "🎙️ 原声切片"
+    override val dictEarpieceNotice = "后台录音中 · 已走听筒私密播报"
+    override val dictSwitchSpeakerBtn = "切外放"
+    override val dictSaveWord = "收生词"
+    override val dictSavedWord = "已收藏"
+    override val dictAddGlossaryBtn = "入术语表"
+    override val dictGlossaryDialogTitle = "注入 Hy-MT3 翻译术语表"
+    override val dictGlossaryTargetLabel = "期望中文译名"
+    override val dictGlossaryConfirm = "确认注入并生效"
+    override val dictGlossaryAddedFmt = "已注入术语表：%s → %s"
+    override val dictFullEntryBtn = "完整词条 →"
+    override val dictPhrasePillPrefix = "短语: "
+    override val dictCjkSpanHint = "点选调节中文切词："
+    override val dictOcrLookupBtn = "拍图"
+    override val dictOcrLookupTitle = "拍图识词 · 菜单 / 路牌 / 信件"
+    override val dictOcrHint = "点击图片上的高亮词框或下方整行文字即可查词"
+    override val dictOcrLinesHeader = "识别文本行（点按行内单词即查）"
+    override val dictOcrNoText = "未识别到清晰拉丁文字"
+    override val wordbookFilterDue = "待复习"
+    override val wordbookFilterAll = "全部"
+    override val wordbookFilterFromSession = "来自听译"
+    override val wordbookBatchGlossaryBtn = "全部入术语表"
+    override val wordbookExportBtn = "导出词本"
+    override val wordbookExportedFmt = "已导出 %s (%s)"
+    override val wordbookJumpSessionBtn = "跳回原会话复盘 →"
+    override val wordbookEmpty = "生词本暂无符合条件词条"
+    override val flashcardTapReveal = "点击卡片翻转查看释义与原句"
+    override val flashcardAgainBtn = "重记 (10m)"
+    override val flashcardHardBtn = "模糊 (1d)"
+    override val flashcardGoodBtn = "掌握 (推进)"
+    override val ocrSaveWordShort = "收词"
+    override val ocrSavedWordShort = "已收"
+    override val processTextTitle = "DKApp 离线划词速查"
 }
 
 object DkStringsEn : DkStrings {
@@ -1043,6 +1204,86 @@ object DkStringsEn : DkStrings {
     override val benchStressStop = "Stop Stress Test"
     override val benchExportJson = "Export JSON"
     override val benchExportMd = "Export Markdown"
+    override val navTabLive = "Live"
+    override val navTabDict = "Dict"
+    override val navTabHistory = "History"
+    override val cdQuickLookup = "Spotlight Dictionary Lookup"
+    override val cdOpenSettings = "Open Settings"
+    override val dictSearchPlaceholder = "Search Danish, English, inflections or Chinese..."
+    override val dictFilterAll = "All"
+    override val dictFilterDa = "Danish"
+    override val dictFilterEn = "English"
+    override val dictFilterSaved = "Saved"
+    override val dictWordbookTitle = "Wordbook"
+    override val dictWordbookMetaFmt = "%d saved · %d due"
+    override val dictFlashcardTitle = "SRS Cards"
+    override val dictFlashcardDueFmt = "%d due today"
+    override val dictFlashcardAllDone = "All due cards reviewed"
+    override val dictTopicsHeader = "Denmark Survival Word Decks"
+    override val dictTopicTransit = "Transit DSB"
+    override val dictTopicDining = "Dining Menu"
+    override val dictTopicShopping = "Supermarket"
+    override val dictTopicAcademic = "Meetings"
+    override val dictTopicEmergency = "Medical / ER"
+    override val dictHistoryHeader = "Recent Lookups"
+    override val dictClearHistory = "Clear"
+    override val dictStarterBannerTitle = "92-word Denmark starter deck ready"
+    override val dictStarterBannerBody = "Import the full offline lexicon (285k entries, 190k inflections) via .db or compressed .db.gz."
+    override val dictImportDbBtn = "Import .db / .db.gz"
+    override val dictCopyAdbBtn = "Copy adb cmd"
+    override val dictImportingHint = "Verifying & importing lexicon..."
+    override val dictImportSuccessFmt = "Lexicon loaded: %d Danish + %d English"
+    override val dictLoadedBannerFmt = "Full Offline DB · DA %d / EN %d"
+    override val dictNoResultHint = "No exact dictionary match. Use on-device Hy-MT3 offline translation:"
+    override val dictFallbackMtBtn = "✨ Translate with Hy-MT3"
+    override val dictFallbackMtTitle = "Hy-MT3 Offline Translation"
+    override val dictInflectionBannerFmt = "Inflection: %s → %s (%s)"
+    override val dictCompoundTitle = "Compound Breakdown"
+    override val dictAffixTitle = "Danish Affix Hints"
+    override val dictInflectionTableTitle = "Inflection Matrix"
+    override val dictEtymologyTitle = "Etymology"
+    override val dictRelatedTitle = "Derived & Related"
+    override val dictSensesTitle = "Senses & Examples"
+    override val dictTranslateToZh = "✨ To ZH"
+    override val dictTranslatingZh = "Translating..."
+    override val dictContextMeaningTitle = "Context Meaning (Hy-MT3)"
+    override val dictContextTranslateBtn = "✨ Explain in Sentence Context"
+    override val dictSpeedNormal = "1.0×"
+    override val dictSpeedSlow = "0.72× Slow"
+    override val dictSpeakBtn = "Speak"
+    override val dictOriginalClipBtn = "🎙️ Source Clip"
+    override val dictEarpieceNotice = "Recording active · playing via earpiece"
+    override val dictSwitchSpeakerBtn = "Speaker"
+    override val dictSaveWord = "Save"
+    override val dictSavedWord = "Saved"
+    override val dictAddGlossaryBtn = "Glossary"
+    override val dictGlossaryDialogTitle = "Add to Hy-MT3 Glossary"
+    override val dictGlossaryTargetLabel = "Preferred Chinese"
+    override val dictGlossaryConfirm = "Inject & Apply"
+    override val dictGlossaryAddedFmt = "Added to glossary: %s → %s"
+    override val dictFullEntryBtn = "Full Entry →"
+    override val dictPhrasePillPrefix = "Phrase: "
+    override val dictCjkSpanHint = "Adjust Chinese span:"
+    override val dictOcrLookupBtn = "Photo"
+    override val dictOcrLookupTitle = "Photo Word Lookup · Signs / Menus"
+    override val dictOcrHint = "Tap any highlighted box on the photo or tap a word below"
+    override val dictOcrLinesHeader = "Detected Lines (tap any word)"
+    override val dictOcrNoText = "No readable Latin text detected"
+    override val wordbookFilterDue = "Due"
+    override val wordbookFilterAll = "All"
+    override val wordbookFilterFromSession = "From Live"
+    override val wordbookBatchGlossaryBtn = "Push All to Glossary"
+    override val wordbookExportBtn = "Export"
+    override val wordbookExportedFmt = "Exported %s (%s)"
+    override val wordbookJumpSessionBtn = "Jump to Session Review →"
+    override val wordbookEmpty = "No saved words match current filter"
+    override val flashcardTapReveal = "Tap card to flip for meaning & context"
+    override val flashcardAgainBtn = "Again (10m)"
+    override val flashcardHardBtn = "Hard (1d)"
+    override val flashcardGoodBtn = "Good (Advance)"
+    override val ocrSaveWordShort = "Save"
+    override val ocrSavedWordShort = "Saved"
+    override val processTextTitle = "DKApp Instant Lookup"
 }
 
 fun stringsForLanguage(language: AppUiLanguage): DkStrings = when (language) {

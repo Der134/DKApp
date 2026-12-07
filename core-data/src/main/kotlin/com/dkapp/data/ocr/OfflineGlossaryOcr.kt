@@ -19,6 +19,25 @@ data class OfflineOcrExtraction(
     val elapsedMs: Double
 )
 
+data class OcrWordBox(
+    val text: String,
+    val leftNorm: Float,
+    val topNorm: Float,
+    val rightNorm: Float,
+    val bottomNorm: Float,
+    val lineText: String,
+    val lineTokens: List<String>,
+    val tokenIndex: Int
+)
+
+data class OcrLayoutResult(
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val words: List<OcrWordBox>,
+    val lines: List<String>,
+    val elapsedMs: Double
+)
+
 /**
  * 纯离线会前/会中拍照术语提取器：
  * - 复用内置版 com.google.mlkit:text-recognition:16.0.1（零 GMS 联网依赖、零额外 APK 体积）；
@@ -57,6 +76,63 @@ object OfflineGlossaryOcr {
                 val candidates = extractProperNounCandidates(fullText)
                 val ms = (System.nanoTime() - t0) / 1_000_000.0
                 OfflineOcrExtraction(fullText, candidates, ms)
+            } finally {
+                runCatching { recognizer.close() }
+            }
+        }
+
+    /**
+     * 识别并输出标准化坐标（0..1）的可点选文字框，供词典拍图识词原图叠加交互。
+     */
+    suspend fun extractLayoutFromImageUri(context: Context, imageUri: Uri): OcrLayoutResult =
+        withContext(Dispatchers.Default) {
+            val t0 = System.nanoTime()
+            val image = InputImage.fromFilePath(context, imageUri)
+            val rot = image.rotationDegrees
+            val rawW = image.width.coerceAtLeast(1)
+            val rawH = image.height.coerceAtLeast(1)
+            val uprightW = if (rot == 90 || rot == 270) rawH else rawW
+            val uprightH = if (rot == 90 || rot == 270) rawW else rawH
+            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            try {
+                val result = suspendCancellableCoroutine { cont ->
+                    recognizer.process(image)
+                        .addOnSuccessListener { txt -> cont.resume(txt) }
+                        .addOnFailureListener { err -> cont.resumeWithException(err) }
+                }
+                val words = mutableListOf<OcrWordBox>()
+                val lines = mutableListOf<String>()
+                for (block in result.textBlocks) {
+                    for (line in block.lines) {
+                        val lineTxt = line.text.trim()
+                        if (lineTxt.isEmpty()) continue
+                        lines += lineTxt
+                        val lineTokens = line.elements.map { it.text.trim().trim(',', '.', '!', '?', ';', ':', '(', ')', '"', '\'') }
+                            .filter { it.isNotEmpty() }
+                        line.elements.forEachIndexed { idx, el ->
+                            val box = el.boundingBox ?: return@forEachIndexed
+                            val cleanWord = el.text.trim().trim(',', '.', '!', '?', ';', ':', '(', ')', '"', '\'')
+                            if (cleanWord.isEmpty()) return@forEachIndexed
+                            val l = (box.left.toFloat() / uprightW).coerceIn(0f, 1f)
+                            val t = (box.top.toFloat() / uprightH).coerceIn(0f, 1f)
+                            val r = (box.right.toFloat() / uprightW).coerceIn(l, 1f)
+                            val b = (box.bottom.toFloat() / uprightH).coerceIn(t, 1f)
+                            val tokIdx = if (idx < lineTokens.size) idx else (lineTokens.indexOf(cleanWord).coerceAtLeast(0))
+                            words += OcrWordBox(
+                                text = cleanWord,
+                                leftNorm = l,
+                                topNorm = t,
+                                rightNorm = r,
+                                bottomNorm = b,
+                                lineText = lineTxt,
+                                lineTokens = lineTokens,
+                                tokenIndex = tokIdx
+                            )
+                        }
+                    }
+                }
+                val ms = (System.nanoTime() - t0) / 1_000_000.0
+                OcrLayoutResult(uprightW, uprightH, words, lines, ms)
             } finally {
                 runCatching { recognizer.close() }
             }

@@ -1,0 +1,570 @@
+package com.dkapp.dictionary
+
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import java.io.File
+
+/**
+ * 只读 SQL 执行抽象：生产环境使用 Android [SQLiteDatabase.OPEN_READONLY]，JVM 单测使用 sqlite-jdbc 验证同一套 SQL & FTS5。
+ */
+interface LexiconSqlDriver {
+    fun isOpen(): Boolean
+    fun rawQuery(sql: String, args: Array<String>): List<Map<String, Any?>>
+    fun close()
+}
+
+class AndroidSqliteLexiconDriver(private val db: SQLiteDatabase) : LexiconSqlDriver {
+    override fun isOpen(): Boolean = db.isOpen
+
+    override fun rawQuery(sql: String, args: Array<String>): List<Map<String, Any?>> {
+        val out = mutableListOf<Map<String, Any?>>()
+        db.rawQuery(sql, args).use { cursor ->
+            val colCount = cursor.columnCount
+            while (cursor.moveToNext()) {
+                val row = HashMap<String, Any?>(colCount * 2)
+                for (i in 0 until colCount) {
+                    val name = cursor.getColumnName(i)
+                    val valObj: Any? = when (cursor.getType(i)) {
+                        Cursor.FIELD_TYPE_NULL -> null
+                        Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                        Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
+                        Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
+                        Cursor.FIELD_TYPE_BLOB -> cursor.getBlob(i)
+                        else -> cursor.getString(i)
+                    }
+                    row[name] = valObj
+                }
+                out += row
+            }
+        }
+        return out
+    }
+
+    override fun close() {
+        runCatching { db.close() }
+    }
+}
+
+/**
+ * 丹英中只读 SQLite FTS5 词典检索引擎：
+ * - 严格对齐 Colab v2 清洗定稿库：`entries`、`inflections(PRIMARY KEY (form_lower, lang, entry_id))`、
+ *   `entries_fts(lemma, search_ascii, zh_tokens, en_summary)`、`topic_items`、`meta`；
+ * - 所有 FTS5 查询统一使用 `FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid WHERE entries_fts MATCH ?`
+ *   列过滤语法，绝不写别名列 MATCH 规避 SQLite OperationalError；
+ * - 未导入外部库时无缝回退至 <30KB 内置 [StarterLexiconFallback] 场景词库。
+ */
+class SqliteLexiconEngine(
+    private val dbFileProvider: () -> File?,
+    private val starterFallback: StarterLexiconFallback,
+    private val driverOpener: (File) -> LexiconSqlDriver = { file ->
+        val db = SQLiteDatabase.openDatabase(
+            file.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+        )
+        AndroidSqliteLexiconDriver(db)
+    }
+) {
+    private val lock = Any()
+    @Volatile
+    private var driver: LexiconSqlDriver? = null
+    @Volatile
+    private var openedPath: String? = null
+
+    private val _dbInfo = MutableStateFlow(computeInfoLocked(null, null))
+    val dbInfo: StateFlow<LexiconDatabaseInfo> = _dbInfo.asStateFlow()
+
+    init {
+        reload()
+    }
+
+    constructor(
+        context: Context,
+        dbFileProvider: () -> File?
+    ) : this(
+        dbFileProvider = dbFileProvider,
+        starterFallback = StarterLexiconFallback.fromContext(context)
+    )
+
+    fun reload(): LexiconDatabaseInfo = synchronized(lock) {
+        driver?.let { runCatching { it.close() } }
+        driver = null
+        openedPath = null
+
+        val target = dbFileProvider()
+        if (target != null && target.isFile && target.length() > 1024L) {
+            runCatching {
+                val opened = driverOpener(target)
+                val info = computeInfoLocked(target, opened)
+                if (info.daCount > 0 || info.enCount > 0) {
+                    driver = opened
+                    openedPath = target.absolutePath
+                    _dbInfo.value = info
+                    return@synchronized info
+                } else {
+                    opened.close()
+                }
+            }
+        }
+        val fallbackInfo = computeInfoLocked(null, null)
+        _dbInfo.value = fallbackInfo
+        fallbackInfo
+    }
+
+    suspend fun search(
+        rawQuery: String,
+        langFilter: DictLangFilter = DictLangFilter.ALL,
+        limit: Int = 30
+    ): LexiconSearchOutcome = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val q = rawQuery.trim()
+        if (q.isEmpty()) {
+            return@withContext LexiconSearchOutcome(
+                query = "",
+                results = emptyList(),
+                compoundAnalysis = null,
+                elapsedMs = 0.0,
+                usingFullDb = isFullDbLoaded()
+            )
+        }
+
+        val activeDriver = ensureDriver()
+        if (activeDriver == null) {
+            val starterHits = starterFallback.search(q, langFilter, limit)
+            val compound = if (starterHits.none { it.matchTier == DictMatchTier.EXACT_LEMMA || it.lemma.equals(q, ignoreCase = true) }) {
+                DanishCompoundSplitter.analyze(q) { lemma -> starterFallback.lookupExactLemma(lemma) }
+            } else null
+            val ms = (System.nanoTime() - t0) / 1_000_000.0
+            return@withContext LexiconSearchOutcome(
+                query = q,
+                results = starterHits,
+                compoundAnalysis = compound,
+                elapsedMs = ms,
+                usingFullDb = false
+            )
+        }
+
+        val resultsMap = LinkedHashMap<Long, LexiconEntry>()
+        fun addResult(entry: LexiconEntry) {
+            val prev = resultsMap[entry.id]
+            if (prev == null || entry.matchTier.priority < prev.matchTier.priority) {
+                resultsMap[entry.id] = entry
+            }
+        }
+
+        val qLow = q.lowercase()
+        val qAscii = LexiconQueryNormalizer.foldAsciiBtree(qLow)
+        val isCjk = LexiconQueryNormalizer.containsCjk(q)
+        val langCode = langFilter.code
+        val langClause = if (langCode != null) " AND e.lang = ?" else ""
+        val langOnlyClause = if (langCode != null) " AND lang = ?" else ""
+
+        // Tier 0: 精确词元
+        if (!isCjk) {
+            val args = if (langCode != null) arrayOf(qLow, langCode) else arrayOf(qLow)
+            querySafely(
+                activeDriver,
+                "SELECT * FROM entries WHERE lemma_lower = ?$langOnlyClause ORDER BY freq_rank ASC LIMIT 10",
+                args
+            ).forEach { row -> addResult(mapEntry(row, DictMatchTier.EXACT_LEMMA)) }
+        }
+
+        // Tier 1: 屈折变位精确还原（严格走新主键 PRIMARY KEY (form_lower, lang, entry_id)）
+        if (!isCjk) {
+            val inflLangSql = if (langCode != null) "i.lang = ?" else "i.lang IN ('da','en')"
+            val args = if (langCode != null) arrayOf(qLow, langCode) else arrayOf(qLow)
+            querySafely(
+                activeDriver,
+                """
+                SELECT e.*, i.form_lower AS _mform, i.gram_tag AS _mtag
+                FROM inflections i
+                JOIN entries e ON e.id = i.entry_id
+                WHERE i.form_lower = ? AND $inflLangSql
+                ORDER BY e.freq_rank ASC
+                LIMIT 12
+                """.trimIndent(),
+                args
+            ).forEach { row ->
+                addResult(
+                    mapEntry(
+                        row = row,
+                        tier = DictMatchTier.INFLECTION,
+                        matchedForm = str(row["_mform"]),
+                        matchedTag = str(row["_mtag"])
+                    )
+                )
+            }
+        }
+
+        // Tier 2: 单一规范 ASCII B-Tree 区间前缀扫描 + 变位 ASCII 还原（输 smorrebrod / oresund 毫秒级直出）
+        if (!isCjk && qAscii.isNotEmpty() && resultsMap.size < limit) {
+            val prefixArgs = if (langCode != null) {
+                arrayOf(qAscii, "$qAscii\uffff", langCode, limit.toString())
+            } else {
+                arrayOf(qAscii, "$qAscii\uffff", limit.toString())
+            }
+            querySafely(
+                activeDriver,
+                """
+                SELECT * FROM entries
+                WHERE search_ascii >= ? AND search_ascii < ?$langOnlyClause
+                ORDER BY freq_rank ASC
+                LIMIT ?
+                """.trimIndent(),
+                prefixArgs
+            ).forEach { row ->
+                val tier = if (str(row["lemma_lower"]) == qLow) DictMatchTier.EXACT_LEMMA else DictMatchTier.ASCII_BTREE
+                addResult(mapEntry(row, tier))
+            }
+
+            if (resultsMap.isEmpty()) {
+                val inflAsciiSql = if (langCode != null) " AND i.lang = ?" else ""
+                val iArgs = if (langCode != null) arrayOf(qAscii, langCode) else arrayOf(qAscii)
+                querySafely(
+                    activeDriver,
+                    """
+                    SELECT e.*, i.form_lower AS _mform, i.gram_tag AS _mtag
+                    FROM inflections i
+                    JOIN entries e ON e.id = i.entry_id
+                    WHERE i.form_ascii = ?$inflAsciiSql
+                    ORDER BY e.freq_rank ASC
+                    LIMIT 10
+                    """.trimIndent(),
+                    iArgs
+                ).forEach { row ->
+                    addResult(
+                        mapEntry(
+                            row = row,
+                            tier = DictMatchTier.INFLECTION,
+                            matchedForm = str(row["_mform"]),
+                            matchedTag = str(row["_mtag"])
+                        )
+                    )
+                }
+            }
+        }
+
+        // Tier 3: ae/oe/aa 双变体 FTS5 前缀命中（如 smoerrebroed / oeresund / aarhus）
+        if (!isCjk && (LexiconQueryNormalizer.hasDigraphTransliteration(qLow) || resultsMap.size < 4)) {
+            LexiconQueryNormalizer.buildAsciiPrefixFtsMatchExpr(qLow)?.let { expr ->
+                val args = if (langCode != null) arrayOf(expr, langCode, limit.toString()) else arrayOf(expr, limit.toString())
+                querySafely(
+                    activeDriver,
+                    """
+                    SELECT e.*
+                    FROM entries_fts
+                    JOIN entries e ON e.id = entries_fts.rowid
+                    WHERE entries_fts MATCH ?$langClause
+                    ORDER BY e.freq_rank ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    args
+                ).forEach { row -> addResult(mapEntry(row, DictMatchTier.ASCII_DIGRAPH_FTS)) }
+            }
+        }
+
+        // Tier 4: CJK 1-gram / 2-gram 包含型中文反查，或英文释义全文反查
+        if (isCjk) {
+            LexiconQueryNormalizer.buildCjkFtsMatchExpr(q)?.let { expr ->
+                val args = if (langCode != null) arrayOf(expr, langCode, limit.toString()) else arrayOf(expr, limit.toString())
+                querySafely(
+                    activeDriver,
+                    """
+                    SELECT e.*
+                    FROM entries_fts
+                    JOIN entries e ON e.id = entries_fts.rowid
+                    WHERE entries_fts MATCH ?$langClause
+                    ORDER BY e.freq_rank ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    args
+                ).forEach { row -> addResult(mapEntry(row, DictMatchTier.REVERSE_ZH_EN_FTS)) }
+            }
+        } else if (resultsMap.size < 6 && qLow.length >= 3) {
+            LexiconQueryNormalizer.buildEnSummaryFtsMatchExpr(qLow)?.let { expr ->
+                val remain = (limit - resultsMap.size).coerceAtLeast(8)
+                val args = if (langCode != null) arrayOf(expr, langCode, remain.toString()) else arrayOf(expr, remain.toString())
+                querySafely(
+                    activeDriver,
+                    """
+                    SELECT e.*
+                    FROM entries_fts
+                    JOIN entries e ON e.id = entries_fts.rowid
+                    WHERE entries_fts MATCH ?$langClause
+                    ORDER BY e.freq_rank ASC
+                    LIMIT ?
+                    """.trimIndent(),
+                    args
+                ).forEach { row -> addResult(mapEntry(row, DictMatchTier.REVERSE_ZH_EN_FTS)) }
+            }
+        }
+
+        val sorted = resultsMap.values
+            .sortedWith(compareBy<LexiconEntry> { it.matchTier.priority }.thenBy { it.freqRank }.thenBy { it.lemma.length })
+            .take(limit)
+
+        // Tier 5: 无精确整词/变位命中时执行丹麦语复合词与词缀拆解
+        val hasDirectHit = sorted.any {
+            it.matchTier == DictMatchTier.EXACT_LEMMA || it.matchTier == DictMatchTier.INFLECTION
+        }
+        val compound = if (!isCjk && !hasDirectHit && (langFilter == DictLangFilter.ALL || langFilter == DictLangFilter.DA)) {
+            DanishCompoundSplitter.analyze(q) { subLemma ->
+                findExactLemmaSync(activeDriver, subLemma, langFilter.code)
+            }
+        } else null
+
+        val ms = (System.nanoTime() - t0) / 1_000_000.0
+        LexiconSearchOutcome(
+            query = q,
+            results = sorted,
+            compoundAnalysis = compound,
+            elapsedMs = ms,
+            usingFullDb = true
+        )
+    }
+
+    suspend fun getEntryById(entryId: Long): LexiconEntry? = withContext(Dispatchers.IO) {
+        val activeDriver = ensureDriver() ?: return@withContext starterFallback.getById(entryId)
+        val rows = querySafely(
+            activeDriver,
+            "SELECT * FROM entries WHERE id = ? LIMIT 1",
+            arrayOf(entryId.toString())
+        )
+        rows.firstOrNull()?.let { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
+            ?: starterFallback.getById(entryId)
+    }
+
+    suspend fun lookupExactPhrase(phrase: String, lang: String? = null): LexiconEntry? =
+        withContext(Dispatchers.IO) {
+            val activeDriver = ensureDriver() ?: return@withContext starterFallback.lookupExactLemma(phrase)
+            findExactLemmaSync(activeDriver, phrase, lang)
+        }
+
+    suspend fun listTopicItems(topic: SurvivalTopic): List<TopicWordItem> =
+        withContext(Dispatchers.IO) {
+            val activeDriver = ensureDriver() ?: return@withContext starterFallback.listTopicItems(topic)
+            val rows = querySafely(
+                activeDriver,
+                """
+                SELECT t.topic_key, t.sort_order, t.scene_note_zh, t.scene_note_en,
+                       e.id, e.lemma, e.pos, e.gender, e.ipa, e.zh_summary, e.en_summary
+                FROM topic_items t
+                JOIN entries e ON e.id = t.entry_id
+                WHERE t.topic_key = ?
+                ORDER BY t.sort_order ASC
+                """.trimIndent(),
+                arrayOf(topic.key)
+            )
+            if (rows.isEmpty()) {
+                return@withContext starterFallback.listTopicItems(topic)
+            }
+            rows.map { r ->
+                TopicWordItem(
+                    topic = topic,
+                    sortOrder = intVal(r["sort_order"], 0),
+                    entryId = longVal(r["id"], 0L),
+                    lemma = str(r["lemma"]).orEmpty(),
+                    pos = str(r["pos"]).orEmpty(),
+                    gender = str(r["gender"]),
+                    ipa = str(r["ipa"]),
+                    zhSummary = str(r["zh_summary"]).orEmpty(),
+                    enSummary = str(r["en_summary"]).orEmpty(),
+                    sceneNoteZh = str(r["scene_note_zh"]).orEmpty(),
+                    sceneNoteEn = str(r["scene_note_en"]).orEmpty(),
+                    isFromStarterFallback = false
+                )
+            }
+        }
+
+    fun analyzeCompoundSync(word: String): CompoundAnalysis? {
+        val activeDriver = ensureDriver()
+        return if (activeDriver == null) {
+            DanishCompoundSplitter.analyze(word) { starterFallback.lookupExactLemma(it) }
+        } else {
+            DanishCompoundSplitter.analyze(word) { findExactLemmaSync(activeDriver, it, "da") }
+        }
+    }
+
+    fun detectPhraseCandidatesSync(tappedWord: String, context: LookupContext): List<PhraseCandidate> {
+        val activeDriver = ensureDriver()
+        return PhraseSnapper.detectCandidates(tappedWord, context) { phrase ->
+            if (activeDriver == null) {
+                starterFallback.lookupExactLemma(phrase)
+            } else {
+                findExactLemmaSync(activeDriver, phrase, null)
+            }
+        }
+    }
+
+    fun isFullDbLoaded(): Boolean = ensureDriver() != null
+
+    fun close() = synchronized(lock) {
+        driver?.let { runCatching { it.close() } }
+        driver = null
+        openedPath = null
+    }
+
+    private fun ensureDriver(): LexiconSqlDriver? {
+        val cur = driver
+        if (cur != null && cur.isOpen()) return cur
+        return synchronized(lock) {
+            val recheck = driver
+            if (recheck != null && recheck.isOpen()) recheck else null
+        }
+    }
+
+    private fun findExactLemmaSync(
+        activeDriver: LexiconSqlDriver,
+        lemma: String,
+        lang: String?
+    ): LexiconEntry? {
+        val low = lemma.trim().lowercase()
+        if (low.isEmpty()) return null
+        val sql = if (lang != null) {
+            "SELECT * FROM entries WHERE lemma_lower = ? AND lang = ? ORDER BY freq_rank ASC LIMIT 1"
+        } else {
+            "SELECT * FROM entries WHERE lemma_lower = ? ORDER BY freq_rank ASC LIMIT 1"
+        }
+        val args = if (lang != null) arrayOf(low, lang) else arrayOf(low)
+        return querySafely(activeDriver, sql, args).firstOrNull()?.let { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
+    }
+
+    private fun querySafely(
+        activeDriver: LexiconSqlDriver,
+        sql: String,
+        args: Array<String>
+    ): List<Map<String, Any?>> = runCatching {
+        activeDriver.rawQuery(sql, args)
+    }.getOrDefault(emptyList())
+
+    private fun mapEntry(
+        row: Map<String, Any?>,
+        tier: DictMatchTier,
+        matchedForm: String? = null,
+        matchedTag: String? = null
+    ): LexiconEntry {
+        val sensesJson = str(row["senses_json"]) ?: "[]"
+        val inflJson = str(row["inflections_json"])
+        val relatedJson = str(row["related_json"])
+        return LexiconEntry(
+            id = longVal(row["id"], 0L),
+            lang = str(row["lang"]) ?: "da",
+            lemma = str(row["lemma"]).orEmpty(),
+            pos = str(row["pos"]).orEmpty(),
+            gender = str(row["gender"])?.takeIf { it.isNotBlank() },
+            ipa = str(row["ipa"])?.takeIf { it.isNotBlank() },
+            freqRank = intVal(row["freq_rank"], 999_999),
+            tags = str(row["tags"]).orEmpty(),
+            zhSummary = str(row["zh_summary"]).orEmpty(),
+            enSummary = str(row["en_summary"]).orEmpty(),
+            senses = parseSenses(sensesJson),
+            inflections = parseInflections(inflJson),
+            etymology = str(row["etymology"])?.takeIf { it.isNotBlank() },
+            related = parseStringArray(relatedJson),
+            matchedInflectionForm = matchedForm,
+            matchedInflectionTag = matchedTag,
+            matchTier = tier,
+            isFromStarterFallback = false
+        )
+    }
+
+    private fun parseSenses(raw: String): List<LexiconSense> = runCatching {
+        val arr = JSONArray(raw)
+        val list = ArrayList<LexiconSense>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val exList = mutableListOf<LexiconExample>()
+            val exArr = obj.optJSONArray("examples")
+            if (exArr != null) {
+                for (j in 0 until exArr.length()) {
+                    val eo = exArr.optJSONObject(j) ?: continue
+                    val src = eo.optString("src").trim()
+                    if (src.isNotEmpty()) {
+                        exList += LexiconExample(src = src, tr = eo.optString("tr").trim())
+                    }
+                }
+            }
+            list += LexiconSense(
+                pos = obj.optString("pos", ""),
+                zh = obj.optString("zh", ""),
+                en = obj.optString("en", ""),
+                examples = exList
+            )
+        }
+        list
+    }.getOrDefault(emptyList())
+
+    private fun parseInflections(raw: String?): List<LexiconInflectionForm> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<LexiconInflectionForm>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val f = obj.optString("form").trim()
+                val t = obj.optString("tag").trim()
+                if (f.isNotEmpty() && !t.contains("inflection-template", ignoreCase = true)) {
+                    list += LexiconInflectionForm(form = f, tag = t)
+                }
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun parseStringArray(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i -> arr.optString(i).trim().takeIf { it.isNotEmpty() } }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun computeInfoLocked(file: File?, opened: LexiconSqlDriver?): LexiconDatabaseInfo {
+        if (file == null || opened == null) {
+            return LexiconDatabaseInfo(
+                isFullDbLoaded = false,
+                topicCount = starterFallback.allEntries().size
+            )
+        }
+        var ver = ""
+        var builder = ""
+        querySafely(opened, "SELECT key, value FROM meta", emptyArray()).forEach { r ->
+            when (str(r["key"])) {
+                "schema_version" -> ver = str(r["value"]).orEmpty()
+                "builder" -> builder = str(r["value"]).orEmpty()
+            }
+        }
+        var da = 0
+        var en = 0
+        querySafely(opened, "SELECT lang, COUNT(*) AS cnt FROM entries GROUP BY lang", emptyArray()).forEach { r ->
+            when (str(r["lang"])) {
+                "da" -> da = intVal(r["cnt"], 0)
+                "en" -> en = intVal(r["cnt"], 0)
+            }
+        }
+        val tCount = querySafely(opened, "SELECT COUNT(*) AS cnt FROM topic_items", emptyArray())
+            .firstOrNull()?.let { intVal(it["cnt"], 0) } ?: 0
+
+        return LexiconDatabaseInfo(
+            isFullDbLoaded = true,
+            dbPath = file.absolutePath,
+            dbSizeBytes = file.length(),
+            schemaVersion = ver,
+            builder = builder,
+            daCount = da,
+            enCount = en,
+            topicCount = tCount
+        )
+    }
+
+    private fun str(v: Any?): String? = v?.toString()
+    private fun intVal(v: Any?, default: Int): Int = (v as? Number)?.toInt() ?: v?.toString()?.toIntOrNull() ?: default
+    private fun longVal(v: Any?, default: Long): Long = (v as? Number)?.toLong() ?: v?.toString()?.toLongOrNull() ?: default
+}

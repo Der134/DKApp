@@ -104,10 +104,12 @@ import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkEntityPill
 import com.dkapp.ui.DkStrings
 import com.dkapp.ui.DkStringsZh
+import com.dkapp.ui.DkTappableWordText
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
 import com.dkapp.ui.SilkOrb
 import com.dkapp.ui.SilkOrbMode
+import com.dkapp.ui.WordTapEvent
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -155,7 +157,17 @@ fun DailySessionScreen(
     onOpenHistory: () -> Unit,
     onFinishedToReview: (String) -> Unit,
     onOpenSettings: () -> Unit,
-    onLaunchOverlay: () -> Unit = {}
+    onLaunchOverlay: () -> Unit = {},
+    embeddedInMainTabs: Boolean = false,
+    onLookupWord: (
+        event: WordTapEvent,
+        sessionId: String?,
+        utteranceId: String,
+        startMs: Long,
+        endMs: Long,
+        sourceSentence: String
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onSaveOcrTermToWordbook: ((danish: String, chinese: String) -> Unit)? = null
 ) {
     val state by remember(coordinator) {
         coordinator.uiState
@@ -232,6 +244,7 @@ fun DailySessionScreen(
         topBar = {
             DailyTopBar(
                 state = state,
+                applyStatusBarPadding = !embeddedInMainTabs,
                 onOpenLanguagePicker = { showLanguagePicker = true },
                 onLaunchOverlay = onLaunchOverlay,
                 onOpenDrawer = { showControlDrawer = true }
@@ -340,7 +353,17 @@ fun DailySessionScreen(
                                     renamingSpeaker = clusterId to name
                                 },
                                 onEntityClick = { ent -> inspectedEntity = ent },
-                                onRedecodeClick = { coordinator.redecodeUtterance(item.entity.id) }
+                                onRedecodeClick = { coordinator.redecodeUtterance(item.entity.id) },
+                                onWordTap = { ev ->
+                                    onLookupWord(
+                                        ev,
+                                        state.sessionId,
+                                        item.entity.id,
+                                        item.entity.startMs,
+                                        item.entity.endMs,
+                                        item.entity.danishCorrected
+                                    )
+                                }
                             )
                             if (index < lastIndex || state.liveDraft != null) {
                                 HorizontalDivider(
@@ -503,6 +526,7 @@ fun DailySessionScreen(
             defaultSavePersistent = false,
             onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
             onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
+            onSaveTermToWordbook = onSaveOcrTermToWordbook,
             onConfirmTerms = { entries, savePersistent ->
                 coordinator.injectSessionGlossaryTerms(entries)
                 if (savePersistent) {
@@ -536,6 +560,7 @@ fun DailySessionScreen(
 @Composable
 private fun DailyTopBar(
     state: DailySessionUiState,
+    applyStatusBarPadding: Boolean,
     onOpenLanguagePicker: () -> Unit,
     onLaunchOverlay: () -> Unit,
     onOpenDrawer: () -> Unit
@@ -556,9 +581,9 @@ private fun DailyTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .heightIn(min = 44.dp),
+            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
+            .padding(horizontal = 16.dp, vertical = if (applyStatusBarPadding) 8.dp else 4.dp)
+            .heightIn(min = if (applyStatusBarPadding) 44.dp else 38.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -934,7 +959,8 @@ private fun BilingualUtteranceRow(
     isRedecoding: Boolean,
     onSpeakerClick: (clusterId: String, currentName: String) -> Unit,
     onEntityClick: (DanishEntity) -> Unit,
-    onRedecodeClick: () -> Unit
+    onRedecodeClick: () -> Unit,
+    onWordTap: (WordTapEvent) -> Unit
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -1027,10 +1053,11 @@ private fun BilingualUtteranceRow(
             isLatinSrc -> DkType.sourceHistoryLatin
             else -> DkType.sourceHistoryCjk
         }
-        Text(
+        DkTappableWordText(
             text = utt.danishCorrected,
             style = srcStyle,
             color = srcColor,
+            onWordTap = onWordTap,
             modifier = if (utt.isLowConfidence) {
                 Modifier.drawBehind {
                     drawLine(
@@ -1044,7 +1071,7 @@ private fun BilingualUtteranceRow(
             } else Modifier
         )
 
-        // 译文层（同语免译干净单行，不再重复占位）
+        // 译文层（同语免译干净单行，不再重复占位；已定稿译文亦支持点击反查）
         when {
             isSameLang -> Unit
             utt.translationState == TranslationStates.PENDING -> {
@@ -1066,10 +1093,13 @@ private fun BilingualUtteranceRow(
                 }
             }
             else -> {
-                Text(
-                    text = utt.chineseTranslation.ifBlank { s.emptyTranslationPlaceholder },
+                val targetText = utt.chineseTranslation.ifBlank { s.emptyTranslationPlaceholder }
+                DkTappableWordText(
+                    text = targetText,
                     style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
                     color = if (isCurrentFocus) c.ink else c.inkHistoryTgt,
+                    enabled = utt.chineseTranslation.isNotBlank(),
+                    onWordTap = onWordTap,
                     modifier = Modifier.padding(top = 2.dp)
                 )
             }

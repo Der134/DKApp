@@ -65,6 +65,7 @@ fun GlossaryOcrSheet(
     defaultSavePersistent: Boolean = false,
     onRecognizeUri: suspend (Uri) -> OfflineOcrExtraction,
     onImageCaptured: (Uri) -> Unit = {},
+    onSaveTermToWordbook: ((danish: String, chinese: String) -> Unit)? = null,
     onConfirmTerms: (entries: List<GlossaryEntry>, savePersistent: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -85,6 +86,7 @@ fun GlossaryOcrSheet(
     var draftChinese by remember { mutableStateOf("") }
     var draftAliases by remember { mutableStateOf("") }
     var savePersistent by remember { mutableStateOf(defaultSavePersistent) }
+    val savedWordbookTerms = remember { mutableStateListOf<String>() }
 
     fun processImageUri(uri: Uri) {
         onImageCaptured(uri)
@@ -292,6 +294,46 @@ fun GlossaryOcrSheet(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp)
                 ) {
                     Text(s.ocrAddManual, fontSize = 12.sp)
+                }
+                if (onSaveTermToWordbook != null) {
+                    val cleanDraft = draftDanish.trim()
+                    val alreadySaved = cleanDraft.isNotEmpty() && savedWordbookTerms.any { it.equals(cleanDraft, ignoreCase = true) }
+                    OutlinedButton(
+                        onClick = {
+                            if (cleanDraft.isNotEmpty()) {
+                                onSaveTermToWordbook(cleanDraft, draftChinese.trim())
+                                if (!alreadySaved) savedWordbookTerms += cleanDraft
+                            }
+                        },
+                        enabled = cleanDraft.isNotEmpty(),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 14.dp)
+                    ) {
+                        Text(if (alreadySaved) "★ ${s.ocrSavedWordShort}" else "☆ ${s.ocrSaveWordShort}", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            if (onSaveTermToWordbook != null && selectedCandidates.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    selectedCandidates.forEach { term ->
+                        val isSaved = savedWordbookTerms.any { it.equals(term, ignoreCase = true) }
+                        FilterChip(
+                            selected = isSaved,
+                            onClick = {
+                                onSaveTermToWordbook(term, "")
+                                if (!isSaved) savedWordbookTerms += term
+                            },
+                            label = {
+                                Text(
+                                    text = if (isSaved) "★ $term" else "☆ ${s.ocrSaveWordShort} $term",
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        )
+                    }
                 }
             }
 

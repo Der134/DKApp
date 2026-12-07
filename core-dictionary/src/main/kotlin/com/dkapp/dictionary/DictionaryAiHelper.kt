@@ -1,0 +1,130 @@
+package com.dkapp.dictionary
+
+import com.dkapp.data.db.GlossaryDao
+import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.prefs.AppPreferences
+import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.HyMt3PromptBuilder
+import com.dkapp.mt.MtGlossaryPair
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+
+/**
+ * 词典端侧 Hy-MT3 辅助翻译器（100% 沿用 [HyMt3PromptBuilder] 官方中文模板，零改写）：
+ * 1. 一键将原版英文释义/未译长尾例句翻成地道中文（若直播正在译中文且已预热前缀，直接复用 KV 前缀缓存）；
+ * 2. 从字幕/OCR 点入多义词时，调用 [HyMt3PromptBuilder.buildContextRefinementPrompt] 精准译出句中确切含义；
+ * 3. 查无整词/整句时无缝兜底离线翻译。
+ */
+class DictionaryAiHelper(
+    private val mtEngine: HyMt3Engine,
+    private val registry: ModelRegistry,
+    private val preferences: AppPreferences,
+    private val glossaryDao: GlossaryDao,
+    private val isLiveChineseTargetActive: () -> Boolean
+) {
+
+    suspend fun ensureLoaded(): Boolean {
+        if (mtEngine.isLoaded()) return true
+        val prefQuant = preferences.current().preferredMtQuant
+        val gguf = registry.resolvePreferredGguf(prefQuant) ?: return false
+        val threads = preferences.current().mtThreads
+        mtEngine.load(modelFile = gguf.file, nCtx = 2048, nThreads = threads)
+        return mtEngine.isLoaded()
+    }
+
+    /**
+     * 离线翻译单个例句或英文摘要为地道中文。
+     */
+    suspend fun translateExampleOrGlossToZh(sourceText: String): String {
+        val clean = sourceText.trim()
+        if (clean.isEmpty()) return ""
+        if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
+        val glossary = loadActiveGlossaryPairs()
+        val res = mtEngine.translate(
+            sourceText = clean,
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            glossary = glossary,
+            usePrefixCache = isLiveChineseTargetActive(),
+            maxTokens = 256,
+            priorityHigh = true
+        )
+        return res.translatedText
+    }
+
+    /**
+     * 结合字幕或拍图原句上下文，精准译出该词在句中的含义（使用官方背景信息精校模板）。
+     */
+    suspend fun translateWordInContextToZh(
+        wordOrPhrase: String,
+        contextSentence: String
+    ): String {
+        val cleanWord = wordOrPhrase.trim()
+        val cleanCtx = contextSentence.trim()
+        if (cleanWord.isEmpty()) return ""
+        if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
+        val glossary = loadActiveGlossaryPairs()
+        val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+            sourceText = cleanWord,
+            backgroundContext = cleanCtx,
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            glossary = glossary
+        )
+        val res = mtEngine.translateWithRawPrompt(
+            fullPrompt = prompt,
+            maxTokens = 160,
+            priorityHigh = true
+        )
+        return res.translatedText
+    }
+
+    /**
+     * 查无整词或用户输入整句时的离线流式兜底翻译。
+     */
+    fun streamSentenceTranslation(
+        text: String,
+        targetLangLabel: String = HyMt3PromptBuilder.TARGET_CHINESE
+    ): Flow<String> = callbackFlow {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            close()
+            return@callbackFlow
+        }
+        val job = launch(Dispatchers.IO) {
+            runCatching {
+                if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
+                val glossary = loadActiveGlossaryPairs()
+                val canReusePrefix = (targetLangLabel == HyMt3PromptBuilder.TARGET_CHINESE && isLiveChineseTargetActive())
+                val sb = StringBuilder()
+                val res = mtEngine.translate(
+                    sourceText = clean,
+                    targetLang = targetLangLabel,
+                    glossary = glossary,
+                    usePrefixCache = canReusePrefix,
+                    maxTokens = 320,
+                    priorityHigh = true,
+                    onTokenStream = { piece ->
+                        sb.append(piece)
+                        trySend(sb.toString())
+                    }
+                )
+                trySend(res.translatedText.ifBlank { sb.toString() })
+                close()
+            }.onFailure { err ->
+                close(err)
+            }
+        }
+        awaitClose { job.cancel() }
+    }
+
+    private suspend fun loadActiveGlossaryPairs(): List<MtGlossaryPair> {
+        return runCatching {
+            glossaryDao.listDefaultEnabledTerms()
+                .filter { it.danishTerm.isNotBlank() && it.preferredChinese.isNotBlank() }
+                .take(24)
+                .map { MtGlossaryPair(it.danishTerm, it.preferredChinese) }
+        }.getOrDefault(emptyList())
+    }
+}

@@ -22,7 +22,8 @@ enum class ModelSlot(val dirName: String, val displayName: String, val requiredF
     MT("mt_hymt3_1.8b", "多语实时翻译 (Hy-MT3-1.8B GGUF)", true),
     MT_REFINE_7B("mt_hymt3_7b", "会后精校翻译 (Hy-MT3-7B GGUF 可选)", false),
     SPEAKER("speaker_campp_int8", "说话人声纹 (CAM++ INT8)", true),
-    TTS("tts_piper_da", "丹麦语朗读 (Piper VITS 可选)", false)
+    TTS("tts_piper_da", "丹麦语朗读 (Piper VITS 可选)", false),
+    DICTIONARY("dict_da_en_zh", "丹英中离线词典 (dk_lexicon_full.db)", false)
 }
 
 data class GgufVariant(
@@ -202,6 +203,28 @@ class ModelRegistry(private val context: Context) {
         return null
     }
 
+    /**
+     * 解析离线词典只读 SQLite 文件（dk_lexicon_full.db），优先使用外部模型目录。
+     */
+    fun resolveDictionaryDbFile(): File? {
+        val extDir = externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
+        val intDir = File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)
+        for (dir in listOfNotNull(extDir, intDir)) {
+            val f = File(dir, "dk_lexicon_full.db")
+            if (f.isFile && f.length() > 1024L) {
+                return f
+            }
+        }
+        return null
+    }
+
+    /**
+     * 获取词典落盘目录（优先外部私有目录以方便 adb push / SAF 导入）。
+     */
+    fun preferredDictionaryDir(): File =
+        (externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
+            ?: File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)).apply { mkdirs() }
+
     private fun isSlotDirReady(slot: ModelSlot, dir: File): Boolean {
         return when (slot) {
             ModelSlot.ASR -> PianissimoAsrEngine.resolveModelFiles(dir) != null
@@ -212,6 +235,7 @@ class ModelRegistry(private val context: Context) {
             } == true
             ModelSlot.SPEAKER -> CamppSpeakerEngine.resolveModelFile(dir) != null
             ModelSlot.TTS -> PiperTtsEngine.resolveModelFiles(dir) != null
+            ModelSlot.DICTIONARY -> File(dir, "dk_lexicon_full.db").let { it.isFile && it.length() > 1024L }
         }
     }
 
@@ -225,6 +249,7 @@ class ModelRegistry(private val context: Context) {
                 ModelSlot.MT_REFINE_7B -> "未导入（可选，运行 scripts/download_and_push_hymt3_7b.ps1 导入 7B 会后精校）"
                 ModelSlot.SPEAKER -> "缺少 CAM++ .onnx 模型"
                 ModelSlot.TTS -> "未导入（可选，导入后解锁提词朗读与内存回落压测）"
+                ModelSlot.DICTIONARY -> "未导入完整库（可选；内置 92 词丹麦场景引导表已就绪，可通过 SAF 导入 .db/.db.gz）"
             }
         }
         return "${files.size} 个文件 · ${formatBytes(files.sumOf { it.length() })} (${dir.parentFile?.parentFile?.name ?: "models"})"

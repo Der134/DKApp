@@ -1006,6 +1006,13 @@ class DailySessionCoordinator(
         for (e in sessionExtraGlossary) mergedExtra[e.danishTerm.lowercase()] = e
         for (e in entries) mergedExtra[e.danishTerm.lowercase()] = e
         sessionExtraGlossary = mergedExtra.values.toList()
+        refreshActiveGlossaryFromDb()
+    }
+
+    /**
+     * 供外部词典/生词本注入新术语后立即重载 DB 术语表并刷新端侧 Hy-MT3 KV 前缀。
+     */
+    fun refreshActiveGlossaryFromDb() {
         scope.launch {
             loadGlossaryFromDb()
             if (mtReady.get()) {
@@ -1016,6 +1023,14 @@ class DailySessionCoordinator(
                 runCatching { deps.mtEngine.warmupPrefix(st.targetLang.mtTargetName, g) }
             }
         }
+    }
+
+    /**
+     * 供词典离线发音与原声切片播报在扬声器外放期同步置位/恢复 ASR 静音门控，严禁自录进字幕。
+     */
+    fun setExternalAsrInputMuted(muted: Boolean) {
+        activeCapturer?.asrInputMuted = muted
+        _uiState.update { it.copy(isAsrInputMuted = muted) }
     }
 
     fun updateAlertKeywords(raw: String) {

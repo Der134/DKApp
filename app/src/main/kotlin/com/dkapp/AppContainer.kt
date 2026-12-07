@@ -15,7 +15,14 @@ import com.dkapp.data.db.DkAppDatabase
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.dictionary.DictionaryAiHelper
+import com.dkapp.dictionary.DictionaryAudioController
+import com.dkapp.dictionary.LexiconImporter
+import com.dkapp.dictionary.OfflineEnglishTtsPlayer
+import com.dkapp.dictionary.SqliteLexiconEngine
+import com.dkapp.dictionary.WordbookRepository
 import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.SpokenLanguage
 import com.dkapp.session.DailySessionCoordinator
 import com.dkapp.session.SessionEngineDependencies
 
@@ -75,6 +82,46 @@ class AppContainer(context: Context) {
                 gtcrnEngine = gtcrnEngine,
                 playbackManager = playbackManager
             )
+        )
+    }
+
+    val lexiconEngine: SqliteLexiconEngine by lazy {
+        SqliteLexiconEngine(appContext) { modelRegistry.resolveDictionaryDbFile() }
+    }
+    val wordbookRepository: WordbookRepository by lazy { WordbookRepository(database) }
+    val lexiconImporter: LexiconImporter by lazy {
+        LexiconImporter(appContext, modelRegistry, lexiconEngine)
+    }
+    val offlineEnglishTtsPlayer: OfflineEnglishTtsPlayer by lazy {
+        OfflineEnglishTtsPlayer(appContext, playbackManager)
+    }
+    val dictionaryAudioController: DictionaryAudioController by lazy {
+        DictionaryAudioController(
+            registry = modelRegistry,
+            preferences = appPreferences,
+            piperEngine = piperEngine,
+            englishPlayer = offlineEnglishTtsPlayer,
+            routeManager = playbackManager,
+            sessionAudioPlayer = sessionAudioPlayer,
+            isRecordingProvider = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isRecordingActive && !st.isPaused
+            },
+            onMuteAsrChanged = { muted ->
+                dailySessionCoordinator.setExternalAsrInputMuted(muted)
+            }
+        )
+    }
+    val dictionaryAiHelper: DictionaryAiHelper by lazy {
+        DictionaryAiHelper(
+            mtEngine = mtEngine,
+            registry = modelRegistry,
+            preferences = appPreferences,
+            glossaryDao = database.glossaryDao(),
+            isLiveChineseTargetActive = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isSessionRunning && st.targetLang == SpokenLanguage.ZH
+            }
         )
     }
 }

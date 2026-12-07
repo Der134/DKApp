@@ -158,3 +158,86 @@ interface QuickPhraseDao {
     @Query("SELECT COUNT(*) FROM quick_phrases")
     suspend fun count(): Int
 }
+
+@Dao
+interface WordbookDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: WordbookEntryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entries: List<WordbookEntryEntity>)
+
+    @Query("SELECT * FROM wordbook_entries ORDER BY createdAtMs DESC")
+    fun observeAll(): Flow<List<WordbookEntryEntity>>
+
+    @Query("SELECT * FROM wordbook_entries ORDER BY createdAtMs DESC")
+    suspend fun listAll(): List<WordbookEntryEntity>
+
+    @Query("SELECT * FROM wordbook_entries WHERE nextReviewAtMs <= :nowMs ORDER BY nextReviewAtMs ASC, createdAtMs DESC")
+    fun observeDue(nowMs: Long): Flow<List<WordbookEntryEntity>>
+
+    @Query("SELECT COUNT(*) FROM wordbook_entries WHERE nextReviewAtMs <= :nowMs")
+    fun observeDueCount(nowMs: Long): Flow<Int>
+
+    @Query("SELECT * FROM wordbook_entries WHERE lang = :lang AND lemma = :lemma LIMIT 1")
+    suspend fun getByLangLemma(lang: String, lemma: String): WordbookEntryEntity?
+
+    @Query("SELECT * FROM wordbook_entries WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): WordbookEntryEntity?
+
+    @Query("DELETE FROM wordbook_entries WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query(
+        """
+        UPDATE wordbook_entries
+        SET masteryState = :masteryState,
+            intervalDays = :intervalDays,
+            easeFactor = :easeFactor,
+            reviewCount = :reviewCount,
+            lastReviewedAtMs = :lastReviewedAtMs,
+            nextReviewAtMs = :nextReviewAtMs
+        WHERE id = :id
+        """
+    )
+    suspend fun updateReviewSchedule(
+        id: String,
+        masteryState: Int,
+        intervalDays: Double,
+        easeFactor: Double,
+        reviewCount: Int,
+        lastReviewedAtMs: Long,
+        nextReviewAtMs: Long
+    )
+
+    @Query("UPDATE wordbook_entries SET contextTranslation = :translation WHERE id = :id")
+    suspend fun updateContextTranslation(id: String, translation: String)
+
+    @Query("UPDATE wordbook_entries SET exampleTranslationsJson = :json WHERE id = :id")
+    suspend fun updateExampleTranslationsJson(id: String, json: String)
+}
+
+@Dao
+interface DictHistoryDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: DictSearchHistoryEntity)
+
+    @Query("SELECT * FROM dict_search_history ORDER BY queriedAtMs DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 50): Flow<List<DictSearchHistoryEntity>>
+
+    @Query(
+        """
+        DELETE FROM dict_search_history
+        WHERE id NOT IN (
+            SELECT id FROM dict_search_history ORDER BY queriedAtMs DESC LIMIT :keep
+        )
+        """
+    )
+    suspend fun trimToLimit(keep: Int = 50)
+
+    @Query("DELETE FROM dict_search_history WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM dict_search_history")
+    suspend fun clearAll()
+}

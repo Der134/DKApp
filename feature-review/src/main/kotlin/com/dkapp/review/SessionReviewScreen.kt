@@ -108,8 +108,10 @@ import com.dkapp.nlp.DanishEntity
 import com.dkapp.nlp.DanishEntityEngine
 import com.dkapp.ui.DkEntityPill
 import com.dkapp.ui.DkShimmerProgressBar
+import com.dkapp.ui.DkTappableWordText
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
+import com.dkapp.ui.WordTapEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -133,7 +135,16 @@ fun SessionReviewScreen(
     mtEngine: HyMt3Engine,
     preferences: AppPreferences,
     onReleaseLiveEngines: suspend () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    initialUtteranceId: String? = null,
+    onLookupWord: (
+        event: WordTapEvent,
+        sessionId: String,
+        utteranceId: String,
+        startMs: Long,
+        endMs: Long,
+        sourceSentence: String
+    ) -> Unit = { _, _, _, _, _, _ -> }
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -205,6 +216,18 @@ fun SessionReviewScreen(
         if (highlightedUtteranceId != null) {
             delay(2_200L)
             highlightedUtteranceId = null
+        }
+    }
+
+    LaunchedEffect(initialUtteranceId, utterances.size) {
+        val targetId = initialUtteranceId
+        if (!targetId.isNullOrBlank() && utterances.isNotEmpty()) {
+            val idx = utterances.indexOfFirst { it.id == targetId }
+            if (idx >= 0) {
+                selectedSpeakerFilter = null
+                highlightedUtteranceId = targetId
+                listState.animateScrollToItem(idx)
+            }
         }
     }
 
@@ -634,7 +657,17 @@ fun SessionReviewScreen(
                                 }
                             },
                             onSpeakerClick = { cid, name -> renamingSpeaker = cid to name },
-                            onRefineSingleClick = { launch7bRefinement(targetUtteranceId = utt.id) }
+                            onRefineSingleClick = { launch7bRefinement(targetUtteranceId = utt.id) },
+                            onWordTap = { ev ->
+                                onLookupWord(
+                                    ev,
+                                    sessionId,
+                                    utt.id,
+                                    utt.startMs,
+                                    utt.endMs,
+                                    utt.danishCorrected
+                                )
+                            }
                         )
                         if (idx < lastIdx) {
                             HorizontalDivider(
@@ -1086,7 +1119,8 @@ private fun ReviewUtteranceRow(
     canRefine7b: Boolean,
     onRowClick: () -> Unit,
     onSpeakerClick: (clusterId: String, currentName: String) -> Unit,
-    onRefineSingleClick: () -> Unit
+    onRefineSingleClick: () -> Unit,
+    onWordTap: (WordTapEvent) -> Unit
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -1176,21 +1210,23 @@ private fun ReviewUtteranceRow(
             )
         }
 
-        // 原文
-        Text(
+        // 原文（点击单词即查）
+        DkTappableWordText(
             text = utt.danishCorrected,
             style = if (isLatinSrc) DkType.sourceHistoryLatin.copy(fontSize = 15.sp, lineHeight = 22.sp)
             else DkType.sourceHistoryCjk.copy(fontSize = 15.sp, lineHeight = 22.sp),
-            color = if (isSameLang) c.ink else c.ink.copy(alpha = 0.78f)
+            color = if (isSameLang) c.ink else c.ink.copy(alpha = 0.78f),
+            onWordTap = onWordTap
         )
 
-        // 主层译文 + 1.8B 初译对照次层
+        // 主层译文 + 1.8B 初译对照次层（亦支持点击中文反查）
         when {
             hasRefined -> {
-                Text(
+                DkTappableWordText(
                     text = utt.refinedTranslation,
                     style = DkType.targetPrimary.copy(fontSize = 17.5.sp, lineHeight = 27.sp),
-                    color = c.ink
+                    color = c.ink,
+                    onWordTap = onWordTap
                 )
                 if (showInitialDraft && utt.chineseTranslation.isNotBlank()) {
                     Row(
@@ -1217,10 +1253,12 @@ private fun ReviewUtteranceRow(
             }
             isSameLang -> Unit
             else -> {
-                Text(
+                DkTappableWordText(
                     text = utt.chineseTranslation.ifBlank { s.reviewIncompleteMt },
                     style = DkType.targetPrimary.copy(fontSize = 17.sp, lineHeight = 26.sp),
-                    color = c.ink
+                    color = c.ink,
+                    enabled = utt.chineseTranslation.isNotBlank(),
+                    onWordTap = onWordTap
                 )
             }
         }

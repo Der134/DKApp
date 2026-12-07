@@ -14,9 +14,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SpeakerEntity::class,
         PinnedEntityRecord::class,
         GlossaryTermEntity::class,
-        QuickPhraseEntity::class
+        QuickPhraseEntity::class,
+        WordbookEntryEntity::class,
+        DictSearchHistoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DkAppDatabase : RoomDatabase() {
@@ -26,6 +28,8 @@ abstract class DkAppDatabase : RoomDatabase() {
     abstract fun pinnedEntityDao(): PinnedEntityDao
     abstract fun glossaryDao(): GlossaryDao
     abstract fun quickPhraseDao(): QuickPhraseDao
+    abstract fun wordbookDao(): WordbookDao
+    abstract fun dictHistoryDao(): DictHistoryDao
 
     companion object {
         @Volatile
@@ -40,6 +44,73 @@ abstract class DkAppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 无损升级 v2 -> v3：新增生词本与查词历史表。
+         * 严格移除多余 SQL DEFAULT（与 Kotlin @Entity 无 @ColumnInfo(defaultValue) 对齐），保障 Room Schema 校验零异常。
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `wordbook_entries` (
+                        `id` TEXT NOT NULL,
+                        `entryId` INTEGER NOT NULL,
+                        `lang` TEXT NOT NULL,
+                        `lemma` TEXT NOT NULL,
+                        `pos` TEXT NOT NULL,
+                        `gender` TEXT,
+                        `ipa` TEXT,
+                        `zhSummary` TEXT NOT NULL,
+                        `enSummary` TEXT NOT NULL,
+                        `contextTranslation` TEXT NOT NULL,
+                        `exampleTranslationsJson` TEXT NOT NULL,
+                        `sourceSessionId` TEXT,
+                        `sourceUtteranceId` TEXT,
+                        `sourceStartMs` INTEGER NOT NULL,
+                        `sourceEndMs` INTEGER NOT NULL,
+                        `sourceSentence` TEXT NOT NULL,
+                        `masteryState` INTEGER NOT NULL,
+                        `intervalDays` REAL NOT NULL,
+                        `easeFactor` REAL NOT NULL,
+                        `reviewCount` INTEGER NOT NULL,
+                        `lastReviewedAtMs` INTEGER NOT NULL,
+                        `nextReviewAtMs` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_wordbook_entries_lang_lemma` ON `wordbook_entries` (`lang`, `lemma`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_wordbook_entries_nextReviewAtMs` ON `wordbook_entries` (`nextReviewAtMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_wordbook_entries_sourceSessionId` ON `wordbook_entries` (`sourceSessionId`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `dict_search_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `lemma` TEXT NOT NULL,
+                        `lang` TEXT NOT NULL,
+                        `entryId` INTEGER NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `queriedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_dict_search_history_lang_lemma` ON `dict_search_history` (`lang`, `lemma`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_dict_search_history_queriedAtMs` ON `dict_search_history` (`queriedAtMs`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): DkAppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -48,7 +119,7 @@ abstract class DkAppDatabase : RoomDatabase() {
                     "dkapp_offline.db"
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }
