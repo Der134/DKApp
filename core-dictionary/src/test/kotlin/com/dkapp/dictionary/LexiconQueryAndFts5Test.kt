@@ -155,6 +155,13 @@ class LexiconQueryAndFts5Test {
             val transitItems = engine.listTopicItems(SurvivalTopic.TRANSIT)
             assertTrue(transitItems.any { it.lemma == "tog" })
 
+            // 7. 同形异词性主词条查询（møde 名词 et vs 动词 at）
+            val homographs = engine.findHomographEntries("da", "møde")
+            assertEquals(2, homographs.size)
+            assertEquals("noun", homographs[0].pos)
+            assertEquals("et", homographs[0].gender)
+            assertEquals("verb", homographs[1].pos)
+
             engine.close()
         } finally {
             tempDb.delete()
@@ -363,6 +370,8 @@ class LexiconQueryAndFts5Test {
             insertEntry(7, "da", "billet", "noun", "en", 60, "车票", "ticket")
             insertEntry(8, "da", "i stedet for", "prep", null, 90, "代替；而不是", "instead of")
             insertEntry(9, "en", "go", "verb", null, 40, "去；走", "to move")
+            insertEntry(10, "da", "møde", "noun", "et", 55, "会议；会面", "meeting")
+            insertEntry(11, "da", "møde", "verb", null, 61, "相遇；到场", "to meet")
 
             st.execute("INSERT INTO inflections VALUES ('broen', 'broen', 'da', 1, 'definite, singular')")
             st.execute("INSERT INTO inflections VALUES ('gik', 'gik', 'da', 2, 'past')")

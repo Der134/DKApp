@@ -99,6 +99,7 @@ interface DkStrings {
     val drawerLanguageSection: String
     val drawerLangZh: String
     val drawerLangEn: String
+    val drawerThemeSection: String
     val drawerAudioSection: String
     val drawerSessionSection: String
     val drawerPreMeetingTitle: String
@@ -240,6 +241,15 @@ interface DkStrings {
     val settingsRateLabel: String
     val settingsAutoStartTitle: String
     val settingsAutoStartSub: String
+    val settingsLaunchModeTitle: String
+    val settingsLaunchModeSub: String
+    val settingsLaunchAutoTitle: String
+    val settingsLaunchAutoSub: String
+    val settingsLaunchStandbyTitle: String
+    val settingsLaunchStandbySub: String
+    val themeShortTitanium: String
+    val themeShortObsidian: String
+    val themeShortDaylight: String
     val settingsDefaultNrTitle: String
     val settingsDefaultNrSub: String
     val settingsModelsTitle: String
@@ -429,6 +439,10 @@ interface DkStrings {
     val flashcardAgainBtn: String
     val flashcardHardBtn: String
     val flashcardGoodBtn: String
+    val flashcardAgainWord: String
+    val flashcardHardWord: String
+    val flashcardGoodWord: String
+    val dictPosSwitchPrefix: String
     val ocrSaveWordShort: String
     val ocrSavedWordShort: String
     val processTextTitle: String
@@ -463,6 +477,31 @@ interface DkStrings {
         DkThemeVariant.TITANIUM -> themeTitanium
         DkThemeVariant.OBSIDIAN_GOLD -> themeObsidianGold
         DkThemeVariant.DAYLIGHT -> themeDaylight
+    }
+
+    fun themeShortLabel(variant: DkThemeVariant): String = when (variant) {
+        DkThemeVariant.TITANIUM -> themeShortTitanium
+        DkThemeVariant.OBSIDIAN_GOLD -> themeShortObsidian
+        DkThemeVariant.DAYLIGHT -> themeShortDaylight
+    }
+
+    fun posShortLabel(pos: String): String {
+        val low = pos.trim().lowercase()
+        if (isEnglish) return low.ifBlank { pos }
+        return when (low) {
+            "noun", "n" -> "名词"
+            "verb", "v" -> "动词"
+            "adj", "adjective" -> "形容词"
+            "adv", "adverb" -> "副词"
+            "prep", "preposition" -> "介词"
+            "conj", "conjunction" -> "连词"
+            "pron", "pronoun" -> "代词"
+            "num", "numeral" -> "数词"
+            "name", "proper noun" -> "专名"
+            "intj", "interjection" -> "感叹词"
+            "phrase" -> "短语"
+            else -> pos
+        }
     }
 
     fun promptCategoryLabel(category: String): String = when (category) {
@@ -557,6 +596,7 @@ object DkStringsZh : DkStrings {
     override val drawerLanguageSection = "界面语言"
     override val drawerLangZh = "中文"
     override val drawerLangEn = "English"
+    override val drawerThemeSection = "外观主题"
     override val drawerAudioSection = "采集音源"
     override val drawerSessionSection = "本场"
     override val drawerPreMeetingTitle = "会前准备 · 新建会议"
@@ -691,6 +731,15 @@ object DkStringsZh : DkStrings {
     override val settingsRateLabel = "1 DKK 折合 CNY"
     override val settingsAutoStartTitle = "冷启动直进日常即开即录"
     override val settingsAutoStartSub = "跳过首屏菜单，1 秒内开始采集与识别"
+    override val settingsLaunchModeTitle = "打开应用时默认状态"
+    override val settingsLaunchModeSub = "决定启动时立即开录听译，还是保持静默待机（纯查词更省电）"
+    override val settingsLaunchAutoTitle = "🎙️ 自动开始聆听"
+    override val settingsLaunchAutoSub = "冷启动即开即录，1 秒内进入实时听译"
+    override val settingsLaunchStandbyTitle = "⏸️ 自动待机"
+    override val settingsLaunchStandbySub = "点按开录 · 纯查词省电"
+    override val themeShortTitanium = "北极冷钛"
+    override val themeShortObsidian = "曜石暖金"
+    override val themeShortDaylight = "户外日光"
     override val settingsDefaultNrTitle = "默认启用「户外抗噪」"
     override val settingsDefaultNrSub = "80Hz 高通防风滤波 + 抬高 VAD 门限"
     override val settingsModelsTitle = "端侧离线模型状态（100% 物理零联网）"
@@ -876,6 +925,10 @@ object DkStringsZh : DkStrings {
     override val flashcardAgainBtn = "重记 (10m)"
     override val flashcardHardBtn = "模糊 (1d)"
     override val flashcardGoodBtn = "掌握 (推进)"
+    override val flashcardAgainWord = "重记"
+    override val flashcardHardWord = "模糊"
+    override val flashcardGoodWord = "掌握"
+    override val dictPosSwitchPrefix = "词性切换"
     override val ocrSaveWordShort = "收词"
     override val ocrSavedWordShort = "已收"
     override val processTextTitle = "DKApp 离线划词速查"
@@ -962,6 +1015,7 @@ object DkStringsEn : DkStrings {
     override val drawerLanguageSection = "LANGUAGE"
     override val drawerLangZh = "中文"
     override val drawerLangEn = "English"
+    override val drawerThemeSection = "THEME"
     override val drawerAudioSection = "AUDIO SOURCE"
     override val drawerSessionSection = "SESSION"
     override val drawerPreMeetingTitle = "Pre-Meeting · New Meeting"
@@ -1096,6 +1150,15 @@ object DkStringsEn : DkStrings {
     override val settingsRateLabel = "1 DKK to CNY"
     override val settingsAutoStartTitle = "Auto-Start Listening on Launch"
     override val settingsAutoStartSub = "Enter Daily mode directly and capture audio within 1s"
+    override val settingsLaunchModeTitle = "Launch Behavior"
+    override val settingsLaunchModeSub = "Start listening right away, or launch into quiet battery-saving standby"
+    override val settingsLaunchAutoTitle = "🎙️ Auto-Start Listening"
+    override val settingsLaunchAutoSub = "Auto-capture live audio within 1s"
+    override val settingsLaunchStandbyTitle = "⏸️ Standby on Launch"
+    override val settingsLaunchStandbySub = "Tap orb to listen · battery saver"
+    override val themeShortTitanium = "Titanium"
+    override val themeShortObsidian = "Obsidian"
+    override val themeShortDaylight = "Daylight"
     override val settingsDefaultNrTitle = "Default Outdoor Noise Reduction"
     override val settingsDefaultNrSub = "80 Hz wind filter + raised VAD threshold"
     override val settingsModelsTitle = "On-Device Offline Models (Zero Network)"
@@ -1281,6 +1344,10 @@ object DkStringsEn : DkStrings {
     override val flashcardAgainBtn = "Again (10m)"
     override val flashcardHardBtn = "Hard (1d)"
     override val flashcardGoodBtn = "Good (Advance)"
+    override val flashcardAgainWord = "Again"
+    override val flashcardHardWord = "Hard"
+    override val flashcardGoodWord = "Good"
+    override val dictPosSwitchPrefix = "POS"
     override val ocrSaveWordShort = "Save"
     override val ocrSavedWordShort = "Saved"
     override val processTextTitle = "DKApp Instant Lookup"

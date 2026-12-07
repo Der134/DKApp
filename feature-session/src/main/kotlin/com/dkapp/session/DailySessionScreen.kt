@@ -106,6 +106,8 @@ import com.dkapp.ui.DkStrings
 import com.dkapp.ui.DkStringsZh
 import com.dkapp.ui.DkTappableWordText
 import com.dkapp.ui.DkTheme
+import com.dkapp.ui.DkThemeQuickSwitcher
+import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
 import com.dkapp.ui.SilkOrb
 import com.dkapp.ui.SilkOrbMode
@@ -153,6 +155,7 @@ fun DailySessionScreen(
     coordinator: DailySessionCoordinator,
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
+    onRequestMicPermissionAndStart: () -> Unit = onRequestMicPermission,
     onOpenPreMeeting: () -> Unit,
     onOpenHistory: () -> Unit,
     onFinishedToReview: (String) -> Unit,
@@ -260,7 +263,7 @@ fun DailySessionScreen(
                 onSlowReplay = { coordinator.openSlowReplay() },
                 onCenterAction = {
                     if (!hasMicPermission) {
-                        onRequestMicPermission()
+                        onRequestMicPermissionAndStart()
                     } else {
                         coordinator.togglePauseResume()
                     }
@@ -417,7 +420,9 @@ fun DailySessionScreen(
         SessionControlDrawerSheet(
             state = state,
             currentLanguage = DkTheme.language,
+            currentTheme = DkTheme.colors.variant,
             onSelectLanguage = { lang -> coordinator.setUiLanguage(lang.code) },
+            onSelectTheme = { variant -> coordinator.setUiTheme(variant.key) },
             onSelectAudioSource = { src ->
                 showControlDrawer = false
                 coordinator.switchAudioSource(src)
@@ -1375,7 +1380,9 @@ private fun SessionElapsedText(
 private fun SessionControlDrawerSheet(
     state: DailySessionUiState,
     currentLanguage: AppUiLanguage,
+    currentTheme: DkThemeVariant,
     onSelectLanguage: (AppUiLanguage) -> Unit,
+    onSelectTheme: (DkThemeVariant) -> Unit,
     onSelectAudioSource: (String) -> Unit,
     onUpgradeMeeting: () -> Unit,
     onOpenPreMeeting: () -> Unit,
@@ -1450,6 +1457,17 @@ private fun SessionControlDrawerSheet(
                     }
                 }
             }
+
+            Text(
+                text = s.drawerThemeSection,
+                style = DkType.meta.copy(fontSize = 12.sp, letterSpacing = 1.8.sp),
+                color = c.inkMuted,
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+            DkThemeQuickSwitcher(
+                currentVariant = currentTheme,
+                onSelectTheme = onSelectTheme
+            )
 
             Text(
                 text = s.drawerAudioSection,

@@ -362,7 +362,10 @@ fun WordbookAndFlashcardSheet(
                         }
                     }
 
-                    // 三档 SRS 按钮（固定等高并分层展示动作与间隔，杜绝中英文大字号换行失衡）
+                    // 三档 SRS 按钮（固定等高，真实调用 WordbookSrsScheduler 计算下一跳复习间隔预览）
+                    val againLbl = "${s.flashcardAgainWord} (${WordbookSrsScheduler.previewNextIntervalLabel(safeCard, WordbookReviewGrade.AGAIN)})"
+                    val hardLbl = "${s.flashcardHardWord} (${WordbookSrsScheduler.previewNextIntervalLabel(safeCard, WordbookReviewGrade.HARD)})"
+                    val goodLbl = "${s.flashcardGoodWord} (${WordbookSrsScheduler.previewNextIntervalLabel(safeCard, WordbookReviewGrade.GOOD)})"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -381,7 +384,7 @@ fun WordbookAndFlashcardSheet(
                                 .weight(1f)
                                 .height(54.dp)
                         ) {
-                            SrsGradeButtonLabel(s.flashcardAgainBtn, c.warm)
+                            SrsGradeButtonLabel(againLbl, c.warm)
                         }
                         OutlinedButton(
                             onClick = {
@@ -397,7 +400,7 @@ fun WordbookAndFlashcardSheet(
                                 .weight(1f)
                                 .height(54.dp)
                         ) {
-                            SrsGradeButtonLabel(s.flashcardHardBtn, c.ink)
+                            SrsGradeButtonLabel(hardLbl, c.ink)
                         }
                         Button(
                             onClick = {
@@ -413,7 +416,7 @@ fun WordbookAndFlashcardSheet(
                                 .weight(1f)
                                 .height(54.dp)
                         ) {
-                            SrsGradeButtonLabel(s.flashcardGoodBtn, c.onAccent)
+                            SrsGradeButtonLabel(goodLbl, c.onAccent)
                         }
                     }
                 }

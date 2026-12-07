@@ -4,15 +4,20 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Shader
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -24,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -34,6 +40,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.nlp.EntityType
@@ -370,6 +377,79 @@ fun VoiceprintCalibrationRing(
                 style = DkType.meta.copy(fontSize = 13.sp),
                 color = c.inkMuted
             )
+        }
+    }
+}
+
+/**
+ * 全局三套外观配色一键切换条（北极冷钛 / 曜石暖金 / 户外日光）：
+ * - 零位图纯代码色块圆点预览 + ≥ 40.dp 触控热区，支持设置页 / 词典工作台 / Live「⋯」抽屉零重启秒切。
+ */
+@Composable
+fun DkThemeQuickSwitcher(
+    currentVariant: DkThemeVariant,
+    onSelectTheme: (DkThemeVariant) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = DkTheme.colors
+    val s = DkTheme.strings
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = c.s1,
+        border = BorderStroke(1.dp, c.pillBorder),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DkThemeVariant.entries.forEach { variant ->
+                val selected = (currentVariant == variant)
+                val (swatchFill, swatchRing) = when (variant) {
+                    DkThemeVariant.TITANIUM -> Color(0xFFB2C0CC) to Color(0xFF28313A)
+                    DkThemeVariant.OBSIDIAN_GOLD -> Color(0xFFC9A96E) to Color(0xFF3A2D1A)
+                    DkThemeVariant.DAYLIGHT -> Color(0xFFF5F7FB) to Color(0xFF1D4ED8)
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (selected) c.accent.copy(alpha = 0.20f) else Color.Transparent,
+                    border = if (selected) BorderStroke(1.dp, c.accent) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { onSelectTheme(variant) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(swatchFill)
+                                .border(1.2.dp, swatchRing, CircleShape)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = s.themeShortLabel(variant),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) c.ink else c.inkSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

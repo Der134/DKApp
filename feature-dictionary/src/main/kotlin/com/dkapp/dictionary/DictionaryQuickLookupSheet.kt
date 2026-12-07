@@ -300,6 +300,10 @@ fun DictionaryQuickLookupSheet(
 
             val activeEntry = selectedEntry
             if (activeEntry != null) {
+                var siblingEntries by remember(activeEntry.id) { mutableStateOf<List<LexiconEntry>>(emptyList()) }
+                LaunchedEffect(activeEntry.id) {
+                    siblingEntries = lexiconEngine.findHomographEntries(activeEntry.lang, activeEntry.lemma)
+                }
                 DictionaryEntryDetailView(
                     entry = activeEntry,
                     lookupContext = initialContext,
@@ -308,6 +312,8 @@ fun DictionaryQuickLookupSheet(
                     audioController = audioController,
                     aiHelper = aiHelper,
                     sessionRepository = sessionRepository,
+                    siblingEntries = siblingEntries,
+                    onSelectSiblingEntry = { sib -> selectedEntry = sib },
                     onJumpToWord = { target ->
                         historyStack += searchQuery
                         searchQuery = target

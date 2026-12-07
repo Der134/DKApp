@@ -406,6 +406,10 @@ class DailySessionCoordinator(
         deps.preferences.setUiLanguage(lang)
     }
 
+    fun setUiTheme(themeKey: String) {
+        deps.preferences.setUiTheme(themeKey)
+    }
+
     fun setPreferredZhEnAsr(engineName: String) {
         deps.preferences.setPreferredZhEnAsr(engineName)
         val st = _uiState.value

@@ -45,5 +45,12 @@ class DkStringsTest {
         assertEquals("System Audio", DkStringsEn.audioSourceLabel("PLAYBACK"))
         assertEquals("免提通话", DkStringsZh.audioSourceLabel("CALL_SPEAKER"))
         assertEquals("Speakerphone", DkStringsEn.audioSourceLabel("CALL_SPEAKER"))
+
+        assertEquals("户外日光", DkStringsZh.themeShortLabel(DkThemeVariant.DAYLIGHT))
+        assertEquals("Daylight", DkStringsEn.themeShortLabel(DkThemeVariant.DAYLIGHT))
+        assertEquals("名词", DkStringsZh.posShortLabel("noun"))
+        assertEquals("动词", DkStringsZh.posShortLabel("verb"))
+        assertTrue(DkStringsZh.settingsLaunchStandbyTitle.isNotBlank())
+        assertTrue(DkStringsEn.settingsLaunchStandbyTitle.isNotBlank())
     }
 }

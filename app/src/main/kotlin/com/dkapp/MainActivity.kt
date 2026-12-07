@@ -220,6 +220,7 @@ class MainActivity : ComponentActivity() {
             var reviewInitialUtteranceId by remember { mutableStateOf<String?>(null) }
             var reviewReturnTab by remember { mutableStateOf(MainTab.HISTORY) }
             var activeLookupRequest by remember { mutableStateOf<ActiveLookupRequest?>(null) }
+            var pendingStartDailyAfterConsent by remember { mutableStateOf(false) }
 
             val extDictQuery by externalDictQueryState
             LaunchedEffect(extDictQuery) {
@@ -239,9 +240,23 @@ class MainActivity : ComponentActivity() {
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
                 hasMicPerm = granted
+                val userRequestedStart = pendingStartDailyAfterConsent
+                pendingStartDailyAfterConsent = false
+                if (!granted) {
+                    pendingOverlayAfterConsent = false
+                }
                 if (granted && pendingOverlayAfterConsent) {
                     launchFloatingOverlayAndTrimUi()
-                } else if (granted && subRoute == SubRoute.NONE && activeTab == MainTab.LIVE && !coordinator.uiState.value.isSessionRunning) {
+                } else if (
+                    StartupLaunchPolicy.shouldStartDailyAfterMicConsent(
+                        granted = granted,
+                        pendingOverlayAfterConsent = pendingOverlayAfterConsent,
+                        inMainLiveTab = (subRoute == SubRoute.NONE && activeTab == MainTab.LIVE),
+                        isSessionRunning = coordinator.uiState.value.isSessionRunning,
+                        autoStartRecording = container.appPreferences.current().autoStartRecording,
+                        userInitiatedStartFromOrb = userRequestedStart
+                    )
+                ) {
                     coordinator.startNewDailySession()
                 }
             }
@@ -256,23 +271,26 @@ class MainActivity : ComponentActivity() {
                 permLauncher.launch(perms)
             }
 
-            // 冷启动直进日常模式且 1 秒内自动开录（若已有活跃会话则无缝接管同一 sessionId；来自快捷磁贴则直接转悬浮窗）
+            // 冷启动策略：严格遵循「自动开始聆听 | 自动待机」偏好与外部查词跳入保护（自动待机不强弹录音权限、不预热模型）
             LaunchedEffect(Unit) {
-                if (launchedFromTileOverlay) {
-                    if (hasMicPerm) {
-                        launchFloatingOverlayAndTrimUi()
-                    } else {
+                when (
+                    StartupLaunchPolicy.decideColdLaunch(
+                        launchedFromTileOverlay = launchedFromTileOverlay,
+                        hasExternalDictQuery = !initialExtDictQ.isNullOrEmpty(),
+                        isModelOnboarding = (subRoute == SubRoute.MODEL_ONBOARDING),
+                        isSessionRunning = coordinator.uiState.value.isSessionRunning,
+                        autoStartRecording = container.appPreferences.current().autoStartRecording,
+                        hasMicPermission = hasMicPerm
+                    )
+                ) {
+                    StartupLaunchPolicy.ColdLaunchAction.LAUNCH_OVERLAY -> launchFloatingOverlayAndTrimUi()
+                    StartupLaunchPolicy.ColdLaunchAction.REQUEST_MIC_FOR_OVERLAY -> {
                         pendingOverlayAfterConsent = true
                         requestAudioPermissions()
                     }
-                } else if (subRoute == SubRoute.NONE && !coordinator.uiState.value.isSessionRunning) {
-                    if (hasMicPerm) {
-                        if (container.appPreferences.current().autoStartRecording) {
-                            coordinator.startNewDailySession()
-                        }
-                    } else {
-                        requestAudioPermissions()
-                    }
+                    StartupLaunchPolicy.ColdLaunchAction.START_DAILY_SESSION -> coordinator.startNewDailySession()
+                    StartupLaunchPolicy.ColdLaunchAction.REQUEST_MIC_FOR_DAILY -> requestAudioPermissions()
+                    StartupLaunchPolicy.ColdLaunchAction.STANDBY -> Unit
                 }
             }
 
@@ -285,9 +303,10 @@ class MainActivity : ComponentActivity() {
                                 if (coordinator.isCoreModelsReady()) {
                                     subRoute = SubRoute.NONE
                                     activeTab = MainTab.LIVE
-                                    if (hasMicPerm && container.appPreferences.current().autoStartRecording) {
+                                    val autoStart = container.appPreferences.current().autoStartRecording
+                                    if (hasMicPerm && autoStart) {
                                         coordinator.startNewDailySession()
-                                    } else if (!hasMicPerm) {
+                                    } else if (!hasMicPerm && autoStart) {
                                         requestAudioPermissions()
                                     }
                                 }
@@ -441,6 +460,10 @@ class MainActivity : ComponentActivity() {
                                             coordinator = coordinator,
                                             hasMicPermission = hasMicPerm,
                                             onRequestMicPermission = { requestAudioPermissions() },
+                                            onRequestMicPermissionAndStart = {
+                                                pendingStartDailyAfterConsent = true
+                                                requestAudioPermissions()
+                                            },
                                             onOpenPreMeeting = { subRoute = SubRoute.PRE_MEETING },
                                             onOpenHistory = { activeTab = MainTab.HISTORY },
                                             onFinishedToReview = { sid ->
@@ -500,6 +523,9 @@ class MainActivity : ComponentActivity() {
                                             externalQueryRequest = extDictQuery,
                                             onConsumeExternalQueryRequest = {
                                                 externalDictQueryState.value = null
+                                            },
+                                            onSelectTheme = { variant ->
+                                                container.appPreferences.setUiTheme(variant.key)
                                             },
                                             onJumpToSessionReview = { sid, uid ->
                                                 reviewSessionId = sid

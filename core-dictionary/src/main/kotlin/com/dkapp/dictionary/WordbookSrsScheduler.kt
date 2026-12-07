@@ -81,4 +81,19 @@ object WordbookSrsScheduler {
             }
         }
     }
+
+    /**
+     * 实时预览点击某一评分档位后的真实下一次复习间隔短标签（如 `10m` / `1d` / `3d` / `7d` / `21d`）。
+     */
+    fun previewNextIntervalLabel(entry: WordbookEntryEntity, grade: WordbookReviewGrade): String {
+        if (grade == WordbookReviewGrade.AGAIN) return "10m"
+        val next = schedule(entry, grade, nowMs = 0L)
+        return formatIntervalDays(next.intervalDays)
+    }
+
+    fun formatIntervalDays(intervalDays: Double): String {
+        if (intervalDays < 0.05) return "10m"
+        val days = intervalDays.roundToInt().coerceAtLeast(1)
+        return "${days}d"
+    }
 }

@@ -154,4 +154,32 @@ class WordbookSrsAndExportTest {
         val md = WordbookExporter.formatContent(emptyList(), WordbookExportFormat.MARKDOWN)
         assertTrue(md.contains("Wordbook (0)"))
     }
+
+    @Test
+    fun `srs previewNextIntervalLabel computes real-time day labels 10m 1d 3d 7d 18d 21d`() {
+        val fresh = WordbookEntryEntity(
+            id = "wb_dyn",
+            lang = "da",
+            lemma = "tilbud",
+            easeFactor = 2.5,
+            reviewCount = 0,
+            intervalDays = 0.0,
+            createdAtMs = 1_000L
+        )
+        assertEquals("10m", WordbookSrsScheduler.previewNextIntervalLabel(fresh, WordbookReviewGrade.AGAIN))
+        assertEquals("1d", WordbookSrsScheduler.previewNextIntervalLabel(fresh, WordbookReviewGrade.HARD))
+        assertEquals("1d", WordbookSrsScheduler.previewNextIntervalLabel(fresh, WordbookReviewGrade.GOOD))
+
+        val step2 = fresh.copy(reviewCount = 1, intervalDays = 1.0, easeFactor = 2.6)
+        assertEquals("3d", WordbookSrsScheduler.previewNextIntervalLabel(step2, WordbookReviewGrade.GOOD))
+
+        val step3 = fresh.copy(reviewCount = 2, intervalDays = 3.0, easeFactor = 2.7)
+        assertEquals("7d", WordbookSrsScheduler.previewNextIntervalLabel(step3, WordbookReviewGrade.GOOD))
+
+        val step4 = fresh.copy(reviewCount = 3, intervalDays = 7.0, easeFactor = 2.6)
+        assertEquals("18d", WordbookSrsScheduler.previewNextIntervalLabel(step4, WordbookReviewGrade.GOOD))
+
+        val step4High = fresh.copy(reviewCount = 3, intervalDays = 7.5, easeFactor = 2.8)
+        assertEquals("21d", WordbookSrsScheduler.previewNextIntervalLabel(step4High, WordbookReviewGrade.GOOD))
+    }
 }

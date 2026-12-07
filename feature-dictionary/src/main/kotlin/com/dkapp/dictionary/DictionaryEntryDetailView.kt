@@ -3,6 +3,7 @@ package com.dkapp.dictionary
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -87,6 +89,8 @@ fun DictionaryEntryDetailView(
     audioController: DictionaryAudioController,
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository? = null,
+    siblingEntries: List<LexiconEntry> = emptyList(),
+    onSelectSiblingEntry: ((LexiconEntry) -> Unit)? = null,
     onJumpToWord: (String) -> Unit,
     onNotifyGlossaryUpdated: () -> Unit,
     compactHeader: Boolean = false
@@ -158,6 +162,55 @@ fun DictionaryEntryDetailView(
                     color = c.accent,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
+            }
+        }
+
+        // 1.5 同形异词性独立主词条快捷切换胶囊（如 møde 名词 et <-> 动词 at）
+        if (siblingEntries.size > 1 && onSelectSiblingEntry != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = s.dictPosSwitchPrefix,
+                    style = DkType.monoMeta.copy(fontSize = 11.sp),
+                    color = c.inkMuted
+                )
+                siblingEntries.forEach { sib ->
+                    val selected = (sib.id == entry.id)
+                    val marker = when {
+                        sib.lang.equals("da", ignoreCase = true) && sib.pos.equals("verb", ignoreCase = true) -> "at"
+                        !sib.gender.isNullOrBlank() -> sib.gender.orEmpty()
+                        else -> null
+                    }
+                    val pillText = if (!marker.isNullOrBlank()) {
+                        "${s.posShortLabel(sib.pos)} · $marker"
+                    } else {
+                        s.posShortLabel(sib.pos)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (selected) c.accent.copy(alpha = 0.18f) else c.s2,
+                        border = BorderStroke(1.dp, if (selected) c.accent else c.pillBorder),
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { if (!selected) onSelectSiblingEntry(sib) }
+                    ) {
+                        Text(
+                            text = pillText,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) c.ink else c.inkSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
             }
         }
 

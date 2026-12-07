@@ -9,8 +9,8 @@
 
 | 文件 | 定位与说明 |
 | --- | --- |
-| [`dkapp_p6_dict_neon_prototype.html`](./dkapp_p6_dict_neon_prototype.html) | **P6 丹英中完整离线词典工作台、SRS 原声闪卡与拍图 OCR 框选查词交互样机**（基于 Commit `e6c0f13` 的 `core-ui` 三主题与零重启 CN/EN 体系）。零外部 CDN 与零外链图片，覆盖：① 双层超薄顶栏（`听译 \| 词典 \| 历史` + 右侧单图标 `🔍`/`⚙` + 后台收音暖点计时）与听译字幕点击短语自动吸附；② 词典工作台首页与 4 维智搜（`gik→gå` 变位、无重音 `smorrebrod`、CJK `三明治` 双向召回、`lufthavnsbus`/`laktosefri` 复合词与词缀拆解、未导入 `.db/.db.gz` 引导）；③ 词条百科详情（`en` 冷钛青/`et` 暖琥珀双色徽章、COR 变位矩阵、双速发音+听筒防回录微提示、`Hy-MT3` 译例句缓存）；④ SRS 3D 翻转闪卡（原声切片 vs Piper 对比 + Again/Hard/Good）与生词本导出/术语同步；⑤ 餐厅黑板 & 超市过敏原 OCR 框选与整行放大词块条；⑥ `ACTION_PROCESS_TEXT` 全局划词透明窗。 |
-| [`dkapp_p6_dict_opus_prototype.html`](./dkapp_p6_dict_opus_prototype.html) | **P6 离线丹英中词典工作台样机（opus 版 · B&O 声学仪器克制感 × 丹麦经典红词典编辑排版；基线 `e6c0f13`）**。含 5 大视图（`Live 协同`、`词典工作台`、`闪卡 & 生词本`、`OCR & 全局划词`、`工程落地`）与 4 组压力测试开关（三套主题、CN/EN、1.0×/1.15×/1.3× 字号、后台录音 `● 02:18`），支持 URL Hash 直达任意状态；与同需求并行产出的 `neon` 版并存，待用户择一。 |
+| [`dkapp_p6_dict_neon_prototype.html`](./dkapp_p6_dict_neon_prototype.html) | **【P6 唯一主视觉母版（主选方案）】P6 丹英中完整离线词典工作台、SRS 原声闪卡与拍图 OCR 框选查词交互样机**（基于 Commit `e6c0f13` 的 `core-ui` 三主题与零重启 CN/EN 体系）。零外部 CDN 与零外链图片，覆盖：① 双层超薄顶栏（`听译 \| 词典 \| 历史` + 右侧单图标 `🔍`/`⚙` + 后台收音暖点计时）与听译字幕点击短语自动吸附；② 词典工作台首页、快捷三主题切换、4 维智搜（`gik→gå` 变位、无重音 `smorrebrod`、CJK `三明治` 双向召回、`lufthavnsbus`/`laktosefri` 复合词与词缀拆解、未导入 `.db/.db.gz` 引导）；③ 词条百科详情（同形异词性 `møde` 切换、`en` 冷钛青/`et` 暖琥珀双色徽章、COR 变位矩阵、双速发音+听筒防回录微提示、`Hy-MT3` 译例句缓存）；④ SRS 3D 翻转闪卡（原声切片 vs Piper 对比 + 动态计算下一跳天数预览）与生词本导出/术语同步；⑤ 餐厅黑板 & 超市过敏原 OCR 框选与整行放大词块条；⑥ `ACTION_PROCESS_TEXT` 全局划词透明窗。 |
+| [`dkapp_p6_dict_opus_prototype.html`](./dkapp_p6_dict_opus_prototype.html) | *【已归档备选参考 · 非主选】* P6 离线丹英中词典工作台样机（opus 版；视觉架构已统一收敛至上方 `dkapp_p6_dict_neon_prototype.html` 唯一主视觉母版）。 |
 | [`dkapp_p3_full_prototype.html`](./dkapp_p3_full_prototype.html) | **最新 P3 全场景高保真交互样机**（基于 `0bee6cd` 代码与真机截图），完整覆盖「日常/会议统一主舞台」「原生悬浮窗展开卡」「原生悬浮窗 4 行穿透条」「会后复盘（Hy-MT3-7B 精校流光进度 + 7B/1.8B 对照 + 白板原图图廊）」「设置（5 秒本人声纹声波卡）」，支持 3 套视觉气质一键切换与 OPPO Find X9 Ultra 大字号模拟测试。 |
 | [`dkapp_ui_preview.html`](./dkapp_ui_preview.html) | **初版三主题与底部流光按钮对比预览台**，聚焦日常双语听译页与大字提词页对比，以及底部主控流光渐变按钮三态动效打样。 |
 | [`dkapp_p4_ui_refresh.html`](./dkapp_p4_ui_refresh.html) | **P4 声学仪器级 UI 焕新方案（B&O 精密声学 + 编辑式双语排版）**。基于 `0bee6cd` 代码审阅与 `verification_screenshots/p3_*.png`，含主听译（单行顶栏 + ⋯ 控制抽屉 + 三语方向面板 + 丝光主键三态 + 8″ 慢放 / 随语种变化的大字提词入口）、复盘（7B 精校 / 1.8B 初译双层 + 白板胶片条）、5 秒声纹环、原生悬浮窗（统一底色 / TT 面板 / 同语去重 / 穿透字幕居中继承卡片 Y）与「工程落地」页（file:line 审阅发现、零分配 SilkOrb 代码、验收清单）；支持冷钛 / 暖金切换与 1.0/1.15/1.3× 系统字号模拟。 |
@@ -104,4 +104,4 @@
 - **T0–T5 演示词**：`T0` (`i stedet for` / `forsinket`)、`T1` (`mødtes→mødes` / `gik→gå` / `Øresundsbroen`)、`T2` (`smorrebrod`)、`T3` (`smoerrebroed`)、`T4` (`三明治` / `火车`)、`T5` (`lufthavnsbus` / `uafhængighed`)。
 - **`Hy-MT3` 边界与悬浮窗红线**：严格限定 ① 原版例句/英文原义中译缓存、② 结合原句语境词义直译、③ 整句兜底（官方中文指令模板），严禁开放式聊天造句；`:feature-overlay` 保持零改动。
 - **自检结果**：`node --check` 语法检查通过（exit 0）；Edge headless 9 组哈希状态截图并经 `read_file` 逐张读图核验通过（含 `1.3×` 英文紧凑顶栏降级、`en` 界面无中文 UI 残留、闪卡背面无镜像、OCR 行框对齐）。
-- **待用户确认决策**：SRS 复习间隔——`dkapp_p6_dict_opus_prototype.html` 按交互需求展示 **`重记 10m / 模糊 1d / 掌握 4d`**，而 `p6_dictionary_plan.md` 第 1 节记录为 **`1 / 3 / 7 / 21 天`**，需在编码 `:core-dictionary` SRS 调度器前统一口径。
+- **最终落地口诀（已同步代码）**：闪卡 SRS 间隔正式由 `WordbookSrsScheduler` 统一计算并实时预览于第三档按钮（`10m` / `1d` / `3d` / `7d` / `round(interval * ease)`，如 `18d` / `21d`）。

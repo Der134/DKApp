@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.ui.DkTheme
+import com.dkapp.ui.DkThemeQuickSwitcher
+import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
@@ -85,6 +87,7 @@ fun DictionaryScreen(
     sessionRepository: SessionRepository,
     externalQueryRequest: String? = null,
     onConsumeExternalQueryRequest: () -> Unit = {},
+    onSelectTheme: (DkThemeVariant) -> Unit = {},
     onJumpToSessionReview: (sessionId: String, utteranceId: String?) -> Unit,
     onNotifyGlossaryUpdated: () -> Unit
 ) {
@@ -230,6 +233,11 @@ fun DictionaryScreen(
             }
             HorizontalDivider(thickness = 0.5.dp, color = c.divider)
 
+            var siblingEntries by remember(topDetail.first.id) { mutableStateOf<List<LexiconEntry>>(emptyList()) }
+            LaunchedEffect(topDetail.first.id) {
+                siblingEntries = lexiconEngine.findHomographEntries(topDetail.first.lang, topDetail.first.lemma)
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -244,6 +252,10 @@ fun DictionaryScreen(
                     audioController = audioController,
                     aiHelper = aiHelper,
                     sessionRepository = sessionRepository,
+                    siblingEntries = siblingEntries,
+                    onSelectSiblingEntry = { sib ->
+                        detailStack[detailStack.lastIndex] = (sib to topDetail.second)
+                    },
                     onJumpToWord = { target ->
                         scope.launch { openEntryByQuery(target, pushDetail = true) }
                     },
@@ -322,6 +334,15 @@ fun DictionaryScreen(
                     }
                 }
             }
+
+            // 三套主题配色快捷切换胶囊（北极冷钛 / 曜石暖金 / 户外日光）
+            DkThemeQuickSwitcher(
+                currentVariant = c.variant,
+                onSelectTheme = onSelectTheme,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            )
 
             // 离线数据库状态 / 导入引导卡
             if (!dbInfo.isFullDbLoaded || importStatus != null) {

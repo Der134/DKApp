@@ -347,6 +347,25 @@ class SqliteLexiconEngine(
             findExactLemmaSync(activeDriver, phrase, lang)
         }
 
+    /**
+     * 查询同一语言、同一小写词元的全部独立词性主词条（如丹麦语 `møde` 名词 `et` 与动词 `at`）。
+     */
+    suspend fun findHomographEntries(lang: String, lemma: String): List<LexiconEntry> =
+        withContext(Dispatchers.IO) {
+            val low = lemma.trim().lowercase()
+            if (low.isEmpty()) return@withContext emptyList()
+            val activeDriver = ensureDriver()
+            if (activeDriver == null) {
+                val single = starterFallback.lookupExactLemma(low)?.takeIf { it.lang.equals(lang, ignoreCase = true) }
+                return@withContext listOfNotNull(single)
+            }
+            querySafely(
+                activeDriver,
+                "SELECT * FROM entries WHERE lang = ? AND lemma_lower = ? ORDER BY freq_rank ASC, id ASC LIMIT 8",
+                arrayOf(lang.lowercase(), low)
+            ).map { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
+        }
+
     suspend fun listTopicItems(topic: SurvivalTopic): List<TopicWordItem> =
         withContext(Dispatchers.IO) {
             val activeDriver = ensureDriver() ?: return@withContext starterFallback.listTopicItems(topic)

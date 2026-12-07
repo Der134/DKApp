@@ -64,6 +64,7 @@ import com.dkapp.mt.SpokenLanguage
 import com.dkapp.ui.AppIconPreview
 import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkTheme
+import com.dkapp.ui.DkThemeQuickSwitcher
 import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
 import com.dkapp.ui.VoiceprintCalibrationRing
@@ -193,7 +194,67 @@ fun SettingsScreen(
                 }
             }
 
-            // 0.1 7 款丹麦风动态桌面图标网格预览卡
+            // 0.1 视觉与配色主题（北极冷钛 / 曜石暖金 / 户外日光）
+            SettingsGroupCard(title = s.settingsThemeCardTitle) {
+                DkThemeQuickSwitcher(
+                    currentVariant = DkThemeVariant.fromKey(settings.uiTheme),
+                    onSelectTheme = { preferences.setUiTheme(it.key) }
+                )
+            }
+
+            // 0.2 打开应用时默认状态（自动开始聆听 | 自动待机 · 纯查词省电）
+            SettingsGroupCard(title = s.settingsLaunchModeTitle) {
+                Text(
+                    text = s.settingsLaunchModeSub,
+                    fontSize = 12.sp,
+                    color = c.inkMuted
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    listOf(
+                        Triple(true, s.settingsLaunchAutoTitle, s.settingsLaunchAutoSub),
+                        Triple(false, s.settingsLaunchStandbyTitle, s.settingsLaunchStandbySub)
+                    ).forEach { (isAuto, optionTitle, optionSub) ->
+                        val selected = (settings.autoStartRecording == isAuto)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) c.accent.copy(alpha = 0.20f) else c.s2,
+                            border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) c.accent else c.pillBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 66.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { preferences.setAutoStartRecording(isAuto) }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = optionTitle,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) c.ink else c.inkSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = optionSub,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                    color = if (selected) c.inkSecondary else c.inkMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 0.3 7 款丹麦风动态桌面图标网格预览卡
             if (appIcons.isNotEmpty()) {
                 SettingsGroupCard(title = s.settingsIconsCardTitle) {
                     Text(
@@ -259,28 +320,6 @@ fun SettingsScreen(
                                 )
                             }
                         }
-                    }
-                }
-            }
-
-            // 0.2 视觉与配色主题（北极冷钛 / 曜石暖金 / 户外日光）
-            SettingsGroupCard(title = s.settingsThemeCardTitle) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    DkThemeVariant.entries.forEach { variant ->
-                        FilterChip(
-                            selected = DkThemeVariant.fromKey(settings.uiTheme) == variant,
-                            onClick = { preferences.setUiTheme(variant.key) },
-                            modifier = Modifier.heightIn(min = 40.dp),
-                            label = { Text(s.themeLabel(variant), fontSize = 13.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = c.accent.copy(alpha = 0.22f),
-                                selectedLabelColor = c.ink
-                            )
-                        )
                     }
                 }
             }
@@ -438,23 +477,6 @@ fun SettingsScreen(
                     ) {
                         Text(s.save)
                     }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(s.settingsAutoStartTitle, fontSize = 14.5.sp, color = c.ink)
-                        Text(s.settingsAutoStartSub, fontSize = 12.sp, color = c.inkMuted)
-                    }
-                    Switch(
-                        checked = settings.autoStartRecording,
-                        onCheckedChange = { preferences.setAutoStartRecording(it) }
-                    )
                 }
 
                 Row(
