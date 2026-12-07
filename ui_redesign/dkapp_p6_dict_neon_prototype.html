@@ -1,0 +1,2468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DKApp P6 · 丹英中离线词典工作台 · SRS 原声闪卡 · OCR 框选查词</title>
+<style>
+  /* ==================== RESET & BASE ==================== */
+  *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    background: #080a0d;
+    color: #eceff2;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input { font-family: inherit; }
+  button { cursor: pointer; border: 0; background: none; color: inherit; padding: 0; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .no-scroll::-webkit-scrollbar { display: none; }
+  .no-scroll { -ms-overflow-style: none; scrollbar-width: none; }
+
+  /* ==================== 3 ZERO-BITMAP THEMES (1:1 FROM DkTheme.kt) ==================== */
+  .dk-theme[data-theme="titanium"] {
+    --bg: #050607; --bg-glow: #131619; --s1: #0C0E10; --s2: #131619; --s3: #1B1F23;
+    --ink: #ECEFF2; --ink-rgb: 236 239 242;
+    --accent: #B2C0CC; --accent-rgb: 178 192 204; --on-accent: #0B0E11;
+    --warm: #C4967E; --warm-rgb: 196 150 126;
+    --ok: #8AB5A2; --ok-rgb: 138 181 162;
+    --en-gender: #7FB5C4; --et-gender: #D4A373;
+    --orb-base: #171B1F; --orb-k2: #A9B6C0; --orb-k3: #46515A; --orb-k4: #EEF3F6;
+    --orb-glyph: #F5F8FA; --orb-pause: #E6BE94;
+    --shell-a: #3a3e43; --shell-b: #101214;
+    --shadow-soft: 0 20px 44px -18px rgba(0,0,0,0.85);
+  }
+  .dk-theme[data-theme="obsidian_gold"] {
+    --bg: #060504; --bg-glow: #16130F; --s1: #0E0C0A; --s2: #16130F; --s3: #1E1A15;
+    --ink: #F2ECE2; --ink-rgb: 242 236 226;
+    --accent: #C9A96E; --accent-rgb: 201 169 110; --on-accent: #14100A;
+    --warm: #C88C70; --warm-rgb: 200 140 112;
+    --ok: #A3BE8C; --ok-rgb: 163 190 140;
+    --en-gender: #89B4C4; --et-gender: #D9AD6A;
+    --orb-base: #211A12; --orb-k2: #C4A36A; --orb-k3: #58472F; --orb-k4: #EFE1C2;
+    --orb-glyph: #FFF8ED; --orb-pause: #F0C78E;
+    --shell-a: #2d2822; --shell-b: #0b0a08;
+    --shadow-soft: 0 20px 44px -18px rgba(0,0,0,0.88);
+  }
+  .dk-theme[data-theme="daylight"] {
+    --bg: #F5F7FB; --bg-glow: #E9EFF8; --s1: #FFFFFF; --s2: #EDF1F7; --s3: #E2E8F0;
+    --ink: #0F172A; --ink-rgb: 15 23 42;
+    --accent: #1D4ED8; --accent-rgb: 29 78 216; --on-accent: #FFFFFF;
+    --warm: #B45309; --warm-rgb: 180 83 9;
+    --ok: #047857; --ok-rgb: 4 120 87;
+    --en-gender: #0369A1; --et-gender: #B45309;
+    --orb-base: #17253B; --orb-k2: #60A5FA; --orb-k3: #334E7B; --orb-k4: #E0F2FE;
+    --orb-glyph: #FFFFFF; --orb-pause: #FBBF24;
+    --shell-a: #d2dae6; --shell-b: #aeb8c7;
+    --shadow-soft: 0 14px 32px -14px rgba(15,23,42,0.14);
+  }
+
+  /* ==================== WORKBENCH TOP CONTROLLER ==================== */
+  .wb-header {
+    position: sticky; top: 0; z-index: 80;
+    background: rgba(12, 14, 17, 0.94);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    backdrop-filter: blur(10px);
+    padding: 10px 16px;
+  }
+  .wb-wrap { max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+  .wb-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .wb-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .wb-logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: rgba(178,192,204,0.12); border: 1px solid rgba(178,192,204,0.28);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .wb-title { font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em; color: #eceff2; }
+  .wb-sub { font-size: 11.5px; color: #8c99a6; }
+
+  .wb-ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .wb-seg {
+    display: inline-flex; align-items: center; gap: 2px; padding: 3px;
+    border-radius: 10px; background: #14181e; border: 1px solid rgba(255,255,255,0.08);
+  }
+  .wb-btn {
+    min-height: 30px; padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500;
+    color: #96a2ae; transition: all 0.18s ease; white-space: nowrap;
+  }
+  .wb-btn:hover { color: #eceff2; }
+  .wb-btn.active { background: #eceff2; color: #0b0e11; font-weight: 600; }
+  .wb-pill-toggle {
+    min-height: 34px; padding: 5px 11px; border-radius: 10px; font-size: 12px; font-weight: 500;
+    background: #14181e; border: 1px solid rgba(255,255,255,0.10); color: #b2c0cc;
+    display: inline-flex; align-items: center; gap: 6px; transition: all 0.18s ease;
+  }
+  .wb-pill-toggle.on {
+    background: rgba(138, 181, 162, 0.16); border-color: rgba(138, 181, 162, 0.45); color: #bce3d2;
+  }
+  .wb-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .wb-pill-toggle.on .wb-dot { animation: dk-pulse 1.5s ease-in-out infinite; }
+
+  .wb-scene-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .wb-scene-btn {
+    min-height: 32px; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    background: #12151a; border: 1px solid rgba(255,255,255,0.08); color: #9aa6b2; transition: all 0.16s ease;
+  }
+  .wb-scene-btn:hover { border-color: rgba(178,192,204,0.4); color: #eceff2; }
+  .wb-scene-btn.active { background: rgba(178,192,204,0.18); border-color: rgba(178,192,204,0.55); color: #f5f8fa; }
+
+  /* ==================== MAIN STAGE GRID ==================== */
+  .main-grid {
+    max-width: 1260px; margin: 0 auto; padding: 20px 16px 36px;
+    display: grid; grid-template-columns: 400px 1fr; gap: 24px; align-items: start;
+  }
+  @media (max-width: 980px) {
+    .main-grid { grid-template-columns: 1fr; justify-items: center; }
+    .spec-panel { width: 100%; }
+  }
+
+  /* ==================== PHONE HARDWARE SHELL ==================== */
+  .phone-wrap { display: flex; flex-direction: column; align-items: center; width: 100%; }
+  .phone-bezel {
+    width: 390px; height: 834px; border-radius: 54px; padding: 9px; position: relative;
+    background: linear-gradient(150deg, var(--shell-a), var(--shell-b) 46%, var(--shell-a));
+    box-shadow: 0 0 0 1px rgba(0,0,0,0.85), inset 0 0 0 1px rgba(255,255,255,0.08), 0 42px 80px -24px rgba(0,0,0,0.92);
+    transition: background 0.35s ease;
+  }
+  @media (max-width: 420px) {
+    .phone-bezel { width: 100%; max-width: 382px; height: 790px; border-radius: 44px; padding: 7px; }
+  }
+  .phone-screen {
+    position: relative; width: 100%; height: 100%; border-radius: 46px; overflow: hidden; isolation: isolate;
+    background: radial-gradient(130% 42% at 50% -6%, var(--bg-glow), var(--bg) 58%);
+    color: var(--ink); display: flex; flex-direction: column;
+    --serif: "Noto Serif", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+    --mono: "Roboto Mono", "SF Mono", "JetBrains Mono", Consolas, monospace;
+    --fs: 1;
+    transition: background 0.3s ease, color 0.25s ease;
+  }
+  .phone-screen[data-scale="1"]    { --fs: 1; }
+  .phone-screen[data-scale="1.15"] { --fs: 1.15; }
+  .phone-screen[data-scale="1.3"]  { --fs: 1.3; }
+
+  .frozen-anim *, .frozen-anim *::before, .frozen-anim *::after { animation-play-state: paused !important; }
+
+  /* Type scale driven by --fs */
+  .t-xs   { font-size: calc(var(--fs) * 11px); }
+  .t-meta { font-size: calc(var(--fs) * 12px); }
+  .t-sm   { font-size: calc(var(--fs) * 13px); }
+  .t-body { font-size: calc(var(--fs) * 14.5px); }
+  .t-src  { font-size: calc(var(--fs) * 17.5px); font-family: var(--serif); line-height: 1.44; }
+  .t-tgt  { font-size: calc(var(--fs) * 18.5px); line-height: 1.54; font-weight: 500; }
+  .t-head { font-size: calc(var(--fs) * 26px); font-family: var(--serif); line-height: 1.16; }
+
+  /* Status Bar & Dynamic Island */
+  .sys-bar {
+    padding: 13px 26px 6px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 600; color: rgb(var(--ink-rgb) / 0.86); flex-shrink: 0; position: relative; z-index: 30;
+  }
+  .sys-island {
+    width: 96px; height: 24px; border-radius: 999px; background: #000;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .sys-right { display: flex; align-items: center; gap: 6px; font-size: 11px; opacity: 0.85; }
+  .sys-batt { width: 20px; height: 10px; border-radius: 3px; border: 1px solid rgb(var(--ink-rgb) / 0.5); padding: 1.5px; }
+  .sys-batt i { display: block; width: 100%; height: 100%; background: rgb(var(--ink-rgb) / 0.88); border-radius: 1.5px; }
+
+  /* ==================== LAYER 1 & LAYER 2 ULTRA-THIN TOP BARS ==================== */
+  .nav-layer1 {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 14px 6px; min-height: 44px; flex-shrink: 0; z-index: 25;
+  }
+  .nav-seg {
+    flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 3px; border-radius: 999px;
+    background: rgb(var(--ink-rgb) / 0.055);
+    border: 1px solid rgb(var(--ink-rgb) / 0.09);
+  }
+  .nav-tab {
+    min-height: 36px; padding: 0 6px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    font-size: calc(min(var(--fs), 1.18) * 12.5px); font-weight: 500;
+    color: rgb(var(--ink-rgb) / 0.62); transition: all 0.2s ease; white-space: nowrap; overflow: hidden;
+  }
+  .nav-tab.active {
+    background: var(--s3); color: var(--ink); font-weight: 600;
+    box-shadow: inset 0 0 0 1px rgb(var(--ink-rgb) / 0.12);
+  }
+  [data-theme="daylight"] .nav-tab.active {
+    background: #FFFFFF; box-shadow: 0 2px 6px rgba(15,23,42,0.08), inset 0 0 0 1px rgb(var(--ink-rgb) / 0.08);
+  }
+  .bg-rec-badge {
+    display: none; align-items: center; gap: 3px;
+    font-family: var(--mono); font-size: 10px; font-weight: 600;
+    color: var(--warm); letter-spacing: -0.02em;
+  }
+  .bg-rec-badge.show { display: inline-flex; }
+  .bg-rec-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--warm); animation: dk-pulse 1.4s ease-in-out infinite; }
+
+  .top-icon-slot {
+    width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgb(var(--ink-rgb) / 0.055); border: 1px solid rgb(var(--ink-rgb) / 0.10);
+    color: var(--ink); transition: background 0.15s ease;
+  }
+  .top-icon-slot:active { background: rgb(var(--ink-rgb) / 0.14); }
+
+  /* Layer 2: Only on Live tab */
+  .nav-layer2 {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 2px 14px 8px; min-height: 40px; flex-shrink: 0;
+    border-bottom: 1px solid rgb(var(--ink-rgb) / 0.06);
+  }
+  .l2-pill {
+    min-height: 32px; padding: 0 10px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 6px;
+    background: rgb(var(--ink-rgb) / 0.05); border: 1px solid rgb(var(--ink-rgb) / 0.10);
+    font-size: calc(min(var(--fs), 1.18) * 11.5px); font-weight: 500;
+    color: rgb(var(--ink-rgb) / 0.88); white-space: nowrap;
+  }
+  .l2-lang {
+    border-color: rgb(var(--accent-rgb) / 0.34); background: rgb(var(--accent-rgb) / 0.10); color: var(--accent); font-weight: 600;
+  }
+
+  /* ==================== TAB PANES ==================== */
+  .tab-pane { flex: 1; min-height: 0; display: none; flex-direction: column; position: relative; }
+  .tab-pane.active { display: flex; }
+
+  /* ==================== TAB 1: LIVE STAGE + TAP-TO-LOOKUP ==================== */
+  .pins-strip {
+    display: flex; align-items: center; gap: 6px; padding: 8px 14px 4px;
+    overflow-x: auto; flex-shrink: 0;
+  }
+  .ent-pill {
+    display: inline-flex; align-items: baseline; gap: 5px; padding: 4px 10px; border-radius: 999px;
+    font-family: var(--mono); font-size: calc(min(var(--fs), 1.15) * 11.5px); white-space: nowrap;
+    border: 1px solid rgb(var(--ink-rgb) / 0.14); background: rgb(var(--ink-rgb) / 0.04);
+  }
+  .ent-pill.week { border-color: rgb(var(--accent-rgb) / 0.36); color: var(--accent); }
+  .ent-pill.amt  { border-color: rgb(var(--accent-rgb) / 0.24); background: rgb(var(--accent-rgb) / 0.11); color: var(--accent); }
+
+  .live-stream {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 10px 18px 168px;
+    display: flex; flex-direction: column; gap: 16px;
+  }
+  .utt-past { opacity: 0.48; padding: 2px 2px; }
+  .utt-hero {
+    padding: 14px 14px 15px; border-radius: 20px;
+    background: var(--s1); border: 1px solid rgb(var(--ink-rgb) / 0.09);
+    box-shadow: var(--shadow-soft);
+  }
+  .utt-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 8px; font-size: 11px; color: rgb(var(--ink-rgb) / 0.50);
+  }
+  .tap-hint-pill {
+    padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 500;
+    background: rgb(var(--accent-rgb) / 0.12); color: var(--accent); border: 1px solid rgb(var(--accent-rgb) / 0.25);
+  }
+  .tap-word {
+    display: inline; border-radius: 5px; padding: 1px 2px; margin: 0 -1px;
+    transition: background 0.15s ease, color 0.15s ease; cursor: pointer;
+    border-bottom: 1px dashed rgb(var(--accent-rgb) / 0.45);
+  }
+  .tap-word:hover, .tap-word.selected {
+    background: rgb(var(--accent-rgb) / 0.22); color: var(--ink);
+    border-bottom-color: var(--accent);
+  }
+  .utt-live {
+    padding: 12px 14px; border-radius: 18px;
+    background: rgb(var(--ink-rgb) / 0.03); border: 1px solid rgb(var(--ink-rgb) / 0.06);
+  }
+
+  /* SilkOrb Dock (Exact 78dp Acoustic Instrument Style) */
+  .silk-dock {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 20;
+    padding: 16px 14px 20px;
+    background: linear-gradient(to bottom, transparent 0%, var(--bg) 28%, var(--bg) 100%);
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .rms-hairline {
+    width: 58%; height: 2px; border-radius: 99px; position: relative; overflow: hidden;
+    background: rgb(var(--ink-rgb) / 0.08); margin-bottom: 14px;
+  }
+  .rms-hairline i {
+    position: absolute; top: 0; bottom: 0; left: 50%; transform: translateX(-50%);
+    width: var(--rms-w, 38%); background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    transition: width 0.14s ease;
+  }
+  .dock-grid {
+    width: 100%; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;
+  }
+  .dock-wing {
+    min-height: 48px; padding: 6px 6px; border-radius: 16px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    transition: background 0.15s ease;
+  }
+  .dock-wing:active { background: rgb(var(--ink-rgb) / 0.06); }
+  .wing-glyph { font-family: var(--serif); font-size: calc(var(--fs) * 19px); line-height: 1; color: rgb(var(--ink-rgb) / 0.90); }
+  .wing-label { font-size: calc(min(var(--fs), 1.18) * 11.5px); color: rgb(var(--ink-rgb) / 0.56); letter-spacing: 0.04em; text-align: center; }
+
+  @keyframes dk-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @keyframes dk-pulse { 0%, 100% { opacity: 0.95; transform: scale(1); } 50% { opacity: 0.35; transform: scale(1.25); } }
+  @keyframes dk-orb-breathe { 0%, 100% { transform: scale(0.985); } 50% { transform: scale(1.022); } }
+
+  .orb-btn {
+    position: relative; width: 78px; height: 78px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    transition: transform 0.32s cubic-bezier(0.22, 1.45, 0.36, 1);
+  }
+  .orb-btn:active { transform: scale(0.90); transition-duration: 0.09s; }
+  .orb-halo {
+    position: absolute; inset: -16px; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle, rgb(var(--accent-rgb) / 0.32), rgb(var(--accent-rgb) / 0.08) 46%, transparent 72%);
+    animation: dk-orb-breathe 4.6s ease-in-out infinite;
+  }
+  .orb-arc {
+    position: absolute; inset: -5px; border-radius: 50%; pointer-events: none;
+    border: 1.25px solid transparent;
+    border-top-color: rgb(var(--accent-rgb) / 0.72);
+    border-bottom-color: rgba(255,255,255,0.24);
+    animation: dk-spin 6.5s linear infinite;
+  }
+  .orb-btn[data-mode="idle"] .orb-arc { opacity: 0.28; animation-duration: 38s; }
+  .orb-btn[data-mode="paused"] .orb-arc { opacity: 0.45; border-color: var(--orb-pause); animation: none; }
+  .orb-core {
+    position: relative; width: 78px; height: 78px; border-radius: 50%; overflow: hidden;
+    background: var(--orb-base); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.14), 0 10px 26px rgba(0,0,0,0.45);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .orb-sweep {
+    position: absolute; inset: -35%; pointer-events: none;
+    background: conic-gradient(from 0deg, var(--orb-base) 0deg, var(--orb-k3) 58deg, var(--orb-k2) 115deg, var(--orb-k4) 150deg, var(--orb-k2) 180deg, var(--orb-k3) 238deg, var(--orb-base) 295deg, var(--orb-k3) 330deg, var(--orb-base) 360deg);
+    animation: dk-spin 6.5s linear infinite; opacity: 0.96;
+  }
+  .orb-btn[data-mode="idle"] .orb-sweep { opacity: 0.56; animation-duration: 42s; }
+  .orb-btn[data-mode="paused"] .orb-sweep { opacity: 0.42; animation-duration: 64s; }
+  .orb-vignette {
+    position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 50% 42%, rgb(var(--ink-rgb) / 0.02) 38%, rgba(0,0,0,0.58) 100%),
+                radial-gradient(circle at 50% 50%, var(--orb-base) 0%, transparent 62%);
+  }
+  .orb-glyph { position: relative; z-index: 2; display: flex; align-items: center; justify-content: center; gap: 3.5px; color: var(--orb-glyph); }
+  .orb-bar { width: 3px; border-radius: 2px; background: var(--orb-glyph); transition: height 0.14s ease; }
+
+  /* ==================== TAB 2: DICTIONARY WORKBENCH ==================== */
+  .dict-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 14px 28px; display: flex; flex-direction: column; gap: 12px; }
+  .search-box {
+    display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; min-height: 46px;
+    border-radius: 16px; background: var(--s1); border: 1px solid rgb(var(--ink-rgb) / 0.13);
+  }
+  .search-input {
+    flex: 1; min-width: 0; background: transparent; border: 0; outline: 0; color: var(--ink);
+    font-size: calc(var(--fs) * 14px);
+  }
+  .search-input::placeholder { color: rgb(var(--ink-rgb) / 0.40); }
+  .search-act-btn {
+    min-height: 36px; padding: 0 10px; border-radius: 11px;
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500;
+    background: rgb(var(--accent-rgb) / 0.13); border: 1px solid rgb(var(--accent-rgb) / 0.28); color: var(--accent);
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .clear-btn {
+    width: 32px; height: 32px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    color: rgb(var(--ink-rgb) / 0.55); font-size: 13px;
+  }
+
+  .filter-row { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+  .chip {
+    min-height: 34px; padding: 4px 11px; border-radius: 999px; font-size: calc(min(var(--fs), 1.15) * 12px); font-weight: 500;
+    background: rgb(var(--ink-rgb) / 0.045); border: 1px solid rgb(var(--ink-rgb) / 0.09); color: rgb(var(--ink-rgb) / 0.72);
+    white-space: nowrap; flex-shrink: 0; transition: all 0.15s ease;
+  }
+  .chip.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+
+  .demo-query-strip {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 11px; border-radius: 16px;
+    background: var(--s1); border: 1px solid rgb(var(--ink-rgb) / 0.07);
+  }
+  .q-chip {
+    min-height: 32px; padding: 4px 9px; border-radius: 10px; font-size: 11.5px;
+    background: rgb(var(--ink-rgb) / 0.045); border: 1px solid rgb(var(--ink-rgb) / 0.10); color: rgb(var(--ink-rgb) / 0.88);
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .q-chip:hover { border-color: rgb(var(--accent-rgb) / 0.45); }
+  .q-chip b { color: var(--accent); font-weight: 600; }
+
+  .dual-entry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .entry-tile {
+    padding: 13px 12px; border-radius: 18px; text-align: left; min-height: 92px;
+    background: var(--s1); border: 1px solid rgb(var(--ink-rgb) / 0.09);
+    display: flex; flex-direction: column; justify-content: space-between; gap: 6px;
+    transition: border-color 0.18s ease, transform 0.14s ease;
+  }
+  .entry-tile:active { transform: scale(0.98); }
+  .entry-tile.highlight { border-color: rgb(var(--accent-rgb) / 0.34); background: linear-gradient(160deg, var(--s2), var(--s1)); }
+  .tile-num { font-family: var(--mono); font-size: 20px; font-weight: 600; color: var(--accent); }
+  .tile-title { font-size: calc(var(--fs) * 13px); font-weight: 600; color: var(--ink); line-height: 1.3; }
+  .tile-sub { font-size: 11px; color: rgb(var(--ink-rgb) / 0.56); line-height: 1.35; }
+
+  .card {
+    padding: 13px 14px; border-radius: 18px; background: var(--s1);
+    border: 1px solid rgb(var(--ink-rgb) / 0.08);
+  }
+  .sec-hd {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 600; color: rgb(var(--ink-rgb) / 0.62); letter-spacing: 0.03em;
+  }
+
+  /* Danish Gender Badges (Cold Cyan en vs Warm Amber et) */
+  .g-badge {
+    display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .g-en { color: var(--en-gender); border: 1px solid color-mix(in srgb, var(--en-gender) 52%, transparent); background: color-mix(in srgb, var(--en-gender) 12%, transparent); }
+  .g-et { color: var(--et-gender); border: 1px solid color-mix(in srgb, var(--et-gender) 52%, transparent); background: color-mix(in srgb, var(--et-gender) 12%, transparent); }
+  .g-pos { color: rgb(var(--ink-rgb) / 0.72); border: 1px solid rgb(var(--ink-rgb) / 0.14); background: rgb(var(--ink-rgb) / 0.04); font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 999px; }
+
+  /* Compound / Affix Decomposer Banner */
+  .decomp-box {
+    padding: 10px 12px; border-radius: 14px;
+    background: rgb(var(--accent-rgb) / 0.08); border: 1px solid rgb(var(--accent-rgb) / 0.24);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .decomp-parts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .decomp-seg {
+    padding: 3px 8px; border-radius: 8px; font-size: 12px;
+    background: var(--s2); border: 1px solid rgb(var(--ink-rgb) / 0.12); color: var(--ink);
+  }
+  .decomp-seg small { color: var(--accent); margin-left: 4px; }
+
+  /* Result List Item */
+  .res-row {
+    width: 100%; text-align: left; padding: 12px 13px; border-radius: 16px;
+    background: var(--s1); border: 1px solid rgb(var(--ink-rgb) / 0.08);
+    display: flex; flex-direction: column; gap: 5px; min-height: 44px;
+  }
+  .res-row:hover { border-color: rgb(var(--accent-rgb) / 0.35); }
+
+  /* ==================== SUBVIEWS / SHEETS INSIDE PHONE ==================== */
+  .subview {
+    position: absolute; inset: 0; z-index: 40;
+    background: radial-gradient(120% 42% at 50% -6%, var(--bg-glow), var(--bg) 56%);
+    display: none; flex-direction: column;
+  }
+  .subview.open { display: flex; }
+  .sub-top {
+    padding: 46px 14px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    border-bottom: 1px solid rgb(var(--ink-rgb) / 0.07); flex-shrink: 0;
+  }
+  .back-btn {
+    min-height: 40px; padding: 0 12px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 500;
+    background: rgb(var(--ink-rgb) / 0.055); border: 1px solid rgb(var(--ink-rgb) / 0.10); color: var(--ink);
+  }
+
+  /* Half-sheet Drawer inside phone */
+  .sheet-backdrop {
+    position: absolute; inset: 0; z-index: 50; background: rgba(0,0,0,0.58);
+    display: none; flex-direction: column; justify-content: flex-end;
+  }
+  .sheet-backdrop.open { display: flex; }
+  .sheet-panel {
+    max-height: 82%; overflow-y: auto; border-radius: 26px 26px 0 0; padding: 12px 16px 26px;
+    background: var(--s1); border-top: 1px solid rgb(var(--ink-rgb) / 0.14);
+    box-shadow: 0 -20px 50px rgba(0,0,0,0.65); display: flex; flex-direction: column; gap: 12px;
+  }
+  .sheet-grabber { width: 38px; height: 4px; border-radius: 99px; background: rgb(var(--ink-rgb) / 0.22); margin: 0 auto 2px; }
+
+  /* COR Inflection Table */
+  .cor-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+  .cor-table th, .cor-table td {
+    padding: 7px 8px; text-align: left; border-bottom: 1px solid rgb(var(--ink-rgb) / 0.07);
+  }
+  .cor-table th { color: rgb(var(--ink-rgb) / 0.50); font-weight: 500; font-size: 11px; }
+  .cor-table td.form { font-family: var(--serif); font-size: 14px; color: var(--ink); font-weight: 600; }
+
+  /* ==================== 3D FLIP FLASHCARD (ZERO-ALLOC rotateY) ==================== */
+  .fc-stage { perspective: 1200px; flex: 1; min-height: 320px; position: relative; }
+  .fc-card {
+    width: 100%; height: 100%; min-height: 340px; position: relative;
+    transform-style: preserve-3d; transition: transform 0.56s cubic-bezier(0.22, 1.15, 0.36, 1);
+    cursor: pointer;
+  }
+  .fc-card.flipped { transform: rotateY(180deg); }
+  .fc-face {
+    position: absolute; inset: 0; backface-visibility: hidden; -webkit-backface-visibility: hidden;
+    border-radius: 24px; padding: 20px 18px;
+    background: linear-gradient(165deg, var(--s2), var(--s1));
+    border: 1px solid rgb(var(--ink-rgb) / 0.12); box-shadow: var(--shadow-soft);
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .fc-back { transform: rotateY(180deg); }
+  .srs-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; flex-shrink: 0; }
+  .srs-btn {
+    min-height: 50px; padding: 6px 4px; border-radius: 15px; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 2px; border: 1px solid rgb(var(--ink-rgb) / 0.12);
+    background: var(--s1); transition: transform 0.12s ease;
+  }
+  .srs-btn:active { transform: scale(0.96); }
+  .srs-again { border-color: rgb(var(--warm-rgb) / 0.45); color: var(--warm); }
+  .srs-hard  { border-color: rgb(var(--ink-rgb) / 0.22); color: var(--ink); }
+  .srs-good  { border-color: rgb(var(--ok-rgb) / 0.48); background: rgb(var(--ok-rgb) / 0.12); color: var(--ok); }
+
+  /* ==================== OCR INTERACTIVE BOUNDING BOXES ==================== */
+  .ocr-canvas-box {
+    position: relative; border-radius: 18px; overflow: hidden;
+    border: 1px solid rgb(var(--ink-rgb) / 0.14); background: #14181d;
+  }
+  .ocr-bbox {
+    position: absolute; border-radius: 6px;
+    border: 1.5px solid rgba(178, 192, 204, 0.58); background: rgba(178, 192, 204, 0.11);
+    transition: all 0.16s ease; cursor: pointer;
+  }
+  .ocr-bbox:hover { border-color: #ffffff; background: rgba(255,255,255,0.18); }
+  .ocr-bbox.selected {
+    border: 2px solid var(--accent); background: rgb(var(--accent-rgb) / 0.26);
+    box-shadow: 0 0 0 3px rgb(var(--accent-rgb) / 0.22);
+  }
+
+  /* ==================== ACTION_PROCESS_TEXT SYSTEM POPUP SIMULATION ==================== */
+  .ext-browser-bg {
+    position: absolute; inset: 0; z-index: 60;
+    background: linear-gradient(175deg, #1b222c 0%, #10141a 100%);
+    color: #eef2f6; display: none; flex-direction: column; padding: 48px 16px 20px;
+  }
+  .ext-browser-bg.open { display: flex; }
+  .ext-highlight {
+    background: rgba(56, 189, 248, 0.30); border-radius: 4px; padding: 1px 3px;
+    border-bottom: 2px solid #7dd3fc; cursor: pointer;
+  }
+  .ext-menu-pill {
+    display: inline-flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 12px;
+    background: #222933; border: 1px solid rgba(255,255,255,0.14); font-size: 12px;
+    box-shadow: 0 10px 24px rgba(0,0,0,0.5); width: fit-content;
+  }
+  .process-text-card {
+    margin-top: auto; border-radius: 24px; padding: 16px;
+    background: var(--s1); border: 1px solid rgb(var(--accent-rgb) / 0.35);
+    color: var(--ink); box-shadow: 0 24px 60px rgba(0,0,0,0.72);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+
+  /* ==================== RIGHT SPEC PANEL ==================== */
+  .spec-panel { display: flex; flex-direction: column; gap: 14px; }
+  .spec-card {
+    border-radius: 18px; padding: 16px; background: #101318;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .spec-card h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: #eceff2; }
+  .spec-card p, .spec-card li { font-size: 12.5px; line-height: 1.55; color: #96a2ae; margin: 0; }
+  .spec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 640px) { .spec-grid { grid-template-columns: 1fr; } }
+  .spec-item {
+    padding: 10px 12px; border-radius: 12px; background: #0a0c0f; border: 1px solid rgba(255,255,255,0.06);
+  }
+  .spec-item b { display: block; font-size: 12.5px; color: #d8e1ea; margin-bottom: 3px; }
+  .code-tag {
+    font-family: "Roboto Mono", Consolas, monospace; font-size: 11px;
+    padding: 1px 5px; border-radius: 5px; background: rgba(178,192,204,0.12); color: #b2c0cc;
+  }
+
+  /* Toast */
+  .toast-bar {
+    position: absolute; left: 16px; right: 16px; bottom: 92px; z-index: 75;
+    padding: 9px 14px; border-radius: 12px; font-size: 12px; font-weight: 500;
+    background: var(--s3); color: var(--ink); border: 1px solid rgb(var(--accent-rgb) / 0.35);
+    box-shadow: 0 12px 28px rgba(0,0,0,0.45);
+    opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.22s ease;
+    text-align: center;
+  }
+  .toast-bar.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+  <!-- ==================== GLOBAL WORKBENCH CONTROLLER ==================== -->
+  <header class="wb-header">
+    <div class="wb-wrap">
+      <div class="wb-row">
+        <div class="wb-brand">
+          <div class="wb-logo">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#b2c0cc" stroke-width="1.9" stroke-linecap="round">
+              <path d="M4 19V5a2 2 0 0 1 2-2h12v16H6a2 2 0 0 0-2 2Z"/><path d="M8 7h6M8 11h4"/><circle cx="15" cy="13" r="2.2"/>
+            </svg>
+          </div>
+          <div>
+            <div class="wb-title">DKApp P6 · 丹英中离线词典工作台 / SRS 原声闪卡 / OCR 框选查词</div>
+            <div class="wb-sub">基线 Commit <span class="code-tag">e6c0f13</span> · 零外部依赖单文件交互样机 · OPPO Find X9 Ultra (1440×3168) 适配</div>
+          </div>
+        </div>
+
+        <div class="wb-ctrl-group">
+          <!-- 3 Themes -->
+          <div class="wb-seg" role="group" aria-label="Theme">
+            <button type="button" class="wb-btn active" data-set-theme="titanium">① 北极冷钛</button>
+            <button type="button" class="wb-btn" data-set-theme="obsidian_gold">② 曜石暖金</button>
+            <button type="button" class="wb-btn" data-set-theme="daylight">③ 户外日光</button>
+          </div>
+
+          <!-- Zero-restart CN/EN Switch -->
+          <div class="wb-seg" role="group" aria-label="Language">
+            <button type="button" class="wb-btn active" data-set-lang="zh">简体中文</button>
+            <button type="button" class="wb-btn" data-set-lang="en">English</button>
+          </div>
+
+          <!-- System Font Scale 1.0x / 1.15x / 1.3x -->
+          <div class="wb-seg" role="group" aria-label="Font Scale">
+            <button type="button" class="wb-btn active" data-set-scale="1">1.0×</button>
+            <button type="button" class="wb-btn" data-set-scale="1.15">1.15×</button>
+            <button type="button" class="wb-btn" data-set-scale="1.3">1.3×</button>
+          </div>
+
+          <!-- Background Recording Simulation -->
+          <button type="button" id="wbBgRecBtn" class="wb-pill-toggle">
+            <span class="wb-dot"></span>
+            <span id="wbBgRecText">后台收音：关</span>
+          </button>
+
+          <!-- Screen-Off Freeze Simulation -->
+          <button type="button" id="wbFrozenBtn" class="wb-pill-toggle">
+            <span>息屏冻帧</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 6 Core Scenarios Quick Jump Strip -->
+      <div class="wb-scene-strip">
+        <span style="font-size:11.5px; color:#7d8996; margin-right:4px;">6 大核心场景直达：</span>
+        <button type="button" class="wb-scene-btn active" data-jump="live-tap">① 听译主舞台 + 点词短语吸附</button>
+        <button type="button" class="wb-scene-btn" data-jump="dict-home">② 词典工作台 + 4 组智搜</button>
+        <button type="button" class="wb-scene-btn" data-jump="entry-detail">③ 词条百科 + COR 变位矩阵</button>
+        <button type="button" class="wb-scene-btn" data-jump="srs-cards">④ SRS 3D 闪卡 + 原声切片对比</button>
+        <button type="button" class="wb-scene-btn" data-jump="ocr-lookup">⑤ 拍图 OCR 菜单/配料框选</button>
+        <button type="button" class="wb-scene-btn" data-jump="process-text">⑥ 全局划词透明窗 (PROCESS_TEXT)</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN WORKBENCH ==================== -->
+  <main class="main-grid">
+
+    <!-- LEFT: MOBILE PHONE VIEWPORT -->
+    <section class="phone-wrap">
+      <div class="phone-bezel dk-theme" id="phoneBezel" data-theme="titanium">
+        <div class="phone-screen dk-theme" id="phoneScreen" data-theme="titanium" data-scale="1">
+
+          <!-- System Status Bar -->
+          <div class="sys-bar">
+            <span class="tabular">04:01</span>
+            <div class="sys-island"></div>
+            <div class="sys-right">
+              <span data-i18n="offlineChip">离线</span>
+              <div class="sys-batt"><i></i></div>
+            </div>
+          </div>
+
+          <!-- LAYER 1: SINGLE-ROW PRIMARY NAV (≥42dp) + DYNAMIC SINGLE RIGHT ICON -->
+          <div class="nav-layer1">
+            <nav class="nav-seg" aria-label="Primary Tabs">
+              <button type="button" class="nav-tab active" data-tab="live">
+                <span data-i18n="tabLive">听译</span>
+                <span id="bgRecBadge" class="bg-rec-badge"><span class="bg-rec-dot"></span><span id="bgRecTimer">02:18</span></span>
+              </button>
+              <button type="button" class="nav-tab" data-tab="dict">
+                <span data-i18n="tabDict">词典</span>
+              </button>
+              <button type="button" class="nav-tab" data-tab="history">
+                <span data-i18n="tabHistory">历史</span>
+              </button>
+            </nav>
+
+            <!-- Single Right Action Icon: 🔍 on Live, ⚙ on Dict/History -->
+            <button type="button" id="topRightIconBtn" class="top-icon-slot" title="Spotlight / Settings">
+              <svg id="iconSearchSvg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+              </svg>
+              <svg id="iconGearSvg" style="display:none" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+              </svg>
+            </button>
+          </div>
+
+          <!-- ==================== TAB 1: LIVE STAGE ==================== -->
+          <div id="pane-live" class="tab-pane active">
+            <!-- LAYER 2: 4-Element Live Status Row -->
+            <div class="nav-layer2">
+              <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+                <button type="button" id="l2SourceBtn" class="l2-pill">
+                  <span style="width:6px;height:6px;border-radius:50%;background:var(--ok);"></span>
+                  <span id="l2SourceText" data-i18n="l2MicDaily">麦克风 · 日常</span>
+                </button>
+                <button type="button" id="l2PairBtn" class="l2-pill l2-lang">
+                  <span id="l2PairText">丹 → 中</span><span>▾</span>
+                </button>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <button type="button" id="l2PipBtn" class="l2-pill">PiP</button>
+                <button type="button" id="l2MoreBtn" class="l2-pill">⋯</button>
+              </div>
+            </div>
+
+            <!-- Deterministic Pinned Entities -->
+            <div class="pins-strip no-scroll">
+              <span class="ent-pill">14:30 <small style="opacity:.7">halv tre</small></span>
+              <span class="ent-pill week">uge 49</span>
+              <span class="ent-pill amt">94 DKK <small style="opacity:.78">≈¥99</small></span>
+            </div>
+
+            <!-- Editorial Subtitle Stream with Tap-to-Lookup -->
+            <div class="live-stream no-scroll" id="liveStreamList">
+              <div class="utt-past">
+                <div class="utt-meta"><span class="tabular">00:41 – 00:48</span></div>
+                <div class="t-body" style="font-family:var(--serif); color:rgb(var(--ink-rgb)/0.85);">Har du dit Rejsekort med i dag?</div>
+                <div class="t-sm" style="margin-top:3px; color:rgb(var(--ink-rgb)/0.72);">你今天带交通卡了吗？</div>
+              </div>
+
+              <!-- HERO UTTERANCE WITH PHRASE & WORD TAP TARGETS -->
+              <article class="utt-hero" id="heroLiveCard">
+                <div class="utt-meta">
+                  <span><strong style="color:var(--accent);font-weight:600;" data-i18n="finalizedTag">定稿</strong> · <span class="tabular">01:14 – 01:17</span></span>
+                  <span class="tap-hint-pill" data-i18n="tapHint">轻触词句即查</span>
+                </div>
+
+                <div class="t-src" style="color:rgb(var(--ink-rgb)/0.92);">
+                  Vi <button type="button" class="tap-word" data-lookup="gå" data-ctx="Vi tager toget i stedet for bussen ved Øresundsbroen.">tager</button>
+                  <button type="button" class="tap-word" data-lookup="tog" data-ctx="Vi tager toget i stedet for bussen ved Øresundsbroen.">toget</button>
+                  <button type="button" class="tap-word" data-lookup="i stedet for" data-word="stedet" data-ctx="Vi tager toget i stedet for bussen ved Øresundsbroen.">i stedet for</button>
+                  bussen ved
+                  <button type="button" class="tap-word" data-lookup="bro" data-word="Øresundsbroen" data-ctx="Vi tager toget i stedet for bussen ved Øresundsbroen.">Øresundsbroen</button>.
+                </div>
+
+                <div class="t-tgt" style="margin-top:8px; color:var(--ink);">
+                  我们改乘
+                  <button type="button" class="tap-word" data-lookup="tog" data-ctx="我们改乘火车而不是巴士去厄勒海峡大桥。">火车</button>
+                  <button type="button" class="tap-word" data-lookup="i stedet for" data-word="而不是" data-ctx="我们改乘火车而不是巴士去厄勒海峡大桥。">而不是</button>
+                  巴士去厄勒海峡大桥。
+                </div>
+
+                <div style="margin-top:9px; display:flex; flex-wrap:wrap; gap:6px;">
+                  <span class="ent-pill week">Øresundsbroen · 术语命中</span>
+                </div>
+              </article>
+
+              <!-- Secondary English Utterance -->
+              <article class="utt-past" style="opacity:0.78;">
+                <div class="utt-meta"><span class="tabular">01:28 – 01:33</span><span>EN → ZH</span></div>
+                <div class="t-body" style="font-family:var(--serif);">
+                  Let's grab a <button type="button" class="tap-word" data-lookup="sandwich" data-ctx="Let's grab a sandwich before the train departs.">sandwich</button> before the train departs.
+                </div>
+                <div class="t-sm" style="margin-top:3px;">火车发车前我们先买个三明治吧。</div>
+              </article>
+
+              <!-- Live Streaming Draft -->
+              <div class="utt-live">
+                <div class="utt-meta" style="margin-bottom:4px;">
+                  <span style="color:var(--accent); font-weight:600;" data-i18n="liveStreamingTag">实时流式 · 白字稳态 / 灰字尾段</span>
+                </div>
+                <div class="t-body" style="font-family:var(--serif);">
+                  <span style="color:var(--ink);">Næste afgang mod København H </span><span style="color:rgb(var(--ink-rgb)/0.44);">kører fra spor fire om…</span>
+                </div>
+                <div class="t-sm" style="margin-top:4px; color:rgb(var(--ink-rgb)/0.75);">
+                  下一班开往哥本哈根中央车站的列车在四号站台…
+                </div>
+              </div>
+            </div>
+
+            <!-- 78dp SilkOrb Bottom Dock (Never stacked with a second bottom bar) -->
+            <div class="silk-dock">
+              <div class="rms-hairline"><i id="rmsBar"></i></div>
+              <div class="dock-grid">
+                <button type="button" id="dockLeftWing" class="dock-wing">
+                  <span class="wing-glyph">8″</span>
+                  <span class="wing-label" data-i18n="dockSlow">慢放救急</span>
+                </button>
+
+                <div style="display:flex; flex-direction:column; align-items:center; gap:6px;">
+                  <span class="tabular t-meta" id="orbTimerLabel" style="color:rgb(var(--ink-rgb)/0.76);">02:18 · <span id="orbModeWord" data-i18n="modeListening">聆听中</span></span>
+                  <button type="button" id="silkOrbBtn" class="orb-btn" data-mode="listening" aria-label="SilkOrb">
+                    <span class="orb-halo"></span>
+                    <span class="orb-arc"></span>
+                    <span class="orb-core">
+                      <span class="orb-sweep"></span>
+                      <span class="orb-vignette"></span>
+                      <span class="orb-glyph" id="orbGlyph">
+                        <span class="orb-bar" style="height:8px"></span>
+                        <span class="orb-bar" style="height:16px"></span>
+                        <span class="orb-bar" style="height:11px"></span>
+                        <span class="orb-bar" style="height:18px"></span>
+                      </span>
+                    </span>
+                  </button>
+                </div>
+
+                <button type="button" id="dockRightWing" class="dock-wing">
+                  <span class="wing-glyph">”</span>
+                  <span class="wing-label" id="dockPromptLabel" data-i18n="dockPromptDa">说丹麦语 · 提词</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== TAB 2: DICTIONARY WORKBENCH ==================== -->
+          <div id="pane-dict" class="tab-pane">
+            <div class="dict-scroll no-scroll" id="dictScrollArea">
+
+              <!-- Search Input with Clear & Embedded Camera OCR Button -->
+              <div class="search-box">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="opacity:.5; flex-shrink:0;">
+                  <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+                </svg>
+                <input id="dictSearchInput" type="text" class="search-input" placeholder="搜丹/英/中、变位 gik、无重音 smorrebrod…" />
+                <button type="button" id="dictClearBtn" class="clear-btn" style="display:none;" title="清空">✕</button>
+                <button type="button" id="btnOpenOcr" class="search-act-btn">
+                  <span>📷</span><span data-i18n="ocrBtnLabel">拍图识词</span>
+                </button>
+              </div>
+
+              <!-- 4 Scope Filter Capsules -->
+              <div class="filter-row no-scroll">
+                <button type="button" class="chip active" data-dict-scope="all" data-i18n="scopeAll">全部</button>
+                <button type="button" class="chip" data-dict-scope="da" data-i18n="scopeDa">丹麦语</button>
+                <button type="button" class="chip" data-dict-scope="en" data-i18n="scopeEn">英语</button>
+                <button type="button" class="chip" data-dict-scope="vocab" data-i18n="scopeVocab">生词本 (48)</button>
+              </div>
+
+              <!-- 4 One-Tap Multi-Dimensional Query Demo Chips -->
+              <div class="demo-query-strip">
+                <div style="width:100%; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:rgb(var(--ink-rgb)/0.55); margin-bottom:2px;">
+                  <span data-i18n="smartSearchTitle">4 维智搜演示（点击或直接输入）</span>
+                  <button type="button" id="btnResetDictEmpty" style="color:var(--accent); font-size:11px;">回空态工作台</button>
+                </div>
+                <button type="button" class="q-chip" data-query="gik">① 变位 <b>gik</b>→gå</button>
+                <button type="button" class="q-chip" data-query="smorrebrod">② 容错 <b>smorrebrod</b></button>
+                <button type="button" class="q-chip" data-query="三明治">③ CJK <b>三明治</b></button>
+                <button type="button" class="q-chip" data-query="lufthavnsbus">④ 复合 <b>lufthavnsbus</b></button>
+                <button type="button" class="q-chip" data-query="laktosefri">⑤ 词缀 <b>laktosefri</b></button>
+              </div>
+
+              <!-- SEARCH RESULTS AREA (Hidden when query is empty & scope != vocab) -->
+              <div id="dictResultsWrap" style="display:none; flex-direction:column; gap:10px;">
+                <div id="decompBanner" class="decomp-box" style="display:none;"></div>
+                <div id="dictResultsList" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+
+              <!-- VOCABULARY NOTEBOOK VIEW (Shown when scope == vocab) -->
+              <div id="dictVocabWrap" style="display:none; flex-direction:column; gap:10px;">
+                <div class="card" style="display:flex; flex-direction:column; gap:9px;">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <span class="t-sm" style="font-weight:600;" id="vocabCountLabel">已勾选 2 词 · 实时同步会议术语</span>
+                    <button type="button" id="btnOpenExportModal" class="chip" style="min-height:30px; padding:2px 10px;">导出 MD/CSV/Anki</button>
+                  </div>
+                  <div style="display:flex; gap:8px;">
+                    <button type="button" id="btnSyncGlossary" class="search-act-btn" style="flex:1; justify-content:center;">✦ 批量同步至 Hy-MT3 术语表</button>
+                    <button type="button" id="btnStartSrsFromVocab" class="chip active" style="min-height:36px;">开始闪卡 (12)</button>
+                  </div>
+                </div>
+                <div id="vocabListBody" style="display:flex; flex-direction:column; gap:8px;"></div>
+              </div>
+
+              <!-- EMPTY WORKBENCH HOME (Shown when query is empty & scope != vocab) -->
+              <div id="dictEmptyHome" style="display:flex; flex-direction:column; gap:12px;">
+                <!-- Top Dual Entry Cards -->
+                <div class="dual-entry-grid">
+                  <button type="button" id="btnStartSrsCard" class="entry-tile highlight">
+                    <div style="display:flex; align-items:center; justify-content:space-between; width:100%;">
+                      <span class="tile-num" id="homeDueNum">12</span>
+                      <span style="font-size:11px; color:var(--accent);">SRS →</span>
+                    </div>
+                    <div>
+                      <div class="tile-title" data-i18n="srsTitle">今日待复习 · 闪卡</div>
+                      <div class="tile-sub" data-i18n="srsSub">含听译原声切片对比</div>
+                    </div>
+                  </button>
+
+                  <button type="button" id="btnOpenVocabCard" class="entry-tile">
+                    <div style="display:flex; align-items:center; justify-content:space-between; width:100%;">
+                      <span class="tile-num" id="homeVocabNum" style="color:var(--ink);">48</span>
+                      <span style="font-size:11px; color:rgb(var(--ink-rgb)/0.55);">Anki .tsv</span>
+                    </div>
+                    <div>
+                      <div class="tile-title" data-i18n="vocabTitle">生词本 · 术语同步</div>
+                      <div class="tile-sub" data-i18n="vocabSub">导出 MD / CSV / Anki</div>
+                    </div>
+                  </button>
+                </div>
+
+                <!-- 5 Practical Danish Scenario Topics -->
+                <div class="card" style="display:flex; flex-direction:column; gap:9px;">
+                  <div class="sec-hd">
+                    <span data-i18n="scenariosTitle">丹麦实战五大场景词单 (92 词)</span>
+                    <span style="font-size:11px; color:var(--accent);" id="activeTopicLabel">🚆 交通 DSB</span>
+                  </div>
+                  <div class="filter-row no-scroll" id="topicTabRow">
+                    <button type="button" class="chip active" data-topic="transport">🚆 交通 DSB</button>
+                    <button type="button" class="chip" data-topic="dining">🍽️ 餐饮菜单</button>
+                    <button type="button" class="chip" data-topic="supermarket">🛒 超市药房</button>
+                    <button type="button" class="chip" data-topic="academic">🎓 学术会议</button>
+                    <button type="button" class="chip" data-topic="medical">🏥 应急医疗</button>
+                  </div>
+                  <div id="topicWordsList" style="display:flex; flex-direction:column; gap:7px;"></div>
+                </div>
+
+                <!-- Recent Lookups -->
+                <div class="card" style="display:flex; flex-direction:column; gap:8px;">
+                  <div class="sec-hd"><span data-i18n="recentTitle">最近查词</span></div>
+                  <div style="display:flex; flex-wrap:wrap; gap:6px;" id="recentChips">
+                    <button type="button" class="q-chip" data-open-entry="i stedet for">i stedet for <small style="opacity:.6">代替</small></button>
+                    <button type="button" class="q-chip" data-open-entry="bro">en bro <small style="opacity:.6">桥</small></button>
+                    <button type="button" class="q-chip" data-open-entry="hygge">en hygge <small style="opacity:.6">惬意</small></button>
+                    <button type="button" class="q-chip" data-open-entry="sandwich">sandwich <small style="opacity:.6">EN</small></button>
+                  </div>
+                </div>
+
+                <!-- External Lexicon DB Status Strip + Missing DB Guide Switch -->
+                <div class="card" style="display:flex; flex-direction:column; gap:8px; padding:11px 13px;">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <div style="display:flex; align-items:center; gap:7px; min-width:0;">
+                      <span id="dbDot" style="width:7px;height:7px;border-radius:50%;background:var(--ok);flex-shrink:0;"></span>
+                      <span id="dbStatusText" class="t-meta tabular" style="color:rgb(var(--ink-rgb)/0.82); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                        dk_lexicon_full.db · 28.5万词 · 19万COR变位就绪
+                      </span>
+                    </div>
+                    <button type="button" id="btnToggleDbState" style="font-size:11px; color:var(--accent); white-space:nowrap; flex-shrink:0;">模拟未导入</button>
+                  </div>
+                  <div id="dbImportGuide" style="display:none; padding:9px 10px; border-radius:12px; background:rgb(var(--warm-rgb)/0.10); border:1px solid rgb(var(--warm-rgb)/0.30); font-size:11.5px; line-height:1.45;">
+                    <div style="font-weight:600; color:var(--warm); margin-bottom:4px;">未检测到外置大词库（当前仅内置 95 词应急表生效）</div>
+                    <div style="color:rgb(var(--ink-rgb)/0.78); margin-bottom:7px;">请通过本地 SAF 导入 <span class="code-tag">dk_lexicon_full.db</span> 或压缩包 <span class="code-tag">.db.gz</span>（纯离线流式解压校验 SHA-256）。</div>
+                    <button type="button" id="btnMockImportDb" class="search-act-btn" style="min-height:32px;">选择本地 .db / .db.gz 文件</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== TAB 3: SESSION HISTORY ==================== -->
+          <div id="pane-history" class="tab-pane">
+            <div class="dict-scroll no-scroll">
+              <div class="sec-hd" style="padding:4px 2px;">
+                <span data-i18n="historyHeading">离线会话归档</span>
+                <span class="tabular" style="font-size:11px;">Room v2 · 100% 本地</span>
+              </div>
+
+              <div id="histCardMeet" class="card" style="display:flex; flex-direction:column; gap:7px;">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                  <span class="t-sm" style="font-weight:600;">厄勒海峡大桥 Q4 交付评审</span>
+                  <span class="g-badge g-en">7B 已精校</span>
+                </div>
+                <div class="t-meta" style="color:rgb(var(--ink-rgb)/0.56);">丹 → 中 · 28:40 · Mads / Sofie / 我(本人)</div>
+                <div class="t-sm" style="padding:8px 10px; border-radius:11px; background:rgb(var(--ink-rgb)/0.04); font-family:var(--serif);">
+                  “Vi tager toget <strong style="color:var(--accent);">i stedet for</strong> bussen ved Øresundsbroen.” <span class="tabular" style="opacity:.6; font-family:var(--mono); font-size:11px;">[01:14–01:17]</span>
+                </div>
+              </div>
+
+              <div class="card" style="display:flex; flex-direction:column; gap:5px;">
+                <div style="display:flex; justify-content:space-between;">
+                  <span class="t-sm" style="font-weight:600;">DSB 哥本哈根通勤问询</span>
+                  <span class="t-meta tabular" style="color:rgb(var(--ink-rgb)/0.5);">04:12</span>
+                </div>
+                <div class="t-meta" style="color:rgb(var(--ink-rgb)/0.56);">丹 → 中 · 1.8B Q8_0 · 含 Rejsekort / halv tre</div>
+              </div>
+
+              <div class="card" style="display:flex; flex-direction:column; gap:5px;">
+                <div style="display:flex; justify-content:space-between;">
+                  <span class="t-sm" style="font-weight:600;">Nørrebro 早午餐点单</span>
+                  <span class="t-meta tabular" style="color:rgb(var(--ink-rgb)/0.5);">02:45</span>
+                </div>
+                <div class="t-meta" style="color:rgb(var(--ink-rgb)/0.56);">中英混说 → 中 · 含 Smørrebrød OCR 附件</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== SUBVIEW A: ENTRY ENCYCLOPEDIA DETAIL ==================== -->
+          <div id="subviewDetail" class="subview">
+            <div class="sub-top">
+              <button type="button" class="back-btn" id="detailBackBtn">← <span data-i18n="backLabel">返回</span></button>
+              <button type="button" id="detailSaveVocabBtn" class="search-act-btn" style="min-height:36px;">☆ 收藏生词</button>
+            </div>
+            <div class="dict-scroll no-scroll" id="detailBody"></div>
+          </div>
+
+          <!-- ==================== SUBVIEW B: SRS 3D FLIP FLASHCARDS ==================== -->
+          <div id="subviewSrs" class="subview">
+            <div class="sub-top">
+              <button type="button" class="back-btn" id="srsBackBtn">← <span data-i18n="backLabel">返回词典</span></button>
+              <span class="t-sm tabular" id="srsCounterBadge" style="font-weight:600; color:var(--accent);">待复习 12 · 第 1/3 张</span>
+            </div>
+            <div style="flex:1; min-height:0; padding:14px 16px 22px; display:flex; flex-direction:column; gap:14px;">
+              <div class="fc-stage">
+                <div class="fc-card" id="flashcardEl">
+                  <!-- FRONT -->
+                  <div class="fc-face">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                      <span class="g-pos" id="fcFrontPos">名词 · DA</span>
+                      <span class="t-meta" style="color:rgb(var(--ink-rgb)/0.52);">轻触卡片翻转看答案 ↻</span>
+                    </div>
+
+                    <div style="text-align:center; padding:10px 0;">
+                      <div class="t-head" id="fcFrontHead" style="font-weight:600; color:var(--ink);">bro</div>
+                      <div class="tabular" id="fcFrontIpa" style="font-family:var(--mono); font-size:13px; color:var(--accent); margin-top:6px;">/ˈbʁoːˀ/</div>
+                      <div id="fcClozeBox" style="margin-top:16px; padding:11px 12px; border-radius:14px; background:rgb(var(--ink-rgb)/0.045); font-family:var(--serif); font-size:14px; line-height:1.5; color:rgb(var(--ink-rgb)/0.86);">
+                        Vi krydser ____ ved Øresund i morgen.
+                      </div>
+                    </div>
+
+                    <!-- Dual Audio Comparison Buttons -->
+                    <div style="display:flex; flex-direction:column; gap:7px;" id="fcAudioArea">
+                      <button type="button" id="fcPlayOriginalBtn" class="search-act-btn" style="min-height:42px; justify-content:center; width:100%;">
+                        <span>🎙️</span><span id="fcOrigLabel">丹麦人原声切片 (01:14–01:17)</span>
+                      </button>
+                      <div style="display:grid; grid-template-columns:1fr auto; gap:7px;">
+                        <button type="button" id="fcPlayPiperBtn" class="chip" style="min-height:40px; text-align:center;">🔊 标准 Piper 合成音 (1.0×)</button>
+                        <button type="button" id="fcSpeedToggle" class="chip" style="min-height:40px;">0.72×</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- BACK -->
+                  <div class="fc-face fc-back">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                      <div style="display:flex; gap:6px; align-items:center;" id="fcBackBadges">
+                        <span class="g-badge g-en">en bro</span>
+                      </div>
+                      <span class="t-meta" style="color:rgb(var(--ink-rgb)/0.52);">轻触翻回正面 ↺</span>
+                    </div>
+
+                    <div style="display:flex; flex-direction:column; gap:10px; my:auto;">
+                      <div class="t-head" id="fcBackHead" style="font-size:22px;">en bro / broen / broer</div>
+                      <div id="fcBackMeanings" style="font-size:15.5px; font-weight:600; color:var(--ink);">桥，桥梁；牙桥</div>
+                      <div id="fcBackEnDef" style="font-size:12.5px; color:rgb(var(--ink-rgb)/0.68);">bridge (structure spanning a physical obstacle)</div>
+                      <div style="padding:10px 12px; border-radius:14px; background:rgb(var(--ink-rgb)/0.045); display:flex; flex-direction:column; gap:5px;">
+                        <div id="fcBackFullSent" style="font-family:var(--serif); font-size:13.5px; line-height:1.45;">Vi tager toget over Øresundsbroen ved solopgang.</div>
+                        <div id="fcBackFullZh" style="font-size:12px; color:rgb(var(--ink-rgb)/0.72);">我们在日出时乘火车穿过厄勒海峡大桥。</div>
+                        <button type="button" id="fcJumpReviewBtn" style="align-self:flex-start; margin-top:2px; font-size:11.5px; font-weight:600; color:var(--accent);">↗ 跳回该场会议复盘</button>
+                      </div>
+                    </div>
+
+                    <div class="t-meta" style="color:rgb(var(--ink-rgb)/0.5); text-align:center;">来自 2026-12-07 厄勒海峡大桥评审 · Mads 原声</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- SRS 3-Grade Forgetting Curve Controls -->
+              <div class="srs-bar">
+                <button type="button" class="srs-btn srs-again" data-srs-grade="again">
+                  <strong class="t-sm">重记 Again</strong>
+                  <span class="t-xs tabular">10m</span>
+                </button>
+                <button type="button" class="srs-btn srs-hard" data-srs-grade="hard">
+                  <strong class="t-sm">模糊 Hard</strong>
+                  <span class="t-xs tabular">1d</span>
+                </button>
+                <button type="button" class="srs-btn srs-good" data-srs-grade="good">
+                  <strong class="t-sm">掌握 Good</strong>
+                  <span class="t-xs tabular">4d</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== SUBVIEW C: OCR MENU & LABEL BOX LOOKUP ==================== -->
+          <div id="subviewOcr" class="subview">
+            <div class="sub-top">
+              <button type="button" class="back-btn" id="ocrBackBtn">← <span data-i18n="backLabel">返回</span></button>
+              <div style="display:flex; gap:5px;">
+                <button type="button" class="chip active" id="ocrSceneABtn">场景 A: 餐厅黑板</button>
+                <button type="button" class="chip" id="ocrSceneBBtn">场景 B: 超市配料</button>
+              </div>
+            </div>
+            <div class="dict-scroll no-scroll" style="gap:10px;">
+              <!-- Simulated Real Photo Canvas with Clickable Bounding Boxes -->
+              <div class="ocr-canvas-box" id="ocrCanvasBox">
+                <!-- Scene A SVG: Copenhagen Restaurant Chalkboard Smørrebrød Menu -->
+                <svg id="ocrSvgA" viewBox="0 0 340 218" width="100%" style="display:block; background:linear-gradient(155deg,#181e22,#101417);">
+                  <rect x="8" y="8" width="324" height="202" rx="10" fill="none" stroke="#475569" stroke-width="2" stroke-dasharray="4 3"/>
+                  <text x="20" y="34" fill="#e2e8f0" font-family="Georgia,serif" font-size="14" font-weight="bold">DAGENS SMØRREBRØD · KØBENHAVN</text>
+                  <line x1="20" y1="44" x2="320" y2="44" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+                  <text x="20" y="72" fill="#f8fafc" font-family="Georgia,serif" font-size="13">1. Rugbrød med stegt rødspætte &amp; remoulade</text>
+                  <text x="278" y="72" fill="#fbbf24" font-family="monospace" font-size="12">95 kr</text>
+                  <text x="20" y="114" fill="#f8fafc" font-family="Georgia,serif" font-size="13">2. Frikadeller med rødkål og syltede agurker</text>
+                  <text x="278" y="114" fill="#fbbf24" font-family="monospace" font-size="12">110 kr</text>
+                  <text x="20" y="156" fill="#cbd5e1" font-family="Georgia,serif" font-size="12.5">Alle retter serveres med friskbagt rugbrød</text>
+                  <text x="20" y="192" fill="#94a3b8" font-family="sans-serif" font-size="11">Spørg tjeneren ved allergi · MobilePay OK</text>
+                </svg>
+
+                <!-- Scene B SVG: Netto Dairy Allergen Label -->
+                <svg id="ocrSvgB" viewBox="0 0 340 218" width="100%" style="display:none; background:linear-gradient(160deg,#f8fafc,#e8eef5);">
+                  <rect x="10" y="10" width="320" height="198" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+                  <rect x="20" y="20" width="90" height="22" rx="4" fill="#eab308"/>
+                  <text x="29" y="35" fill="#1e293b" font-family="sans-serif" font-size="11" font-weight="bold">NETTO ØKO</text>
+                  <text x="122" y="36" fill="#0f172a" font-family="sans-serif" font-size="13" font-weight="bold">Laktosefri Letmælk 1,5%</text>
+                  <line x1="20" y1="50" x2="320" y2="50" stroke="#e2e8f0" stroke-width="1"/>
+                  <text x="20" y="74" fill="#1e293b" font-family="sans-serif" font-size="11.5" font-weight="bold">Ingredienser: Økologisk MÆLK, laktaseenzym.</text>
+                  <text x="20" y="108" fill="#334155" font-family="sans-serif" font-size="11.5">Kan indeholde spor af NØDDER og SOJA.</text>
+                  <text x="20" y="146" fill="#0f172a" font-family="sans-serif" font-size="11.5">Pant A: 1,00 kr · Opbevares ved højst 5°C</text>
+                  <text x="20" y="184" fill="#047857" font-family="monospace" font-size="11">Bedst før: se toppen (uge 49)</text>
+                </svg>
+
+                <!-- Clickable OCR Bounding Boxes Layer (Updated per scene via JS) -->
+                <div id="ocrOverlayBoxes" style="position:absolute; inset:0;"></div>
+              </div>
+
+              <!-- Magnified Whole-Line Word Strip (Large-font friendly!) -->
+              <div class="card" style="padding:10px 12px; display:flex; flex-direction:column; gap:7px;">
+                <div class="sec-hd">
+                  <span>整行放大词块条（兼容 1.3× 大字号）</span>
+                  <span style="color:var(--accent); font-size:11px;">点选任意词查看详情</span>
+                </div>
+                <div id="ocrLineChips" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+              </div>
+
+              <!-- Inline OCR Result Card -->
+              <div id="ocrResultCard" class="card" style="display:flex; flex-direction:column; gap:9px; border-color:rgb(var(--accent-rgb)/0.36);"></div>
+            </div>
+          </div>
+
+          <!-- ==================== HALF-SCREEN SPOTLIGHT & TAP-TO-LOOKUP SHEET ==================== -->
+          <div id="lookupSheet" class="sheet-backdrop">
+            <div class="sheet-panel" id="lookupSheetPanel">
+              <div class="sheet-grabber"></div>
+              <div id="lookupSheetBody" style="display:flex; flex-direction:column; gap:11px;"></div>
+            </div>
+          </div>
+
+          <!-- ==================== EXPORT PREVIEW / SETTINGS MODAL ==================== -->
+          <div id="utilitySheet" class="sheet-backdrop">
+            <div class="sheet-panel">
+              <div class="sheet-grabber"></div>
+              <div id="utilitySheetBody" style="display:flex; flex-direction:column; gap:10px;"></div>
+            </div>
+          </div>
+
+          <!-- ==================== SCENARIO 6: ACTION_PROCESS_TEXT SYSTEM POPUP ==================== -->
+          <div id="processTextModal" class="ext-browser-bg">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+              <span style="font-size:12px; color:#94a3b8; font-family:var(--mono);">dsb.dk · 外部浏览器（后台进程未销毁）</span>
+              <button type="button" id="closeProcessTextBtn" style="padding:5px 11px; border-radius:999px; background:rgba(255,255,255,0.12); color:#fff; font-size:12px;">退出模拟</button>
+            </div>
+
+            <div style="padding:14px; border-radius:16px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); font-size:14px; line-height:1.65;">
+              <div style="font-weight:600; margin-bottom:6px; color:#f8fafc;">DSB Rejseplan · 购票与改签通知</div>
+              <div>
+                Dit tog er desværre <span class="ext-highlight" data-pt-word="forsinket">forsinket</span> med 15 minutter. Du kan bruge dit
+                <span class="ext-highlight" data-pt-word="rejsekort">Rejsekort</span> til næste afgang <span class="ext-highlight" data-pt-word="i stedet for">i stedet for</span> at købe ny billet.
+              </div>
+            </div>
+
+            <div style="margin-top:10px;" class="ext-menu-pill">
+              <span style="opacity:.65;">复制</span>
+              <span style="opacity:.65;">全选</span>
+              <span style="color:#7dd3fc; font-weight:600;">✦ DKApp 查词</span>
+            </div>
+
+            <!-- Transparent Acoustic Floating Lookup Sheet -->
+            <div class="process-text-card" id="processTextCard"></div>
+          </div>
+
+          <!-- Toast Notification -->
+          <div id="phoneToast" class="toast-bar">已收藏至生词本</div>
+
+        </div>
+      </div>
+      <div style="margin-top:10px; font-size:11.5px; color:#7f8b98; text-align:center;">
+        所有组件零位图、零高斯模糊、最小热区 ≥40px · 支持直接点击字母、词框、闪卡与三语切换
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: ARCHITECTURE & P6 CHECKLIST -->
+    <aside class="spec-panel">
+      <div class="spec-card">
+        <h3>P6 交互架构与视觉基因（1:1 映射 `:core-ui`）</h3>
+        <div class="spec-grid">
+          <div class="spec-item">
+            <b>双层超薄顶栏 + 单图标位</b>
+            <p>第一层 <span class="code-tag">听译 | 词典 | 历史</span>（≥42dp）+ 右侧单图标（听译为 <span class="code-tag">🔍</span> Spotlight，词典/历史切为 <span class="code-tag">⚙</span>）。即使 <span class="code-tag">1.3×</span> 英文下也绝不折行裁切。</p>
+          </div>
+          <div class="spec-item">
+            <b>零分配 78dp SilkOrb 底座</b>
+            <p>底部 100% 留给既有 <span class="code-tag">SilkOrb</span>（闭环 <span class="code-tag">SweepGradient</span> + <span class="code-tag">Matrix</span> 旋转），切去词典页开启“后台收音”时顶栏自动呈现呼吸暖点秒表。</p>
+          </div>
+          <div class="spec-item">
+            <b>短语自动吸附 + 阴阳双色徽章</b>
+            <p>点词自动探测最长连续词组（如 <span class="code-tag">i stedet for</span> vs <span class="code-tag">stedet</span>）；丹麦名词严格区分共性 <span class="code-tag">en</span> 冷钛青与中性 <span class="code-tag">et</span> 暖琥珀。</p>
+          </div>
+          <div class="spec-item">
+            <b>SRS 原声切片对比 + 防社死播报</b>
+            <p>闪卡支持对比「听译历史原声 M4A 切片」与「Piper 1.0×/0.72×」；后台收音期间朗读自动走听筒并静音 ASR 防回录。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="spec-card">
+        <h3>4 维智搜 &amp; 复合词/词缀离线拆解验证</h3>
+        <ul style="padding-left:18px; display:flex; flex-direction:column; gap:5px;">
+          <li><strong>变位反查</strong>：输入 <span class="code-tag">gik</span> 命中 <span class="code-tag">inflections</span> 索引，直达原型 <span class="code-tag">gå</span> 与五态变位表。</li>
+          <li><strong>无丹麦键盘容错</strong>：输入 <span class="code-tag">smorrebrod</span> 经 <span class="code-tag">ø→o / å→a / æ→ae</span> 折叠检索直出 <span class="code-tag">smørrebrød</span>。</li>
+          <li><strong>CJK 双向包含反查</strong>：输入 <span class="code-tag">三明治</span> 通过 FTS5 同时召回丹麦语 <span class="code-tag">smørrebrød</span> 与英语 <span class="code-tag">sandwich</span>。</li>
+          <li><strong>复合词与词缀剥离</strong>：<span class="code-tag">lufthavnsbus</span> → <span class="code-tag">lufthavn [机场] + -s- + bus [公交]</span>；<span class="code-tag">laktosefri</span> → <span class="code-tag">laktose + -fri [无…]</span>。</li>
+        </ul>
+      </div>
+
+      <div class="spec-card">
+        <h3>Android 工程零膨胀红线</h3>
+        <p style="margin-bottom:8px;">
+          本样机所有样式与交互均按 Kotlin + Jetpack Compose 零分配规范设计：
+        </p>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">
+          <span class="code-tag">drawWithCache + Matrix</span>
+          <span class="code-tag">graphicsLayer rotateY</span>
+          <span class="code-tag">Zero RenderEffect Blur</span>
+          <span class="code-tag">Zero Lottie / Bitmaps</span>
+          <span class="code-tag">isScreenOff Frame Freeze</span>
+          <span class="code-tag">feature-overlay 零改动</span>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+<script>
+(() => {
+  /* ==================== DATASET (OFFLINE LEXICON + COR + SCENARIOS) ==================== */
+  const ENTRIES = {
+    "i stedet for": {
+      id: "i stedet for", lang: "da", head: "i stedet for", pos: "介词短语 · prep.", gender: null,
+      ipa: "/i ˈsdɛðˀə fʌ/",
+      zhList: ["代替，而不是", "作为……的替代（后接名词或 at + 动词原形）"],
+      enList: ["instead of, in place of"],
+      ctxMeaning: "当前语境义：代替（表示乘火车替代乘巴士）",
+      cor: [
+        ["短语结构", "i stedet for + 名词/代词", "代替某物"],
+        ["接不定式", "i stedet for at + 原形", "而不是做某事"],
+        ["核心名词", "et sted / stedet", "地方，位置（中性）"]
+      ],
+      examples: [
+        { da: "Vi tager toget i stedet for bussen ved Øresundsbroen.", zh: "我们改乘火车而不是巴士去厄勒海峡大桥。", mt: "我们改乘火车，而非巴士前往厄勒海峡大桥。" },
+        { da: "Kan jeg få havremælk i stedet for almindelig mælk?", zh: "可以把普通牛奶换成燕麦奶吗？", mt: "请问我可以把普通牛奶替换成燕麦奶吗？" }
+      ],
+      etym: "由介词 i + 中性名词 sted 的定指形式 stedet（地方/位置）+ for 构成。",
+      derived: ["sted", "til stede", "alle steder"]
+    },
+    "stedet": {
+      id: "stedet", lang: "da", head: "sted", pos: "名词 · subst.", gender: "et",
+      ipa: "/ˈsdɛðˀ/",
+      zhList: ["地方，地点，场所", "位置，名次；在句中 i stedet for 表示「代替」"],
+      enList: ["place, location, spot"],
+      ctxMeaning: "短语提示：本句中与 i … for 组成固定介词短语 i stedet for（代替）",
+      cor: [
+        ["单数不定指", "et sted", "一个地方"],
+        ["单数定指", "stedet", "这个地方"],
+        ["复数不定指", "steder", "多个地方"],
+        ["复数定指", "stederne", "这些地方"]
+      ],
+      examples: [
+        { da: "Det er et hyggeligt sted at drikke kaffe.", zh: "那是个喝咖啡很惬意的地方。", mt: "那是一个适合喝咖啡的舒适去处。" }
+      ],
+      etym: "古诺尔斯语 staðr，与德语 Statt、英语 stead 同源。",
+      derived: ["i stedet for", "arbejdssted", "mødested"]
+    },
+    "gå": {
+      id: "gå", lang: "da", head: "gå", pos: "动词 · verb", gender: null,
+      ipa: "/ˈɡɔˀ/",
+      zhList: ["走，步行；离开", "（机器/交通工具）运行，发车；进展"],
+      enList: ["to walk, go; to run, depart"],
+      ctxMeaning: "当前变位匹配：gik（过去时） / tager（搭乘，同场交通动词）",
+      cor: [
+        ["不定式", "at gå", "去 / 走"],
+        ["现在时", "går", "走 / 正在去"],
+        ["过去时", "gik", "走过 / 去了"],
+        ["完成时", "har gået", "已经走了"],
+        ["祈使句", "gå!", "走吧！"]
+      ],
+      examples: [
+        { da: "Hun gik til stationen klokken halv tre.", zh: "她两点半步行去了车站。", mt: "她于下午两点半步行前往车站。" },
+        { da: "Hvornår går næste tog til lufthavnen?", zh: "下一班去机场的火车几点开？", mt: "下一班开往机场的列车什么时候发车？" }
+      ],
+      etym: "原始日耳曼语 *gāną，与英语 go 同源。",
+      derived: ["afgang", "udgang", "indgang"]
+    },
+    "tog": {
+      id: "tog", lang: "da", head: "tog", pos: "名词 · subst.", gender: "et",
+      ipa: "/ˈtɔwˀ/",
+      zhList: ["火车，列车", "队列，游行队伍"],
+      enList: ["train (rail transport)"],
+      ctxMeaning: "当前定指形式：toget（那班火车）",
+      cor: [
+        ["单数不定指", "et tog", "一列火车"],
+        ["单数定指", "toget", "这列火车"],
+        ["复数不定指", "tog", "多列火车"],
+        ["复数定指", "togene", "这些火车"]
+      ],
+      examples: [
+        { da: "Vi tager toget i stedet for bussen ved Øresundsbroen.", zh: "我们改乘火车而不是巴士去厄勒海峡大桥。", mt: "我们乘火车而非巴士经过厄勒海峡大桥。" }
+      ],
+      etym: "源自古低地德语 toch，意为牵引、列队。",
+      derived: ["togbillet", "s-tog", "lufthavnstog"]
+    },
+    "bro": {
+      id: "bro", lang: "da", head: "bro", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈbʁoːˀ/",
+      zhList: ["桥，桥梁", "码头栈桥；（牙科）牙桥"],
+      enList: ["bridge (structure spanning a physical obstacle)"],
+      ctxMeaning: "复合专名词根：Øresundsbroen（厄勒海峡大桥 = Øresund + -s- + bro + -en）",
+      cor: [
+        ["单数不定指", "en bro", "一座桥"],
+        ["单数定指", "broen", "这座桥"],
+        ["复数不定指", "broer", "多座桥"],
+        ["复数定指", "broerne", "这些桥"]
+      ],
+      examples: [
+        { da: "Vi udskyder leveringen ved Øresundsbroen til uge treogfyrre.", zh: "我们将厄勒海峡大桥处的交付推迟到第 43 周。", mt: "我们把厄勒海峡大桥项目的交付推迟至第 43 周。" }
+      ],
+      etym: "古诺尔斯语 brú，与瑞典语 bro、英语 bridge 同源。",
+      derived: ["Øresundsbroen", "Storebæltsbroen", "fodgængerbro"]
+    },
+    "smørrebrød": {
+      id: "smørrebrød", lang: "da", head: "smørrebrød", pos: "名词 · subst.", gender: "et",
+      ipa: "/ˈsmɶɐ̯ɐˌbʁœðˀ/",
+      zhList: ["丹麦传统开放式三明治（黑麦面包配鱼肉、肉类或酱料）"],
+      enList: ["Danish open-faced sandwich on rye bread"],
+      ctxMeaning: "无重音键盘容错命中：smorrebrod → smørrebrød",
+      cor: [
+        ["单数不定指", "et smørrebrød", "一份开放式三明治"],
+        ["单数定指", "smørrebrødet", "这份三明治"],
+        ["复数不定指", "smørrebrød", "多份三明治"]
+      ],
+      examples: [
+        { da: "Jeg vil gerne bestille to stykker smørrebrød med rødspætte.", zh: "我想点两份配比目鱼的丹麦开放式三明治。", mt: "麻烦给我来两块比目鱼配菜的开放式三明治。" }
+      ],
+      etym: "由 smør（黄油）+ brød（面包）组合演变而来。",
+      derived: ["rugbrød", "smør", "pålæg"]
+    },
+    "sandwich": {
+      id: "sandwich", lang: "en", head: "sandwich", pos: "noun · C", gender: null,
+      ipa: "/ˈsæn(d)wɪtʃ/",
+      zhList: ["三明治，夹心面包", "夹心糕点；夹在中间的状态"],
+      enList: ["two slices of bread with a filling between them"],
+      ctxMeaning: "英→中 / CJK「三明治」双向召回命中",
+      cor: [
+        ["Singular", "sandwich", "单数"],
+        ["Plural", "sandwiches", "复数"],
+        ["Verb 3rd", "sandwiches", "夹在中间"]
+      ],
+      examples: [
+        { da: "Let's grab a sandwich before the train departs.", zh: "火车发车前我们先买个三明治吧。", mt: "趁火车还没发车，咱们先买个三明治垫垫肚子。" }
+      ],
+      etym: "Named after the 4th Earl of Sandwich (1762).",
+      derived: ["club sandwich", "sandwich board"]
+    },
+    "lufthavn": {
+      id: "lufthavn", lang: "da", head: "lufthavn", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈlofdˌhɑwˀn/",
+      zhList: ["机场，航空港"],
+      enList: ["airport"],
+      ctxMeaning: "复合词拆解词根：lufthavnsbus = lufthavn + -s- + bus",
+      cor: [
+        ["单数不定指", "en lufthavn", "一座机场"],
+        ["单数定指", "lufthavnen", "这座机场"],
+        ["复数不定指", "lufthavne", "多座机场"],
+        ["复数定指", "lufthavnene", "这些机场"]
+      ],
+      examples: [
+        { da: "Lufthavnsbussen afgår hvert tyvende minut.", zh: "机场巴士每二十分钟发车一班。", mt: "机场大巴每 20 分钟一班发车。" }
+      ],
+      etym: "luft（空气）+ havn（港口）的复合构词。",
+      derived: ["lufthavnsbus", "Københavns Lufthavn"]
+    },
+    "laktosefri": {
+      id: "laktosefri", lang: "da", head: "laktosefri", pos: "形容词 · adj.", gender: null,
+      ipa: "/lɑkˈtoːsəˌfʁiˀ/",
+      zhList: ["无乳糖的（常见于北欧乳制品包装）"],
+      enList: ["lactose-free"],
+      ctxMeaning: "词缀拆解：laktose [乳糖] + -fri [无……]",
+      cor: [
+        ["原级共性", "laktosefri", "无乳糖（en 名词）"],
+        ["原级中性", "laktosefrit", "无乳糖（et 名词）"],
+        ["复数/定指", "laktosefrie", "无乳糖的（复数）"]
+      ],
+      examples: [
+        { da: "Vi har kun laktosefri letmælk i køleskabet.", zh: "我们冰箱里只有无乳糖低脂牛奶。", mt: "我们冷藏柜里目前只剩无乳糖低脂奶了。" }
+      ],
+      etym: "laktose（乳糖）+ 常见生产后缀 -fri（无……，如 glutenfri / sukkerfri）。",
+      derived: ["glutenfri", "sukkerfri", "skattefri"]
+    },
+    "rejsekort": {
+      id: "rejsekort", lang: "da", head: "rejsekort", pos: "名词 · subst.", gender: "et",
+      ipa: "/ˈʁɑjsəˌkɒːd/",
+      zhList: ["丹麦全国通用交通储值卡（上车 Check ind，下车 Check ud）"],
+      enList: ["Danish electronic travel card for public transport"],
+      ctxMeaning: "DSB 交通核心词",
+      cor: [
+        ["单数不定指", "et rejsekort", "一张交通卡"],
+        ["单数定指", "rejsekortet", "这张交通卡"]
+      ],
+      examples: [
+        { da: "Husk at tjekke ud med dit rejsekort når du står af.", zh: "下车时记得刷你的交通卡签出。", mt: "下车时别忘了刷 Rejsekort 签出结算。" }
+      ],
+      etym: "rejse（旅行）+ kort（卡）。",
+      derived: ["billet", "afgang", "forsinket"]
+    },
+    "forsinket": {
+      id: "forsinket", lang: "da", head: "forsinket", pos: "形容词/分词 · adj.", gender: null,
+      ipa: "/fʌˈseŋˀɡəð/",
+      zhList: ["晚点的，延误的，迟到的"],
+      enList: ["delayed, late"],
+      ctxMeaning: "DSB 列车广播/通知高频词",
+      cor: [
+        ["原级单数", "forsinket", "延误的"],
+        ["复数", "forsinkede", "延误的（复数）"],
+        ["动词原型", "at forsinke", "使延误"]
+      ],
+      examples: [
+        { da: "Toget til Aarhus er desværre forsinket med ti minutter.", zh: "开往奥胡斯的列车遗憾晚点十分钟。", mt: "开往奥胡斯的列车将晚点 10 分钟。" }
+      ],
+      etym: "for- + sinke（延缓）。",
+      derived: ["aflyst", "rettidig"]
+    },
+    "rugbrød": {
+      id: "rugbrød", lang: "da", head: "rugbrød", pos: "名词 · subst.", gender: "et",
+      ipa: "/ˈʁuːˌbʁœðˀ/",
+      zhList: ["丹麦黑麦面包（酸面团全谷物，常作开放三明治底座）"],
+      enList: ["dark Danish rye bread"],
+      ctxMeaning: "黑板菜单高亮词汇",
+      cor: [["单数不定指", "et rugbrød", "一条黑麦面包"], ["单数定指", "rugbrødet", "这条黑麦面包"]],
+      examples: [{ da: "Alle retter serveres med friskbagt rugbrød.", zh: "所有菜品均配现烤黑麦面包。", mt: "所有菜式均搭配新鲜烘焙的黑麦面包。"}],
+      etym: "rug（黑麦）+ brød（面包）。", derived: ["friskbagt", "smørrebrød"]
+    },
+    "rødspætte": {
+      id: "rødspætte", lang: "da", head: "rødspætte", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈʁœðˌsbɛdə/",
+      zhList: ["欧洲鲽鱼，比目鱼（丹麦经典煎鱼排）"],
+      enList: ["European plaice (flatfish)"],
+      ctxMeaning: "经典菜单主菜：炸比目鱼配鞑靼蛋黄酱 (remoulade)",
+      cor: [["单数不定指", "en rødspætte", "一条比目鱼"], ["单数定指", "rødspætten", "这条比目鱼"]],
+      examples: [{ da: "Stegt rødspætte med remoulade og citron.", zh: "香煎比目鱼配蛋黄酱与柠檬。", mt: "香煎比目鱼佐丹麦风味酱及柠檬。"}],
+      etym: "rød（红）+ spætte（斑点，指鱼背红斑）。", derived: ["remoulade", "stegt"]
+    },
+    "frikadeller": {
+      id: "frikadeller", lang: "da", head: "frikadelle", pos: "名词 · subst.", gender: "en",
+      ipa: "/fʁikɑˈdɛlə/",
+      zhList: ["丹麦传统煎肉丸（猪肉牛肉混合煎制）"],
+      enList: ["Danish pan-fried meatballs"],
+      ctxMeaning: "复数形式 frikadeller",
+      cor: [["单数不定指", "en frikadelle", "一颗煎肉丸"], ["复数不定指", "frikadeller", "煎肉丸（一份）"]],
+      examples: [{ da: "Frikadeller med rødkål er klassisk dansk mad.", zh: "煎肉丸配紫甘蓝是经典丹麦菜。", mt: "传统煎肉丸配渍紫甘蓝是地道丹麦风味。"}],
+      etym: "源自法语 fricandeau / 德语 Frikadelle。", derived: ["rødkål", "kartofler"]
+    },
+    "mælk": {
+      id: "mælk", lang: "da", head: "mælk", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈmɛlˀɡ/",
+      zhList: ["牛奶，乳汁（包装常标 letmælk 低脂奶 / sødmælk 全脂奶）"],
+      enList: ["milk"],
+      ctxMeaning: "过敏原大写提示：Økologisk MÆLK（有机牛奶）",
+      cor: [["单数不定指", "en mælk", "牛奶"], ["单数定指", "mælken", "这瓶牛奶"]],
+      examples: [{ da: "Indeholder økologisk mælk.", zh: "含有有机牛奶。", mt: "本品含生态有机牛乳。"}],
+      etym: "古诺尔斯语 mjǫlk，与英语 milk 同源。", derived: ["letmælk", "havremælk"]
+    },
+    "nødder": {
+      id: "nødder", lang: "da", head: "nød", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈnøðˀ/",
+      zhList: ["坚果（食品包装常见过敏原警告）"],
+      enList: ["nut, nuts"],
+      ctxMeaning: "过敏原：Kan indeholde spor af NØDDER（可能含微量坚果）",
+      cor: [["单数不定指", "en nød", "一颗坚果"], ["复数不定指", "nødder", "坚果"]],
+      examples: [{ da: "Kan indeholde spor af nødder og soja.", zh: "可能含有微量坚果和大豆。", mt: "生产过程可能带入微量坚果及大豆成分。"}],
+      etym: "古诺尔斯语 hnot。", derived: ["hasselnød", "valnød"]
+    },
+    "pant": {
+      id: "pant", lang: "da", head: "pant", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈpɑnˀd/",
+      zhList: ["瓶罐回收押金（Pant A = 1 kr，B = 1.5 kr，C = 3 kr）"],
+      enList: ["bottle/can deposit refund system in Denmark"],
+      ctxMeaning: "丹麦超市饮品必备常识：Pant A (1,00 kr)",
+      cor: [["单数不定指", "en pant", "押金"], ["单数定指", "panten", "这笔押金"]],
+      examples: [{ da: "Flasken har pant A, som du får tilbage i automaten.", zh: "这个瓶子含 A 档押金，可在超市回收机退回。", mt: "该瓶含 A 级押金，可在自动回收机退还。"}],
+      etym: "古法语 pan / 中古低地德语 pant。", derived: ["pantautomat"]
+    },
+    "hygge": {
+      id: "hygge", lang: "da", head: "hygge", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈhyɡə/",
+      zhList: ["舒适惬意、温馨自在的生活氛围（丹麦文化核心词）"],
+      enList: ["coziness, warm togetherness and comfort"],
+      ctxMeaning: "常用搭配：hyggelig（惬意的）",
+      cor: [["单数不定指", "en hygge", "惬意感"], ["单数定指", "hyggen", "这份温馨"]],
+      examples: [{ da: "Tak for i aften, det var virkelig hyggeligt.", zh: "谢谢今晚的聚会，真的非常温馨惬意。", mt: "感谢今晚相聚，气氛实在温馨融洽。"}],
+      etym: "源自古诺尔斯语 hyggja（思考、安慰）。", derived: ["hyggelig", "uhyggelig"]
+    },
+    "uge": {
+      id: "uge", lang: "da", head: "uge", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈuːə/",
+      zhList: ["星期，周（丹麦日程固定以 ISO 周数 uge N 沟通）"],
+      enList: ["week"],
+      ctxMeaning: "确定性引擎联动：uge 49 → 第 49 周",
+      cor: [["单数不定指", "en uge", "一周"], ["单数定指", "ugen", "这一周"], ["复数不定指", "uger", "数周"]],
+      examples: [{ da: "Vi holder mødet i uge niogfyrre.", zh: "我们在第 49 周开会。", mt: "我们将于第 49 周召开会议。"}],
+      etym: "古诺尔斯语 vika。", derived: ["weekend", "ugeplan"]
+    },
+    "lægevagten": {
+      id: "lægevagten", lang: "da", head: "lægevagt", pos: "名词 · subst.", gender: "en",
+      ipa: "/ˈlɛːjəˌvɑɡdən/",
+      zhList: ["（丹麦非工作时间）急诊医生热线 / 夜间值班诊所（首都大区拨 1813）"],
+      enList: ["out-of-hours medical helpline / on-call doctor"],
+      ctxMeaning: "应急就医必记词汇",
+      cor: [["单数不定指", "en lægevagt", "值班医生服务"], ["单数定指", "lægevagten", "急诊医疗热线"]],
+      examples: [{ da: "Ring til lægevagten på 1813 uden for åbningstid.", zh: "非门诊时间请拨打 1813 联系急诊医生热线。", mt: "非接诊时段请致电 1813 医疗值班热线。"}],
+      etym: "læge（医生）+ vagt（值班/岗哨）。", derived: ["skadestue", "apotek"]
+    }
+  };
+
+  const SCENARIOS = {
+    transport: [
+      { id: "rejsekort", label: "et rejsekort", sub: "交通储值卡 · Check ind/ud" },
+      { id: "forsinket", label: "forsinket", sub: "列车晚点 / 延误" },
+      { id: "tog", label: "et tog", sub: "火车 · toget 定指" },
+      { id: "lufthavn", label: "en lufthavn", sub: "机场 · lufthavnsbus" }
+    ],
+    dining: [
+      { id: "smørrebrød", label: "et smørrebrød", sub: "丹麦开放式三明治" },
+      { id: "rugbrød", label: "et rugbrød", sub: "全麦黑麦面包" },
+      { id: "rødspætte", label: "en rødspætte", sub: "煎比目鱼排" },
+      { id: "frikadeller", label: "frikadeller", sub: "传统煎肉丸" }
+    ],
+    supermarket: [
+      { id: "pant", label: "en pant", sub: "瓶罐押金 A/B/C" },
+      { id: "laktosefri", label: "laktosefri", sub: "无乳糖 · 后缀 -fri" },
+      { id: "mælk", label: "en mælk", sub: "牛奶过敏原标识" },
+      { id: "nødder", label: "nødder", sub: "坚果过敏原" }
+    ],
+    academic: [
+      { id: "uge", label: "en uge", sub: "ISO 周数排期 uge N" },
+      { id: "bro", label: "en bro", sub: "桥梁 · Øresundsbroen" },
+      { id: "i stedet for", label: "i stedet for", sub: "代替 / 而不是" },
+      { id: "gå", label: "gå / gik", sub: "进展 / 步行" }
+    ],
+    medical: [
+      { id: "lægevagten", label: "lægevagten", sub: "急诊医生热线 (1813)" },
+      { id: "laktosefri", label: "laktosefri", sub: "饮食过敏禁忌" },
+      { id: "stedet", label: "et sted", sub: "地点 / 诊所所在处" }
+    ]
+  };
+
+  const OCR_SCENES = {
+    A: {
+      lineWords: ["Rugbrød", "stegt", "rødspætte", "Frikadeller", "rødkål"],
+      boxes: [
+        { id: "rugbrød", label: "Rugbrød", left: "9.5%", top: "25.5%", width: "16.5%", height: "11%" },
+        { id: "rødspætte", label: "rødspætte", left: "39.5%", top: "25.5%", width: "20%", height: "11%" },
+        { id: "frikadeller", label: "Frikadeller", left: "9.5%", top: "45%", width: "20.5%", height: "11%" },
+        { id: "i stedet for", label: "Allergi / 替代", left: "6%", top: "80.5%", width: "36%", height: "11%" }
+      ]
+    },
+    B: {
+      lineWords: ["Laktosefri", "Letmælk", "MÆLK", "NØDDER", "Pant A", "uge 49"],
+      boxes: [
+        { id: "laktosefri", label: "Laktosefri", left: "35%", top: "8%", width: "23%", height: "12%" },
+        { id: "mælk", label: "MÆLK", left: "44%", top: "27%", width: "13%", height: "10%" },
+        { id: "nødder", label: "NØDDER", left: "44%", top: "42.5%", width: "17%", height: "10%" },
+        { id: "pant", label: "Pant A", left: "5.5%", top: "60%", width: "16%", height: "10%" },
+        { id: "uge", label: "uge 49", left: "52%", top: "77%", width: "14%", height: "10%" }
+      ]
+    }
+  };
+
+  const FLASHCARDS = [
+    {
+      id: "bro", pos: "名词 · en", head: "bro", ipa: "/ˈbʁoːˀ/",
+      cloze: "Vi tager toget ved Øresunds____ i morgen.",
+      origClip: "丹麦人原声切片 (01:14–01:17)",
+      badge: "en bro", badgeCls: "g-en",
+      backHead: "en bro / broen / broer / broerne",
+      zh: "桥，桥梁；牙桥", en: "bridge (structure spanning a physical obstacle)",
+      sent: "Vi tager toget i stedet for bussen ved Øresundsbroen.",
+      sentZh: "我们改乘火车而不是巴士去厄勒海峡大桥。"
+    },
+    {
+      id: "i stedet for", pos: "介词短语 · prep.", head: "i stedet for", ipa: "/i ˈsdɛðˀə fʌ/",
+      cloze: "Vi tager toget ____ bussen til lufthavnen.",
+      origClip: "丹麦人原声切片 (01:14–01:17)",
+      badge: "固定短语", badgeCls: "g-pos",
+      backHead: "i stedet for (+ 名词 / at + 原形)",
+      zh: "代替，而不是", en: "instead of, in place of",
+      sent: "Vi tager toget i stedet for bussen ved Øresundsbroen.",
+      sentZh: "我们改乘火车而不是巴士去厄勒海峡大桥。"
+    },
+    {
+      id: "smørrebrød", pos: "名词 · et", head: "smørrebrød", ipa: "/ˈsmɶɐ̯ɐˌbʁœðˀ/",
+      cloze: "Jeg vil gerne bestille to stykker ____ med rødspætte.",
+      origClip: "黑板菜单现场原声 (02:18–02:23)",
+      badge: "et smørrebrød", badgeCls: "g-et",
+      backHead: "et smørrebrød / smørrebrødet",
+      zh: "丹麦传统开放式三明治（黑麦面包配菜）", en: "Danish open-faced sandwich on rye bread",
+      sent: "Jeg vil gerne bestille to stykker smørrebrød med rødspætte.",
+      sentZh: "我想点两份配比目鱼的丹麦开放式三明治。"
+    }
+  ];
+
+  const I18N = {
+    zh: {
+      offlineChip: "纯离线", tabLive: "听译", tabDict: "词典", tabHistory: "历史",
+      l2MicDaily: "麦克风 · 日常", finalizedTag: "定稿", tapHint: "轻触词句即查",
+      liveStreamingTag: "实时流式 · 白字稳态 / 灰字尾段", dockSlow: "慢放救急",
+      dockPromptDa: "说丹麦语 · 提词", modeListening: "聆听中", modePaused: "已暂停", modeIdle: "待机就绪",
+      ocrBtnLabel: "拍图识词", scopeAll: "全部", scopeDa: "丹麦语", scopeEn: "英语", scopeVocab: "生词本",
+      smartSearchTitle: "4 维智搜演示（点击或直接输入）", srsTitle: "今日待复习 · 闪卡",
+      srsSub: "含听译原声切片对比", vocabTitle: "生词本 · 术语同步", vocabSub: "导出 MD / CSV / Anki",
+      scenariosTitle: "丹麦实战五大场景词单 (92 词)", recentTitle: "最近查词", historyHeading: "离线会话归档", backLabel: "返回"
+    },
+    en: {
+      offlineChip: "Offline", tabLive: "Live", tabDict: "Dict", tabHistory: "History",
+      l2MicDaily: "Mic · Daily", finalizedTag: "FINAL", tapHint: "Tap word to lookup",
+      liveStreamingTag: "Streaming · Stable / Provisional", dockSlow: "8s Slow Replay",
+      dockPromptDa: "Speak DA · Prompt", modeListening: "Listening", modePaused: "Paused", modeIdle: "Standby",
+      ocrBtnLabel: "OCR Scan", scopeAll: "All", scopeDa: "Danish", scopeEn: "English", scopeVocab: "Saved",
+      smartSearchTitle: "4-Way Smart Search (Tap or Type)", srsTitle: "Due Today · Cards",
+      srsSub: "Audio clip vs Piper TTS", vocabTitle: "Vocab · Glossary Sync", vocabSub: "Export MD / CSV / Anki",
+      scenariosTitle: "5 Danish Field Packs (92)", recentTitle: "Recent Lookups", historyHeading: "Offline Sessions", backLabel: "Back"
+    }
+  };
+
+  /* ==================== APP STATE ==================== */
+  const state = {
+    theme: "titanium",
+    lang: "zh",
+    scale: "1",
+    tab: "live",
+    orbMode: "listening",
+    bgRec: false,
+    frozen: false,
+    elapsedSec: 138,
+    dictScope: "all",
+    dictQuery: "",
+    activeTopic: "transport",
+    dbImported: true,
+    detailId: "bro",
+    vocab: new Set(["bro", "i stedet for", "smørrebrød", "laktosefri"]),
+    vocabChecked: new Set(["bro", "i stedet for"]),
+    dueCount: 12,
+    fcIndex: 0,
+    fcSpeed: "1.0×",
+    ocrScene: "A",
+    ocrSelectedId: "rødspætte",
+    enAccent: "UK",
+    daSpeed: "1.0×",
+    mtTranslatedExamples: new Set()
+  };
+
+  const $ = id => document.getElementById(id);
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("phoneToast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  function fmtTimer(s) {
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  /* ==================== THEME / LANG / SCALE SYNC ==================== */
+  function syncGlobalControls() {
+    $("phoneBezel").setAttribute("data-theme", state.theme);
+    $("phoneScreen").setAttribute("data-theme", state.theme);
+    $("phoneScreen").setAttribute("data-scale", state.scale);
+    $("phoneScreen").classList.toggle("frozen-anim", state.frozen);
+
+    document.querySelectorAll("[data-set-theme]").forEach(b => b.classList.toggle("active", b.dataset.setTheme === state.theme));
+    document.querySelectorAll("[data-set-lang]").forEach(b => b.classList.toggle("active", b.dataset.setLang === state.lang));
+    document.querySelectorAll("[data-set-scale]").forEach(b => b.classList.toggle("active", b.dataset.setScale === state.scale));
+
+    $("wbBgRecBtn").classList.toggle("on", state.bgRec);
+    $("wbBgRecText").textContent = state.bgRec ? (state.lang === "zh" ? "后台收音：开" : "Bg Rec: ON") : (state.lang === "zh" ? "后台收音：关" : "Bg Rec: OFF");
+    $("wbFrozenBtn").classList.toggle("on", state.frozen);
+
+    const dict = I18N[state.lang];
+    document.querySelectorAll("[data-i18n]").forEach(el => {
+      const k = el.dataset.i18n;
+      if (dict[k]) el.textContent = dict[k];
+    });
+    const vocabChip = document.querySelector('[data-dict-scope="vocab"]');
+    if (vocabChip) vocabChip.textContent = state.lang === "zh" ? `生词本 (${44 + state.vocab.size})` : `Saved (${44 + state.vocab.size})`;
+    $("homeVocabNum").textContent = String(44 + state.vocab.size);
+    $("homeDueNum").textContent = String(state.dueCount);
+    updateTabAndBadge();
+  }
+
+  function updateTabAndBadge() {
+    document.querySelectorAll(".nav-tab").forEach(b => b.classList.toggle("active", b.dataset.tab === state.tab));
+    document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+    $(`pane-${state.tab}`).classList.add("active");
+
+    const showBgBadge = state.bgRec && state.tab !== "live";
+    $("bgRecBadge").classList.toggle("show", showBgBadge);
+    $("bgRecTimer").textContent = fmtTimer(state.elapsedSec);
+
+    // Single right icon switches cleanly: 🔍 on Live, ⚙ on Dict/History
+    const isLive = state.tab === "live";
+    $("iconSearchSvg").style.display = isLive ? "block" : "none";
+    $("iconGearSvg").style.display = isLive ? "none" : "block";
+  }
+
+  function updateOrbUi() {
+    const orb = $("silkOrbBtn");
+    orb.setAttribute("data-mode", state.orbMode);
+    const wordKey = state.orbMode === "listening" ? "modeListening" : (state.orbMode === "paused" ? "modePaused" : "modeIdle");
+    $("orbModeWord").textContent = I18N[state.lang][wordKey];
+    $("orbTimerLabel").innerHTML = `${fmtTimer(state.elapsedSec)} · <span id="orbModeWord">${I18N[state.lang][wordKey]}</span>`;
+
+    const glyph = $("orbGlyph");
+    if (state.orbMode === "listening") {
+      glyph.innerHTML = '<span class="orb-bar" style="height:8px"></span><span class="orb-bar" style="height:16px"></span><span class="orb-bar" style="height:11px"></span><span class="orb-bar" style="height:18px"></span>';
+    } else if (state.orbMode === "paused") {
+      glyph.innerHTML = '<span style="width:4px;height:16px;border-radius:2px;background:var(--orb-pause);"></span><span style="width:4px;height:16px;border-radius:2px;background:var(--orb-pause);margin-left:3px;"></span>';
+    } else {
+      glyph.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/></svg>';
+    }
+  }
+
+  /* ==================== TAB 1: TAP-TO-LOOKUP & PHRASE SNAP ==================== */
+  function openHalfLookupSheet(entryId, options = {}) {
+    const entry = ENTRIES[entryId] || ENTRIES["i stedet for"];
+    const hasPhrasePair = entryId === "i stedet for" || options.word === "stedet" || options.word === "而不是";
+    const activeSub = options.subMode || (hasPhrasePair ? "phrase" : "single");
+    const displayEntry = activeSub === "single" && hasPhrasePair ? ENTRIES["stedet"] : entry;
+
+    const genderHtml = displayEntry.gender
+      ? `<span class="g-badge ${displayEntry.gender === "en" ? "g-en" : "g-et"}">${displayEntry.gender} ${displayEntry.head}</span>`
+      : "";
+    const phraseCapsHtml = hasPhrasePair ? `
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span style="font-size:11px; color:rgb(var(--ink-rgb)/0.5);">短语自动吸附：</span>
+        <button type="button" class="chip ${activeSub === "phrase" ? "active" : ""}" id="snapPhraseBtn">i stedet for</button>
+        <button type="button" class="chip ${activeSub === "single" ? "active" : ""}" id="snapSingleBtn">stedet</button>
+      </div>` : "";
+    const recNote = state.bgRec ? `<div style="font-size:11px; color:var(--ok);">● 听筒私密播报 · ASR 已自动静音防回录</div>` : "";
+    const isSaved = state.vocab.has(displayEntry.id);
+
+    $("lookupSheetBody").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+        <span style="font-size:11.5px; color:var(--accent); font-weight:600;">${options.titlePrefix || "字幕即查 · 语境速查卡"}</span>
+        <button type="button" id="closeLookupBtn" style="font-size:12px; color:rgb(var(--ink-rgb)/0.6); padding:4px 8px;">关闭 ✕</button>
+      </div>
+      ${phraseCapsHtml}
+      <div style="display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+        <div>
+          <span class="t-head" style="font-size:24px; font-weight:600;">${displayEntry.head}</span>
+          <span class="tabular" style="font-family:var(--mono); font-size:12px; color:rgb(var(--ink-rgb)/0.6); margin-left:6px;">${displayEntry.ipa}</span>
+        </div>
+        <div style="display:flex; gap:5px; align-items:center;">${genderHtml}<span class="g-pos">${displayEntry.pos}</span></div>
+      </div>
+      <div style="display:flex; gap:7px; flex-wrap:wrap; align-items:center;">
+        <button type="button" class="chip active" id="sheetSpeak1x">🔊 1.0×</button>
+        <button type="button" class="chip" id="sheetSpeakSlow">🐢 0.72× 慢读</button>
+        ${recNote}
+      </div>
+      <div style="padding:10px 12px; border-radius:14px; background:rgb(var(--accent-rgb)/0.09); border:1px solid rgb(var(--accent-rgb)/0.25);">
+        <div style="font-size:11px; color:var(--accent); font-weight:600; margin-bottom:3px;">Hy-MT3 当前原句语境义</div>
+        <div style="font-size:13.5px; font-weight:600;">${displayEntry.ctxMeaning || displayEntry.zhList[0]}</div>
+        ${options.ctx ? `<div style="font-family:var(--serif); font-size:12px; color:rgb(var(--ink-rgb)/0.68); margin-top:4px;">“${options.ctx}” <span style="font-family:var(--mono); font-size:10.5px;">[01:14–01:17]</span></div>` : ""}
+      </div>
+      <div style="font-size:13.5px; line-height:1.5;">
+        ${displayEntry.zhList.map((z, i) => `<div><strong>${i + 1}.</strong> ${z}</div>`).join("")}
+        <div style="font-size:12px; color:rgb(var(--ink-rgb)/0.6); margin-top:4px;">${displayEntry.enList.join(" · ")}</div>
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; padding-top:4px;">
+        <button type="button" id="sheetSaveBtn" class="chip ${isSaved ? "active" : ""}" style="min-height:42px; text-align:center;">
+          ${isSaved ? "★ 已藏生词本 (含切片)" : "☆ 收藏生词 + 时间片"}
+        </button>
+        <button type="button" id="sheetFullDetailBtn" class="search-act-btn" style="min-height:42px; justify-content:center;">
+          完整词条 · COR 变位 →
+        </button>
+      </div>
+    `;
+
+    $("lookupSheet").classList.add("open");
+    $("closeLookupBtn").onclick = () => $("lookupSheet").classList.remove("open");
+    if ($("snapPhraseBtn")) $("snapPhraseBtn").onclick = () => openHalfLookupSheet("i stedet for", { ...options, subMode: "phrase" });
+    if ($("snapSingleBtn")) $("snapSingleBtn").onclick = () => openHalfLookupSheet("i stedet for", { ...options, subMode: "single" });
+    $("sheetSpeak1x").onclick = () => showToast(state.bgRec ? `听筒私密朗读 ${displayEntry.head} (1.0×) · ASR 已静音` : `Piper 朗读 ${displayEntry.head} (1.0×)`);
+    $("sheetSpeakSlow").onclick = () => showToast(state.bgRec ? `听筒慢读 ${displayEntry.head} (0.72×) · ASR 已静音` : `Piper 慢读 ${displayEntry.head} (0.72×)`);
+    $("sheetSaveBtn").onclick = () => {
+      if (state.vocab.has(displayEntry.id)) state.vocab.delete(displayEntry.id);
+      else state.vocab.add(displayEntry.id);
+      syncGlobalControls();
+      openHalfLookupSheet(entryId, options);
+      showToast(state.vocab.has(displayEntry.id) ? `已收藏「${displayEntry.head}」并绑定 01:14–01:17 M4A 切片` : `已移出生词本`);
+    };
+    $("sheetFullDetailBtn").onclick = () => {
+      $("lookupSheet").classList.remove("open");
+      openEntryDetail(displayEntry.id);
+    };
+  }
+
+  /* ==================== SPOTLIGHT INSTANT DICT DRAWER ==================== */
+  function openSpotlightSheet() {
+    $("lookupSheetBody").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:12px; font-weight:600; color:var(--accent);">Spotlight 极速查词（不离开字幕流）</span>
+        <button type="button" id="closeSpotBtn" style="font-size:12px; color:rgb(var(--ink-rgb)/0.6);">关闭 ✕</button>
+      </div>
+      <div class="search-box">
+        <input id="spotInput" type="text" class="search-input" placeholder="输入丹麦语/英语/中文/变位…" value="smorrebrod" />
+        <button type="button" id="spotGoBtn" class="search-act-btn">查词</button>
+      </div>
+      <div id="spotQuickPreview"></div>
+    `;
+    $("lookupSheet").classList.add("open");
+    $("closeSpotBtn").onclick = () => $("lookupSheet").classList.remove("open");
+
+    const renderSpot = (q) => {
+      const matches = searchLexicon(q).slice(0, 3);
+      $("spotQuickPreview").innerHTML = matches.map(e => `
+        <button type="button" class="res-row" style="margin-bottom:7px;" data-spot-open="${e.id}">
+          <div style="display:flex; justify-content:space-between; align-items:center; width:100%;">
+            <strong style="font-family:var(--serif); font-size:16px;">${e.head}</strong>
+            ${e.gender ? `<span class="g-badge ${e.gender === "en" ? "g-en" : "g-et"}">${e.gender}</span>` : `<span class="g-pos">${e.lang.toUpperCase()}</span>`}
+          </div>
+          <div class="t-sm" style="color:rgb(var(--ink-rgb)/0.78);">${e.zhList[0]}</div>
+        </button>
+      `).join("") || `<div class="t-sm" style="color:rgb(var(--ink-rgb)/0.5);">未命中，请尝试 gik / smorrebrod / 三明治</div>`;
+      $("spotQuickPreview").querySelectorAll("[data-spot-open]").forEach(btn => {
+        btn.onclick = () => {
+          $("lookupSheet").classList.remove("open");
+          openEntryDetail(btn.dataset.spotOpen);
+        };
+      });
+    };
+    renderSpot("smorrebrod");
+    $("spotInput").oninput = e => renderSpot(e.target.value);
+    $("spotGoBtn").onclick = () => renderSpot($("spotInput").value);
+  }
+
+  /* ==================== TAB 2: MULTI-DIMENSIONAL DICT SEARCH ==================== */
+  function foldDanish(s) {
+    return (s || "").toLowerCase().trim()
+      .replace(/ø/g, "o").replace(/å/g, "a").replace(/æ/g, "ae");
+  }
+
+  function searchLexicon(rawQuery) {
+    const q = (rawQuery || "").trim();
+    const qLow = q.toLowerCase();
+    const qFold = foldDanish(q);
+    const pool = Object.values(ENTRIES).filter(e => {
+      if (state.dictScope === "da") return e.lang === "da";
+      if (state.dictScope === "en") return e.lang === "en";
+      if (state.dictScope === "vocab") return state.vocab.has(e.id);
+      return true;
+    });
+    if (!q) return pool;
+
+    return pool.filter(e => {
+      const headF = foldDanish(e.head);
+      const idF = foldDanish(e.id);
+      const corMatch = (e.cor || []).some(r => foldDanish(r[1]).includes(qFold));
+      const zhMatch = e.zhList.some(z => z.includes(q)) || (e.ctxMeaning || "").includes(q);
+      const enMatch = e.enList.some(en => en.toLowerCase().includes(qLow));
+      const compoundMatch = (qLow === "lufthavnsbus" && e.id === "lufthavn") || (qLow === "laktosefri" && e.id === "laktosefri");
+      return headF.includes(qFold) || idF.includes(qFold) || corMatch || zhMatch || enMatch || compoundMatch;
+    });
+  }
+
+  function renderDictPane() {
+    const q = state.dictQuery.trim();
+    $("dictSearchInput").value = state.dictQuery;
+    $("dictClearBtn").style.display = q ? "inline-flex" : "none";
+
+    document.querySelectorAll("[data-dict-scope]").forEach(c => c.classList.toggle("active", c.dataset.dictScope === state.dictScope));
+
+    const showVocab = state.dictScope === "vocab" && !q;
+    const showResults = q.length > 0;
+    const showEmpty = !showResults && !showVocab;
+
+    $("dictResultsWrap").style.display = showResults ? "flex" : "none";
+    $("dictVocabWrap").style.display = showVocab ? "flex" : "none";
+    $("dictEmptyHome").style.display = showEmpty ? "flex" : "none";
+
+    if (showResults) {
+      const qLow = q.toLowerCase();
+      const decomp = $("decompBanner");
+      if (qLow === "lufthavnsbus") {
+        decomp.style.display = "flex";
+        decomp.innerHTML = `
+          <div style="font-size:11.5px; font-weight:600; color:var(--accent);">丹麦语复合词离线拆解</div>
+          <div class="decomp-parts">
+            <span class="decomp-seg">lufthavn <small>[机场]</small></span>
+            <span>+</span><span class="decomp-seg">-s- <small>[连接缀]</small></span>
+            <span>+</span><span class="decomp-seg">bus <small>[公交]</small></span>
+          </div>`;
+      } else if (qLow === "laktosefri") {
+        decomp.style.display = "flex";
+        decomp.innerHTML = `
+          <div style="font-size:11.5px; font-weight:600; color:var(--accent);">丹麦语高频词缀剥离</div>
+          <div class="decomp-parts">
+            <span class="decomp-seg">laktose <small>[乳糖]</small></span>
+            <span>+</span><span class="decomp-seg">-fri <small>[无……]</small></span>
+          </div>`;
+      } else if (qLow === "gik") {
+        decomp.style.display = "flex";
+        decomp.innerHTML = `<div style="font-size:12px;">COR 变位反查命中：<strong style="color:var(--accent);">gik</strong> → 原型 <strong>at gå</strong>（过去时）</div>`;
+      } else if (qLow === "smorrebrod") {
+        decomp.style.display = "flex";
+        decomp.innerHTML = `<div style="font-size:12px;">ASCII 无重音容错折叠：<strong style="color:var(--accent);">smorrebrod</strong> → <strong>smørrebrød</strong></div>`;
+      } else if (/[\u4e00-\u9fa5]/.test(q)) {
+        decomp.style.display = "flex";
+        decomp.innerHTML = `<div style="font-size:12px;">CJK FTS5 双向反查：<strong style="color:var(--accent);">“${q}”</strong> 同时召回丹麦语与英语词条</div>`;
+      } else {
+        decomp.style.display = "none";
+      }
+
+      const list = searchLexicon(q);
+      $("dictResultsList").innerHTML = list.map(e => `
+        <button type="button" class="res-row" data-open-detail="${e.id}">
+          <div style="display:flex; justify-content:space-between; align-items:center; width:100%; gap:8px;">
+            <div style="display:flex; align-items:baseline; gap:7px;">
+              <strong style="font-family:var(--serif); font-size:17px;">${e.head}</strong>
+              <span class="tabular" style="font-family:var(--mono); font-size:11.5px; color:rgb(var(--ink-rgb)/0.55);">${e.ipa}</span>
+            </div>
+            <div style="display:flex; gap:5px;">
+              ${e.gender ? `<span class="g-badge ${e.gender === "en" ? "g-en" : "g-et"}">${e.gender}</span>` : ""}
+              <span class="g-pos">${e.lang.toUpperCase()}</span>
+            </div>
+          </div>
+          <div class="t-sm" style="color:var(--ink);">${e.zhList[0]}</div>
+          <div style="font-size:11.5px; color:rgb(var(--ink-rgb)/0.55);">${e.enList[0]}</div>
+        </button>
+      `).join("") || `<div class="card t-sm" style="color:rgb(var(--ink-rgb)/0.6);">未找到匹配词条，可点击上方 5 组示例芯片或用 📷 拍图识词。</div>`;
+
+      $("dictResultsList").querySelectorAll("[data-open-detail]").forEach(b => {
+        b.onclick = () => openEntryDetail(b.dataset.openDetail);
+      });
+    }
+
+    if (showVocab) {
+      const checkedCount = state.vocabChecked.size;
+      $("vocabCountLabel").textContent = `已勾选 ${checkedCount} 词 · 实时同步会议术语`;
+      const items = Array.from(state.vocab).map(id => ENTRIES[id]).filter(Boolean);
+      $("vocabListBody").innerHTML = items.map(e => {
+        const chk = state.vocabChecked.has(e.id);
+        return `
+          <div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+            <button type="button" data-toggle-chk="${e.id}" style="width:28px;height:28px;border-radius:8px;border:1.5px solid ${chk ? "var(--accent)" : "rgb(var(--ink-rgb)/0.3)"};background:${chk ? "var(--accent)" : "transparent"};color:${chk ? "var(--on-accent)" : "transparent"};font-weight:700;flex-shrink:0;">✓</button>
+            <button type="button" data-open-detail="${e.id}" style="flex:1; text-align:left; min-width:0;">
+              <div style="display:flex; align-items:center; gap:6px;">
+                <strong style="font-family:var(--serif); font-size:15.5px;">${e.head}</strong>
+                ${e.gender ? `<span class="g-badge ${e.gender === "en" ? "g-en" : "g-et"}">${e.gender}</span>` : ""}
+              </div>
+              <div class="t-xs" style="color:rgb(var(--ink-rgb)/0.65); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${e.zhList[0]} · 含原声 01:14</div>
+            </button>
+            <span style="font-size:12px; color:rgb(var(--ink-rgb)/0.45);">›</span>
+          </div>`;
+      }).join("");
+
+      $("vocabListBody").querySelectorAll("[data-toggle-chk]").forEach(b => {
+        b.onclick = () => {
+          const id = b.dataset.toggleChk;
+          if (state.vocabChecked.has(id)) state.vocabChecked.delete(id);
+          else state.vocabChecked.add(id);
+          renderDictPane();
+        };
+      });
+      $("vocabListBody").querySelectorAll("[data-open-detail]").forEach(b => {
+        b.onclick = () => openEntryDetail(b.dataset.openDetail);
+      });
+    }
+
+    if (showEmpty) {
+      const topicNames = { transport: "🚆 交通 DSB", dining: "🍽️ 餐饮菜单", supermarket: "🛒 超市药房", academic: "🎓 学术会议", medical: "🏥 应急医疗" };
+      $("activeTopicLabel").textContent = topicNames[state.activeTopic];
+      document.querySelectorAll("[data-topic]").forEach(b => b.classList.toggle("active", b.dataset.topic === state.activeTopic));
+      $("topicWordsList").innerHTML = (SCENARIOS[state.activeTopic] || []).map(item => `
+        <button type="button" class="res-row" style="padding:9px 11px; flex-direction:row; align-items:center; justify-content:space-between;" data-open-detail="${item.id}">
+          <div>
+            <strong style="font-family:var(--serif); font-size:14.5px;">${item.label}</strong>
+            <div style="font-size:11.5px; color:rgb(var(--ink-rgb)/0.6);">${item.sub}</div>
+          </div>
+          <span style="font-size:12px; color:var(--accent);">详情 →</span>
+        </button>
+      `).join("");
+      $("topicWordsList").querySelectorAll("[data-open-detail]").forEach(b => b.onclick = () => openEntryDetail(b.dataset.openDetail));
+
+      // DB Status Strip
+      $("dbDot").style.background = state.dbImported ? "var(--ok)" : "var(--warm)";
+      $("dbStatusText").textContent = state.dbImported
+        ? "dk_lexicon_full.db · 28.5万词 · 19万COR变位就绪"
+        : "未导入大词库 · 仅 95 词应急表运行中";
+      $("btnToggleDbState").textContent = state.dbImported ? "模拟未导入" : "模拟已就绪";
+      $("dbImportGuide").style.display = state.dbImported ? "none" : "block";
+    }
+  }
+
+  /* ==================== SUBVIEW A: ENTRY ENCYCLOPEDIA DETAIL ==================== */
+  function openEntryDetail(entryId) {
+    const e = ENTRIES[entryId] || ENTRIES["bro"];
+    state.detailId = e.id;
+    const isSaved = state.vocab.has(e.id);
+    $("detailSaveVocabBtn").textContent = isSaved ? "★ 已收藏" : "☆ 收藏生词";
+
+    const genderBadge = e.gender ? `<span class="g-badge ${e.gender === "en" ? "g-en" : "g-et"}">${e.gender} (${e.gender === "en" ? "共性" : "中性"})</span>` : "";
+    const ttsControls = e.lang === "da"
+      ? `<button type="button" class="chip ${state.daSpeed === "1.0×" ? "active" : ""}" id="detDa1x">🔊 1.0×</button>
+         <button type="button" class="chip ${state.daSpeed === "0.72×" ? "active" : ""}" id="detDaSlow">🐢 0.72× 慢读</button>`
+      : `<button type="button" class="chip ${state.enAccent === "UK" ? "active" : ""}" id="detUkBtn">🔊 UK</button>
+         <button type="button" class="chip ${state.enAccent === "US" ? "active" : ""}" id="detUsBtn">🔊 US</button>`;
+
+    const recSafetyHint = state.bgRec
+      ? `<div style="font-size:11px; color:var(--ok); margin-top:4px;">● 后台收音中：点击朗读将走听筒私密播报，ASR 已自动静音防回录</div>`
+      : "";
+
+    const mtDone = state.mtTranslatedExamples.has(e.id);
+
+    $("detailBody").innerHTML = `
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+          ${genderBadge}
+          <span class="g-pos">${e.pos}</span>
+          <span class="tabular" style="font-family:var(--mono); font-size:12px; color:rgb(var(--ink-rgb)/0.6);">${e.ipa}</span>
+        </div>
+        <div class="t-head" style="font-weight:600; color:var(--ink);">${e.head}</div>
+        <div style="display:flex; gap:7px; flex-wrap:wrap; align-items:center;">${ttsControls}</div>
+        ${recSafetyHint}
+      </div>
+
+      <!-- Collapsible COR Inflection Matrix -->
+      <details class="card" open>
+        <summary style="cursor:pointer; font-size:12.5px; font-weight:600; color:var(--accent); list-style:none;">
+          ▾ COR 官方变位矩阵 (${e.cor.length} 态)
+        </summary>
+        <table class="cor-table">
+          <thead><tr><th>语法格 / 时态</th><th>词形</th><th>说明</th></tr></thead>
+          <tbody>
+            ${e.cor.map(r => `<tr><td style="color:rgb(var(--ink-rgb)/0.65);">${r[0]}</td><td class="form">${r[1]}</td><td style="color:rgb(var(--ink-rgb)/0.7);">${r[2]}</td></tr>`).join("")}
+          </tbody>
+        </table>
+      </details>
+
+      <!-- Bilingual Graded Meanings -->
+      <div class="card" style="display:flex; flex-direction:column; gap:7px;">
+        <div class="sec-hd"><span>Seed-X 中文精译 &amp; Kaikki 英文原义</span></div>
+        ${e.zhList.map((z, i) => `<div style="font-size:14.5px; line-height:1.5;"><strong>${i + 1}.</strong> ${z}</div>`).join("")}
+        <div style="height:1px; background:rgb(var(--ink-rgb)/0.07); margin:2px 0;"></div>
+        ${e.enList.map(en => `<div style="font-size:12.5px; color:rgb(var(--ink-rgb)/0.72);">• ${en}</div>`).join("")}
+      </div>
+
+      <!-- Original Examples + Official Hy-MT3 On-Demand Translation -->
+      <div class="card" style="display:flex; flex-direction:column; gap:10px;">
+        <div class="sec-hd">
+          <span>原版例句与端侧精译</span>
+          <button type="button" id="btnHyMtTranslateEx" class="chip ${mtDone ? "active" : ""}" style="min-height:28px; padding:2px 9px; font-size:11px;">
+            ${mtDone ? "✓ Hy-MT3 已缓存" : "✨ Hy-MT3 译例句"}
+          </button>
+        </div>
+        ${e.examples.map((ex, idx) => `
+          <div style="padding:9px 10px; border-radius:12px; background:rgb(var(--ink-rgb)/0.04); display:flex; flex-direction:column; gap:5px;">
+            <div style="display:flex; justify-content:space-between; gap:8px; align-items:flex-start;">
+              <div style="font-family:var(--serif); font-size:14px; line-height:1.45;">${ex.da}</div>
+              <button type="button" class="ex-speak-btn" data-ex-idx="${idx}" style="font-size:13px; padding:3px 7px; border-radius:8px; background:rgb(var(--ink-rgb)/0.08); flex-shrink:0;">🔊</button>
+            </div>
+            <div style="font-size:12.5px; color:rgb(var(--ink-rgb)/0.76);">${mtDone ? `<span style="color:var(--accent);">[Hy-MT3 离线] </span>${ex.mt}` : ex.zh}</div>
+          </div>
+        `).join("")}
+      </div>
+
+      <!-- Etymology & Derived Clickable Chips -->
+      <div class="card" style="display:flex; flex-direction:column; gap:8px;">
+        <div class="sec-hd"><span>词源与可点击派生词</span></div>
+        <div style="font-size:12.5px; color:rgb(var(--ink-rgb)/0.74); line-height:1.5;">${e.etym}</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">
+          ${(e.derived || []).map(d => `<button type="button" class="q-chip" data-derived-jump="${d}">${d}</button>`).join("")}
+        </div>
+      </div>
+    `;
+
+    $("subviewDetail").classList.add("open");
+
+    if ($("detDa1x")) $("detDa1x").onclick = () => { state.daSpeed = "1.0×"; openEntryDetail(e.id); showToast(`Piper 朗读 ${e.head} (1.0×)`); };
+    if ($("detDaSlow")) $("detDaSlow").onclick = () => { state.daSpeed = "0.72×"; openEntryDetail(e.id); showToast(`Piper 慢读 ${e.head} (0.72×)`); };
+    if ($("detUkBtn")) $("detUkBtn").onclick = () => { state.enAccent = "UK"; openEntryDetail(e.id); showToast(`英音朗读 ${e.head} (UK)`); };
+    if ($("detUsBtn")) $("detUsBtn").onclick = () => { state.enAccent = "US"; openEntryDetail(e.id); showToast(`美音朗读 ${e.head} (US)`); };
+
+    $("btnHyMtTranslateEx").onclick = () => {
+      state.mtTranslatedExamples.add(e.id);
+      openEntryDetail(e.id);
+      showToast("已按 Hy-MT3 官方中文指令模板翻译并本地缓存");
+    };
+    $("detailBody").querySelectorAll(".ex-speak-btn").forEach(b => b.onclick = () => showToast(state.bgRec ? "听筒私密朗读例句 · ASR 已静音" : "正在朗读例句"));
+    $("detailBody").querySelectorAll("[data-derived-jump]").forEach(b => {
+      b.onclick = () => {
+        const key = Object.keys(ENTRIES).find(k => b.dataset.derivedJump.toLowerCase().includes(k)) || "bro";
+        openEntryDetail(key);
+      };
+    });
+  }
+
+  /* ==================== SUBVIEW B: SRS 3D FLIP FLASHCARD ==================== */
+  function renderFlashcard() {
+    const fc = FLASHCARDS[state.fcIndex % FLASHCARDS.length];
+    $("srsCounterBadge").textContent = `待复习 ${state.dueCount} · 第 ${(state.fcIndex % FLASHCARDS.length) + 1}/${FLASHCARDS.length} 张`;
+    $("fcFrontPos").textContent = fc.pos;
+    $("fcFrontHead").textContent = fc.head;
+    $("fcFrontIpa").textContent = fc.ipa;
+    $("fcClozeBox").textContent = fc.cloze;
+    $("fcOrigLabel").textContent = fc.origClip;
+    $("fcPlayPiperBtn").textContent = `🔊 标准 Piper 合成音 (${state.fcSpeed})`;
+    $("fcSpeedToggle").textContent = state.fcSpeed === "1.0×" ? "0.72×" : "1.0×";
+
+    $("fcBackBadges").innerHTML = `<span class="g-badge ${fc.badgeCls}">${fc.badge}</span>`;
+    $("fcBackHead").textContent = fc.backHead;
+    $("fcBackMeanings").textContent = fc.zh;
+    $("fcBackEnDef").textContent = fc.en;
+    $("fcBackFullSent").textContent = fc.sent;
+    $("fcBackFullZh").textContent = fc.sentZh;
+  }
+
+  /* ==================== SUBVIEW C: OCR MENU & LABEL LOOKUP ==================== */
+  function renderOcrScene() {
+    const isA = state.ocrScene === "A";
+    $("ocrSceneABtn").classList.toggle("active", isA);
+    $("ocrSceneBBtn").classList.toggle("active", !isA);
+    $("ocrSvgA").style.display = isA ? "block" : "none";
+    $("ocrSvgB").style.display = isA ? "none" : "block";
+
+    const scene = OCR_SCENES[state.ocrScene];
+    $("ocrOverlayBoxes").innerHTML = scene.boxes.map(b => `
+      <button type="button" class="ocr-bbox ${state.ocrSelectedId === b.id ? "selected" : ""}"
+        data-ocr-id="${b.id}" title="${b.label}"
+        style="left:${b.left}; top:${b.top}; width:${b.width}; height:${b.height};"></button>
+    `).join("");
+
+    $("ocrOverlayBoxes").querySelectorAll(".ocr-bbox").forEach(btn => {
+      btn.onclick = () => { state.ocrSelectedId = btn.dataset.ocrId; renderOcrScene(); };
+    });
+
+    $("ocrLineChips").innerHTML = scene.lineWords.map(w => {
+      const targetId = Object.keys(ENTRIES).find(k => foldDanish(w).includes(foldDanish(k)) || foldDanish(k).includes(foldDanish(w))) || scene.boxes[0].id;
+      const active = state.ocrSelectedId === targetId;
+      return `<button type="button" class="chip ${active ? "active" : ""}" data-ocr-chip="${targetId}">${w}</button>`;
+    }).join("");
+    $("ocrLineChips").querySelectorAll("[data-ocr-chip]").forEach(btn => {
+      btn.onclick = () => { state.ocrSelectedId = btn.dataset.ocrChip; renderOcrScene(); };
+    });
+
+    const entry = ENTRIES[state.ocrSelectedId] || ENTRIES["rødspætte"];
+    const genderBadge = entry.gender ? `<span class="g-badge ${entry.gender === "en" ? "g-en" : "g-et"}">${entry.gender}</span>` : "";
+    $("ocrResultCard").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px;">
+        <div>
+          <strong style="font-family:var(--serif); font-size:21px;">${entry.head}</strong>
+          <span class="tabular" style="font-family:var(--mono); font-size:11.5px; color:rgb(var(--ink-rgb)/0.55); margin-left:6px;">${entry.ipa}</span>
+        </div>
+        ${genderBadge}
+      </div>
+      <div style="font-size:14px; font-weight:600;">${entry.zhList[0]}</div>
+      <div style="font-size:12px; color:rgb(var(--ink-rgb)/0.65);">${entry.ctxMeaning || entry.enList[0]}</div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:2px;">
+        <button type="button" id="ocrAddVocabBtn" class="chip" style="min-height:38px; text-align:center;">☆ 收入生词本</button>
+        <button type="button" id="ocrAddGlossaryBtn" class="search-act-btn" style="min-height:38px; justify-content:center;">+ 注入 Hy-MT3 术语表</button>
+      </div>
+    `;
+    $("ocrAddVocabBtn").onclick = () => {
+      state.vocab.add(entry.id);
+      syncGlobalControls();
+      showToast(`已将「${entry.head}」加入生词本`);
+    };
+    $("ocrAddGlossaryBtn").onclick = () => showToast(`已注入 Hy-MT3 会议术语表：${entry.head} → ${entry.zhList[0].split("（")[0]}`);
+  }
+
+  /* ==================== SCENARIO 6: ACTION_PROCESS_TEXT ==================== */
+  function renderProcessTextCard(wordKey) {
+    const e = ENTRIES[wordKey] || ENTRIES["forsinket"];
+    const genderBadge = e.gender ? `<span class="g-badge ${e.gender === "en" ? "g-en" : "g-et"}">${e.gender}</span>` : `<span class="g-pos">${e.pos}</span>`;
+    $("processTextCard").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:11px; font-weight:600; color:var(--accent);">ACTION_PROCESS_TEXT · 透明半屏查词（后台不销毁）</span>
+        <button type="button" id="ptJumpDictBtn" style="font-size:11.5px; font-weight:600; color:var(--accent);">主词典 ↗</button>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:baseline;">
+        <strong style="font-family:var(--serif); font-size:22px;">${e.head}</strong>
+        ${genderBadge}
+      </div>
+      <div class="tabular" style="font-family:var(--mono); font-size:12px; color:rgb(var(--ink-rgb)/0.58);">${e.ipa}</div>
+      <div style="font-size:14.5px; font-weight:600;">${e.zhList[0]}</div>
+      <div style="font-size:12px; color:rgb(var(--ink-rgb)/0.68);">${e.enList[0]}</div>
+      <div style="display:flex; gap:8px; margin-top:2px;">
+        <button type="button" id="ptSpeakBtn" class="chip active" style="min-height:38px;">🔊 0.72× 慢读</button>
+        <button type="button" id="ptSaveBtn" class="chip" style="min-height:38px;">☆ 收藏生词</button>
+      </div>
+    `;
+    $("ptJumpDictBtn").onclick = () => {
+      $("processTextModal").classList.remove("open");
+      state.tab = "dict";
+      updateTabAndBadge();
+      openEntryDetail(e.id);
+    };
+    $("ptSpeakBtn").onclick = () => showToast(`Piper 慢读 ${e.head} (0.72×)`);
+    $("ptSaveBtn").onclick = () => { state.vocab.add(e.id); syncGlobalControls(); showToast(`已收藏「${e.head}」`); };
+  }
+
+  /* ==================== UTILITY MODALS (EXPORT / SETTINGS) ==================== */
+  function openExportModal() {
+    $("utilitySheetBody").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:14px; font-weight:600;">离线导出格式预览（零云端传输）</span>
+        <button type="button" id="closeUtilBtn" style="font-size:12px; color:rgb(var(--ink-rgb)/0.6);">关闭 ✕</button>
+      </div>
+      <div style="padding:10px 12px; border-radius:12px; background:var(--s2); font-family:var(--mono); font-size:11px; line-height:1.5; color:rgb(var(--ink-rgb)/0.85);">
+        # Anki .tsv 预览 (制表符分隔)<br>
+        bro&nbsp;&nbsp;&nbsp;&nbsp;en bro / broen · 桥，桥梁&nbsp;&nbsp;&nbsp;&nbsp;dk_0114.m4a<br>
+        i stedet for&nbsp;&nbsp;&nbsp;&nbsp;代替，而不是&nbsp;&nbsp;&nbsp;&nbsp;dk_0114.m4a
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:8px;">
+        <button type="button" class="chip active" data-exp="Markdown">Markdown</button>
+        <button type="button" class="chip" data-exp="CSV">CSV</button>
+        <button type="button" class="chip" data-exp="Anki .tsv">Anki .tsv</button>
+      </div>
+    `;
+    $("utilitySheet").classList.add("open");
+    $("closeUtilBtn").onclick = () => $("utilitySheet").classList.remove("open");
+    $("utilitySheetBody").querySelectorAll("[data-exp]").forEach(b => {
+      b.onclick = () => { $("utilitySheet").classList.remove("open"); showToast(`已导出 ${b.dataset.exp} 至本地 exports/ 目录`); };
+    });
+  }
+
+  function openSettingsModal() {
+    $("utilitySheetBody").innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:14px; font-weight:600;">端侧设置（经由右顶单图标 ⚙ 进入）</span>
+        <button type="button" id="closeSetBtn" style="font-size:12px; color:rgb(var(--ink-rgb)/0.6);">关闭 ✕</button>
+      </div>
+      <div class="card" style="display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <div class="t-sm" style="font-weight:600;">全栈零重启界面语言</div>
+          <div class="t-xs" style="color:rgb(var(--ink-rgb)/0.55);">DkStrings 单例热切</div>
+        </div>
+        <button type="button" id="inAppLangToggle" class="chip active">${state.lang === "zh" ? "简体中文 → EN" : "English → 中文"}</button>
+      </div>
+      <div class="card" style="display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <div class="t-sm" style="font-weight:600;">外置离线词库状态</div>
+          <div class="t-xs" style="color:rgb(var(--ink-rgb)/0.55);">dk_lexicon_full.db (SHA-256)</div>
+        </div>
+        <span class="g-badge g-en">${state.dbImported ? "已就绪" : "仅应急表"}</span>
+      </div>
+    `;
+    $("utilitySheet").classList.add("open");
+    $("closeSetBtn").onclick = () => $("utilitySheet").classList.remove("open");
+    $("inAppLangToggle").onclick = () => {
+      state.lang = state.lang === "zh" ? "en" : "zh";
+      syncGlobalControls();
+      openSettingsModal();
+    };
+  }
+
+  /* ==================== WIRE ALL INTERACTIVE EVENTS ==================== */
+  document.querySelectorAll("[data-set-theme]").forEach(b => b.onclick = () => { state.theme = b.dataset.setTheme; syncGlobalControls(); });
+  document.querySelectorAll("[data-set-lang]").forEach(b => b.onclick = () => { state.lang = b.dataset.setLang; syncGlobalControls(); });
+  document.querySelectorAll("[data-set-scale]").forEach(b => b.onclick = () => { state.scale = b.dataset.setScale; syncGlobalControls(); });
+
+  $("wbBgRecBtn").onclick = () => { state.bgRec = !state.bgRec; syncGlobalControls(); };
+  $("wbFrozenBtn").onclick = () => { state.frozen = !state.frozen; syncGlobalControls(); };
+
+  document.querySelectorAll(".nav-tab").forEach(b => {
+    b.onclick = () => {
+      state.tab = b.dataset.tab;
+      $("subviewDetail").classList.remove("open");
+      $("subviewSrs").classList.remove("open");
+      $("subviewOcr").classList.remove("open");
+      updateTabAndBadge();
+      if (state.tab === "dict") renderDictPane();
+    };
+  });
+
+  $("topRightIconBtn").onclick = () => {
+    if (state.tab === "live") openSpotlightSheet();
+    else openSettingsModal();
+  };
+
+  // Live stage tap words
+  document.querySelectorAll(".tap-word").forEach(w => {
+    w.onclick = () => {
+      document.querySelectorAll(".tap-word").forEach(x => x.classList.remove("selected"));
+      w.classList.add("selected");
+      openHalfLookupSheet(w.dataset.lookup, { word: w.dataset.word || w.textContent, ctx: w.dataset.ctx });
+    };
+  });
+
+  // SilkOrb & Live Layer 2 interactions
+  $("silkOrbBtn").onclick = () => {
+    const next = { listening: "paused", paused: "idle", idle: "listening" };
+    state.orbMode = next[state.orbMode];
+    state.bgRec = state.orbMode === "listening";
+    updateOrbUi();
+    syncGlobalControls();
+  };
+  $("l2PairBtn").onclick = () => {
+    const pairs = [
+      { label: "丹 → 中", prompt: "说丹麦语 · 提词" },
+      { label: "英 → 中", prompt: "说英语 · 提词" },
+      { label: "中英 → 中", prompt: "双向大字提词" }
+    ];
+    const curIdx = pairs.findIndex(p => p.label === $("l2PairText").textContent);
+    const next = pairs[(curIdx + 1) % pairs.length];
+    $("l2PairText").textContent = next.label;
+    $("dockPromptLabel").textContent = next.prompt;
+    showToast(`三语听译切换：${next.label}`);
+  };
+  $("l2SourceBtn").onclick = () => {
+    const srcs = ["麦克风 · 日常", "系统内录 · 视频", "免提通话 · 弱化自声"];
+    const cur = srcs.indexOf($("l2SourceText").textContent);
+    $("l2SourceText").textContent = srcs[(cur + 1) % srcs.length];
+  };
+  $("l2PipBtn").onclick = () => showToast("已切换至纯原生悬浮窗（本阶段 :feature-overlay 零改动）");
+  $("l2MoreBtn").onclick = () => openSettingsModal();
+  $("dockLeftWing").onclick = () => showToast("正在回放最近 8 秒 0.85× 丹麦语原声（听筒防回录）");
+  $("dockRightWing").onclick = () => showToast(`打开大字提词：${$("dockPromptLabel").textContent}`);
+
+  // Dict search & scopes
+  $("dictSearchInput").oninput = e => { state.dictQuery = e.target.value; renderDictPane(); };
+  $("dictClearBtn").onclick = () => { state.dictQuery = ""; renderDictPane(); };
+  $("btnResetDictEmpty").onclick = () => { state.dictQuery = ""; state.dictScope = "all"; renderDictPane(); };
+
+  document.querySelectorAll("[data-dict-scope]").forEach(b => {
+    b.onclick = () => { state.dictScope = b.dataset.dictScope; state.dictQuery = ""; renderDictPane(); };
+  });
+  document.querySelectorAll("[data-query]").forEach(b => {
+    b.onclick = () => { state.dictScope = "all"; state.dictQuery = b.dataset.query; renderDictPane(); };
+  });
+  document.querySelectorAll("[data-open-entry]").forEach(b => {
+    b.onclick = () => openEntryDetail(b.dataset.openEntry);
+  });
+  document.querySelectorAll("[data-topic]").forEach(b => {
+    b.onclick = () => { state.activeTopic = b.dataset.topic; renderDictPane(); };
+  });
+
+  $("btnToggleDbState").onclick = () => { state.dbImported = !state.dbImported; renderDictPane(); };
+  $("btnMockImportDb").onclick = () => { state.dbImported = true; renderDictPane(); showToast("已校验并挂载 dk_lexicon_full.db (SHA-256 PASS)"); };
+
+  // Vocab sync & export
+  $("btnSyncGlossary").onclick = () => showToast(`已同步 ${state.vocabChecked.size} 个词条至 Hy-MT3 会议术语表`);
+  $("btnOpenExportModal").onclick = openExportModal;
+  $("btnOpenVocabCard").onclick = () => { state.dictScope = "vocab"; state.dictQuery = ""; renderDictPane(); };
+
+  // Detail subview
+  $("detailBackBtn").onclick = () => $("subviewDetail").classList.remove("open");
+  $("detailSaveVocabBtn").onclick = () => {
+    if (state.vocab.has(state.detailId)) state.vocab.delete(state.detailId);
+    else state.vocab.add(state.detailId);
+    syncGlobalControls();
+    openEntryDetail(state.detailId);
+  };
+
+  // SRS Flashcards
+  function launchSrs() {
+    $("flashcardEl").classList.remove("flipped");
+    renderFlashcard();
+    $("subviewSrs").classList.add("open");
+  }
+  $("btnStartSrsCard").onclick = launchSrs;
+  $("btnStartSrsFromVocab").onclick = launchSrs;
+  $("srsBackBtn").onclick = () => $("subviewSrs").classList.remove("open");
+  $("flashcardEl").onclick = e => {
+    if (e.target.closest("button")) return;
+    $("flashcardEl").classList.toggle("flipped");
+  };
+  $("fcPlayOriginalBtn").onclick = () => showToast("正在播放 M4A 会话切片原声 (01:14–01:17)");
+  $("fcPlayPiperBtn").onclick = () => showToast(`Piper 标准丹麦语朗读 (${state.fcSpeed})`);
+  $("fcSpeedToggle").onclick = () => {
+    state.fcSpeed = state.fcSpeed === "1.0×" ? "0.72×" : "1.0×";
+    renderFlashcard();
+  };
+  $("fcJumpReviewBtn").onclick = () => {
+    $("subviewSrs").classList.remove("open");
+    state.tab = "history";
+    updateTabAndBadge();
+    $("histCardMeet").style.borderColor = "var(--accent)";
+    showToast("已定位至 2026-12-07 厄勒海峡大桥会议复盘");
+  };
+  document.querySelectorAll("[data-srs-grade]").forEach(b => {
+    b.onclick = () => {
+      state.dueCount = Math.max(0, state.dueCount - 1);
+      state.fcIndex = (state.fcIndex + 1) % FLASHCARDS.length;
+      $("flashcardEl").classList.remove("flipped");
+      renderFlashcard();
+      syncGlobalControls();
+      showToast(`SRS 已排期（${b.querySelector("strong").textContent}）`);
+    };
+  });
+
+  // OCR Lookup
+  $("btnOpenOcr").onclick = () => { renderOcrScene(); $("subviewOcr").classList.add("open"); };
+  $("ocrBackBtn").onclick = () => $("subviewOcr").classList.remove("open");
+  $("ocrSceneABtn").onclick = () => { state.ocrScene = "A"; state.ocrSelectedId = "rødspætte"; renderOcrScene(); };
+  $("ocrSceneBBtn").onclick = () => { state.ocrScene = "B"; state.ocrSelectedId = "laktosefri"; renderOcrScene(); };
+
+  // ACTION_PROCESS_TEXT
+  document.querySelectorAll("[data-pt-word]").forEach(el => {
+    el.onclick = () => renderProcessTextCard(el.dataset.ptWord);
+  });
+  $("closeProcessTextBtn").onclick = () => $("processTextModal").classList.remove("open");
+
+  // Sheet backdrop dismiss
+  ["lookupSheet", "utilitySheet"].forEach(id => {
+    $(id).onclick = e => { if (e.target.id === id) $(id).classList.remove("open"); };
+  });
+
+  // Top 6-Scene Quick Jump Strip
+  function closeOverlays() {
+    $("subviewDetail").classList.remove("open");
+    $("subviewSrs").classList.remove("open");
+    $("subviewOcr").classList.remove("open");
+    $("lookupSheet").classList.remove("open");
+    $("utilitySheet").classList.remove("open");
+    $("processTextModal").classList.remove("open");
+  }
+  document.querySelectorAll("[data-jump]").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll("[data-jump]").forEach(x => x.classList.remove("active"));
+      btn.classList.add("active");
+      closeOverlays();
+      const target = btn.dataset.jump;
+      if (target === "live-tap") {
+        state.tab = "live"; updateTabAndBadge();
+        setTimeout(() => openHalfLookupSheet("i stedet for", { word: "stedet", ctx: "Vi tager toget i stedet for bussen ved Øresundsbroen." }), 120);
+      } else if (target === "dict-home") {
+        state.tab = "dict"; state.dictScope = "all"; state.dictQuery = ""; updateTabAndBadge(); renderDictPane();
+      } else if (target === "entry-detail") {
+        state.tab = "dict"; updateTabAndBadge(); renderDictPane(); openEntryDetail("bro");
+      } else if (target === "srs-cards") {
+        state.tab = "dict"; updateTabAndBadge(); renderDictPane(); launchSrs();
+      } else if (target === "ocr-lookup") {
+        state.tab = "dict"; updateTabAndBadge(); renderDictPane(); renderOcrScene(); $("subviewOcr").classList.add("open");
+      } else if (target === "process-text") {
+        renderProcessTextCard("forsinket");
+        $("processTextModal").classList.add("open");
+      }
+    };
+  });
+
+  // Acoustic RMS & Live Elapsed Simulation (Respects isScreenOff freeze!)
+  setInterval(() => {
+    if (state.frozen) return;
+    if (state.orbMode === "listening") {
+      const bars = $("orbGlyph").querySelectorAll(".orb-bar");
+      bars.forEach((b, i) => { b.style.height = `${6 + Math.round(Math.random() * (i % 2 ? 14 : 9))}px`; });
+      $("rmsBar").style.setProperty("--rms-w", `${24 + Math.round(Math.random() * 58)}%`);
+    } else {
+      $("rmsBar").style.setProperty("--rms-w", "8%");
+    }
+  }, 160);
+
+  setInterval(() => {
+    if (state.frozen) return;
+    if (state.orbMode === "listening" || state.bgRec) {
+      state.elapsedSec += 1;
+      $("bgRecTimer").textContent = fmtTimer(state.elapsedSec);
+      const wordKey = state.orbMode === "listening" ? "modeListening" : (state.orbMode === "paused" ? "modePaused" : "modeIdle");
+      $("orbTimerLabel").innerHTML = `${fmtTimer(state.elapsedSec)} · <span id="orbModeWord">${I18N[state.lang][wordKey]}</span>`;
+    }
+  }, 1000);
+
+  /* ==================== INIT ==================== */
+  syncGlobalControls();
+  updateOrbUi();
+  renderDictPane();
+})();
+</script>
+</body>
+</html>
