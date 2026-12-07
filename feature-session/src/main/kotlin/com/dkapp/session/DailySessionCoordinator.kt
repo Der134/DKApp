@@ -7,9 +7,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
@@ -79,6 +84,7 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class LiveUtteranceItem(
@@ -146,6 +152,7 @@ data class DailySessionUiState(
     val isRecordingActive: Boolean = false,
     val isPaused: Boolean = false,
     val isAsrInputMuted: Boolean = false,
+    val captureBlockReason: CaptureBlockReason = CaptureBlockReason.NONE,
     val isMeetingUpgraded: Boolean = false,
     val isStarred: Boolean = false,
     val outdoorNoiseReduction: Boolean = false,
@@ -248,8 +255,14 @@ class DailySessionCoordinator(
     private var catchUpJob: Job? = null
 
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var screenReceiver: BroadcastReceiver? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var recordingCallback: AudioManager.AudioRecordingCallback? = null
+    private val consecutiveZeroFrames = AtomicInteger(0)
+
+    @Volatile
+    private var isMicSilencedBySystem: Boolean = false
 
     @Volatile
     private var isScreenOffState: Boolean = !powerManager.isInteractive
@@ -630,12 +643,7 @@ class DailySessionCoordinator(
                 cap.asrInputMuted = false
                 cap.start(
                     onFrame = { floats, rms, inputMuted ->
-                        _uiState.update { state ->
-                            if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
-                                state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
-                            } else state
-                        }
-                        frameCh.trySend(AudioFrameEvent(floats, rms, inputMuted))
+                        dispatchCapturedAudioFrame(floats, rms, inputMuted, frameCh)
                     },
                     onError = { err ->
                         _uiState.update { it.copy(errorMessage = "录音采集异常: ${err.message}") }
@@ -709,10 +717,12 @@ class DailySessionCoordinator(
         }
         val nextPaused = !st.isPaused
         activeCapturer?.isPaused = nextPaused
+        consecutiveZeroFrames.set(0)
         _uiState.update {
             it.copy(
                 isPaused = nextPaused,
                 isRecordingActive = !nextPaused,
+                captureBlockReason = CaptureBlockReason.NONE,
                 waveformRms = if (nextPaused) 0f else it.waveformRms,
                 engineReadyStatus = if (nextPaused) "已暂停收音（点击中间键继续）" else "正在聆听${it.sourceLang.displayName}..."
             )
@@ -804,6 +814,7 @@ class DailySessionCoordinator(
                 isRecordingActive = false,
                 isPaused = false,
                 isAsrInputMuted = false,
+                captureBlockReason = CaptureBlockReason.NONE,
                 waveformRms = 0f,
                 liveDraft = null,
                 engineReadyStatus = "会话已结束并归档至本地数据库"
@@ -869,6 +880,7 @@ class DailySessionCoordinator(
                     isRecordingActive = false,
                     isPaused = false,
                     isAsrInputMuted = false,
+                    captureBlockReason = CaptureBlockReason.NONE,
                     isRefiningSpeakers = false,
                     waveformRms = 0f,
                     liveDraft = null,
@@ -2239,12 +2251,40 @@ class DailySessionCoordinator(
             thermalListener = listener
             runCatching { powerManager.addThermalStatusListener(listener) }
         }
+        consecutiveZeroFrames.set(0)
+        isMicSilencedBySystem = false
+        val recCb = object : AudioManager.AudioRecordingCallback() {
+            override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                val cap = activeCapturer
+                val sid = cap?.audioSessionId ?: -1
+                val mine = configs.orEmpty().firstOrNull { cfg ->
+                    (sid > 0 && cfg.clientAudioSessionId == sid) ||
+                        (cap?.sourceType != AudioSources.PLAYBACK &&
+                            cfg.clientAudioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                }
+                isMicSilencedBySystem = (mine?.isClientSilenced == true)
+                evaluateCaptureSilenceDiagnostics()
+            }
+        }
+        recordingCallback = recCb
+        runCatching { audioManager.registerAudioRecordingCallback(recCb, Handler(Looper.getMainLooper())) }
         applyPowerThermalPolicy()
     }
 
     private fun unregisterPowerAndThermalMonitors() {
         catchUpJob?.cancel()
         catchUpJob = null
+        recordingCallback?.let { cb ->
+            runCatching { audioManager.unregisterAudioRecordingCallback(cb) }
+        }
+        recordingCallback = null
+        consecutiveZeroFrames.set(0)
+        isMicSilencedBySystem = false
+        _uiState.update {
+            if (it.captureBlockReason != CaptureBlockReason.NONE) {
+                it.copy(captureBlockReason = CaptureBlockReason.NONE)
+            } else it
+        }
         screenReceiver?.let { r ->
             runCatching { appContext.unregisterReceiver(r) }
         }
@@ -2509,6 +2549,12 @@ class DailySessionCoordinator(
         val normalized = if (targetSource == AudioSources.CALL_SPEAKER) AudioSources.CALL_SPEAKER else AudioSources.MIC
         val wasPlayback = (currentAudioSource == AudioSources.PLAYBACK)
         currentAudioSource = normalized
+        consecutiveZeroFrames.set(0)
+        _uiState.update {
+            if (it.captureBlockReason != CaptureBlockReason.NONE) {
+                it.copy(captureBlockReason = CaptureBlockReason.NONE)
+            } else it
+        }
 
         if (!st.isSessionRunning) {
             _uiState.update { it.copy(activeAudioSource = normalized) }
@@ -2528,12 +2574,7 @@ class DailySessionCoordinator(
         if (frameCh != null) {
             nextCap.start(
                 onFrame = { floats, rms, inputMuted ->
-                    _uiState.update { state ->
-                        if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
-                            state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
-                        } else state
-                    }
-                    frameCh.trySend(AudioFrameEvent(floats, rms, inputMuted))
+                    dispatchCapturedAudioFrame(floats, rms, inputMuted, frameCh)
                 },
                 onError = { err ->
                     _uiState.update { it.copy(errorMessage = "录音采集异常: ${err.message}") }
@@ -2581,14 +2622,15 @@ class DailySessionCoordinator(
             asrInputMuted = false
         }
         currentAudioSource = AudioSources.PLAYBACK
+        consecutiveZeroFrames.set(0)
+        _uiState.update {
+            if (it.captureBlockReason != CaptureBlockReason.NONE) {
+                it.copy(captureBlockReason = CaptureBlockReason.NONE)
+            } else it
+        }
         playbackCap.start(
             onFrame = { floats, rms, inputMuted ->
-                _uiState.update { state ->
-                    if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
-                        state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
-                    } else state
-                }
-                frameCh.trySend(AudioFrameEvent(floats, rms, inputMuted))
+                dispatchCapturedAudioFrame(floats, rms, inputMuted, frameCh)
             },
             onError = { err ->
                 _uiState.update { it.copy(errorMessage = "系统内录异常: ${err.message}") }
@@ -2766,6 +2808,12 @@ class DailySessionCoordinator(
             else -> ""
         }
         val note = when {
+            st.captureBlockReason == CaptureBlockReason.VOIP_PLAYBACK_BLOCKED ->
+                "VoIP 通话受系统保护无法内录 · 建议换另一台外放+免提通话"
+            st.captureBlockReason == CaptureBlockReason.MIC_SILENCED_BY_CALL ->
+                "通话占用麦克风 · 系统已将采集静音"
+            st.captureBlockReason == CaptureBlockReason.PLAYBACK_SILENT_DRM_OR_IDLE ->
+                "内录 3s 无信号 · 目标应用可能防内录"
             st.isThermalMtPaused -> "高温暂停重译 · M4A 保底"
             st.isScreenOff -> "息屏保录 · 2核"
             st.isAsrInputMuted -> "外放防回声静音中"
@@ -2791,5 +2839,72 @@ class DailySessionCoordinator(
             recentLines = recent,
             copySnippetText = snippet
         )
+    }
+
+    private fun dispatchCapturedAudioFrame(
+        floats: FloatArray,
+        rms: Float,
+        inputMuted: Boolean,
+        frameCh: Channel<AudioFrameEvent>
+    ) {
+        val st = _uiState.value
+        val nextZeroCount = if (inputMuted || st.isPaused || rms >= 1e-4f) {
+            val prev = consecutiveZeroFrames.getAndSet(0)
+            if (prev >= 16 || st.captureBlockReason != CaptureBlockReason.NONE) {
+                evaluateCaptureSilenceDiagnostics()
+            }
+            0
+        } else {
+            val count = consecutiveZeroFrames.incrementAndGet()
+            if (count == 1 || count % 16 == 0) {
+                evaluateCaptureSilenceDiagnostics()
+            }
+            count
+        }
+        if (nextZeroCount == 0 && st.isPaused && st.captureBlockReason != CaptureBlockReason.NONE) {
+            _uiState.update { it.copy(captureBlockReason = CaptureBlockReason.NONE) }
+        }
+        _uiState.update { state ->
+            if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
+                state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
+            } else state
+        }
+        frameCh.trySend(AudioFrameEvent(floats, rms, inputMuted))
+    }
+
+    private fun evaluateCaptureSilenceDiagnostics() {
+        val st = _uiState.value
+        val zeroMs = consecutiveZeroFrames.get() * 32L
+        val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        val inCommMode = (mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL)
+        val playbacks = runCatching { audioManager.activePlaybackConfigurations }.getOrDefault(emptyList())
+        val hasVoipPlayback = playbacks.any { cfg ->
+            val u = cfg.audioAttributes.usage
+            u == AudioAttributes.USAGE_VOICE_COMMUNICATION ||
+                u == AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+        }
+        val isMediaPlaying = runCatching { audioManager.isMusicActive }.getOrDefault(false) ||
+            playbacks.any { cfg ->
+                val u = cfg.audioAttributes.usage
+                u == AudioAttributes.USAGE_MEDIA ||
+                    u == AudioAttributes.USAGE_GAME ||
+                    u == AudioAttributes.USAGE_UNKNOWN
+            }
+        val nextReason = CaptureSilenceDiagnostics.evaluateCaptureBlock(
+            activeAudioSource = st.activeAudioSource,
+            isRecordingActive = st.isRecordingActive,
+            isPaused = st.isPaused,
+            isAsrInputMuted = st.isAsrInputMuted,
+            consecutiveZeroMs = zeroMs,
+            inCommunicationMode = inCommMode,
+            hasActiveVoipPlayback = hasVoipPlayback,
+            isMediaPlaying = isMediaPlaying,
+            isMicSilencedBySystem = isMicSilencedBySystem
+        )
+        if (nextReason != st.captureBlockReason) {
+            _uiState.update { cur ->
+                if (cur.captureBlockReason != nextReason) cur.copy(captureBlockReason = nextReason) else cur
+            }
+        }
     }
 }

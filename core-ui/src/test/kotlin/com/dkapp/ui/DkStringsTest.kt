@@ -52,5 +52,11 @@ class DkStringsTest {
         assertEquals("动词", DkStringsZh.posShortLabel("verb"))
         assertTrue(DkStringsZh.settingsLaunchStandbyTitle.isNotBlank())
         assertTrue(DkStringsEn.settingsLaunchStandbyTitle.isNotBlank())
+        assertTrue(DkStringsZh.captureBlockVoipPlayback.isNotBlank())
+        assertTrue(DkStringsEn.captureBlockVoipPlayback.isNotBlank())
+        assertTrue(DkStringsZh.captureBlockMicSilenced.isNotBlank())
+        assertTrue(DkStringsEn.captureBlockMicSilenced.isNotBlank())
+        assertTrue(DkStringsZh.captureBlockMediaProtected.isNotBlank())
+        assertTrue(DkStringsEn.captureBlockMediaProtected.isNotBlank())
     }
 }

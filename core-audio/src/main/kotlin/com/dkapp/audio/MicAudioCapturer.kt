@@ -29,6 +29,9 @@ class MicAudioCapturer(
     override val sourceType: String
         get() = if (speakerphoneMode) "CALL_SPEAKER" else "MIC"
 
+    override val audioSessionId: Int
+        get() = audioRecord?.audioSessionId ?: -1
+
     @Volatile
     override var isCapturing: Boolean = false
         private set

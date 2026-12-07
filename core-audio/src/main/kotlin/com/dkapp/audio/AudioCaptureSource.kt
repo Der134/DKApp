@@ -8,6 +8,7 @@ package com.dkapp.audio
 interface AudioCaptureSource {
     val sourceType: String
     val isCapturing: Boolean
+    val audioSessionId: Int get() = -1
     var isPaused: Boolean
     var highPassEnabled: Boolean
     var asrInputMuted: Boolean

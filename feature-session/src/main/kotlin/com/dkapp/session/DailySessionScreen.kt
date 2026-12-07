@@ -292,6 +292,7 @@ fun DailySessionScreen(
             Column(modifier = Modifier.fillMaxSize()) {
                 TransientStatusNotice(
                     isAsrMuted = state.isAsrInputMuted,
+                    captureBlockReason = state.captureBlockReason,
                     isWarming = state.isWarmingModels,
                     isThermalMtPaused = state.isThermalMtPaused,
                     pendingCatchUpCount = state.pendingCatchUpCount,
@@ -725,6 +726,7 @@ private fun DailyTopBar(
 @Composable
 private fun TransientStatusNotice(
     isAsrMuted: Boolean,
+    captureBlockReason: CaptureBlockReason,
     isWarming: Boolean,
     isThermalMtPaused: Boolean,
     pendingCatchUpCount: Int,
@@ -735,13 +737,16 @@ private fun TransientStatusNotice(
     val s = DkTheme.strings
     val noticeText = when {
         !errorMessage.isNullOrBlank() -> errorMessage
+        captureBlockReason == CaptureBlockReason.VOIP_PLAYBACK_BLOCKED -> s.captureBlockVoipPlayback
+        captureBlockReason == CaptureBlockReason.MIC_SILENCED_BY_CALL -> s.captureBlockMicSilenced
+        captureBlockReason == CaptureBlockReason.PLAYBACK_SILENT_DRM_OR_IDLE -> s.captureBlockMediaProtected
         isAsrMuted -> s.noticeAsrMuted
         isThermalMtPaused -> "${s.thermalPausePrefix}$pendingCatchUpCount${s.thermalPauseSuffix}"
         isWarming -> s.noticeWarmingModels
         else -> null
     } ?: return
 
-    val isError = !errorMessage.isNullOrBlank() || isThermalMtPaused
+    val isError = !errorMessage.isNullOrBlank() || isThermalMtPaused || captureBlockReason != CaptureBlockReason.NONE
     Surface(
         color = if (isError) c.warm.copy(alpha = 0.14f) else c.s2,
         shape = RoundedCornerShape(12.dp),

@@ -54,6 +54,9 @@ interface DkStrings {
     val cdMoreControls: String
     val noticeAsrMuted: String
     val noticeWarmingModels: String
+    val captureBlockVoipPlayback: String
+    val captureBlockMicSilenced: String
+    val captureBlockMediaProtected: String
     val thermalPausePrefix: String
     val thermalPauseSuffix: String
     val keywordAlertPrefix: String
@@ -553,6 +556,9 @@ object DkStringsZh : DkStrings {
     override val cdMoreControls = "更多控制"
     override val noticeAsrMuted = "外放播放中 · 实时识别已自动静音防回录"
     override val noticeWarmingModels = "离线声学/翻译引擎预热中..."
+    override val captureBlockVoipPlayback = "检测到通话通道 (Discord/微信等 VoIP)：Android 系统策略禁止第三方内录通话音频，建议在电脑/另一台设备外放通话并用本机「免提通话」模式采集"
+    override val captureBlockMicSilenced = "当前另有通话应用占用麦克风，系统已将本机实时采集静音；通话结束后自动恢复"
+    override val captureBlockMediaProtected = "系统内录连续 3 秒仅收到静音帧：目标应用可能启用了防内录保护 (allowAudioPlaybackCapture=false) 或正处于静音"
     override val thermalPausePrefix = "设备温控保护中 · 已保底 M4A 录音并暂存 "
     override val thermalPauseSuffix = " 句待降温补译"
     override val keywordAlertPrefix = "点名提醒 · 「%s」"
@@ -972,6 +978,9 @@ object DkStringsEn : DkStrings {
     override val cdMoreControls = "More Controls"
     override val noticeAsrMuted = "Speaker active · Live ASR muted to prevent echo"
     override val noticeWarmingModels = "Warming offline acoustic & MT engines..."
+    override val captureBlockVoipPlayback = "VoIP call audio detected (Discord/WhatsApp/etc.): Android blocks third-party System Audio capture of VOICE_COMMUNICATION streams. Put the call on speaker on another device and use Speakerphone mode here."
+    override val captureBlockMicSilenced = "Another call app holds the mic; Android has silenced DKApp capture until the call ends."
+    override val captureBlockMediaProtected = "System Audio received 3s of digital silence: target app may disallow playback capture or be muted."
     override val thermalPausePrefix = "Thermal protection active · M4A safe, "
     override val thermalPauseSuffix = " queued for catch-up MT"
     override val keywordAlertPrefix = "Keyword Alert · \"%s\""

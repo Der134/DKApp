@@ -176,6 +176,7 @@ class AudioSessionService : Service() {
             var lastSec = -1L
             var lastPaused: Boolean? = null
             var lastSource = ""
+            var lastBlock = CaptureBlockReason.NONE
             var lastEn = isEnglishUi()
             var wasRecording = false
             coordinator.uiState.collectLatest { state ->
@@ -188,11 +189,19 @@ class AudioSessionService : Service() {
                 val isEn = isEnglishUi()
                 val sec = state.elapsedMs / 1000L
                 val previewZh = formatContent(state, isEn)
-                if (sec != lastSec || previewZh != lastText || lastPaused != state.isPaused || lastSource != state.activeAudioSource || isEn != lastEn) {
+                if (
+                    sec != lastSec ||
+                    previewZh != lastText ||
+                    lastPaused != state.isPaused ||
+                    lastSource != state.activeAudioSource ||
+                    lastBlock != state.captureBlockReason ||
+                    isEn != lastEn
+                ) {
                     lastSec = sec
                     lastText = previewZh
                     lastPaused = state.isPaused
                     lastSource = state.activeAudioSource
+                    lastBlock = state.captureBlockReason
                     lastEn = isEn
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(NOTIFICATION_ID, buildNotification(formatTitle(state, isEn), previewZh, state.isPaused, isEn))
@@ -225,6 +234,19 @@ class AudioSessionService : Service() {
     }
 
     private fun formatContent(state: DailySessionUiState, isEn: Boolean): String {
+        val blockNote = when (state.captureBlockReason) {
+            CaptureBlockReason.VOIP_PLAYBACK_BLOCKED ->
+                if (isEn) "VoIP call blocked from System Audio capture — use external speaker + Speakerphone mode"
+                else "通话音频受系统限制无法内录，建议另一台设备外放并用免提通话采集"
+            CaptureBlockReason.MIC_SILENCED_BY_CALL ->
+                if (isEn) "Another call app holds the mic; Android silenced capture"
+                else "通话应用占用麦克风，系统已将本机采集静音"
+            CaptureBlockReason.PLAYBACK_SILENT_DRM_OR_IDLE ->
+                if (isEn) "System Audio silent for 3s (protected or muted app)"
+                else "系统内录连续 3 秒静音（目标应用可能禁止内录）"
+            CaptureBlockReason.NONE -> null
+        }
+        if (blockNote != null) return blockNote
         return state.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }
             ?: state.liveDraft?.danishPreview?.takeIf { it.isNotBlank() && it != "..." }
             ?: state.utterances.lastOrNull()?.entity?.chineseTranslation?.takeIf { it.isNotBlank() }

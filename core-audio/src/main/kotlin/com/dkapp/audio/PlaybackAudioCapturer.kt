@@ -25,6 +25,9 @@ class PlaybackAudioCapturer(
 
     override val sourceType: String = "PLAYBACK"
 
+    override val audioSessionId: Int
+        get() = audioRecord?.audioSessionId ?: -1
+
     @Volatile
     override var isCapturing: Boolean = false
         private set
