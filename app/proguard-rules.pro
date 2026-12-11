@@ -27,3 +27,6 @@
 # P6: Explicit ComponentName handoff target (MainActivity) & offline English TTS callbacks
 -keep class com.dkapp.MainActivity { *; }
 -keep class com.dkapp.dictionary.OfflineEnglishTtsPlayer$* { *; }
+
+# P6.2 PoC: Zero-screen-reading AccessibilityService for VoIP concurrent capture
+-keep class com.dkapp.session.DkVoipAccessibilityService { *; }

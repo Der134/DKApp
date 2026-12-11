@@ -21,7 +21,10 @@ class MicAudioCapturer(
     private val sampleRate: Int = 16_000,
     private val frameSize: Int = 512,
     context: Context? = null,
-    private val speakerphoneMode: Boolean = false
+    private val speakerphoneMode: Boolean = false,
+    private val audioSource: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION,
+    private val attributionContext: Context? = null,
+    private val touchAudioRouting: Boolean = speakerphoneMode
 ) : AudioCaptureSource {
 
     private val appContext = context?.applicationContext
@@ -31,6 +34,9 @@ class MicAudioCapturer(
 
     override val audioSessionId: Int
         get() = audioRecord?.audioSessionId ?: -1
+
+    override val hardwareAudioSource: Int
+        get() = audioSource
 
     @Volatile
     override var isCapturing: Boolean = false
@@ -59,7 +65,7 @@ class MicAudioCapturer(
         onError: (Throwable) -> Unit
     ) {
         if (isCapturing) return
-        if (speakerphoneMode) {
+        if (touchAudioRouting) {
             enableSpeakerphoneRouting()
         }
 
@@ -70,16 +76,25 @@ class MicAudioCapturer(
         ).coerceAtLeast(frameSize * 4 * 2)
 
         val bufferBytes = maxOf(minBufBytes, sampleRate / 2 * 2) // 至少 500ms 硬件缓冲防抖
-        val ar = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferBytes
-        )
+        val builder = AudioRecord.Builder()
+            .setAudioSource(audioSource)
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(bufferBytes)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attributionContext != null) {
+            builder.setContext(attributionContext)
+        }
+        val ar = builder.build()
         check(ar.state == AudioRecord.STATE_INITIALIZED) {
             ar.release()
-            restoreAudioRouting()
+            if (touchAudioRouting) {
+                restoreAudioRouting()
+            }
             "AudioRecord 初始化失败 (state=${ar.state})"
         }
 
@@ -131,7 +146,7 @@ class MicAudioCapturer(
                     }
                 }
                 runCatching { ar.release() }
-                if (speakerphoneMode) {
+                if (touchAudioRouting) {
                     restoreAudioRouting()
                 }
             }
@@ -155,7 +170,7 @@ class MicAudioCapturer(
             runCatching { t.join(500) }
         }
         audioRecord = null
-        if (speakerphoneMode) {
+        if (touchAudioRouting) {
             restoreAudioRouting()
         }
     }

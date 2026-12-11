@@ -57,6 +57,12 @@ interface DkStrings {
     val captureBlockVoipPlayback: String
     val captureBlockMicSilenced: String
     val captureBlockMediaProtected: String
+    val voipA11yRestrictedHint: String
+    val voipA11yEnableAction: String
+    val voipA11yAppDetailsAction: String
+    val voipA11ySwitchNowAction: String
+    val voipA11yActiveBannerFmt: String
+    val voipA11ySwitchSourceFmt: String
     val thermalPausePrefix: String
     val thermalPauseSuffix: String
     val keywordAlertPrefix: String
@@ -556,9 +562,15 @@ object DkStringsZh : DkStrings {
     override val cdMoreControls = "更多控制"
     override val noticeAsrMuted = "外放播放中 · 实时识别已自动静音防回录"
     override val noticeWarmingModels = "离线声学/翻译引擎预热中..."
-    override val captureBlockVoipPlayback = "检测到通话通道 (Discord/微信等 VoIP)：Android 系统策略禁止第三方内录通话音频，建议在电脑/另一台设备外放通话并用本机「免提通话」模式采集"
-    override val captureBlockMicSilenced = "当前另有通话应用占用麦克风，系统已将本机实时采集静音；通话结束后自动恢复"
+    override val captureBlockVoipPlayback = "检测到通话通道 (Discord/微信等 VoIP)：Android 系统策略禁止第三方内录通话音频，建议在电脑/另一台设备外放通话并用本机「免提通话」采集，或开启「无障碍并发拾音」直录本机外放"
+    override val captureBlockMicSilenced = "当前另有通话应用占用麦克风，系统已将本机实时采集静音；通话结束后自动恢复，或开启「无障碍并发拾音」外放同录"
     override val captureBlockMediaProtected = "系统内录连续 3 秒仅收到静音帧：目标应用可能启用了防内录保护 (allowAudioPlaybackCapture=false) 或正处于静音"
+    override val voipA11yRestrictedHint = "ColorOS 侧载若无障碍开关置灰：先点「应用详情」右上角「允许受限制的设置」，再开启「DKApp 通话并发拾音」（零读屏）"
+    override val voipA11yEnableAction = "开启并发拾音"
+    override val voipA11yAppDetailsAction = "应用详情"
+    override val voipA11ySwitchNowAction = "切入外放并发拾音"
+    override val voipA11yActiveBannerFmt = "外放通话并发拾音中 (%s · 零读屏)"
+    override val voipA11ySwitchSourceFmt = "切 %s"
     override val thermalPausePrefix = "设备温控保护中 · 已保底 M4A 录音并暂存 "
     override val thermalPauseSuffix = " 句待降温补译"
     override val keywordAlertPrefix = "点名提醒 · 「%s」"
@@ -978,9 +990,15 @@ object DkStringsEn : DkStrings {
     override val cdMoreControls = "More Controls"
     override val noticeAsrMuted = "Speaker active · Live ASR muted to prevent echo"
     override val noticeWarmingModels = "Warming offline acoustic & MT engines..."
-    override val captureBlockVoipPlayback = "VoIP call audio detected (Discord/WhatsApp/etc.): Android blocks third-party System Audio capture of VOICE_COMMUNICATION streams. Put the call on speaker on another device and use Speakerphone mode here."
-    override val captureBlockMicSilenced = "Another call app holds the mic; Android has silenced DKApp capture until the call ends."
+    override val captureBlockVoipPlayback = "VoIP call audio detected (Discord/Instagram/WhatsApp): Android blocks third-party System Audio capture of VOICE_COMMUNICATION streams. Use Speakerphone with Call Capture (Accessibility) or another device."
+    override val captureBlockMicSilenced = "Another call app holds the mic; Android silenced capture. End the call to auto-resume, or enable Call Capture (Accessibility) for speakerphone calls."
     override val captureBlockMediaProtected = "System Audio received 3s of digital silence: target app may disallow playback capture or be muted."
+    override val voipA11yRestrictedHint = "ColorOS sideload note: if the switch is grayed out, open App Info → ⋮ → Allow restricted settings, then enable DKApp Call Capture (no screen reading)."
+    override val voipA11yEnableAction = "Enable Call Capture"
+    override val voipA11yAppDetailsAction = "App Info"
+    override val voipA11ySwitchNowAction = "Switch to Call Capture"
+    override val voipA11yActiveBannerFmt = "Call Concurrent Capture (%s · No Screen Read)"
+    override val voipA11ySwitchSourceFmt = "Use %s"
     override val thermalPausePrefix = "Thermal protection active · M4A safe, "
     override val thermalPauseSuffix = " queued for catch-up MT"
     override val keywordAlertPrefix = "Keyword Alert · \"%s\""

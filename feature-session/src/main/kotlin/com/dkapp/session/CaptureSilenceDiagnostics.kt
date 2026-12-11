@@ -1,6 +1,15 @@
 package com.dkapp.session
 
+import android.media.MediaRecorder
 import com.dkapp.data.db.AudioSources
+
+enum class VoipCaptureAudioSource(
+    val androidAudioSource: Int,
+    val shortLabel: String
+) {
+    VOICE_RECOGNITION(MediaRecorder.AudioSource.VOICE_RECOGNITION, "VOICE_REC"),
+    UNPROCESSED(MediaRecorder.AudioSource.UNPROCESSED, "UNPROCESSED")
+}
 
 /**
  * 实时采集被 Android 音频策略阻断/静音的诊断状态（100% 基于公开 Android API）：
@@ -49,4 +58,24 @@ object CaptureSilenceDiagnostics {
             }
         }
     }
+
+    fun shouldAutoEngageVoipAccessibility(
+        isRecordingActive: Boolean,
+        isPaused: Boolean,
+        isAccessibilityConnected: Boolean,
+        isVoipConcurrentCaptureActive: Boolean,
+        inCommunicationMode: Boolean,
+        captureBlockReason: CaptureBlockReason
+    ): Boolean {
+        if (!isRecordingActive || isPaused || !isAccessibilityConnected || isVoipConcurrentCaptureActive) {
+            return false
+        }
+        return inCommunicationMode ||
+            captureBlockReason == CaptureBlockReason.MIC_SILENCED_BY_CALL ||
+            captureBlockReason == CaptureBlockReason.VOIP_PLAYBACK_BLOCKED
+    }
+
+    fun shouldShowVoipAccessibilityGuide(captureBlockReason: CaptureBlockReason): Boolean =
+        captureBlockReason == CaptureBlockReason.VOIP_PLAYBACK_BLOCKED ||
+            captureBlockReason == CaptureBlockReason.MIC_SILENCED_BY_CALL
 }

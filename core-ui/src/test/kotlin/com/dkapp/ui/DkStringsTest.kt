@@ -58,5 +58,11 @@ class DkStringsTest {
         assertTrue(DkStringsEn.captureBlockMicSilenced.isNotBlank())
         assertTrue(DkStringsZh.captureBlockMediaProtected.isNotBlank())
         assertTrue(DkStringsEn.captureBlockMediaProtected.isNotBlank())
+        assertTrue(DkStringsZh.voipA11yRestrictedHint.isNotBlank())
+        assertTrue(DkStringsEn.voipA11yRestrictedHint.isNotBlank())
+        assertTrue(DkStringsZh.voipA11yEnableAction.isNotBlank())
+        assertTrue(DkStringsEn.voipA11yEnableAction.isNotBlank())
+        assertTrue(DkStringsZh.voipA11yActiveBannerFmt.contains("%s"))
+        assertTrue(DkStringsEn.voipA11yActiveBannerFmt.contains("%s"))
     }
 }

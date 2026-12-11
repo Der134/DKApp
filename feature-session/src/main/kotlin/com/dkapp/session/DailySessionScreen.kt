@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -190,6 +191,7 @@ fun DailySessionScreen(
 
     val c = DkTheme.colors
     val s = DkTheme.strings
+    val context = LocalContext.current
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
@@ -293,10 +295,17 @@ fun DailySessionScreen(
                 TransientStatusNotice(
                     isAsrMuted = state.isAsrInputMuted,
                     captureBlockReason = state.captureBlockReason,
+                    isVoipA11yConnected = state.isVoipAccessibilityConnected,
+                    isVoipConcurrentActive = state.isVoipConcurrentCaptureActive,
+                    voipAudioSource = state.voipCaptureAudioSource,
                     isWarming = state.isWarmingModels,
                     isThermalMtPaused = state.isThermalMtPaused,
                     pendingCatchUpCount = state.pendingCatchUpCount,
                     errorMessage = state.errorMessage,
+                    onOpenVoipA11ySettings = { DkVoipAccessibilityService.openAccessibilitySettings(context) },
+                    onOpenAppDetailsSettings = { DkVoipAccessibilityService.openAppDetailsSettings(context) },
+                    onEngageVoipConcurrent = { coordinator.activateVoipConcurrentCapture() },
+                    onToggleVoipAudioSource = { coordinator.toggleVoipCaptureAudioSource() },
                     onDismissError = { coordinator.clearError() }
                 )
 
@@ -428,6 +437,11 @@ fun DailySessionScreen(
                 showControlDrawer = false
                 coordinator.switchAudioSource(src)
             },
+            onOpenVoipA11ySettings = {
+                showControlDrawer = false
+                DkVoipAccessibilityService.openAccessibilitySettings(context)
+            },
+            onToggleVoipAudioSource = { coordinator.toggleVoipCaptureAudioSource() },
             onUpgradeMeeting = {
                 showControlDrawer = false
                 coordinator.upgradeToMeeting()
@@ -723,23 +737,33 @@ private fun DailyTopBar(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TransientStatusNotice(
     isAsrMuted: Boolean,
     captureBlockReason: CaptureBlockReason,
+    isVoipA11yConnected: Boolean,
+    isVoipConcurrentActive: Boolean,
+    voipAudioSource: VoipCaptureAudioSource,
     isWarming: Boolean,
     isThermalMtPaused: Boolean,
     pendingCatchUpCount: Int,
     errorMessage: String?,
+    onOpenVoipA11ySettings: () -> Unit,
+    onOpenAppDetailsSettings: () -> Unit,
+    onEngageVoipConcurrent: () -> Unit,
+    onToggleVoipAudioSource: () -> Unit,
     onDismissError: () -> Unit
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
+    val showVoipGuide = CaptureSilenceDiagnostics.shouldShowVoipAccessibilityGuide(captureBlockReason)
     val noticeText = when {
         !errorMessage.isNullOrBlank() -> errorMessage
         captureBlockReason == CaptureBlockReason.VOIP_PLAYBACK_BLOCKED -> s.captureBlockVoipPlayback
         captureBlockReason == CaptureBlockReason.MIC_SILENCED_BY_CALL -> s.captureBlockMicSilenced
         captureBlockReason == CaptureBlockReason.PLAYBACK_SILENT_DRM_OR_IDLE -> s.captureBlockMediaProtected
+        isVoipConcurrentActive -> s.voipA11yActiveBannerFmt.format(voipAudioSource.shortLabel)
         isAsrMuted -> s.noticeAsrMuted
         isThermalMtPaused -> "${s.thermalPausePrefix}$pendingCatchUpCount${s.thermalPauseSuffix}"
         isWarming -> s.noticeWarmingModels
@@ -754,32 +778,89 @@ private fun TransientStatusNotice(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (isWarming && !isError) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(12.dp),
-                    strokeWidth = 1.5.dp,
-                    color = c.accent
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isWarming && !isError) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.5.dp,
+                        color = c.accent
+                    )
+                }
+                Text(
+                    text = noticeText,
+                    fontSize = 12.sp,
+                    color = if (isError) c.warm else c.inkSecondary,
+                    modifier = Modifier.weight(1f)
                 )
+                if (!errorMessage.isNullOrBlank()) {
+                    TextButton(
+                        onClick = onDismissError,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(s.close, fontSize = 12.sp, color = c.ink)
+                    }
+                }
             }
-            Text(
-                text = noticeText,
-                fontSize = 12.sp,
-                color = if (isError) c.warm else c.inkSecondary,
-                modifier = Modifier.weight(1f)
-            )
-            if (!errorMessage.isNullOrBlank()) {
-                TextButton(
-                    onClick = onDismissError,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            if (showVoipGuide && !isVoipA11yConnected) {
+                Text(
+                    text = s.voipA11yRestrictedHint,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = c.inkSecondary
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(s.close, fontSize = 12.sp, color = c.ink)
+                    Button(
+                        onClick = onOpenVoipA11ySettings,
+                        modifier = Modifier.heightIn(min = 36.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                    ) {
+                        Text(s.voipA11yEnableAction, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenAppDetailsSettings,
+                        modifier = Modifier.heightIn(min = 36.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        border = BorderStroke(1.dp, c.pillBorder)
+                    ) {
+                        Text(s.voipA11yAppDetailsAction, fontSize = 12.sp, color = c.ink)
+                    }
+                }
+            } else if (showVoipGuide && isVoipA11yConnected && !isVoipConcurrentActive) {
+                Button(
+                    onClick = onEngageVoipConcurrent,
+                    modifier = Modifier.heightIn(min = 36.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent)
+                ) {
+                    Text(s.voipA11ySwitchNowAction, fontSize = 12.sp)
+                }
+            } else if (isVoipConcurrentActive) {
+                val otherSource = if (voipAudioSource == VoipCaptureAudioSource.VOICE_RECOGNITION) {
+                    VoipCaptureAudioSource.UNPROCESSED
+                } else {
+                    VoipCaptureAudioSource.VOICE_RECOGNITION
+                }
+                OutlinedButton(
+                    onClick = onToggleVoipAudioSource,
+                    modifier = Modifier.heightIn(min = 34.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    border = BorderStroke(1.dp, c.pillBorder)
+                ) {
+                    Text(s.voipA11ySwitchSourceFmt.format(otherSource.shortLabel), fontSize = 11.5.sp, color = c.ink)
                 }
             }
         }
@@ -1389,6 +1470,8 @@ private fun SessionControlDrawerSheet(
     onSelectLanguage: (AppUiLanguage) -> Unit,
     onSelectTheme: (DkThemeVariant) -> Unit,
     onSelectAudioSource: (String) -> Unit,
+    onOpenVoipA11ySettings: () -> Unit,
+    onToggleVoipAudioSource: () -> Unit,
     onUpgradeMeeting: () -> Unit,
     onOpenPreMeeting: () -> Unit,
     onToggleStar: () -> Unit,
@@ -1520,6 +1603,34 @@ private fun SessionControlDrawerSheet(
                         }
                     }
                 }
+            }
+
+            if (state.activeAudioSource == AudioSources.CALL_SPEAKER || state.isVoipConcurrentCaptureActive) {
+                val otherSrc = if (state.voipCaptureAudioSource == VoipCaptureAudioSource.VOICE_RECOGNITION) {
+                    VoipCaptureAudioSource.UNPROCESSED
+                } else {
+                    VoipCaptureAudioSource.VOICE_RECOGNITION
+                }
+                DrawerRowItem(
+                    title = if (state.isVoipAccessibilityConnected) {
+                        s.voipA11yActiveBannerFmt.format(state.voipCaptureAudioSource.shortLabel)
+                    } else {
+                        s.voipA11yEnableAction
+                    },
+                    subtitle = if (state.isVoipAccessibilityConnected) {
+                        s.voipA11ySwitchSourceFmt.format(otherSrc.shortLabel)
+                    } else {
+                        s.voipA11yRestrictedHint
+                    },
+                    trailing = if (state.isVoipAccessibilityConnected) "⇄" else "›",
+                    onClick = {
+                        if (state.isVoipAccessibilityConnected) {
+                            onToggleVoipAudioSource()
+                        } else {
+                            onOpenVoipA11ySettings()
+                        }
+                    }
+                )
             }
 
             Spacer(Modifier.height(6.dp))

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dk_voip_a11y_service_label">DKApp 通话并发拾音</string>
+    <string name="dk_voip_a11y_service_desc">仅用于在 Discord/Instagram/微信等外放通话时挂载极简顶层锚点以启用 Android 并发录音豁免。绝不读取屏幕内容、不监听界面事件、零联网权限。</string>
+</resources>

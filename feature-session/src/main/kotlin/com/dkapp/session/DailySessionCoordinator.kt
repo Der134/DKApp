@@ -20,6 +20,7 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.dkapp.asr.SenseVoiceAsrEngine
 import com.dkapp.asr.SpeakerClusterInput
@@ -160,6 +161,9 @@ data class DailySessionUiState(
     val isThermalMtPaused: Boolean = false,
     val pendingCatchUpCount: Int = 0,
     val activeAudioSource: String = AudioSources.MIC,
+    val isVoipAccessibilityConnected: Boolean = false,
+    val isVoipConcurrentCaptureActive: Boolean = false,
+    val voipCaptureAudioSource: VoipCaptureAudioSource = VoipCaptureAudioSource.VOICE_RECOGNITION,
     val selfVoiceEnrolled: Boolean = false,
     val isEnrollingSelfVoice: Boolean = false,
     val selfVoiceEnrollStatus: String? = null,
@@ -260,6 +264,19 @@ class DailySessionCoordinator(
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private val consecutiveZeroFrames = AtomicInteger(0)
+    private val isEngagingVoipConcurrent = AtomicBoolean(false)
+
+    @Volatile
+    private var voipTelemetryFrameCount: Int = 0
+
+    @Volatile
+    private var voipTelemetryRmsSum: Double = 0.0
+
+    @Volatile
+    private var voipTelemetryPeakRms: Float = 0f
+
+    @Volatile
+    private var voipTelemetryMaxAbs: Float = 0f
 
     @Volatile
     private var isMicSilencedBySystem: Boolean = false
@@ -351,6 +368,35 @@ class DailySessionCoordinator(
                         outdoorNoiseReduction = settings.outdoorNoiseReduction,
                         alertKeywords = KeywordAlertMatcher.parseKeywords(settings.alertKeywordsRaw)
                     )
+                }
+            }
+        }
+        scope.launch {
+            DkVoipAccessibilityService.isConnected.collectLatest { connected ->
+                val wasConnected = _uiState.value.isVoipAccessibilityConnected
+                _uiState.update { it.copy(isVoipAccessibilityConnected = connected) }
+                val st = _uiState.value
+                if (connected && !wasConnected && st.isSessionRunning && !st.isPaused) {
+                    val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                    val inComm = (mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL)
+                    if (CaptureSilenceDiagnostics.shouldAutoEngageVoipAccessibility(
+                            isRecordingActive = st.isRecordingActive,
+                            isPaused = st.isPaused,
+                            isAccessibilityConnected = true,
+                            isVoipConcurrentCaptureActive = st.isVoipConcurrentCaptureActive,
+                            inCommunicationMode = inComm,
+                            captureBlockReason = st.captureBlockReason
+                        )
+                    ) {
+                        activateVoipConcurrentCapture()
+                    }
+                } else if (!connected && st.isVoipConcurrentCaptureActive) {
+                    DkVoipAccessibilityService.setOverlayAnchorVisible(false)
+                    resetVoipTelemetry()
+                    _uiState.update { it.copy(isVoipConcurrentCaptureActive = false) }
+                    if (st.isSessionRunning) {
+                        switchAudioSource(AudioSources.MIC)
+                    }
                 }
             }
         }
@@ -638,7 +684,14 @@ class DailySessionCoordinator(
                 commitChannel = commitCh
                 xAsrLiveChannel = xLiveCh
 
-                val cap = createLocalCapturer(currentAudioSource)
+                val useVoipA11yAtStart = (currentAudioSource == AudioSources.CALL_SPEAKER && DkVoipAccessibilityService.isConnected.value)
+                val voipSrc = _uiState.value.voipCaptureAudioSource
+                val cap = if (useVoipA11yAtStart) {
+                    DkVoipAccessibilityService.createConcurrentCapturer(voipSrc.androidAudioSource)
+                        ?: createLocalCapturer(currentAudioSource)
+                } else {
+                    createLocalCapturer(currentAudioSource)
+                }
                 cap.highPassEnabled = settings.outdoorNoiseReduction
                 cap.asrInputMuted = false
                 cap.start(
@@ -665,6 +718,7 @@ class DailySessionCoordinator(
                         isSessionRunning = true,
                         isRecordingActive = true,
                         isPaused = false,
+                        isVoipConcurrentCaptureActive = (cap.hardwareAudioSource != -1 && useVoipA11yAtStart),
                         isMeetingUpgraded = isMeeting,
                         isStarred = false,
                         elapsedMs = 0L,
@@ -718,6 +772,13 @@ class DailySessionCoordinator(
         val nextPaused = !st.isPaused
         activeCapturer?.isPaused = nextPaused
         consecutiveZeroFrames.set(0)
+        resetVoipTelemetry()
+        if (st.isVoipConcurrentCaptureActive) {
+            DkVoipAccessibilityService.setOverlayAnchorVisible(
+                visible = !nextPaused,
+                statusLabel = "VoIP · ${st.voipCaptureAudioSource.shortLabel}"
+            )
+        }
         _uiState.update {
             it.copy(
                 isPaused = nextPaused,
@@ -753,8 +814,13 @@ class DailySessionCoordinator(
 
     private fun haltLiveCapturePipeline(keepCommitJobAlive: Boolean = false) {
         unregisterPowerAndThermalMonitors()
+        DkVoipAccessibilityService.setOverlayAnchorVisible(false)
+        resetVoipTelemetry()
         activeCapturer?.stop()
         activeCapturer = null
+        _uiState.update {
+            if (it.isVoipConcurrentCaptureActive) it.copy(isVoipConcurrentCaptureActive = false) else it
+        }
         if (currentAudioSource == AudioSources.PLAYBACK) {
             currentAudioSource = AudioSources.MIC
             _uiState.update { it.copy(activeAudioSource = AudioSources.MIC) }
@@ -815,6 +881,7 @@ class DailySessionCoordinator(
                 isPaused = false,
                 isAsrInputMuted = false,
                 captureBlockReason = CaptureBlockReason.NONE,
+                isVoipConcurrentCaptureActive = false,
                 waveformRms = 0f,
                 liveDraft = null,
                 engineReadyStatus = "会话已结束并归档至本地数据库"
@@ -2257,12 +2324,22 @@ class DailySessionCoordinator(
             override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
                 val cap = activeCapturer
                 val sid = cap?.audioSessionId ?: -1
+                val hwSrc = cap?.hardwareAudioSource ?: -1
                 val mine = configs.orEmpty().firstOrNull { cfg ->
                     (sid > 0 && cfg.clientAudioSessionId == sid) ||
                         (cap?.sourceType != AudioSources.PLAYBACK &&
-                            cfg.clientAudioSource == MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                            (hwSrc < 0 || cfg.clientAudioSource == hwSrc))
                 }
                 isMicSilencedBySystem = (mine?.isClientSilenced == true)
+                val st = _uiState.value
+                val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                val inComm = (mode == AudioManager.MODE_IN_COMMUNICATION || mode == AudioManager.MODE_IN_CALL)
+                if (st.isVoipConcurrentCaptureActive || inComm) {
+                    Log.i(
+                        "DkVoipA11y",
+                        "rec_cfg_changed activeSid=$sid src=$hwSrc matchedSid=${mine?.clientAudioSessionId} silenced=${mine?.isClientSilenced} mode=$mode total=${configs?.size ?: 0}"
+                    )
+                }
                 evaluateCaptureSilenceDiagnostics()
             }
         }
@@ -2529,6 +2606,15 @@ class DailySessionCoordinator(
 
     fun switchAudioSource(targetSource: String) {
         val st = _uiState.value
+        if (targetSource == AudioSources.CALL_SPEAKER && DkVoipAccessibilityService.isConnected.value) {
+            activateVoipConcurrentCapture(st.voipCaptureAudioSource)
+            return
+        }
+        DkVoipAccessibilityService.setOverlayAnchorVisible(false)
+        resetVoipTelemetry()
+        _uiState.update {
+            if (it.isVoipConcurrentCaptureActive) it.copy(isVoipConcurrentCaptureActive = false) else it
+        }
         if (targetSource == AudioSources.PLAYBACK) {
             if (!st.isSessionRunning) {
                 startNewDailySession()
@@ -2588,12 +2674,118 @@ class DailySessionCoordinator(
         _uiState.update {
             it.copy(
                 activeAudioSource = normalized,
+                isVoipConcurrentCaptureActive = false,
                 engineReadyStatus = if (normalized == AudioSources.CALL_SPEAKER) {
                     if (selfVoiceVector != null) "已切至免提通话（已启用本人声纹弱化自声）" else "已切至免提通话采集"
                 } else {
                     "已切至本地麦克风采集"
                 }
             )
+        }
+    }
+
+    fun activateVoipConcurrentCapture(
+        audioSource: VoipCaptureAudioSource = _uiState.value.voipCaptureAudioSource
+    ) {
+        if (!DkVoipAccessibilityService.isConnected.value) {
+            DkVoipAccessibilityService.openAccessibilitySettings(appContext)
+            return
+        }
+        if (!isEngagingVoipConcurrent.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                if (!_uiState.value.isSessionRunning) {
+                    startNewDailySession()
+                    val deadline = System.currentTimeMillis() + 1_500L
+                    while ((audioFrameChannel == null || activeCapturer == null) &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(40L)
+                    }
+                }
+                val frameCh = audioFrameChannel ?: return@launch
+                val wasPlayback = (currentAudioSource == AudioSources.PLAYBACK)
+                activeCapturer?.stop()
+                activeCapturer = null
+                if (wasPlayback) {
+                    AudioSessionService.downgradeToMic(appContext)
+                }
+                currentAudioSource = AudioSources.CALL_SPEAKER
+                consecutiveZeroFrames.set(0)
+                resetVoipTelemetry()
+
+                DkVoipAccessibilityService.setOverlayAnchorVisible(
+                    visible = !_uiState.value.isPaused,
+                    statusLabel = "VoIP · ${audioSource.shortLabel}"
+                )
+                delay(150L)
+
+                val nextCap = DkVoipAccessibilityService.createConcurrentCapturer(audioSource.androidAudioSource)
+                    ?: run {
+                        _uiState.update {
+                            it.copy(
+                                isVoipConcurrentCaptureActive = false,
+                                errorMessage = "无障碍并发拾音服务未连接"
+                            )
+                        }
+                        return@launch
+                    }
+                nextCap.highPassEnabled = deps.preferences.current().outdoorNoiseReduction
+                nextCap.isPaused = _uiState.value.isPaused
+                nextCap.asrInputMuted = false
+                try {
+                    nextCap.start(
+                        onFrame = { floats, rms, inputMuted ->
+                            dispatchCapturedAudioFrame(floats, rms, inputMuted, frameCh)
+                        },
+                        onError = { err ->
+                            _uiState.update { it.copy(errorMessage = "通话并发采集异常: ${err.message}") }
+                        }
+                    )
+                } catch (err: Throwable) {
+                    DkVoipAccessibilityService.setOverlayAnchorVisible(false)
+                    _uiState.update {
+                        it.copy(
+                            isVoipConcurrentCaptureActive = false,
+                            errorMessage = "启动通话并发采集失败 (${audioSource.shortLabel}): ${err.message}"
+                        )
+                    }
+                    return@launch
+                }
+                activeCapturer = nextCap
+                if (selfVoiceVector != null) {
+                    ensureCamppLoadedAsync()
+                }
+                val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                Log.i(
+                    "DkVoipA11y",
+                    "voip_capture_started source=${audioSource.shortLabel} hwSrc=${audioSource.androidAudioSource} sid=${nextCap.audioSessionId} mode=$mode"
+                )
+                _uiState.update {
+                    it.copy(
+                        activeAudioSource = AudioSources.CALL_SPEAKER,
+                        isVoipConcurrentCaptureActive = true,
+                        voipCaptureAudioSource = audioSource,
+                        captureBlockReason = CaptureBlockReason.NONE,
+                        engineReadyStatus = "外放通话并发拾音已启用 (${audioSource.shortLabel} · 零读屏)"
+                    )
+                }
+            } finally {
+                isEngagingVoipConcurrent.set(false)
+            }
+        }
+    }
+
+    fun toggleVoipCaptureAudioSource() {
+        val current = _uiState.value.voipCaptureAudioSource
+        val next = if (current == VoipCaptureAudioSource.VOICE_RECOGNITION) {
+            VoipCaptureAudioSource.UNPROCESSED
+        } else {
+            VoipCaptureAudioSource.VOICE_RECOGNITION
+        }
+        _uiState.update { it.copy(voipCaptureAudioSource = next) }
+        if (_uiState.value.isVoipConcurrentCaptureActive) {
+            activateVoipConcurrentCapture(next)
         }
     }
 
@@ -2815,6 +3007,7 @@ class DailySessionCoordinator(
             st.captureBlockReason == CaptureBlockReason.PLAYBACK_SILENT_DRM_OR_IDLE ->
                 "内录 3s 无信号 · 目标应用可能防内录"
             st.isThermalMtPaused -> "高温暂停重译 · M4A 保底"
+            st.isVoipConcurrentCaptureActive -> "外放通话并发拾音中"
             st.isScreenOff -> "息屏保录 · 2核"
             st.isAsrInputMuted -> "外放防回声静音中"
             st.isWarmingModels -> "切换/预热模型中..."
@@ -2864,6 +3057,31 @@ class DailySessionCoordinator(
         if (nextZeroCount == 0 && st.isPaused && st.captureBlockReason != CaptureBlockReason.NONE) {
             _uiState.update { it.copy(captureBlockReason = CaptureBlockReason.NONE) }
         }
+        if (st.isVoipConcurrentCaptureActive && !st.isPaused) {
+            var frameMaxAbs = voipTelemetryMaxAbs
+            for (v in floats) {
+                val a = kotlin.math.abs(v)
+                if (a > frameMaxAbs) frameMaxAbs = a
+            }
+            voipTelemetryMaxAbs = frameMaxAbs
+            voipTelemetryRmsSum += rms
+            if (rms > voipTelemetryPeakRms) {
+                voipTelemetryPeakRms = rms
+            }
+            val cnt = ++voipTelemetryFrameCount
+            if (cnt >= 32) {
+                val avgRms = (voipTelemetryRmsSum / cnt).toFloat()
+                val peakRms = voipTelemetryPeakRms
+                val maxAbs = voipTelemetryMaxAbs
+                resetVoipTelemetry()
+                val cap = activeCapturer
+                val mode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+                Log.i(
+                    "DkVoipA11y",
+                    "voip_rms_1s source=${st.voipCaptureAudioSource.shortLabel} hwSrc=${cap?.hardwareAudioSource} sid=${cap?.audioSessionId} silenced=$isMicSilencedBySystem mode=$mode avgRms=${"%.5f".format(avgRms)} peakRms=${"%.5f".format(peakRms)} maxAbs=${"%.5f".format(maxAbs)} frames=$cnt"
+                )
+            }
+        }
         _uiState.update { state ->
             if (state.waveformRms != rms || state.isAsrInputMuted != inputMuted) {
                 state.copy(waveformRms = rms, isAsrInputMuted = inputMuted)
@@ -2906,5 +3124,23 @@ class DailySessionCoordinator(
                 if (cur.captureBlockReason != nextReason) cur.copy(captureBlockReason = nextReason) else cur
             }
         }
+        if (CaptureSilenceDiagnostics.shouldAutoEngageVoipAccessibility(
+                isRecordingActive = st.isRecordingActive,
+                isPaused = st.isPaused,
+                isAccessibilityConnected = st.isVoipAccessibilityConnected,
+                isVoipConcurrentCaptureActive = st.isVoipConcurrentCaptureActive,
+                inCommunicationMode = inCommMode,
+                captureBlockReason = nextReason
+            )
+        ) {
+            activateVoipConcurrentCapture(st.voipCaptureAudioSource)
+        }
+    }
+
+    private fun resetVoipTelemetry() {
+        voipTelemetryFrameCount = 0
+        voipTelemetryRmsSum = 0.0
+        voipTelemetryPeakRms = 0f
+        voipTelemetryMaxAbs = 0f
     }
 }
