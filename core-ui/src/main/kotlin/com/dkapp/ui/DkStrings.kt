@@ -235,6 +235,7 @@ interface DkStrings {
     val settingsQuantSub: String
     val settingsQuantQ8: String
     val settingsQuantQ4: String
+    val settingsQuantIq4: String
     val settingsAsrTitle: String
     val settingsAsrSub: String
     val settingsAsrXasr: String
@@ -353,6 +354,8 @@ interface DkStrings {
     val benchCompareRunning: String
     val benchRun7bBtn: String
     val benchRun7bRunning: String
+    val benchRunSm8850AuditBtn: String
+    val benchSm8850AuditRunning: String
     val benchZhEnTitleFmt: String
     val benchPickZhEnAudio: String
     val benchPickedZhEnAudio: String
@@ -728,6 +731,7 @@ object DkStringsZh : DkStrings {
     override val settingsQuantSub = "OPPO Find X9 Ultra 真机实测 Q8_0 首字更低、生成更快；缺失时自动回退至 Q4_K_M。"
     override val settingsQuantQ8 = "Q8_0 (推荐优先)"
     override val settingsQuantQ4 = "Q4_K_M (省内存)"
+    override val settingsQuantIq4 = "IQ4_XS (超轻极速)"
     override val settingsAsrTitle = "中英听写默认引擎（与丹麦语严格互斥）"
     override val settingsAsrSub = "X-ASR 480ms 为真流式边说边出字（RTF ~0.06）；SenseVoice 为整段离线高精版（RTF ~0.03）。"
     override val settingsAsrXasr = "X-ASR 480ms 真流式"
@@ -843,6 +847,8 @@ object DkStringsZh : DkStrings {
     override val benchCompareRunning = "对比运行中..."
     override val benchRun7bBtn = "单测 Hy-MT3-7B 精校"
     override val benchRun7bRunning = "7B 精校单测中..."
+    override val benchRunSm8850AuditBtn = "SM8850 线程梯度 & P9+P8 压测"
+    override val benchSm8850AuditRunning = "SM8850 审计压测中..."
     override val benchZhEnTitleFmt = "中英轻量化 ASR 专项跑分（sherpa-onnx INT8 · %d 核）"
     override val benchPickZhEnAudio = "换中英音频"
     override val benchPickedZhEnAudio = "已选中英音频"
@@ -1150,6 +1156,7 @@ object DkStringsEn : DkStrings {
     override val settingsQuantSub = "Q8_0 gives lower TTFT on Find X9 Ultra; falls back to Q4_K_M if missing."
     override val settingsQuantQ8 = "Q8_0 (Recommended)"
     override val settingsQuantQ4 = "Q4_K_M (Compact)"
+    override val settingsQuantIq4 = "IQ4_XS (Ultra-Light)"
     override val settingsAsrTitle = "ZH / EN ASR Engine (Exclusive with Danish)"
     override val settingsAsrSub = "X-ASR 480ms streams live tokens (RTF ~0.06); SenseVoice gives high-accuracy pass (RTF ~0.03)."
     override val settingsAsrXasr = "X-ASR 480ms Stream"
@@ -1265,6 +1272,8 @@ object DkStringsEn : DkStrings {
     override val benchCompareRunning = "Comparing..."
     override val benchRun7bBtn = "Test Hy-MT3-7B"
     override val benchRun7bRunning = "Testing 7B..."
+    override val benchRunSm8850AuditBtn = "SM8850 Thread & P9+P8 Audit"
+    override val benchSm8850AuditRunning = "Running SM8850 Audit..."
     override val benchZhEnTitleFmt = "ZH/EN Light ASR Suite (sherpa-onnx INT8 · %dT)"
     override val benchPickZhEnAudio = "Pick ZH/EN Audio"
     override val benchPickedZhEnAudio = "Custom ZH/EN"

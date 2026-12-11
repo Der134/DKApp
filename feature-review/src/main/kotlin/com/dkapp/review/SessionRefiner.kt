@@ -162,7 +162,7 @@ class OfflineSessionRefiner(
             delay(250)
 
             val (initTempC, _) = sampleThermal()
-            val threads = preferences.current().mtThreads.coerceIn(2, 6)
+            val threads = preferences.current().idleMtThreads.coerceIn(2, 8)
             onProgress(
                 RefinementProgress(
                     isRunning = true,

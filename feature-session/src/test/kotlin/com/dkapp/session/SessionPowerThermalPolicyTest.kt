@@ -63,4 +63,21 @@ class SessionPowerThermalPolicyTest {
         assertTrue(onAfterCool.allowLivePreview)
         assertEquals(3, onAfterCool.effectiveMtThreads)
     }
+
+    @Test
+    fun `moderate thermal softens to 3 threads and idle tier unlocks up to 8`() {
+        val moderate = SessionPowerThermalPolicy.evaluate(
+            isScreenOff = false,
+            thermalStatus = SessionPowerThermalPolicy.THERMAL_STATUS_MODERATE,
+            configuredMtThreads = 4
+        )
+        assertTrue(moderate.allowLivePreview)
+        assertFalse(moderate.pauseLiveMt)
+        assertEquals(3, moderate.effectiveMtThreads)
+
+        assertEquals(8, SessionPowerThermalPolicy.resolveIdleMtThreads(10, isScreenOff = false, thermalStatus = 0))
+        assertEquals(6, SessionPowerThermalPolicy.resolveIdleMtThreads(6, isScreenOff = false, thermalStatus = 0))
+        assertEquals(4, SessionPowerThermalPolicy.resolveIdleMtThreads(6, isScreenOff = false, thermalStatus = 3))
+        assertEquals(2, SessionPowerThermalPolicy.resolveIdleMtThreads(6, isScreenOff = false, thermalStatus = 4))
+    }
 }

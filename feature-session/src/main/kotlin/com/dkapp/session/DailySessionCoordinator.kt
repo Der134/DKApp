@@ -806,6 +806,9 @@ class DailySessionCoordinator(
         haltLiveCapturePipeline(keepCommitJobAlive = false)
         scope.launch {
             finalizeClosedSession(currentSession, elapsed)
+            if (deps.mtEngine.isLoaded()) {
+                runCatching { deps.mtEngine.setThreads(deps.preferences.current().idleMtThreads) }
+            }
         }
         AudioSessionService.stopService(appContext)
         _uiState.update {

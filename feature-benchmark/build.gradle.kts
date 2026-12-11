@@ -48,5 +48,6 @@ dependencies {
     // 内置模型版 ML Kit Latin OCR（纯离线，严禁引入 play-services-mlkit-text-recognition）
     implementation(libs.mlkit.text.recognition)
 
+    testImplementation(libs.junit)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

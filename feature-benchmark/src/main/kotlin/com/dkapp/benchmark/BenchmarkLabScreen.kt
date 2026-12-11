@@ -1,8 +1,12 @@
 package com.dkapp.benchmark
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -39,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -58,6 +63,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dkapp.data.export.BenchStatus
 import com.dkapp.data.export.MtComparisonResult
 import com.dkapp.data.export.SingleModuleBenchResult
+import com.dkapp.data.export.Sm8850AuditSummary
 import com.dkapp.data.export.StressMinuteSnapshot
 import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
@@ -78,6 +84,24 @@ fun BenchmarkLabScreen(
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val stressState by StressTestCoordinator.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val anyBenchRunning = uiState.isSingleRunning ||
+        uiState.isComparisonRunning ||
+        uiState.isRefine7bRunning ||
+        uiState.isZhEnRunning ||
+        uiState.isSm8850AuditRunning ||
+        stressState.isRunning
+
+    DisposableEffect(context, anyBenchRunning) {
+        val window = context.findHostActivity()?.window
+        if (anyBenchRunning) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     var pendingImportSlot by remember { androidx.compose.runtime.mutableStateOf(ModelSlot.ASR) }
@@ -204,6 +228,7 @@ fun BenchmarkLabScreen(
                     onRunAll = controller::runSingleModelSuite,
                     onRunCompare = controller::runQ4VsQ8Comparison,
                     onRunRefine7b = controller::runRefine7bSingleBench,
+                    onRunSm8850Audit = controller::runSm8850FullAudit,
                     onSetZhEnParams = controller::setZhEnParams,
                     onRunXAsrBench = controller::runXAsrStreamingBench,
                     onRunSenseVoiceBench = controller::runSenseVoiceBench,
@@ -378,6 +403,7 @@ private fun SingleSuiteTab(
     onRunAll: () -> Unit,
     onRunCompare: () -> Unit,
     onRunRefine7b: () -> Unit,
+    onRunSm8850Audit: () -> Unit,
     onSetZhEnParams: (Int?, String?) -> Unit,
     onRunXAsrBench: () -> Unit,
     onRunSenseVoiceBench: () -> Unit,
@@ -385,7 +411,7 @@ private fun SingleSuiteTab(
     onPlayPiper: () -> Unit
 ) {
     val s = DkTheme.strings
-    val busy = uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning || uiState.isZhEnRunning
+    val busy = uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning || uiState.isZhEnRunning || uiState.isSm8850AuditRunning
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -437,8 +463,17 @@ private fun SingleSuiteTab(
                         ) {
                             Text(if (uiState.isRefine7bRunning) s.benchRun7bRunning else s.benchRun7bBtn)
                         }
+                        Button(
+                            onClick = onRunSm8850Audit,
+                            enabled = !busy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.secondary
+                            )
+                        ) {
+                            Text(if (uiState.isSm8850AuditRunning) s.benchSm8850AuditRunning else s.benchRunSm8850AuditBtn)
+                        }
                     }
-                    if (uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning) {
+                    if (uiState.isSingleRunning || uiState.isComparisonRunning || uiState.isRefine7bRunning || uiState.isSm8850AuditRunning) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                     if (uiState.singleProgressText.isNotEmpty()) {
@@ -474,6 +509,12 @@ private fun SingleSuiteTab(
         uiState.mtComparison?.let { cmp ->
             item {
                 MtComparisonCard(cmp)
+            }
+        }
+
+        uiState.sm8850AuditSummary?.let { audit ->
+            item {
+                Sm8850AuditSummaryCard(audit)
             }
         }
 
@@ -783,10 +824,10 @@ private fun StressTab(
                     Slider(
                         value = cfg.mtThreads.toFloat(),
                         onValueChange = { v ->
-                            StressTestCoordinator.updateConfig { it.copy(mtThreads = v.roundToInt().coerceIn(1, 6)) }
+                            StressTestCoordinator.updateConfig { it.copy(mtThreads = v.roundToInt().coerceIn(1, 8)) }
                         },
-                        valueRange = 1f..6f,
-                        steps = 4
+                        valueRange = 1f..8f,
+                        steps = 6
                     )
 
                     Text("压测目标时长: ${cfg.targetMinutes} 分钟")
@@ -910,4 +951,57 @@ private fun MinuteSnapshotRow(snap: StressMinuteSnapshot) {
             )
         }
     }
+}
+
+@Composable
+private fun Sm8850AuditSummaryCard(audit: Sm8850AuditSummary) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "SM8850 线程梯度 & P9+P8 串联审计",
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                "建议默认核数：录音=${audit.recommendedRecordingThreads}核 / 空闲=${audit.recommendedIdleThreads}核",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (audit.notes.isNotBlank()) {
+                Text(audit.notes, style = MaterialTheme.typography.labelSmall)
+            }
+            audit.mtRows.forEach { r ->
+                HorizontalDivider()
+                Text(
+                    "${r.quantTag} · ${r.threads}核 (${r.modelName})",
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "Prefill ${"%.1f".format(r.avgPrefillMs)}ms (${"%.1f".format(r.avgPrefillTps)} tok/s) · TTFT ${"%.1f".format(r.avgTtftMs)}ms · Decode P50/Min ${"%.1f".format(r.decodeTpsP50)}/${"%.1f".format(r.decodeTpsMin)} tok/s",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    "Δminflt=${r.deltaMinflt} Δmajflt=${r.deltaMajflt} · PSS=${"%.0f".format(r.totalPssMb)}MB · MemAvail=${"%.0f".format(r.memAvailableMb)}MB · SwapCached=${"%.1f".format(r.swapCachedMb)}MB",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            audit.e2eRows.forEach { e ->
+                HorizontalDivider()
+                Text(
+                    "E2E [${e.clipLabel}] ASR ${"%.0f".format(e.asrMs)}ms (RTF ${"%.4f".format(e.asrRtf)}) · MT TTFT ${"%.0f".format(e.mtTtftMs)}ms (${"%.1f".format(e.mtTps)} tok/s) · 总延迟 ${"%.0f".format(e.totalE2eMs)}ms",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text("ASR: ${e.recognizedText}", style = MaterialTheme.typography.labelSmall)
+                Text("MT: ${e.translatedText}", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

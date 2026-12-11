@@ -56,7 +56,7 @@ data class MtTranslationResult(
 
 /**
  * tencent/Hy-MT3-1.8B GGUF 端侧推理引擎封装。
- * 通过 limitedParallelism(1) 隔离在独立单并发调度器，支持运行时调节 1..6 线程与 Q4_K_M / Q8_0 模型切换。
+ * 通过 limitedParallelism(1) 隔离在独立单并发调度器，支持运行时调节 1..8 线程与 Q8_0 / Q4_K_M / IQ4_XS 模型切换。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HyMt3Engine {
@@ -80,7 +80,7 @@ class HyMt3Engine {
             require(modelFile.exists() && modelFile.length() > 0L) {
                 "GGUF 模型文件不存在: ${modelFile.absolutePath}"
             }
-            val threads = nThreads.coerceIn(1, 6)
+            val threads = nThreads.coerceIn(1, 8)
             if (handle != 0L && loadedPath == modelFile.absolutePath) {
                 if (currentThreads != threads) {
                     bridge.nativeSetThreads(handle, threads)
@@ -107,7 +107,7 @@ class HyMt3Engine {
 
     suspend fun setThreads(nThreads: Int) = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
-            val threads = nThreads.coerceIn(1, 6)
+            val threads = nThreads.coerceIn(1, 8)
             currentThreads = threads
             if (handle != 0L) {
                 bridge.nativeSetThreads(handle, threads)

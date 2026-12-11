@@ -2,6 +2,7 @@ package com.dkapp.benchmark
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.PianissimoAsrEngine
 import com.dkapp.asr.PiperTtsEngine
@@ -13,7 +14,10 @@ import com.dkapp.audio.WavAudioLoader
 import com.dkapp.data.export.BenchStatus
 import com.dkapp.data.export.MtComparisonResult
 import com.dkapp.data.export.MtQuantBenchDetail
+import com.dkapp.data.export.P9P8E2eBenchRow
 import com.dkapp.data.export.SingleModuleBenchResult
+import com.dkapp.data.export.Sm8850AuditSummary
+import com.dkapp.data.export.Sm8850ThreadBenchRow
 import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelRegistry
@@ -718,11 +722,7 @@ class SingleModelBenchmarkSuite(
         )
         val mem1 = SystemTelemetryCollector.sampleMemory()
 
-        val tag = when {
-            ggufFile.name.contains("Q8_0", ignoreCase = true) -> "Q8_0"
-            ggufFile.name.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
-            else -> ggufFile.nameWithoutExtension
-        }
+        val tag = ModelRegistry.inferQuantizationTag(ggufFile.name)
         return MtQuantBenchDetail(
             variantTag = tag,
             fileName = ggufFile.name,
@@ -763,7 +763,7 @@ class SingleModelBenchmarkSuite(
             delay(250)
 
             val memBase = SystemTelemetryCollector.sampleMemory()
-            val threads = mtThreads.coerceIn(2, 6)
+            val threads = mtThreads.coerceIn(2, 8)
             val loadMs = mtEngine.load(variant.file, nCtx = 2048, nThreads = threads)
             val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
                 sourceText = "Vi rykker leveringen til uge 43 ved Øresundsbroen, så budgettet holder.",
@@ -814,6 +814,298 @@ class SingleModelBenchmarkSuite(
             System.gc()
             runCatching { mtEngine.trimNativeMemory() }
         }
+    }
+
+    /**
+     * SM8850 (Oryon) 全链路性能审计与 P9 ASR + P8 Hy-MT3-1.8B 串联实测：
+     * - 测前严清常驻模型并保持前后台互斥；
+     * - 针对 1.8B 三档（优先 DKApp 版）遍历 threads={2,4,6,8} 与 7B threads={4,6,8}，采集 Prefill/TTFT/Decode P50 & Min、
+     *   /proc/self/stat (minflt/majflt)、Total PSS 与 /proc/meminfo (MemAvailable/SwapCached)；
+     * - 若使用 Piper 合成奥胡斯生存句音频，先落盘再彻底卸载 Piper，再执行 P9+P8 双段端到端串联测量。
+     */
+    suspend fun runSm8850FullAuditSuite(
+        customAudioUri: Uri? = null,
+        preferredPrimaryQuant: String = "Q8_0",
+        onProgress: (String) -> Unit
+    ): Sm8850AuditSummary = withContext(Dispatchers.Default) {
+        val auditSentences = listOf(
+            "Billetten til Aarhus H koster 95 kr. (ca. $14 USD) i appen.",
+            "Vi mødes klokken halv fire i uge 42 ved Aarhus Universitet, og budgettet er halvfems tusind kroner.",
+            "Husk at tjekke ind med dit Rejsekort på Letbanen inden klokken halv ti, ellers får du en bøde på 750 kr.",
+            "Hvis du bliver syg efter klokken fire, skal du ringe til Lægevagten i Region Midtjylland før du tager på skadestuen.",
+            "Lejligheden på Trøjborg koster syvoghalvfjerds hundrede kroner om måneden plus aconto varme og vand."
+        )
+        val mtRows = mutableListOf<Sm8850ThreadBenchRow>()
+        val e2eRows = mutableListOf<P9P8E2eBenchRow>()
+        val notesBuilder = StringBuilder()
+
+        try {
+            // Step 1: 1.8B 全部量化档位 (Q8_0 / Q4_K_M / IQ4_XS) x threads {2,4,6,8}
+            val raw18b = registry.discoverAllGgufVariants()
+            val target18b = raw18b.groupBy { it.quantizationTag }.values.map { it.first() }
+            for (variant in target18b) {
+                releaseAllEnginesForAudit()
+                onProgress("加载 ${variant.file.name} (${variant.quantizationTag})...")
+                val loadMs = mtEngine.load(variant.file, nCtx = 2048, nThreads = 4)
+                for (t in listOf(2, 4, 6, 8)) {
+                    onProgress("压测 ${variant.quantizationTag} · ${t} 核 (5句)...")
+                    val row = benchmarkMtMatrixRow(
+                        modelFile = variant.file,
+                        quantTag = variant.quantizationTag,
+                        loadMs = loadMs,
+                        threads = t,
+                        sentences = auditSentences
+                    )
+                    mtRows += row
+                    Log.i(
+                        AUDIT_LOG_TAG,
+                        "MT_ROW model=${row.modelName} quant=${row.quantTag} threads=${row.threads} " +
+                            "loadMs=${"%.1f".format(row.loadMs)} prefillMs=${"%.1f".format(row.avgPrefillMs)} " +
+                            "prefillTps=${"%.1f".format(row.avgPrefillTps)} ttftMs=${"%.1f".format(row.avgTtftMs)} " +
+                            "decodeP50=${"%.1f".format(row.decodeTpsP50)} decodeMin=${"%.1f".format(row.decodeTpsMin)} " +
+                            "dMinflt=${row.deltaMinflt} dMajflt=${row.deltaMajflt} pssMb=${"%.1f".format(row.totalPssMb)} " +
+                            "vmRssMb=${"%.1f".format(row.vmRssMb)} memAvailMb=${"%.0f".format(row.memAvailableMb)} " +
+                            "swapCachedMb=${"%.1f".format(row.swapCachedMb)} dollarOut=\"${row.sampleDollarOutput}\""
+                    )
+                }
+            }
+
+            // Step 2: 7B 换页与带宽上限排查（若存在）
+            val refine7b = registry.resolvePreferredRefine7bGguf()
+            if (refine7b != null) {
+                releaseAllEnginesForAudit()
+                onProgress("加载 7B (${refine7b.file.name}) 做换页与核数审计...")
+                val load7bMs = mtEngine.load(refine7b.file, nCtx = 2048, nThreads = 4)
+                val sample7b = auditSentences.take(3)
+                for (t in listOf(4, 6, 8)) {
+                    onProgress("压测 7B ${refine7b.quantizationTag} · ${t} 核...")
+                    val row = benchmarkMtMatrixRow(
+                        modelFile = refine7b.file,
+                        quantTag = "7B_${refine7b.quantizationTag}",
+                        loadMs = load7bMs,
+                        threads = t,
+                        sentences = sample7b
+                    )
+                    mtRows += row
+                    Log.i(
+                        AUDIT_LOG_TAG,
+                        "MT_7B_ROW model=${row.modelName} quant=${row.quantTag} threads=${row.threads} " +
+                            "loadMs=${"%.1f".format(row.loadMs)} prefillMs=${"%.1f".format(row.avgPrefillMs)} " +
+                            "prefillTps=${"%.1f".format(row.avgPrefillTps)} ttftMs=${"%.1f".format(row.avgTtftMs)} " +
+                            "decodeP50=${"%.1f".format(row.decodeTpsP50)} decodeMin=${"%.1f".format(row.decodeTpsMin)} " +
+                            "dMinflt=${row.deltaMinflt} dMajflt=${row.deltaMajflt} pssMb=${"%.1f".format(row.totalPssMb)} " +
+                            "vmRssMb=${"%.1f".format(row.vmRssMb)} memAvailMb=${"%.0f".format(row.memAvailableMb)} " +
+                            "swapCachedMb=${"%.1f".format(row.swapCachedMb)}"
+                    )
+                }
+            } else {
+                notesBuilder.append("手机端未检测到 mt_hymt3_7b GGUF；")
+            }
+
+            // Step 3: 准备 Piper 奥胡斯生存句音频 -> 落盘后彻底卸载 Piper，防止污染 P9+P8 PSS
+            releaseAllEnginesForAudit()
+            val piperWavFile = File(context.cacheDir, "bench_aarhus_piper.wav")
+            val ttsDir = registry.resolveSlotDir(ModelSlot.TTS)
+            if (PiperTtsEngine.resolveModelFiles(ttsDir) != null) {
+                onProgress("生成 Piper 奥胡斯生存句标准测试音频...")
+                piperEngine.load(ttsDir, numThreads = 2)
+                val syn = piperEngine.synthesize(
+                    "Aarhus Universitet, Rejsekort, Lægevagten, vi mødes klokken halv ti, og billetten koster femoghalvfems kroner."
+                )
+                if (syn.samples.isNotEmpty()) {
+                    write16kMonoWav(syn.samples, syn.sampleRate, piperWavFile)
+                }
+                piperEngine.release()
+                System.gc()
+                mtEngine.trimNativeMemory()
+                delay(250)
+            }
+
+            // Step 4: P9 pianissimo-da INT8 + P8 1.8B 端到端串联
+            val asrDir = registry.resolveSlotDir(ModelSlot.ASR)
+            val primaryMt = registry.resolvePreferredGguf(preferredPrimaryQuant)
+            if (PianissimoAsrEngine.resolveModelFiles(asrDir) != null && primaryMt != null) {
+                onProgress("加载 P9 ASR + P8 ${primaryMt.quantizationTag} 串联测试...")
+                val asrThreads = 4
+                val e2eMtThreads = 4
+                asrEngine.load(asrDir, asrThreads)
+                mtEngine.load(primaryMt.file, nCtx = 2048, nThreads = e2eMtThreads)
+                mtEngine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, emptyList())
+
+                val clips = buildList {
+                    runCatching { WavAudioLoader.loadFromAsset(context, "benchmark/sample_da_speech.wav") }
+                        .getOrNull()?.let { add("builtin:sample_da_speech.wav" to it) }
+                    if (piperWavFile.isFile && piperWavFile.length() > 44L) {
+                        runCatching { WavAudioLoader.decodeUriTo16kMono(context, Uri.fromFile(piperWavFile)) }
+                            .getOrNull()?.let { add("piper:aarhus_survival.wav" to it) }
+                    }
+                    val extCustom = registry.externalModelsRoot()?.let { File(it, "bench_custom_da.wav") }
+                        ?.takeIf { it.isFile && it.length() > 44L }
+                    val extraUri = customAudioUri ?: extCustom?.let { Uri.fromFile(it) }
+                    if (extraUri != null) {
+                        runCatching { WavAudioLoader.decodeUriTo16kMono(context, extraUri) }
+                            .getOrNull()?.let { add("custom:${extraUri.lastPathSegment ?: "audio.wav"}" to it) }
+                    }
+                }
+
+                for ((clipLabel, decoded) in clips) {
+                    onProgress("P9+P8 串联: $clipLabel...")
+                    val pcm = if (decoded.samples.size > 16_000 * 30) {
+                        decoded.samples.copyOf(16_000 * 30)
+                    } else {
+                        decoded.samples
+                    }
+                    val decOut = asrEngine.decode(asrDir, pcm, decoded.sampleRate, asrThreads)
+                    val mtInput = if (decOut.text.isNotBlank()) {
+                        DanishEntityEngine.normalizeClockTrapsForMt(decOut.text)
+                    } else {
+                        "Vi mødes klokken halv ti ved Aarhus Universitet."
+                    }
+                    val mtRes = mtEngine.translate(
+                        sourceText = mtInput,
+                        targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                        glossary = emptyList(),
+                        usePrefixCache = true,
+                        maxTokens = 256,
+                        priorityHigh = true
+                    )
+                    val memNow = SystemTelemetryCollector.sampleMemory()
+                    val firstTokMs = decOut.decodeMs + mtRes.ttftMs
+                    val totalE2eMs = decOut.decodeMs + mtRes.prefillMs + mtRes.decodeMs
+                    val row = P9P8E2eBenchRow(
+                        clipLabel = clipLabel,
+                        audioDurationMs = decOut.audioDurationMs,
+                        asrMs = decOut.decodeMs,
+                        asrRtf = decOut.rtf,
+                        recognizedText = decOut.text,
+                        mtQuantTag = primaryMt.quantizationTag,
+                        mtThreads = e2eMtThreads,
+                        mtPrefillMs = mtRes.prefillMs,
+                        mtTtftMs = mtRes.ttftMs,
+                        mtDecodeMs = mtRes.decodeMs,
+                        mtTps = mtRes.tokensPerSec,
+                        firstTokenE2eMs = firstTokMs,
+                        totalE2eMs = totalE2eMs,
+                        translatedText = mtRes.translatedText,
+                        totalPssMb = memNow.totalPssKb / 1024.0,
+                        vmRssMb = memNow.vmRssKb / 1024.0
+                    )
+                    e2eRows += row
+                    Log.i(
+                        AUDIT_LOG_TAG,
+                        "E2E_ROW clip=${row.clipLabel} durMs=${row.audioDurationMs} asrMs=${"%.1f".format(row.asrMs)} " +
+                            "rtf=${"%.4f".format(row.asrRtf)} mtQuant=${row.mtQuantTag} mtPrefillMs=${"%.1f".format(row.mtPrefillMs)} " +
+                            "mtTtftMs=${"%.1f".format(row.mtTtftMs)} mtDecodeMs=${"%.1f".format(row.mtDecodeMs)} " +
+                            "mtTps=${"%.1f".format(row.mtTps)} firstTokenMs=${"%.1f".format(row.firstTokenE2eMs)} " +
+                            "totalE2eMs=${"%.1f".format(row.totalE2eMs)} pssMb=${"%.1f".format(row.totalPssMb)} " +
+                            "vmRssMb=${"%.1f".format(row.vmRssMb)} asrText=\"${row.recognizedText}\" mtText=\"${row.translatedText}\""
+                    )
+                }
+            } else {
+                notesBuilder.append("P9 ASR 或 P8 1.8B 槽位未就绪，跳过串联实测；")
+            }
+
+            val rows18b = mtRows.filter { !it.quantTag.startsWith("7B_") }
+            val primaryRows = rows18b.filter { it.quantTag == preferredPrimaryQuant }.ifEmpty { rows18b }
+            val bestIdleRow = primaryRows.maxByOrNull { it.decodeTpsP50 }
+            val bestIdleThreads = (bestIdleRow?.threads ?: 6).coerceIn(4, 8)
+            val recThreads = 4
+
+            Log.i(
+                AUDIT_LOG_TAG,
+                "AUDIT_SUMMARY recThreads=$recThreads idleThreads=$bestIdleThreads " +
+                    "bestModel=${bestIdleRow?.modelName ?: "none"} bestP50=${"%.1f".format(bestIdleRow?.decodeTpsP50 ?: 0.0)}"
+            )
+            Sm8850AuditSummary(
+                mtRows = mtRows,
+                e2eRows = e2eRows,
+                recommendedRecordingThreads = recThreads,
+                recommendedIdleThreads = bestIdleThreads,
+                notes = notesBuilder.toString().trim()
+            )
+        } finally {
+            releaseAllEnginesForAudit()
+        }
+    }
+
+    private suspend fun benchmarkMtMatrixRow(
+        modelFile: File,
+        quantTag: String,
+        loadMs: Double,
+        threads: Int,
+        sentences: List<String>
+    ): Sm8850ThreadBenchRow {
+        mtEngine.setThreads(threads)
+        mtEngine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, emptyList())
+        val pf0 = SystemTelemetryCollector.samplePageFaultsAndMemInfo()
+        val prefillMsList = mutableListOf<Double>()
+        val prefillTpsList = mutableListOf<Double>()
+        val ttftMsList = mutableListOf<Double>()
+        val decodeTpsList = mutableListOf<Double>()
+        var dollarOut = ""
+
+        sentences.forEachIndexed { idx, s ->
+            val normalized = DanishEntityEngine.normalizeClockTrapsForMt(s)
+            val res = mtEngine.translate(
+                sourceText = normalized,
+                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                glossary = emptyList(),
+                usePrefixCache = true,
+                maxTokens = 192,
+                priorityHigh = true
+            )
+            if (idx == 0) {
+                dollarOut = res.translatedText
+            }
+            prefillMsList += res.prefillMs
+            if (res.prefillMs > 0.0) {
+                prefillTpsList += (res.promptTokens * 1000.0) / res.prefillMs
+            }
+            ttftMsList += res.ttftMs
+            decodeTpsList += res.tokensPerSec
+        }
+        val pf1 = SystemTelemetryCollector.samplePageFaultsAndMemInfo()
+        val mem = SystemTelemetryCollector.sampleMemory()
+        val sortedTps = decodeTpsList.sorted()
+        val p50Tps = if (sortedTps.isEmpty()) 0.0 else sortedTps[sortedTps.size / 2]
+        val minTps = sortedTps.firstOrNull() ?: 0.0
+
+        return Sm8850ThreadBenchRow(
+            modelName = modelFile.name,
+            quantTag = quantTag,
+            threads = threads,
+            loadMs = loadMs,
+            avgPrefillMs = prefillMsList.averageOrZero(),
+            avgPrefillTps = prefillTpsList.averageOrZero(),
+            avgTtftMs = ttftMsList.averageOrZero(),
+            decodeTpsP50 = p50Tps,
+            decodeTpsMin = minTps,
+            deltaMinflt = (pf1.minflt - pf0.minflt).coerceAtLeast(0L),
+            deltaMajflt = (pf1.majflt - pf0.majflt).coerceAtLeast(0L),
+            totalPssMb = mem.totalPssKb / 1024.0,
+            vmRssMb = mem.vmRssKb / 1024.0,
+            memAvailableMb = pf1.memAvailableKb / 1024.0,
+            swapCachedMb = pf1.swapCachedKb / 1024.0,
+            sampleDollarOutput = dollarOut
+        )
+    }
+
+    private suspend fun releaseAllEnginesForAudit() {
+        runCatching { asrEngine.release() }
+        runCatching { xAsrEngine.release() }
+        runCatching { senseVoiceEngine.release() }
+        runCatching { camppEngine.release() }
+        runCatching { piperEngine.release() }
+        runCatching { mtEngine.release() }
+        System.gc()
+        runCatching { mtEngine.trimNativeMemory() }
+        delay(250)
+    }
+
+    private fun List<Double>.averageOrZero(): Double = if (isEmpty()) 0.0 else sum() / size
+
+    companion object {
+        const val AUDIT_LOG_TAG = "DKAppAuditBench"
     }
 
     private fun write16kMonoWav(samples: FloatArray, srcRate: Int, outFile: File) {

@@ -121,6 +121,10 @@ class AppContainer(context: Context) {
             isLiveChineseTargetActive = {
                 val st = dailySessionCoordinator.uiState.value
                 st.isSessionRunning && st.targetLang == SpokenLanguage.ZH
+            },
+            isRecordingActive = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isRecordingActive && !st.isPaused
             }
         )
     }

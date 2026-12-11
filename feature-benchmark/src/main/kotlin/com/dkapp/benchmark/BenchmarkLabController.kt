@@ -10,6 +10,7 @@ import com.dkapp.data.export.ExportedReportFiles
 import com.dkapp.data.export.MemorySnapshot
 import com.dkapp.data.export.MtComparisonResult
 import com.dkapp.data.export.SingleModuleBenchResult
+import com.dkapp.data.export.Sm8850AuditSummary
 import com.dkapp.data.export.ThermalSnapshot
 import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
@@ -54,7 +55,9 @@ data class BenchmarkUiState(
     val lastPiperAudio: TtsSynthesisResult? = null,
     val isComparisonRunning: Boolean = false,
     val isRefine7bRunning: Boolean = false,
+    val isSm8850AuditRunning: Boolean = false,
     val mtComparison: MtComparisonResult? = null,
+    val sm8850AuditSummary: Sm8850AuditSummary? = null,
     val zhEnChunkSizeMs: Int = 160,
     val senseVoiceLang: String = "auto",
     val activeZhEnAction: ZhEnBenchAction = ZhEnBenchAction.NONE,
@@ -434,7 +437,7 @@ class BenchmarkLabController(
     }
 
     fun runRefine7bSingleBench() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning || _uiState.value.isSm8850AuditRunning) return
         val mtThreads = StressTestCoordinator.state.value.config.mtThreads
         scope.launch {
             _uiState.update {
@@ -466,6 +469,51 @@ class BenchmarkLabController(
         }
     }
 
+    fun runSm8850FullAudit() {
+        val st = _uiState.value
+        if (st.isSingleRunning || st.isComparisonRunning || st.isRefine7bRunning || st.isZhEnRunning || st.isSm8850AuditRunning) return
+        val customAudio = st.customAudioUri
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isSm8850AuditRunning = true,
+                    singleProgressText = "正在运行 SM8850 线程梯度 + P9/P8 串联审计...",
+                    lastError = null
+                )
+            }
+            runCatching {
+                suite.runSm8850FullAuditSuite(
+                    customAudioUri = customAudio,
+                    preferredPrimaryQuant = "Q8_0"
+                ) { msg ->
+                    _uiState.update { cur -> cur.copy(singleProgressText = msg) }
+                }
+            }.onSuccess { summary ->
+                val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
+                    SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
+                }
+                _uiState.update { cur ->
+                    cur.copy(
+                        isSm8850AuditRunning = false,
+                        sm8850AuditSummary = summary,
+                        singleProgressText = "SM8850 审计完成：录音=${summary.recommendedRecordingThreads}核 / 空闲=${summary.recommendedIdleThreads}核",
+                        currentMemory = memAfter,
+                        currentThermal = thermAfter
+                    )
+                }
+                exportAndShareReport(shareAsJson = null)
+            }.onFailure { err ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        isSm8850AuditRunning = false,
+                        singleProgressText = "SM8850 审计异常",
+                        lastError = err.message ?: err::class.java.simpleName
+                    )
+                }
+            }
+        }
+    }
+
     fun exportAndShareReport(shareAsJson: Boolean? = null) {
         scope.launch(Dispatchers.IO) {
             val stress = StressTestCoordinator.state.value
@@ -487,9 +535,11 @@ class BenchmarkLabController(
                 stressConfig = stress.config,
                 stressMinutes = stress.minuteSnapshots,
                 stressTotalM4aBytes = stress.totalM4aBytes,
-                zhEnComparison = ui.zhEnComparison
+                zhEnComparison = ui.zhEnComparison,
+                sm8850Audit = ui.sm8850AuditSummary
             )
             val exported = BenchmarkReportExporter.export(context, report)
+            android.util.Log.i(SingleModelBenchmarkSuite.AUDIT_LOG_TAG, "AUDIT_DONE md=${exported.markdownFile.absolutePath} json=${exported.jsonFile.absolutePath}")
             _uiState.update { it.copy(exportedFiles = exported) }
             if (shareAsJson != null) {
                 val file = if (shareAsJson) exported.jsonFile else exported.markdownFile

@@ -127,5 +127,59 @@ data class BenchmarkReport(
     val stressConfig: StressTestConfig?,
     val stressMinutes: List<StressMinuteSnapshot>,
     val stressTotalM4aBytes: Long = 0L,
-    val zhEnComparison: ZhEnAsrComparisonResult? = null
+    val zhEnComparison: ZhEnAsrComparisonResult? = null,
+    val sm8850Audit: Sm8850AuditSummary? = null
+)
+
+data class ProcPageFaultSnapshot(
+    val minflt: Long,
+    val majflt: Long,
+    val memAvailableKb: Long,
+    val swapCachedKb: Long
+)
+
+data class Sm8850ThreadBenchRow(
+    val modelName: String,
+    val quantTag: String,
+    val threads: Int,
+    val loadMs: Double,
+    val avgPrefillMs: Double,
+    val avgPrefillTps: Double,
+    val avgTtftMs: Double,
+    val decodeTpsP50: Double,
+    val decodeTpsMin: Double,
+    val deltaMinflt: Long,
+    val deltaMajflt: Long,
+    val totalPssMb: Double,
+    val vmRssMb: Double,
+    val memAvailableMb: Double,
+    val swapCachedMb: Double,
+    val sampleDollarOutput: String = ""
+)
+
+data class P9P8E2eBenchRow(
+    val clipLabel: String,
+    val audioDurationMs: Long,
+    val asrMs: Double,
+    val asrRtf: Double,
+    val recognizedText: String,
+    val mtQuantTag: String,
+    val mtThreads: Int,
+    val mtPrefillMs: Double,
+    val mtTtftMs: Double,
+    val mtDecodeMs: Double,
+    val mtTps: Double,
+    val firstTokenE2eMs: Double,
+    val totalE2eMs: Double,
+    val translatedText: String,
+    val totalPssMb: Double,
+    val vmRssMb: Double
+)
+
+data class Sm8850AuditSummary(
+    val mtRows: List<Sm8850ThreadBenchRow>,
+    val e2eRows: List<P9P8E2eBenchRow>,
+    val recommendedRecordingThreads: Int,
+    val recommendedIdleThreads: Int,
+    val notes: String = ""
 )

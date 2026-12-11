@@ -404,7 +404,11 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf("Q8_0" to s.settingsQuantQ8, "Q4_K_M" to s.settingsQuantQ4).forEach { (tag, label) ->
+                    listOf(
+                        "Q8_0" to s.settingsQuantQ8,
+                        "Q4_K_M" to s.settingsQuantQ4,
+                        "IQ4_XS" to s.settingsQuantIq4
+                    ).forEach { (tag, label) ->
                         val hasFile = overview.ggufVariants.any { it.quantizationTag == tag }
                         FilterChip(
                             selected = settings.preferredMtQuant == tag,

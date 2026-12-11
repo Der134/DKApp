@@ -113,38 +113,18 @@ class ModelRegistry(private val context: Context) {
             d.listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 0L }
                 ?.forEach { f ->
-                    val tag = when {
-                        f.name.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
-                        f.name.contains("Q8_0", ignoreCase = true) -> "Q8_0"
-                        f.name.contains("Q4", ignoreCase = true) -> "Q4"
-                        f.name.contains("Q8", ignoreCase = true) -> "Q8"
-                        else -> f.nameWithoutExtension
-                    }
+                    val tag = inferQuantizationTag(f.name)
                     found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length()))
                 }
         }
-        return found.values.sortedWith(
-            compareBy<GgufVariant> {
-                when (it.quantizationTag) {
-                    "Q8_0" -> 0
-                    "Q4_K_M" -> 1
-                    else -> 2
-                }
-            }.thenBy { it.file.name }
-        )
+        return sortGgufVariants(found.values)
     }
 
     /**
-     * 按偏好量化标签挑选 Hy-MT3 GGUF 权重（默认优先 Q8_0，缺失时自动回退到 Q4_K_M 或首个可用权重）。
+     * 按偏好量化标签挑选 Hy-MT3 GGUF 权重（默认优先 Q8_0，优先选用 DKApp 蒸馏版；缺失时按 Q8_0 -> Q4_K_M -> IQ4_XS 回退）。
      */
-    fun resolvePreferredGguf(preferredQuant: String = "Q8_0"): GgufVariant? {
-        val all = discoverAllGgufVariants()
-        if (all.isEmpty()) return null
-        return all.firstOrNull { it.quantizationTag.equals(preferredQuant, ignoreCase = true) }
-            ?: all.firstOrNull { it.quantizationTag == "Q8_0" }
-            ?: all.firstOrNull { it.quantizationTag == "Q4_K_M" }
-            ?: all.first()
-    }
+    fun resolvePreferredGguf(preferredQuant: String = "Q8_0"): GgufVariant? =
+        pickPreferredGguf(discoverAllGgufVariants(), preferredQuant)
 
     fun discoverAllRefine7bGgufVariants(): List<GgufVariant> {
         val dirs = listOfNotNull(
@@ -350,6 +330,37 @@ class ModelRegistry(private val context: Context) {
     }
 
     companion object {
+        fun inferQuantizationTag(fileName: String): String = when {
+            fileName.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
+            fileName.contains("IQ4_XS", ignoreCase = true) -> "IQ4_XS"
+            fileName.contains("Q8_0", ignoreCase = true) -> "Q8_0"
+            fileName.contains("Q4", ignoreCase = true) -> "Q4"
+            fileName.contains("Q8", ignoreCase = true) -> "Q8"
+            else -> File(fileName).nameWithoutExtension
+        }
+
+        fun sortGgufVariants(items: Collection<GgufVariant>): List<GgufVariant> =
+            items.sortedWith(
+                compareBy<GgufVariant> {
+                    when (it.quantizationTag) {
+                        "Q8_0" -> 0
+                        "Q4_K_M" -> 1
+                        "IQ4_XS" -> 2
+                        else -> 3
+                    }
+                }.thenByDescending { it.file.name.contains("DKApp", ignoreCase = true) }
+                    .thenBy { it.file.name }
+            )
+
+        fun pickPreferredGguf(sortedVariants: List<GgufVariant>, preferredQuant: String = "Q8_0"): GgufVariant? {
+            if (sortedVariants.isEmpty()) return null
+            return sortedVariants.firstOrNull { it.quantizationTag.equals(preferredQuant, ignoreCase = true) }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "Q8_0" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "Q4_K_M" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ4_XS" }
+                ?: sortedVariants.first()
+        }
+
         fun formatBytes(bytes: Long): String {
             return when {
                 bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))

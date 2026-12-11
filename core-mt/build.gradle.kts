@@ -12,11 +12,14 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
+        val enableKleidiAi = providers.gradleProperty("dkappEnableKleidiAi")
+            .orNull?.equals("true", ignoreCase = true) == true
         externalNativeBuild {
             cmake {
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
-                    "-DANDROID_PLATFORM=android-29"
+                    "-DANDROID_PLATFORM=android-29",
+                    "-DDKAPP_ENABLE_KLEIDIAI=${if (enableKleidiAi) "ON" else "OFF"}"
                 )
             }
         }

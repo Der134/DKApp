@@ -7,6 +7,7 @@ import android.os.BatteryManager
 import android.os.Debug
 import android.os.PowerManager
 import com.dkapp.data.export.MemorySnapshot
+import com.dkapp.data.export.ProcPageFaultSnapshot
 import com.dkapp.data.export.ThermalSnapshot
 import java.io.File
 
@@ -74,7 +75,50 @@ object SystemTelemetryCollector {
         return status >= PowerManager.THERMAL_STATUS_SEVERE
     }
 
+    fun samplePageFaultsAndMemInfo(): ProcPageFaultSnapshot {
+        val statLine = runCatching { File("/proc/self/stat").readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+        val (minflt, majflt) = parseProcStatFaults(statLine)
+        val (memAvailKb, swapCachedKb) = runCatching {
+            File("/proc/meminfo").useLines { parseMemInfoAvailableAndSwap(it) }
+        }.getOrDefault(0L to 0L)
+        return ProcPageFaultSnapshot(
+            minflt = minflt,
+            majflt = majflt,
+            memAvailableKb = memAvailKb,
+            swapCachedKb = swapCachedKb
+        )
+    }
+
+    /**
+     * 解析 `/proc/self/stat`：截断最后一个 `)` 避开含空格/括号的 comm，取第 10 项 minflt (index 7) 与第 12 项 majflt (index 9)。
+     */
+    fun parseProcStatFaults(statLine: String): Pair<Long, Long> {
+        if (!statLine.contains(')')) return 0L to 0L
+        val afterComm = statLine.substringAfterLast(')').trim()
+        if (afterComm.isEmpty()) return 0L to 0L
+        val fields = afterComm.split(Regex("\\s+"))
+        val minflt = fields.getOrNull(7)?.toLongOrNull() ?: 0L
+        val majflt = fields.getOrNull(9)?.toLongOrNull() ?: 0L
+        return minflt to majflt
+    }
+
+    fun parseMemInfoAvailableAndSwap(lines: Sequence<String>): Pair<Long, Long> {
+        var memAvailKb = 0L
+        var swapCachedKb = 0L
+        for (line in lines) {
+            when {
+                line.startsWith("MemAvailable:") -> memAvailKb = parseProcLongKb(line)
+                line.startsWith("SwapCached:") -> swapCachedKb = parseProcLongKb(line)
+            }
+        }
+        return memAvailKb to swapCachedKb
+    }
+
     private fun parseProcKb(line: String): Int {
         return Regex("""(\d+)""").find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun parseProcLongKb(line: String): Long {
+        return Regex("""(\d+)""").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
     }
 }

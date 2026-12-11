@@ -10,6 +10,7 @@ data class AppSettings(
     val dkkToCnyRate: Double = 1.05,
     val asrThreads: Int = 4,
     val mtThreads: Int = 4,
+    val idleMtThreads: Int = 6,
     val outdoorNoiseReduction: Boolean = false,
     val autoStartRecording: Boolean = true,
     val ttsAutoUnloadMinutes: Int = 5,
@@ -42,7 +43,7 @@ class AppPreferences(context: Context) {
     fun current(): AppSettings = _settings.value
 
     fun setPreferredMtQuant(quant: String) {
-        val normalized = if (quant.equals("Q4_K_M", ignoreCase = true)) "Q4_K_M" else "Q8_0"
+        val normalized = normalizeMtQuant(quant)
         prefs.edit().putString(KEY_MT_QUANT, normalized).apply()
         _settings.value = _settings.value.copy(preferredMtQuant = normalized)
     }
@@ -60,9 +61,15 @@ class AppPreferences(context: Context) {
     }
 
     fun setMtThreads(threads: Int) {
-        val clamped = threads.coerceIn(1, 6)
+        val clamped = threads.coerceIn(1, 8)
         prefs.edit().putInt(KEY_MT_THREADS, clamped).apply()
         _settings.value = _settings.value.copy(mtThreads = clamped)
+    }
+
+    fun setIdleMtThreads(threads: Int) {
+        val clamped = threads.coerceIn(1, 8)
+        prefs.edit().putInt(KEY_IDLE_MT_THREADS, clamped).apply()
+        _settings.value = _settings.value.copy(idleMtThreads = clamped)
     }
 
     fun setOutdoorNoiseReduction(enabled: Boolean) {
@@ -173,10 +180,11 @@ class AppPreferences(context: Context) {
                 kotlin.math.round(prefs.getFloat(KEY_DKK_CNY_RATE, 1.05f) * 100.0) / 100.0
             } else 1.05
         return AppSettings(
-            preferredMtQuant = prefs.getString(KEY_MT_QUANT, "Q8_0") ?: "Q8_0",
+            preferredMtQuant = normalizeMtQuant(prefs.getString(KEY_MT_QUANT, "Q8_0")),
             dkkToCnyRate = rate,
             asrThreads = prefs.getInt(KEY_ASR_THREADS, 4).coerceIn(1, 6),
-            mtThreads = prefs.getInt(KEY_MT_THREADS, 4).coerceIn(1, 6),
+            mtThreads = prefs.getInt(KEY_MT_THREADS, 4).coerceIn(1, 8),
+            idleMtThreads = prefs.getInt(KEY_IDLE_MT_THREADS, 6).coerceIn(1, 8),
             outdoorNoiseReduction = prefs.getBoolean(KEY_OUTDOOR_NR, false),
             autoStartRecording = prefs.getBoolean(KEY_AUTO_START, true),
             ttsAutoUnloadMinutes = prefs.getInt(KEY_TTS_UNLOAD_MIN, 5).coerceIn(1, 30),
@@ -208,11 +216,18 @@ class AppPreferences(context: Context) {
     }
 
     companion object {
+        fun normalizeMtQuant(raw: String?): String = when (raw?.trim()?.uppercase()) {
+            "Q4_K_M" -> "Q4_K_M"
+            "IQ4_XS" -> "IQ4_XS"
+            else -> "Q8_0"
+        }
+
         private const val KEY_MT_QUANT = "preferred_mt_quant"
         private const val KEY_DKK_CNY_RATE = "dkk_to_cny_rate"
         private const val KEY_DKK_CNY_RATE_STR = "dkk_to_cny_rate_str"
         private const val KEY_ASR_THREADS = "asr_threads"
         private const val KEY_MT_THREADS = "mt_threads"
+        private const val KEY_IDLE_MT_THREADS = "idle_mt_threads"
         private const val KEY_OUTDOOR_NR = "outdoor_noise_reduction"
         private const val KEY_AUTO_START = "auto_start_recording"
         private const val KEY_TTS_UNLOAD_MIN = "tts_auto_unload_minutes"

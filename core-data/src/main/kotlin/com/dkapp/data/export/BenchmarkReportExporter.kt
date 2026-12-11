@@ -126,6 +126,58 @@ object BenchmarkReportExporter {
                     })
                 }
             })
+
+            report.sm8850Audit?.let { audit ->
+                put("sm8850Audit", JSONObject().apply {
+                    put("recommendedRecordingThreads", audit.recommendedRecordingThreads)
+                    put("recommendedIdleThreads", audit.recommendedIdleThreads)
+                    put("notes", audit.notes)
+                    put("mtRows", JSONArray().apply {
+                        audit.mtRows.forEach { r ->
+                            put(JSONObject().apply {
+                                put("modelName", r.modelName)
+                                put("quantTag", r.quantTag)
+                                put("threads", r.threads)
+                                put("loadMs", r.loadMs)
+                                put("avgPrefillMs", r.avgPrefillMs)
+                                put("avgPrefillTps", r.avgPrefillTps)
+                                put("avgTtftMs", r.avgTtftMs)
+                                put("decodeTpsP50", r.decodeTpsP50)
+                                put("decodeTpsMin", r.decodeTpsMin)
+                                put("deltaMinflt", r.deltaMinflt)
+                                put("deltaMajflt", r.deltaMajflt)
+                                put("totalPssMb", r.totalPssMb)
+                                put("vmRssMb", r.vmRssMb)
+                                put("memAvailableMb", r.memAvailableMb)
+                                put("swapCachedMb", r.swapCachedMb)
+                                put("sampleDollarOutput", r.sampleDollarOutput)
+                            })
+                        }
+                    })
+                    put("e2eRows", JSONArray().apply {
+                        audit.e2eRows.forEach { e ->
+                            put(JSONObject().apply {
+                                put("clipLabel", e.clipLabel)
+                                put("audioDurationMs", e.audioDurationMs)
+                                put("asrMs", e.asrMs)
+                                put("asrRtf", e.asrRtf)
+                                put("recognizedText", e.recognizedText)
+                                put("mtQuantTag", e.mtQuantTag)
+                                put("mtThreads", e.mtThreads)
+                                put("mtPrefillMs", e.mtPrefillMs)
+                                put("mtTtftMs", e.mtTtftMs)
+                                put("mtDecodeMs", e.mtDecodeMs)
+                                put("mtTps", e.mtTps)
+                                put("firstTokenE2eMs", e.firstTokenE2eMs)
+                                put("totalE2eMs", e.totalE2eMs)
+                                put("translatedText", e.translatedText)
+                                put("totalPssMb", e.totalPssMb)
+                                put("vmRssMb", e.vmRssMb)
+                            })
+                        }
+                    })
+                })
+            }
         }
     }
 
@@ -229,6 +281,36 @@ object BenchmarkReportExporter {
                 sb.appendLine(
                     "| ${m.minuteIndex} | ${m.asrThreads}/${m.mtThreads} | ${"%.0f".format(m.asrP50Ms)}/${"%.0f".format(m.asrP95Ms)} ms | ${"%.3f".format(m.asrAvgRtf)} | ${"%.0f".format(m.mtAvgTtftMs)} ms | ${"%.1f".format(m.mtAvgTps)} | ${"%.0f".format(m.nativeRssPeakKb / 1024.0)} MB | ${"%.0f".format(m.totalPssPeakKb / 1024.0)} MB | ${"%.1f".format(m.batteryTempC)} °C | ${m.thermalStatusLabel}${if (m.thermalThrottled) "(降级)" else ""} | ${m.batteryLevelPct}% |"
                 )
+            }
+            sb.appendLine()
+        }
+
+        report.sm8850Audit?.let { audit ->
+            sb.appendLine("## 4. SM8850 (Oryon) 线程梯度压测 & P9+P8 串联审计")
+            sb.appendLine()
+            sb.appendLine("- **建议配比**：录音态 `${audit.recommendedRecordingThreads}` 核 / 空闲独占态 `${audit.recommendedIdleThreads}` 核")
+            if (audit.notes.isNotBlank()) {
+                sb.appendLine("- **说明**：${audit.notes}")
+            }
+            sb.appendLine()
+            if (audit.mtRows.isNotEmpty()) {
+                sb.appendLine("| 模型 | 量化 | 核数 | Prefill(ms) | Prefill tok/s | TTFT(ms) | Decode P50/Min(tok/s) | Δminflt | Δmajflt | PSS(MB) | MemAvail(MB) | SwapCached(MB) |")
+                sb.appendLine("| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |")
+                for (r in audit.mtRows) {
+                    sb.appendLine(
+                        "| ${r.modelName} | ${r.quantTag} | ${r.threads} | ${"%.1f".format(r.avgPrefillMs)} | ${"%.1f".format(r.avgPrefillTps)} | ${"%.1f".format(r.avgTtftMs)} | ${"%.1f".format(r.decodeTpsP50)} / ${"%.1f".format(r.decodeTpsMin)} | ${r.deltaMinflt} | ${r.deltaMajflt} | ${"%.1f".format(r.totalPssMb)} | ${"%.0f".format(r.memAvailableMb)} | ${"%.1f".format(r.swapCachedMb)} |"
+                    )
+                }
+                sb.appendLine()
+            }
+            if (audit.e2eRows.isNotEmpty()) {
+                sb.appendLine("| 音频样本 | 时长(ms) | ASR耗时(ms) | ASR RTF | MT首字TTFT(ms) | 首字总延迟(ms) | 全句落地总延迟(ms) | 识别文本 | 译文 |")
+                sb.appendLine("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |")
+                for (e in audit.e2eRows) {
+                    sb.appendLine(
+                        "| ${e.clipLabel} | ${e.audioDurationMs} | ${"%.1f".format(e.asrMs)} | ${"%.4f".format(e.asrRtf)} | ${"%.1f".format(e.mtTtftMs)} | ${"%.1f".format(e.firstTokenE2eMs)} | ${"%.1f".format(e.totalE2eMs)} | ${e.recognizedText} | ${e.translatedText} |"
+                    )
+                }
             }
         }
         return sb.toString()

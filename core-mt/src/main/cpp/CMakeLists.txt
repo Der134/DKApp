@@ -21,11 +21,16 @@ set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(GGML_CCACHE OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
 
-# 针对第五代骁龙 8 至尊版 (ARMv8.6+ dotprod / fp16 / i8mm) 开启 CPU 矩阵与点积加速
-set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+fp16+i8mm" CACHE STRING "" FORCE)
+option(DKAPP_ENABLE_KLEIDIAI "Enable Arm KleidiAI kernels for controlled A/B benchmarking" OFF)
+set(GGML_CPU_KLEIDIAI ${DKAPP_ENABLE_KLEIDIAI} CACHE BOOL "" FORCE)
 
-add_compile_options(-ffunction-sections -fdata-sections)
+# 针对第五代骁龙 8 至尊版 (Oryon: ARMv8.6+ dotprod / fp16 / bf16 / i8mm)
+# 严禁静态加入 +sve/+sve2，避免 Oryon 无 SVE 单元导致运行时 SIGILL
+set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+fp16+bf16+i8mm" CACHE STRING "" FORCE)
+
+add_compile_options(-O3 -DNDEBUG -ffunction-sections -fdata-sections)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp llama_build)
 

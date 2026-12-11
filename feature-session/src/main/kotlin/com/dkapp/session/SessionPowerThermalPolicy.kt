@@ -21,11 +21,12 @@ object SessionPowerThermalPolicy {
         thermalStatus: Int,
         configuredMtThreads: Int
     ): PowerThermalDecision {
-        val clamped = configuredMtThreads.coerceIn(1, 6)
+        val clamped = configuredMtThreads.coerceIn(1, 8)
         val severe = thermalStatus >= THERMAL_STATUS_SEVERE
         val moderate = thermalStatus >= THERMAL_STATUS_MODERATE
         val effectiveThreads = when {
-            severe || isScreenOff || moderate -> minOf(clamped, 2)
+            severe || isScreenOff -> minOf(clamped, 2)
+            moderate -> minOf(clamped, 3)
             else -> clamped
         }
         return PowerThermalDecision(
@@ -33,5 +34,19 @@ object SessionPowerThermalPolicy {
             effectiveMtThreads = effectiveThreads,
             pauseLiveMt = severe
         )
+    }
+
+    fun resolveIdleMtThreads(
+        configuredIdleThreads: Int,
+        isScreenOff: Boolean = false,
+        thermalStatus: Int = 0
+    ): Int {
+        val clamped = configuredIdleThreads.coerceIn(1, 8)
+        return when {
+            thermalStatus >= THERMAL_STATUS_SEVERE -> minOf(clamped, 2)
+            isScreenOff -> minOf(clamped, 4)
+            thermalStatus >= THERMAL_STATUS_MODERATE -> minOf(clamped, 4)
+            else -> clamped
+        }
     }
 }

@@ -246,7 +246,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeInit(
         return 0L;
     }
 
-    const int32_t clamped_threads = std::max(1, std::min(6, static_cast<int32_t>(n_threads)));
+    const int32_t clamped_threads = std::max(1, std::min(8, static_cast<int32_t>(n_threads)));
     const int32_t ctx_size = std::max(512, static_cast<int32_t>(n_ctx));
     const int32_t batch_size = std::min(512, ctx_size);
 
@@ -307,7 +307,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeSetThreads(
 ) {
     auto * s = reinterpret_cast<LlamaSession *>(handle);
     if (s == nullptr || s->ctx == nullptr) return;
-    const int32_t clamped = std::max(1, std::min(6, static_cast<int32_t>(n_threads)));
+    const int32_t clamped = std::max(1, std::min(8, static_cast<int32_t>(n_threads)));
     s->n_threads = clamped;
     llama_set_n_threads(s->ctx, clamped, clamped);
 }
