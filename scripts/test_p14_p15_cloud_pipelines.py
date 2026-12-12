@@ -1190,6 +1190,62 @@ class TestColabLaunchersAudit(unittest.TestCase):
         self.assertIn("overflowwwww/yt-danish-public-v2", p15_src)
         self.assertIn("syvai/danish-asr-unified", p15_src)
 
+    def test_vllm_chat_top_level_thinking_kwarg_and_g4_triton(self) -> None:
+        import http.server as _http_server
+        import threading as _threading
+
+        captured_bodies: List[Dict[str, Any]] = []
+
+        class _CaptureHandler(_http_server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                captured_bodies.append(json.loads(raw))
+                resp = {"choices": [{"message": {"content": '{"zh_colloquial": ["黄卡"]}'}}]}
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _http_server.HTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        port = srv.server_address[1]
+        th = _threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            out = drive_sync.vllm_chat_completion(
+                f"http://127.0.0.1:{port}",
+                "Qwen/Qwen3.8-27B",
+                [{"role": "user", "content": "hi"}],
+                enable_thinking=False,
+            )
+            self.assertEqual(out, '{"zh_colloquial": ["黄卡"]}')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(len(captured_bodies), 1)
+        self.assertEqual(captured_bodies[0].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertNotIn("extra_body", captured_bodies[0])
+
+        self.assertEqual(
+            drive_sync.strip_thinking_tags('thinking text...\n</think>\n{"zh_colloquial": ["黄卡"]}'),
+            '{"zh_colloquial": ["黄卡"]}',
+        )
+        self.assertEqual(
+            drive_sync.strip_thinking_tags('thought\n<channel|>{"en": ["hi"]}'),
+            '{"en": ["hi"]}',
+        )
+
+        with open(os.path.join(SCRIPT_DIR, "colab_launch_g4.py"), encoding="utf-8") as gf:
+            g4_src = gf.read()
+        self.assertIn("--attention-backend", g4_src)
+        self.assertIn("TRITON_ATTN", g4_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

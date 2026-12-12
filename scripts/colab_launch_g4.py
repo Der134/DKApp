@@ -107,7 +107,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.qwen_model,
             port=8000,
             log_prefix="vllm_g4",
-            extra_args=["--language-model-only"],
+            extra_args=["--language-model-only", "--attention-backend", "TRITON_ATTN"],
         )
         if not qwen_srv.start():
             raise RuntimeError(f"Failed to launch vLLM for {args.qwen_model}; inspect /content/vllm_g4_8000.log")

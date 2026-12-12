@@ -199,6 +199,8 @@ def run_g4_expand_concepts(args: argparse.Namespace) -> Dict[str, Any]:
                         print(f"[P14 G4 WARN] entry_id={eid} failed: {exc}", file=sys.stderr)
 
     print(f"[P14 G4 DONE] ok={ok} err={err} elapsed={time.time() - t0:.1f}s")
+    if pending and ok == 0 and err > 0:
+        raise RuntimeError(f"All {err} vLLM concept expansion requests failed (ok=0); refusing to mark stage complete!")
     return {"already_done": len(done_ids), "ok": ok, "err": err, "output_jsonl": output_jsonl}
 
 

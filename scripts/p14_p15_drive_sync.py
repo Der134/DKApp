@@ -482,6 +482,10 @@ class ResumableDriveJsonlWriter:
 def strip_thinking_tags(text: str) -> str:
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
     cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", cleaned, flags=re.S)
+    if "</think>" in cleaned and "<think>" not in cleaned:
+        cleaned = cleaned.split("</think>", 1)[1]
+    if "<channel|>" in cleaned and "<|channel>thought" not in cleaned:
+        cleaned = cleaned.split("<channel|>", 1)[1]
     return cleaned.strip()
 
 
@@ -508,7 +512,7 @@ def vllm_chat_completion(
         "max_tokens": max_tokens,
     }
     if enable_thinking is False:
-        payload["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     headers = {"Content-Type": "application/json"}
     if api_key:
