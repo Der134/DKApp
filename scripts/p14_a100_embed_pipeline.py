@@ -49,6 +49,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zlib
@@ -1065,11 +1066,11 @@ def encode_texts_llamacpp_gguf(
             "--pooling",
             "mean",
             "-c",
-            str(MAX_CONTEXT_TOKENS),
+            "8192",
             "-ub",
-            str(MAX_CONTEXT_TOKENS),
+            "8192",
             "-b",
-            str(MAX_CONTEXT_TOKENS),
+            "8192",
             "-ngl",
             str(ngl),
             "-t",
@@ -1079,14 +1080,23 @@ def encode_texts_llamacpp_gguf(
             "--port",
             str(port),
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        tmp_log = tempfile.NamedTemporaryFile(prefix="llama_emb_", suffix=".log", delete=False)
+        err_log_path = tmp_log.name
+        tmp_log.close()
+        err_writer = open(err_log_path, "wb")
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err_writer)
         try:
             health_url = f"http://127.0.0.1:{port}/health"
             deadline = time.time() + 120.0
             while time.time() < deadline:
                 if proc.poll() is not None:
-                    err_txt = (proc.stderr.read() or b"").decode("utf-8", errors="ignore")
-                    raise RuntimeError(f"llama-server exited early ({proc.returncode}): {err_txt[:400]}")
+                    err_writer.flush()
+                    try:
+                        with open(err_log_path, "rb") as rf:
+                            err_txt = rf.read().decode("utf-8", errors="ignore")
+                    except OSError:
+                        err_txt = ""
+                    raise RuntimeError(f"llama-server exited early ({proc.returncode}): {err_txt[:600]}")
                 try:
                     with urllib.request.urlopen(health_url, timeout=2.0) as r:
                         if r.status == 200:
@@ -1098,8 +1108,9 @@ def encode_texts_llamacpp_gguf(
 
             out_rows: List[np.ndarray] = []
             embed_url = f"http://127.0.0.1:{port}/embedding"
-            for i in range(0, len(texts), max(1, batch_size)):
-                chunk = list(texts[i : i + max(1, batch_size)])
+            sub_batch = min(max(1, int(batch_size)), 16)
+            for i in range(0, len(texts), sub_batch):
+                chunk = list(texts[i : i + sub_batch])
                 req = urllib.request.Request(
                     embed_url,
                     data=json.dumps({"content": chunk}).encode("utf-8"),
@@ -1110,6 +1121,8 @@ def encode_texts_llamacpp_gguf(
                     body = json.loads(resp.read().decode("utf-8"))
                 # llama-server returns either list of {index, embedding} or dict {embedding: ...}
                 items = body if isinstance(body, list) else body.get("data", [body])
+                if isinstance(items, list) and any(isinstance(it, dict) and "index" in it for it in items):
+                    items = sorted(items, key=lambda it: int(it.get("index", 0)) if isinstance(it, dict) else 0)
                 for item in items:
                     emb = item["embedding"]
                     if isinstance(emb[0], list):
@@ -1123,6 +1136,18 @@ def encode_texts_llamacpp_gguf(
                 proc.wait(timeout=10)
             except Exception:
                 proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            try:
+                err_writer.close()
+            except OSError:
+                pass
+            try:
+                os.remove(err_log_path)
+            except OSError:
+                pass
     else:
         emb_bin = os.path.join(llama_cpp_bin_dir, "llama-embedding")
         if not os.path.exists(emb_bin) and os.path.exists(emb_bin + ".exe"):
@@ -1159,36 +1184,83 @@ def encode_texts_llamacpp_gguf(
         return np.vstack(out_rows).astype(np.float32)
 
 
+def _find_embedding_projection_module(
+    model: Any,
+    in_dim: int,
+    out_dim: int = DIM_768,
+) -> Any:
+    """Locates the Linear(512 -> 768) projection module across EmbeddingGemma2/PEFT/nested containers."""
+
+    def _matches(mod: Any) -> bool:
+        if mod is None or not callable(mod):
+            return False
+        w = getattr(mod, "weight", None)
+        shape = getattr(w, "shape", None)
+        if shape is not None and len(shape) == 2:
+            return int(shape[0]) == int(out_dim) and int(shape[1]) == int(in_dim)
+        return True
+
+    containers: List[Any] = [model]
+    base_m = getattr(model, "base_model", None)
+    if base_m is not None:
+        containers.append(base_m)
+        if getattr(base_m, "model", None) is not None:
+            containers.append(base_m.model)
+    for owner in list(containers):
+        for nested_attr in ("language_model", "text_model", "model"):
+            sub = getattr(owner, nested_attr, None)
+            if sub is not None and sub not in containers:
+                containers.append(sub)
+
+    for owner in containers:
+        for attr in ("embedding_projection", "dense"):
+            cand = getattr(owner, attr, None)
+            if _matches(cand):
+                return cand
+
+    named_fn = getattr(model, "named_modules", None)
+    if callable(named_fn):
+        for name, mod in named_fn():
+            if name == "embedding_projection" or name.endswith(".embedding_projection") or name == "dense" or name.endswith(".dense"):
+                if _matches(mod):
+                    return mod
+    return None
+
+
 def _extract_embeddinggemma2_projected_768(
     model: Any,
     input_ids: Any,
     attention_mask: Any,
 ) -> Any:
     """
-    Runs EmbeddingGemma 2 text backbone (model_dim=512) -> RMS/mean pool -> Dense `embedding_projection` (768d).
-    Explicitly fails if the 768d projection head is missing/bypassed so raw 512d slicing never happens.
+    Runs EmbeddingGemma 2 text backbone -> mean pool -> 768d output.
+    Handles:
+      - SentenceTransformer/wrapper `.sentence_embedding` (768d)
+      - Native `EmbeddingGemma2Model` where `forward()` already applies 512->768 `embedding_projection` per token
+      - Unprojected sub-backbones (512d) by explicitly locating and applying `embedding_projection` (512->768).
+    Explicitly fails if 512d hidden states lack the projection head so raw 512d slicing never happens.
     """
-    import torch
-
     out = model(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
-    # SentenceTransformer path or custom HF wrapper might return `sentence_embedding` directly
     if hasattr(out, "sentence_embedding") and out.sentence_embedding is not None:
         emb_768 = out.sentence_embedding.float()
     else:
         hidden = out.last_hidden_state.float()
         mask = attention_mask.unsqueeze(-1).float()
         pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-6)
-        proj = getattr(model, "embedding_projection", None) or getattr(model, "dense", None)
-        if proj is None and hasattr(model, "base_model"):
-            proj = getattr(model.base_model, "embedding_projection", None)
-        if proj is None:
-            raise RuntimeError(
-                "Missing 512->768 `embedding_projection` head on EmbeddingGemma2 model; "
-                "refusing to slice unprojected last_hidden_state!"
-            )
-        emb_768 = proj(pooled.to(proj.weight.dtype)).float()
+        pooled_dim = int(pooled.shape[-1])
+        if pooled_dim == DIM_768:
+            emb_768 = pooled
+        else:
+            proj = _find_embedding_projection_module(model, in_dim=pooled_dim, out_dim=DIM_768)
+            if proj is None:
+                raise RuntimeError(
+                    f"Missing {pooled_dim}->{DIM_768} `embedding_projection` head on EmbeddingGemma2 model; "
+                    "refusing to slice unprojected last_hidden_state!"
+                )
+            w_dtype = getattr(getattr(proj, "weight", None), "dtype", pooled.dtype)
+            emb_768 = proj(pooled.to(w_dtype)).float()
 
-    if emb_768.shape[-1] != DIM_768:
+    if int(emb_768.shape[-1]) != DIM_768:
         raise RuntimeError(
             f"Expected projected dimension {DIM_768} before 256d MRL truncation, got {emb_768.shape[-1]}"
         )
@@ -1212,16 +1284,24 @@ def encode_texts_hf_embeddinggemma2(
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Prefer SentenceTransformer when available because Google distributes EmbeddingGemma 2
-    # Dense projection modules in `modules.json` / SentenceTransformer config.
+    # Dense projection/pooling modules in `modules.json` (`sentence-transformers>=6.1.0`).
     try:
         from sentence_transformers import SentenceTransformer
 
-        st = SentenceTransformer(
-            model_name_or_dir,
-            device=device,
-            trust_remote_code=True,
-            model_kwargs={"torch_dtype": torch_dtype},
-        )
+        try:
+            st = SentenceTransformer(
+                model_name_or_dir,
+                device=device,
+                trust_remote_code=True,
+                model_kwargs={"dtype": torch_dtype},
+            )
+        except TypeError:
+            st = SentenceTransformer(
+                model_name_or_dir,
+                device=device,
+                trust_remote_code=True,
+                model_kwargs={"torch_dtype": torch_dtype},
+            )
         vecs_768 = st.encode(
             list(texts),
             batch_size=batch_size,
@@ -1236,9 +1316,14 @@ def encode_texts_hf_embeddinggemma2(
         from transformers import AutoModel, AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(model_name_or_dir, trust_remote_code=True)
-        model = AutoModel.from_pretrained(
-            model_name_or_dir, torch_dtype=torch_dtype, trust_remote_code=True
-        ).to(device)
+        try:
+            model = AutoModel.from_pretrained(
+                model_name_or_dir, dtype=torch_dtype, trust_remote_code=True
+            ).to(device)
+        except TypeError:
+            model = AutoModel.from_pretrained(
+                model_name_or_dir, torch_dtype=torch_dtype, trust_remote_code=True
+            ).to(device)
         model.eval()
         chunks: List[np.ndarray] = []
         for i in range(0, len(texts), batch_size):
@@ -1843,6 +1928,69 @@ def _export_and_quantize_b2_gguf(
     return gguf_out_path
 
 
+def _copy_or_write_st_pooling_metadata(source_model_or_dir: str, out_dir: str) -> None:
+    """
+    Ensures merged B2 HF output directory preserves/writes SentenceTransformer `modules.json` and
+    `1_Pooling/config.json` (`pooling_mode_mean_tokens=true`) so `convert_hf_to_gguf.py` records
+    MEAN pooling in the exported GGUF metadata.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    src_dir: Optional[str] = (
+        source_model_or_dir if source_model_or_dir and os.path.isdir(source_model_or_dir) else None
+    )
+    if src_dir is None and source_model_or_dir:
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
+
+            cand_dir = snapshot_download(source_model_or_dir, local_files_only=True)
+            if cand_dir and os.path.isdir(cand_dir):
+                src_dir = cand_dir
+        except Exception:
+            src_dir = None
+
+    if src_dir and os.path.isfile(os.path.join(src_dir, "modules.json")):
+        for fname in ("modules.json", "config_sentence_transformers.json", "sentence_bert_config.json"):
+            sf = os.path.join(src_dir, fname)
+            if os.path.isfile(sf):
+                shutil.copy2(sf, os.path.join(out_dir, fname))
+        try:
+            with open(os.path.join(src_dir, "modules.json"), "r", encoding="utf-8") as rf:
+                mods = json.load(rf)
+            if isinstance(mods, list):
+                for mod in mods:
+                    if not isinstance(mod, dict):
+                        continue
+                    rel = str(mod.get("path") or "").strip().strip("/\\")
+                    if not rel or os.path.isabs(rel) or ".." in rel.split("/") or ".." in rel.split("\\"):
+                        continue
+                    sub_src = os.path.join(src_dir, rel)
+                    sub_dst = os.path.join(out_dir, rel)
+                    if os.path.isdir(sub_src):
+                        shutil.copytree(sub_src, sub_dst, dirs_exist_ok=True)
+        except Exception:
+            pass
+
+    if not os.path.isfile(os.path.join(out_dir, "modules.json")):
+        modules_payload = [
+            {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+            {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+        ]
+        atomic_write_json(os.path.join(out_dir, "modules.json"), modules_payload, write_sha256=False)
+        pooling_dir = os.path.join(out_dir, "1_Pooling")
+        os.makedirs(pooling_dir, exist_ok=True)
+        atomic_write_json(
+            os.path.join(pooling_dir, "config.json"),
+            {
+                "word_embedding_dimension": DIM_768,
+                "pooling_mode_cls_token": False,
+                "pooling_mode_mean_tokens": True,
+                "pooling_mode_max_tokens": False,
+                "pooling_mode_mean_sqrt_len_tokens": False,
+            },
+            write_sha256=False,
+        )
+
+
 def stage_train_lora_b2(
     args: argparse.Namespace,
     *,
@@ -1899,16 +2047,32 @@ def stage_train_lora_b2(
 
         torch_dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
         tok = AutoTokenizer.from_pretrained(args.embed_model, trust_remote_code=True)
-        base = AutoModel.from_pretrained(
-            args.embed_model, torch_dtype=torch_dtype, device_map="cuda", trust_remote_code=True
-        )
+        try:
+            base = AutoModel.from_pretrained(
+                args.embed_model, dtype=torch_dtype, device_map="cuda", trust_remote_code=True
+            )
+        except TypeError:
+            base = AutoModel.from_pretrained(
+                args.embed_model, torch_dtype=torch_dtype, device_map="cuda", trust_remote_code=True
+            )
 
-        # Strictly freeze Dense `embedding_projection` head to protect 256d universal semantics
+        # Strictly freeze Dense `embedding_projection` head and vision/audio towers
+        freeze_tokens = (
+            "embedding_projection",
+            "dense",
+            "vision_tower",
+            "audio_tower",
+            "embed_vision",
+            "embed_audio",
+            "multi_modal_projector",
+        )
         frozen_proj_params = 0
         for name, param in base.named_parameters():
-            if "embedding_projection" in name or "dense" in name.lower():
+            nl = name.lower()
+            if any(ft in nl for ft in freeze_tokens):
                 param.requires_grad = False
-                frozen_proj_params += param.numel()
+                if "embedding_projection" in nl or "dense" in nl:
+                    frozen_proj_params += param.numel()
         if frozen_proj_params == 0 and hasattr(base, "embedding_projection"):
             for param in base.embedding_projection.parameters():
                 param.requires_grad = False
@@ -1917,18 +2081,27 @@ def stage_train_lora_b2(
         if resume_ckpt and os.path.exists(os.path.join(resume_ckpt, "adapter_config.json")):
             model = PeftModel.from_pretrained(base, resume_ckpt, is_trainable=True)
         else:
-            lora_cfg = LoraConfig(
+            lora_kw: Dict[str, Any] = dict(
                 task_type=TaskType.FEATURE_EXTRACTION,
                 r=16,
                 lora_alpha=32,
                 lora_dropout=0.05,
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
             )
+            exclude_pat = (
+                r".*(vision_tower|audio_tower|embed_vision|embed_audio|"
+                r"multi_modal_projector|embedding_projection).*"
+            )
+            try:
+                lora_cfg = LoraConfig(**lora_kw, exclude_modules=exclude_pat)
+            except TypeError:
+                lora_cfg = LoraConfig(**lora_kw)
             model = get_peft_model(base, lora_cfg)
 
         for name, param in model.named_parameters():
-            if ("embedding_projection" in name or "dense" in name.lower()) and param.requires_grad:
-                raise AssertionError(f"Projection head parameter MUST stay frozen, found trainable: {name}")
+            nl = name.lower()
+            if any(ft in nl for ft in freeze_tokens) and param.requires_grad:
+                raise AssertionError(f"Frozen projection/multimodal parameter MUST stay frozen, found trainable: {name}")
 
         trainable_params = [p for p in model.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01)
@@ -2049,6 +2222,7 @@ def stage_train_lora_b2(
         merged = model.merge_and_unload()
         merged.save_pretrained(args.lora_out_dir)
         tok.save_pretrained(args.lora_out_dir)
+        _copy_or_write_st_pooling_metadata(args.embed_model, args.lora_out_dir)
         train_stats = {"final_step": step, "last_loss": last_loss, "frozen_proj_params": frozen_proj_params}
 
     # Post-training full closed loop: Export B2 GGUF Q8_0 -> Parity >= 0.999 -> Re-encode candidate `.emb`

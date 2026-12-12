@@ -49,7 +49,7 @@ A100_MODULE_PACKAGES: Dict[str, str] = {
     "peft": "peft",
     "datasets": "datasets",
     "accelerate": "accelerate",
-    "sentence_transformers": "sentence-transformers",
+    "sentence_transformers": "sentence-transformers>=6.1.0",
     "sentencepiece": "sentencepiece",
     "google.protobuf": "protobuf",
     "soundfile": "soundfile",

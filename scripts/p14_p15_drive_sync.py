@@ -1404,6 +1404,19 @@ def ensure_pip_packages(
                 run_cmd([*pip_base, "-U", "datasets>=5.2.0"])
                 did_extra_upgrade = True
 
+    if "sentence_transformers" in module_to_pkg or any(
+        str(v).lower().startswith("sentence-transformers") for v in module_to_pkg.values()
+    ):
+        st_ver = dist_version("sentence-transformers")
+        st_tup = tuple(int(x) for x in re.findall(r"\d+", st_ver)[:2]) if st_ver else (0, 0)
+        if st_tup < (6, 1):
+            print(
+                f"[SETUP] Upgrading sentence-transformers>=6.1.0 (current={st_ver or 'missing'}) "
+                f"for google/embeddinggemma-2 compatibility (torch-protected={bool(constraint_file)}) ..."
+            )
+            run_cmd([*pip_base, "-U", "sentence-transformers>=6.1.0"])
+            did_extra_upgrade = True
+
     if pre_info.get("installed") and pre_info.get("supports_device_arch"):
         post_info = inspect() if (other_pkgs or need_transformers_upgrade or did_extra_upgrade) else active_info
         ok_cuda = (not pre_info.get("cuda_version")) or bool(post_info.get("cuda_version"))

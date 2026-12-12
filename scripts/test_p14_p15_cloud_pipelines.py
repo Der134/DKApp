@@ -511,6 +511,113 @@ class TestP14PipelineEndToEnd(unittest.TestCase):
             eval_rep = p14_a100.stage_eval_ab(eval_args, gguf_encoder_fn=dispatch_eval_encoder)
             self.assertTrue(eval_rep["PROMOTE_B2"])
 
+    def test_embeddinggemma2_projection_768_direct_nested_and_pooling_metadata(self) -> None:
+        class _FakeTensor:
+            def __init__(self, arr: np.ndarray) -> None:
+                self.arr = np.asarray(arr, dtype=np.float32)
+
+            @property
+            def shape(self) -> Tuple[int, ...]:
+                return self.arr.shape
+
+            @property
+            def dtype(self) -> Any:
+                return self.arr.dtype
+
+            def float(self) -> "_FakeTensor":
+                return _FakeTensor(self.arr.astype(np.float32))
+
+            def unsqueeze(self, axis: int) -> "_FakeTensor":
+                return _FakeTensor(np.expand_dims(self.arr, axis=axis))
+
+            def sum(self, dim: int) -> "_FakeTensor":
+                return _FakeTensor(self.arr.sum(axis=dim))
+
+            def clamp(self, min: float = 1e-6) -> "_FakeTensor":
+                return _FakeTensor(np.maximum(self.arr, min))
+
+            def to(self, dtype: Any) -> "_FakeTensor":
+                return _FakeTensor(self.arr.astype(dtype))
+
+            def __mul__(self, other: Any) -> "_FakeTensor":
+                val = other.arr if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.arr * val)
+
+            def __truediv__(self, other: Any) -> "_FakeTensor":
+                val = other.arr if isinstance(other, _FakeTensor) else other
+                return _FakeTensor(self.arr / val)
+
+        class _FakeLinear:
+            def __init__(self, out_dim: int, in_dim: int) -> None:
+                self.weight = np.ones((out_dim, in_dim), dtype=np.float32) * 0.01
+
+            def __call__(self, x: _FakeTensor) -> _FakeTensor:
+                return _FakeTensor(x.arr @ self.weight.T)
+
+        class _FakeOut:
+            def __init__(self, hidden: _FakeTensor) -> None:
+                self.last_hidden_state = hidden
+
+        attn = _FakeTensor(np.ones((2, 4), dtype=np.float32))
+        ids = _FakeTensor(np.zeros((2, 4), dtype=np.int64))
+
+        # Case 1: Native EmbeddingGemma2Model forward() already returns 768d last_hidden_state
+        class _Native768Model:
+            def __call__(self, input_ids: Any, attention_mask: Any, return_dict: bool = True) -> Any:
+                return _FakeOut(_FakeTensor(np.ones((2, 4, 768), dtype=np.float32)))
+
+        emb1 = p14_a100._extract_embeddinggemma2_projected_768(_Native768Model(), ids, attn)
+        self.assertEqual(emb1.shape, (2, 768))
+
+        # Case 2: Unprojected 512d sub-backbone with nested language_model.embedding_projection
+        class _Nested512Model:
+            def __init__(self) -> None:
+                self.language_model = type("LM", (), {"embedding_projection": _FakeLinear(768, 512)})()
+
+            def __call__(self, input_ids: Any, attention_mask: Any, return_dict: bool = True) -> Any:
+                return _FakeOut(_FakeTensor(np.ones((2, 4, 512), dtype=np.float32)))
+
+        emb2 = p14_a100._extract_embeddinggemma2_projected_768(_Nested512Model(), ids, attn)
+        self.assertEqual(emb2.shape, (2, 768))
+
+        # Case 3: Unprojected 512d backbone WITHOUT any projection head -> MUST raise RuntimeError
+        class _Broken512Model:
+            def __call__(self, input_ids: Any, attention_mask: Any, return_dict: bool = True) -> Any:
+                return _FakeOut(_FakeTensor(np.ones((2, 4, 512), dtype=np.float32)))
+
+        with self.assertRaises(RuntimeError):
+            p14_a100._extract_embeddinggemma2_projected_768(_Broken512Model(), ids, attn)
+
+        # Case 4: _copy_or_write_st_pooling_metadata copies existing metadata & synthesizes fallback
+        with tempfile.TemporaryDirectory() as tmp:
+            src_st = os.path.join(tmp, "st_src")
+            os.makedirs(os.path.join(src_st, "1_Pooling"), exist_ok=True)
+            with open(os.path.join(src_st, "modules.json"), "w", encoding="utf-8") as mf:
+                json.dump(
+                    [
+                        {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+                        {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+                    ],
+                    mf,
+                )
+            with open(os.path.join(src_st, "1_Pooling", "config.json"), "w", encoding="utf-8") as pf:
+                json.dump({"pooling_mode_mean_tokens": True, "word_embedding_dimension": 768}, pf)
+
+            out_copied = os.path.join(tmp, "out_copied")
+            p14_a100._copy_or_write_st_pooling_metadata(src_st, out_copied)
+            self.assertTrue(os.path.isfile(os.path.join(out_copied, "modules.json")))
+            self.assertTrue(os.path.isfile(os.path.join(out_copied, "1_Pooling", "config.json")))
+
+            out_synth = os.path.join(tmp, "out_synth")
+            p14_a100._copy_or_write_st_pooling_metadata("/nonexistent_src/google/embeddinggemma-2", out_synth)
+            with open(os.path.join(out_synth, "modules.json"), "r", encoding="utf-8") as rf:
+                mods = json.load(rf)
+            self.assertEqual(mods[1]["path"], "1_Pooling")
+            with open(os.path.join(out_synth, "1_Pooling", "config.json"), "r", encoding="utf-8") as rf:
+                pool_cfg = json.load(rf)
+            self.assertTrue(pool_cfg["pooling_mode_mean_tokens"])
+            self.assertEqual(pool_cfg["word_embedding_dimension"], 768)
+
 
 class TestP15PipelineEndToEnd(unittest.TestCase):
     def test_metricx_polarity_clean_src_anti_pollution_and_danish_rules(self) -> None:
@@ -1416,6 +1523,51 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 a100_src = af.read()
             self.assertIn("is_prepare_corpora_ready", a100_src)
             self.assertIn('harvest_cmd.extend(["--limit", str(args.limit)])', a100_src)
+
+    def test_ensure_pip_packages_upgrades_sentence_transformers_6_1(self) -> None:
+        self.assertEqual(
+            colab_launch_a100.A100_MODULE_PACKAGES["sentence_transformers"],
+            "sentence-transformers>=6.1.0",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            colab_env = {
+                "installed": True,
+                "torch_version": "2.14.0",
+                "cuda_version": "13.0",
+                "capability": "sm_80",
+                "supports_device_arch": True,
+                "pinned_packages": {"torch": "2.14.0"},
+            }
+            # 1) Old 5.7.0 -> MUST upgrade sentence-transformers>=6.1.0 with torch constraint
+            cmds_old: List[List[str]] = []
+            c1 = os.path.join(tmp, "c1.txt")
+            drive_sync.ensure_pip_packages(
+                {"sentence_transformers": "sentence-transformers>=6.1.0", "gguf": "gguf"},
+                min_transformers="5.6.0",
+                runner_fn=lambda cmd: cmds_old.append(list(cmd)),
+                inspect_fn=lambda: colab_env,
+                find_spec_fn=lambda _mod: object(),
+                dist_version_fn=lambda pkg: "5.7.0" if pkg == "sentence-transformers" else "5.24.1",
+                constraint_path=c1,
+            )
+            self.assertEqual(len(cmds_old), 1, msg=str(cmds_old))
+            self.assertIn("-c", cmds_old[0])
+            self.assertIn(c1, cmds_old[0])
+            self.assertIn("sentence-transformers>=6.1.0", cmds_old[0])
+
+            # 2) Already 6.1.0 -> NO upgrade command
+            cmds_ok: List[List[str]] = []
+            c2 = os.path.join(tmp, "c2.txt")
+            drive_sync.ensure_pip_packages(
+                {"sentence_transformers": "sentence-transformers>=6.1.0", "gguf": "gguf"},
+                min_transformers="5.6.0",
+                runner_fn=lambda cmd: cmds_ok.append(list(cmd)),
+                inspect_fn=lambda: colab_env,
+                find_spec_fn=lambda _mod: object(),
+                dist_version_fn=lambda pkg: "6.1.0" if pkg == "sentence-transformers" else "5.24.1",
+                constraint_path=c2,
+            )
+            self.assertEqual(cmds_ok, [])
 
 
 if __name__ == "__main__":
