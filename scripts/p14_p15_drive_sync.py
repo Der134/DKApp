@@ -832,6 +832,7 @@ class VllmServerGuard:
         extra_args: Optional[List[str]] = None,
         gpu_memory_utilization: float = 0.90,
         max_model_len: int = 4096,
+        max_num_seqs: int = 128,
         log_dir: str = "/content",
         popen_fn: Optional[Callable[..., Any]] = None,
         health_check_fn: Optional[Callable[[], bool]] = None,
@@ -843,6 +844,7 @@ class VllmServerGuard:
         self.extra_args = list(extra_args or [])
         self.gpu_memory_utilization = gpu_memory_utilization
         self.max_model_len = max_model_len
+        self.max_num_seqs = max_num_seqs
         self.log_dir = log_dir
         self.popen_fn = popen_fn
         self.health_check_fn = health_check_fn
@@ -854,12 +856,27 @@ class VllmServerGuard:
 
     def _tail_log(self, log_path: str, lines: int = 120) -> str:
         try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
-                tail = "".join(rf.readlines()[-lines:])
-            self.last_log_tail = tail
-            if tail:
-                print(f"[vLLM LOG TAIL {log_path}]\n{tail}")
-            return tail
+            max_bytes = 256 * 1024
+            with open(log_path, "rb") as rf:
+                rf.seek(0, os.SEEK_END)
+                size = rf.tell()
+                if size > max_bytes:
+                    rf.seek(size - max_bytes, os.SEEK_SET)
+                else:
+                    rf.seek(0, os.SEEK_SET)
+                full_text = rf.read().decode("utf-8", errors="replace")
+            self.last_log_tail = full_text
+            if full_text:
+                if "Process manager" in full_text:
+                    pre, post = full_text.split("Process manager", 1)
+                    pre_lines = pre.splitlines()[-80:]
+                    post_lines = ("Process manager" + post).splitlines()[-15:]
+                    snippet = "\n".join([*pre_lines, "--- ... ---", *post_lines])
+                else:
+                    snippet = "\n".join(full_text.splitlines()[-lines:])
+                if snippet:
+                    print(f"[vLLM LOG TAIL {log_path}]\n{snippet}")
+            return full_text
         except OSError:
             self.last_log_tail = ""
             return ""
@@ -871,6 +888,22 @@ class VllmServerGuard:
                 return r.status == 200
         except Exception:
             return False
+
+    @staticmethod
+    def _strip_arg_with_value(args: Sequence[str], flag: str) -> List[str]:
+        out: List[str] = []
+        skip_next = False
+        for a in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if a == flag:
+                skip_next = True
+                continue
+            if a.startswith(flag + "="):
+                continue
+            out.append(a)
+        return out
 
     def _start_once(self, run_extra_args: List[str], log_path: str, timeout_sec: float) -> Tuple[bool, str]:
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
@@ -893,8 +926,10 @@ class VllmServerGuard:
             "--gpu-memory-utilization",
             str(self.gpu_memory_utilization),
             "--trust-remote-code",
-            *run_extra_args,
         ]
+        if not any(a == "--max-num-seqs" or a.startswith("--max-num-seqs=") for a in run_extra_args):
+            cmd.extend(["--max-num-seqs", str(self.max_num_seqs)])
+        cmd.extend(run_extra_args)
         print(f"[vLLM] Launching {self.model} on 127.0.0.1:{self.port} (args={run_extra_args}, log={log_path}) ...")
         spawn = self.popen_fn or subprocess.Popen
         self.proc = spawn(cmd, stdout=self.log_fp, stderr=subprocess.STDOUT)
@@ -934,6 +969,19 @@ class VllmServerGuard:
             ok, tail = self._start_once(
                 cur_args,
                 os.path.join(self.log_dir, f"{self.log_prefix}_{self.port}_nolmo.log"),
+                timeout_sec,
+            )
+            if ok:
+                return True
+
+        m_seqs = re.search(r"lower max_num_seqs to at most\s+(\d+)", tail)
+        if m_seqs:
+            safe_seqs = max(16, min(64, int(m_seqs.group(1))))
+            cur_args = [*self._strip_arg_with_value(cur_args, "--max-num-seqs"), "--max-num-seqs", str(safe_seqs)]
+            print(f"[vLLM RETRY] Clamping --max-num-seqs -> {safe_seqs} ...")
+            ok, tail = self._start_once(
+                cur_args,
+                os.path.join(self.log_dir, f"{self.log_prefix}_{self.port}_seqs{safe_seqs}.log"),
                 timeout_sec,
             )
             if ok:

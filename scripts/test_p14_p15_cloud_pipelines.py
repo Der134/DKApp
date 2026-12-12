@@ -1070,6 +1070,8 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 cmds_seen.append(list(cmd))
                 if len(cmds_seen) == 1:
                     stdout.write("Traceback...\nRuntimeError: CUDA error: cudaErrorUnsupportedPtxVersion in _vllm_fa2_C\n")
+                    stdout.write("INFO [shutdown] Process manager: send sigterm to process EngineCore\n")
+                    stdout.write("".join(f"  APIServer shutdown stack line {i}\n" for i in range(160)))
                     stdout.flush()
                     return FakeProc(1)
                 stdout.write("INFO: Application startup complete.\n")
@@ -1089,10 +1091,43 @@ class TestColabLaunchersAudit(unittest.TestCase):
             self.assertTrue(srv.start(timeout_sec=5.0))
             srv.stop()
             self.assertEqual(len(cmds_seen), 2)
+            self.assertIn("--max-num-seqs", cmds_seen[0])
+            self.assertEqual(cmds_seen[0][cmds_seen[0].index("--max-num-seqs") + 1], "128")
             self.assertIn("--language-model-only", cmds_seen[0])
             self.assertIn("--language-model-only", cmds_seen[1])
             self.assertIn("--attention-backend", cmds_seen[1])
             self.assertIn("TRITON_ATTN", cmds_seen[1])
+
+            # 2b. VllmServerGuard auto-clamps --max-num-seqs when Mamba cache block error occurs
+            mamba_cmds: List[List[str]] = []
+
+            def fake_mamba_popen(cmd: List[str], stdout: Any = None, stderr: Any = None) -> FakeProc:
+                mamba_cmds.append(list(cmd))
+                if len(mamba_cmds) == 1:
+                    stdout.write(
+                        "ValueError: max_num_seqs (1024) exceeds available Mamba cache blocks (605). "
+                        "Please lower max_num_seqs to at most 605 or increase gpu_memory_utilization.\n"
+                    )
+                    stdout.write("Process manager: send sigterm\n")
+                    stdout.write("".join(f"  shutdown {i}\n" for i in range(130)))
+                    stdout.flush()
+                    return FakeProc(1)
+                return FakeProc(None)
+
+            srv2 = drive_sync.VllmServerGuard(
+                "Qwen/Qwen3.8-27B",
+                port=8002,
+                log_prefix="vllm_mamba",
+                log_dir=tmp,
+                popen_fn=fake_mamba_popen,
+                health_check_fn=lambda: len(mamba_cmds) >= 2,
+                poll_interval=0.0,
+            )
+            self.assertTrue(srv2.start(timeout_sec=5.0))
+            srv2.stop()
+            self.assertEqual(len(mamba_cmds), 2)
+            self.assertEqual(mamba_cmds[1].count("--max-num-seqs"), 1)
+            self.assertEqual(mamba_cmds[1][mamba_cmds[1].index("--max-num-seqs") + 1], "64")
 
             # 3. ensure_pip_packages auto-upgrades datasets 5.0.1 -> >=5.2.0 when huggingface-hub >= 2.0
             c_path = os.path.join(tmp, "ds_constraints.txt")
