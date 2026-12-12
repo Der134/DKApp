@@ -300,22 +300,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     need_gemma_p15 = (not args.skip_p15) and (args.limit > 0 or not os.path.exists(gemma_p15_flag))
 
     if need_gemma_p14 or need_gemma_p15:
-        mm_args = ["--limit-mm-per-prompt", '{"image": 0, "video": 0, "audio": 0}']
         gemma_srv = ds.VllmServerGuard(
             args.gemma_model,
             port=8001,
             log_prefix="vllm_a100",
             gpu_memory_utilization=0.85,
-            extra_args=mm_args,
+            extra_args=["--language-model-only"],
         )
         use_vllm = gemma_srv.start()
         if not use_vllm:
-            # Retry without --limit-mm-per-prompt in case older vLLM rejects flag
+            # Fallback to --limit-mm-per-prompt in case an image/audio flag variant is needed
             gemma_srv = ds.VllmServerGuard(
                 args.gemma_model,
                 port=8001,
                 log_prefix="vllm_a100_fallback",
                 gpu_memory_utilization=0.85,
+                extra_args=["--limit-mm-per-prompt", '{"image": 0, "video": 0, "audio": 0}'],
             )
             use_vllm = gemma_srv.start()
 

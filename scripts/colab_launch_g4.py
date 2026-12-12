@@ -103,7 +103,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Phase 1: Single Qwen/Qwen3.8-27B vLLM session for P14 concepts + P15 ZH gold (skip on resume if done!)
     if need_p14 or need_p15_zh:
-        qwen_srv = ds.VllmServerGuard(args.qwen_model, port=8000, log_prefix="vllm_g4")
+        qwen_srv = ds.VllmServerGuard(
+            args.qwen_model,
+            port=8000,
+            log_prefix="vllm_g4",
+            extra_args=["--language-model-only"],
+        )
         if not qwen_srv.start():
             raise RuntimeError(f"Failed to launch vLLM for {args.qwen_model}; inspect /content/vllm_g4_8000.log")
         try:

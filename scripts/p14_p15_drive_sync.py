@@ -816,6 +816,13 @@ def stage_verified_db_from_sync(
 class VllmServerGuard:
     """Manages local vLLM OpenAI server process lifecycle with tail-log diagnostics on failure."""
 
+    _PTX_MISMATCH_MARKERS = (
+        "cudaErrorUnsupportedPtxVersion",
+        "unsupported toolchain",
+        "_vllm_fa2_C",
+        "no kernel image is available",
+    )
+
     def __init__(
         self,
         model: str,
@@ -825,6 +832,10 @@ class VllmServerGuard:
         extra_args: Optional[List[str]] = None,
         gpu_memory_utilization: float = 0.90,
         max_model_len: int = 4096,
+        log_dir: str = "/content",
+        popen_fn: Optional[Callable[..., Any]] = None,
+        health_check_fn: Optional[Callable[[], bool]] = None,
+        poll_interval: float = 3.0,
     ) -> None:
         self.model = model
         self.port = port
@@ -832,22 +843,39 @@ class VllmServerGuard:
         self.extra_args = list(extra_args or [])
         self.gpu_memory_utilization = gpu_memory_utilization
         self.max_model_len = max_model_len
-        self.proc: Optional[subprocess.Popen] = None
+        self.log_dir = log_dir
+        self.popen_fn = popen_fn
+        self.health_check_fn = health_check_fn
+        self.poll_interval = poll_interval
+        self.proc: Optional[Any] = None
         self.log_fp = None
+        self.last_log_tail: str = ""
+        self.active_extra_args: List[str] = list(self.extra_args)
 
-    def _tail_log(self, log_path: str, lines: int = 30) -> None:
+    def _tail_log(self, log_path: str, lines: int = 120) -> str:
         try:
             with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
                 tail = "".join(rf.readlines()[-lines:])
+            self.last_log_tail = tail
             if tail:
                 print(f"[vLLM LOG TAIL {log_path}]\n{tail}")
+            return tail
         except OSError:
-            pass
+            self.last_log_tail = ""
+            return ""
 
-    def start(self, timeout_sec: float = 900.0) -> bool:
-        log_path = f"/content/{self.log_prefix}_{self.port}.log"
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    def _default_health_check(self) -> bool:
+        health = f"http://127.0.0.1:{self.port}/health"
+        try:
+            with urllib.request.urlopen(health, timeout=3.0) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    def _start_once(self, run_extra_args: List[str], log_path: str, timeout_sec: float) -> Tuple[bool, str]:
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         self.log_fp = open(log_path, "w", encoding="utf-8")
+        self.active_extra_args = list(run_extra_args)
         cmd = [
             sys.executable,
             "-m",
@@ -865,29 +893,65 @@ class VllmServerGuard:
             "--gpu-memory-utilization",
             str(self.gpu_memory_utilization),
             "--trust-remote-code",
-            *self.extra_args,
+            *run_extra_args,
         ]
-        print(f"[vLLM] Launching {self.model} on 127.0.0.1:{self.port} (log={log_path}) ...")
-        self.proc = subprocess.Popen(cmd, stdout=self.log_fp, stderr=subprocess.STDOUT)
-        health = f"http://127.0.0.1:{self.port}/health"
+        print(f"[vLLM] Launching {self.model} on 127.0.0.1:{self.port} (args={run_extra_args}, log={log_path}) ...")
+        spawn = self.popen_fn or subprocess.Popen
+        self.proc = spawn(cmd, stdout=self.log_fp, stderr=subprocess.STDOUT)
+        check_health = self.health_check_fn or self._default_health_check
         t0 = time.time()
         while time.time() - t0 < timeout_sec:
             if self.proc.poll() is not None:
                 rc = self.proc.returncode
                 self.stop()
                 print(f"[vLLM WARN] {self.model} exited early (rc={rc}).")
-                self._tail_log(log_path)
-                return False
-            try:
-                with urllib.request.urlopen(health, timeout=3.0) as r:
-                    if r.status == 200:
-                        print(f"[vLLM] Ready: {self.model} on 127.0.0.1:{self.port}")
-                        return True
-            except Exception:
-                time.sleep(3.0)
+                tail = self._tail_log(log_path, lines=120)
+                return False, tail
+            if check_health():
+                print(f"[vLLM] Ready: {self.model} on 127.0.0.1:{self.port}")
+                return True, ""
+            if self.poll_interval > 0:
+                time.sleep(self.poll_interval)
         print(f"[vLLM WARN] Timed out after {timeout_sec}s starting {self.model}")
         self.stop()
-        self._tail_log(log_path)
+        tail = self._tail_log(log_path, lines=120)
+        return False, tail
+
+    def start(self, timeout_sec: float = 900.0) -> bool:
+        cur_args = list(self.extra_args)
+        log_path = os.path.join(self.log_dir, f"{self.log_prefix}_{self.port}.log")
+        ok, tail = self._start_once(cur_args, log_path, timeout_sec)
+        if ok:
+            return True
+
+        if (
+            "--language-model-only" in cur_args
+            and "unrecognized arguments" in tail
+            and "--language-model-only" in tail
+        ):
+            cur_args = [a for a in cur_args if a != "--language-model-only"]
+            print("[vLLM RETRY] Stripping unsupported --language-model-only and retrying ...")
+            ok, tail = self._start_once(
+                cur_args,
+                os.path.join(self.log_dir, f"{self.log_prefix}_{self.port}_nolmo.log"),
+                timeout_sec,
+            )
+            if ok:
+                return True
+
+        if "--attention-backend" not in cur_args and any(m in tail for m in self._PTX_MISMATCH_MARKERS):
+            for backend in ("TRITON_ATTN", "FLASHINFER"):
+                print(
+                    f"[vLLM RETRY] Detected CUDA PTX / FA2 driver mismatch; retrying with --attention-backend {backend} ..."
+                )
+                ok, tail = self._start_once(
+                    [*cur_args, "--attention-backend", backend],
+                    os.path.join(self.log_dir, f"{self.log_prefix}_{self.port}_{backend.lower()}.log"),
+                    timeout_sec,
+                )
+                if ok:
+                    return True
+
         return False
 
     def stop(self) -> None:
@@ -901,11 +965,16 @@ class VllmServerGuard:
         self.proc = None
         if self.log_fp is not None:
             try:
+                self.log_fp.flush()
+            except OSError:
+                pass
+            try:
                 self.log_fp.close()
             except OSError:
                 pass
             self.log_fp = None
-        time.sleep(1.5)
+        if self.poll_interval > 0:
+            time.sleep(min(1.5, self.poll_interval))
 
 
 def get_colab_secret_or_env(names: Sequence[str]) -> str:
@@ -1268,8 +1337,23 @@ def ensure_pip_packages(
         print(f"[SETUP] Upgrading {tf_spec} (torch-protected={bool(constraint_file)}) ...")
         run_cmd([*pip_base, "-U", tf_spec])
 
+    did_extra_upgrade = False
+    if "datasets" in module_to_pkg or "datasets" in module_to_pkg.values():
+        hf_hub_ver = dist_version("huggingface-hub")
+        ds_ver = dist_version("datasets")
+        if hf_hub_ver:
+            hf_tup = tuple(int(x) for x in re.findall(r"\d+", hf_hub_ver)[:2])
+            ds_tup = tuple(int(x) for x in re.findall(r"\d+", ds_ver)[:2]) if ds_ver else (0, 0)
+            if hf_tup >= (2, 0) and ds_tup < (5, 2):
+                print(
+                    f"[SETUP] Upgrading datasets>=5.2.0 for huggingface-hub>={hf_hub_ver} compatibility "
+                    f"(torch-protected={bool(constraint_file)}) ..."
+                )
+                run_cmd([*pip_base, "-U", "datasets>=5.2.0"])
+                did_extra_upgrade = True
+
     if pre_info.get("installed") and pre_info.get("supports_device_arch"):
-        post_info = inspect() if (other_pkgs or need_transformers_upgrade) else active_info
+        post_info = inspect() if (other_pkgs or need_transformers_upgrade or did_extra_upgrade) else active_info
         ok_cuda = (not pre_info.get("cuda_version")) or bool(post_info.get("cuda_version"))
         ok_arch = (not pre_info.get("capability")) or bool(post_info.get("supports_device_arch"))
         if (
@@ -1284,4 +1368,4 @@ def ensure_pip_packages(
             )
         return post_info
 
-    return inspect() if (other_pkgs or need_transformers_upgrade) else active_info
+    return inspect() if (other_pkgs or need_transformers_upgrade or did_extra_upgrade) else active_info

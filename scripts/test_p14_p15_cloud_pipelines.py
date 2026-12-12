@@ -1040,6 +1040,86 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 self.assertGreater(pip_pos, sync_pos, msg=f"{fname}: ensure_pip_packages must run after sync_github_repo")
                 self.assertIn("importlib.reload(ds)", l_src, msg=fname)
 
+    def test_vllm_ptx_fallback_language_model_only_and_datasets_upgrade(self) -> None:
+        # 1. Both launchers pass --language-model-only for multimodal teachers
+        for fname in ("colab_launch_g4.py", "colab_launch_a100.py"):
+            with open(os.path.join(SCRIPT_DIR, fname), encoding="utf-8") as lf:
+                self.assertIn("--language-model-only", lf.read(), msg=fname)
+
+        # 2. VllmServerGuard automatically falls back to --attention-backend TRITON_ATTN on PTX mismatch
+        with tempfile.TemporaryDirectory() as tmp:
+            cmds_seen: List[List[str]] = []
+
+            class FakeProc:
+                def __init__(self, rc: Optional[int]) -> None:
+                    self.returncode = rc
+
+                def poll(self) -> Optional[int]:
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def wait(self, timeout: float = 20) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+            def fake_popen(cmd: List[str], stdout: Any = None, stderr: Any = None) -> FakeProc:
+                cmds_seen.append(list(cmd))
+                if len(cmds_seen) == 1:
+                    stdout.write("Traceback...\nRuntimeError: CUDA error: cudaErrorUnsupportedPtxVersion in _vllm_fa2_C\n")
+                    stdout.flush()
+                    return FakeProc(1)
+                stdout.write("INFO: Application startup complete.\n")
+                stdout.flush()
+                return FakeProc(None)
+
+            srv = drive_sync.VllmServerGuard(
+                "Qwen/Qwen3.8-27B",
+                port=8000,
+                log_prefix="vllm_test",
+                extra_args=["--language-model-only"],
+                log_dir=tmp,
+                popen_fn=fake_popen,
+                health_check_fn=lambda: len(cmds_seen) >= 2,
+                poll_interval=0.0,
+            )
+            self.assertTrue(srv.start(timeout_sec=5.0))
+            srv.stop()
+            self.assertEqual(len(cmds_seen), 2)
+            self.assertIn("--language-model-only", cmds_seen[0])
+            self.assertIn("--language-model-only", cmds_seen[1])
+            self.assertIn("--attention-backend", cmds_seen[1])
+            self.assertIn("TRITON_ATTN", cmds_seen[1])
+
+            # 3. ensure_pip_packages auto-upgrades datasets 5.0.1 -> >=5.2.0 when huggingface-hub >= 2.0
+            c_path = os.path.join(tmp, "ds_constraints.txt")
+            pip_cmds: List[List[str]] = []
+            colab_env = {
+                "installed": True,
+                "torch_version": "2.14.0",
+                "cuda_version": "13.0",
+                "capability": "sm_120",
+                "supports_device_arch": True,
+                "pinned_packages": {"torch": "2.14.0"},
+            }
+            versions = {"huggingface-hub": "2.7.0", "datasets": "5.0.1", "transformers": "5.24.1"}
+            drive_sync.ensure_pip_packages(
+                {"datasets": "datasets", "gguf": "gguf"},
+                min_transformers="5.6.0",
+                runner_fn=lambda cmd: pip_cmds.append(list(cmd)),
+                inspect_fn=lambda: colab_env,
+                find_spec_fn=lambda mod: object(),
+                dist_version_fn=lambda pkg: versions.get(pkg),
+                constraint_path=c_path,
+            )
+            self.assertEqual(len(pip_cmds), 1, msg=str(pip_cmds))
+            self.assertIn("-c", pip_cmds[0])
+            self.assertIn(c_path, pip_cmds[0])
+            self.assertIn("datasets>=5.2.0", pip_cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
