@@ -56,7 +56,7 @@ def _create_mini_p14_lexicon_db(db_path: str) -> None:
             form_ascii TEXT NOT NULL,
             lang TEXT NOT NULL,
             entry_id INTEGER NOT NULL,
-            form TEXT,
+            gram_tag TEXT,
             PRIMARY KEY (form_lower, lang, entry_id)
         ) WITHOUT ROWID;
         CREATE INDEX idx_entries_lang_lemma ON entries(lang, lemma_lower);
@@ -84,11 +84,11 @@ def _create_mini_p14_lexicon_db(db_path: str) -> None:
     ]
     cur.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", entries)
     infls = [
-        ("arter", "arter", "da", 7, "arter"),
-        ("cykler", "cykler", "da", 8, "cykler"),
-        ("københavns", "kobenhavns", "da", 14, "københavns"),
-        ("rugbrødet", "rugbrodet", "da", 4, "rugbrødet"),
-        ("gulerødder", "gulerodder", "da", 5, "gulerødder"),
+        ("arter", "arter", "da", 7, "pl"),
+        ("cykler", "cykler", "da", 8, "pl"),
+        ("københavns", "kobenhavns", "da", 14, "gen"),
+        ("rugbrødet", "rugbrodet", "da", 4, "def"),
+        ("gulerødder", "gulerodder", "da", 5, "pl"),
     ]
     cur.executemany("INSERT INTO inflections VALUES (?, ?, ?, ?, ?)", infls)
     con.commit()
@@ -978,6 +978,264 @@ class P16OcrPipelineTests(unittest.TestCase):
                     self.assertIs(sess.tf_runner, fake_runner)
                     self.assertEqual(sess.backend, "transformers_sdpa")
                     tf_cls.assert_called_once_with("Qwen/Qwen3.8-27B")
+
+    def test_load_p12_wild_scenes_future_annotations_dataclass_urls_and_cer_aggregation(self) -> None:
+        retest_src = "\n".join(
+            [
+                "from __future__ import annotations",
+                "import dataclasses",
+                "from typing import List, Tuple",
+                "",
+                "@dataclasses.dataclass",
+                "class WildDanishScene:",
+                "    scene_id: str",
+                "    short_label: str",
+                "    title: str",
+                "    urls: Tuple[str, ...]",
+                "    ground_truth: str",
+                "    is_full_transcription_gt: bool",
+                "    hard_target_terms: Tuple[str, ...]",
+                "    danish_aeoa_words: Tuple[str, ...]",
+                "",
+                "def get_wild_danish_scenes() -> List[WildDanishScene]:",
+                "    return [",
+                "        WildDanishScene('wild_01', 'Cafe', 'Cafe Menu', ('https://bad.example/w1.jpg', 'https://mirror.example/w1.jpg'), 'Kaffe og kage', True, ('Kaffe',), ()),",
+                "        WildDanishScene('wild_02', 'Sign', 'Dyrehaven', ('https://cdn.example/w2.jpg',), 'Pas på dyr', True, ('dyr',), ('på',)),",
+                "        WildDanishScene('wild_03', 'Window', 'Bicycle Ghost', ('https://cdn.example/w3.jpg',), 'Åbningstider 08-17', False, ('Åbningstider',), ('åbningstider',)),",
+                "        WildDanishScene('wild_04', 'Bread', 'Schulstad', ('https://cdn.example/w4.jpg',), 'Fuldkornsrugmel med hørfrø', True, ('hørfrø',), ('hørfrø',)),",
+                "        WildDanishScene('wild_05', 'Store', 'Flash Glare', ('https://cdn.example/w5.jpg',), 'Økologisk mælk', False, ('Økologisk',), ('økologisk', 'mælk')),",
+                "        WildDanishScene('wild_06', 'Door', 'Aarhus Door', ('https://cdn.example/w6.jpg',), 'Børn og cykler forbydes', True, ('Børn',), ('børn',)),",
+                "        WildDanishScene('wild_07', 'Schedule', '17-Col DSB', ('https://cdn.example/w7.jpg',), 'København H 12:15', False, ('København',), ('københavn',)),",
+                "    ]",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            retest_path = os.path.join(tmp, "colab_p12_xiaomi_retest.py")
+            with open(retest_path, "w", encoding="utf-8") as wf:
+                wf.write(retest_src)
+
+            loaded = p16_prep.load_p12_wild_scenes(retest_path)
+            self.assertEqual(len(loaded), 7)
+            self.assertEqual(loaded[0]["sample_id"], "wild_01")
+            self.assertEqual(
+                loaded[0]["urls"],
+                ["https://bad.example/w1.jpg", "https://mirror.example/w1.jpg"],
+            )
+            self.assertEqual(loaded[0]["url"], "https://bad.example/w1.jpg")
+            self.assertEqual([bool(x["is_full_transcription_gt"]) for x in loaded], [True, True, False, True, False, True, False])
+
+            img = Image.new("RGB", (320, 240), (240, 240, 230))
+            ImageDraw.Draw(img).rectangle([40, 40, 280, 180], fill=(25, 35, 55))
+            img_buf = io.BytesIO()
+            img.save(img_buf, format="JPEG", quality=90)
+            valid_jpeg = img_buf.getvalue()
+
+            seen_urls: List[str] = []
+
+            def _mock_http_get(url: str, timeout: float = 30.0) -> bytes:
+                seen_urls.append(url)
+                if "bad.example" in url:
+                    raise RuntimeError("HTTP 503 primary host down")
+                return valid_jpeg
+
+            tar_entries, hashes, eval_recs = p16_prep._fetch_p12_wild_scenes_for_eval(
+                loaded, http_get_fn=_mock_http_get, require_min_count=7
+            )
+            self.assertEqual(len(tar_entries), 7)
+            self.assertEqual(len(hashes), 7)
+            self.assertEqual(len(eval_recs), 7)
+            self.assertIn("https://bad.example/w1.jpg", seen_urls)
+            self.assertIn("https://mirror.example/w1.jpg", seen_urls)
+            self.assertFalse(eval_recs[2]["is_full_transcription_gt"])
+            self.assertFalse(eval_recs[4]["is_full_transcription_gt"])
+            self.assertFalse(eval_recs[6]["is_full_transcription_gt"])
+
+            # Verify completeness gate raises RuntimeError when a scene cannot be fetched from any mirror
+            with self.assertRaises(RuntimeError):
+                p16_prep._fetch_p12_wild_scenes_for_eval(
+                    loaded,
+                    http_get_fn=lambda u, _t=30.0: (_ for _ in ()).throw(RuntimeError("down"))
+                    if "w2.jpg" in u
+                    else valid_jpeg,
+                    require_min_count=7,
+                )
+
+            # Verify curation preserves `is_full_transcription_gt` and Stage 5 aggregates CER strictly
+            # on `is_full_transcription_gt=True` while keeping hard_term/aeoa/loops over all 7 scenes
+            locked_eval, _, _ = p16_label.curate_p16_dataset(
+                train_manifest_rows=[],
+                eval_gt_rows=eval_recs,
+                xiaomi_by_id={},
+                qwen_by_id={},
+                gemma_by_id={},
+            )
+            self.assertFalse(locked_eval[2]["is_full_transcription_gt"])
+
+            full_cers = [0.02, 0.04, 0.06, 0.08]  # mean = 0.05
+            per_sample: List[Dict[str, Any]] = []
+            full_idx = 0
+            for idx, er in enumerate(locked_eval):
+                is_full = bool(er["is_full_transcription_gt"])
+                if is_full:
+                    cer_val = full_cers[full_idx]
+                    full_idx += 1
+                    recall_val = 1.0
+                    aeoa_val = 1.0
+                    has_loop = False
+                else:
+                    # Huge CER caused by extra columns outside partial GT should NOT pollute mean_cer
+                    cer_val = 0.95
+                    recall_val = 0.5
+                    aeoa_val = 0.5
+                    has_loop = (idx == 6)
+                per_sample.append(
+                    {
+                        "sample_id": er["sample_id"],
+                        "scene_group": er["scene_group"],
+                        "is_full_transcription_gt": is_full,
+                        "raw_1008px": {
+                            "cer": cer_val,
+                            "hard_term_recall": recall_val,
+                            "danish_aeoa_acc": aeoa_val,
+                            "has_loop": has_loop,
+                        },
+                    }
+                )
+
+            agg = p16_train._aggregate_mode_metrics(per_sample, "raw_1008px")
+            g7 = agg["groups"]["p12_orig_7"]
+            self.assertEqual(g7["count"], 7)
+            self.assertEqual(g7["full_gt_count"], 4)
+            self.assertAlmostEqual(g7["mean_cer"], 0.05, places=6)
+            self.assertAlmostEqual(g7["mean_hard_term_recall"], (4 * 1.0 + 3 * 0.5) / 7.0, places=5)
+            self.assertAlmostEqual(g7["mean_danish_aeoa_acc"], (4 * 1.0 + 3 * 0.5) / 7.0, places=5)
+            self.assertEqual(g7["loops"], 1)
+
+            # Fallback when all items in a group have is_full_transcription_gt=False
+            partial_only = [r for r in per_sample if not r["is_full_transcription_gt"]]
+            agg_partial = p16_train._aggregate_mode_metrics(partial_only, "raw_1008px")
+            self.assertEqual(agg_partial["groups"]["p12_orig_7"]["full_gt_count"], 0)
+            self.assertAlmostEqual(agg_partial["groups"]["p12_orig_7"]["mean_cer"], 0.95, places=6)
+
+    def test_load_danish_lexicon_words_real_schema_form_lower_zero_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Real dk_lexicon_full_p14.db schema (inflections has form_lower, NO form column)
+            db_real = os.path.join(tmp, "dk_lexicon_full_p14.db")
+            _create_mini_p14_lexicon_db(db_real)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                words, aeoa = p16_prep._load_danish_lexicon_words(db_real)
+            self.assertNotIn("P16 SYNTH WARN", buf.getvalue())
+            self.assertIn("hørfrø", words)
+            self.assertIn("gulerødder", words)
+            self.assertIn("rugbrødet", words)
+            self.assertIn("københavns", words)
+            self.assertIn("gulerødder", aeoa)
+
+            # 2) Backward compatibility with legacy schema having only `form` column
+            db_legacy = os.path.join(tmp, "dk_legacy.db")
+            con = sqlite3.connect(db_legacy)
+            con.executescript(
+                """
+                CREATE TABLE entries (id INTEGER PRIMARY KEY, lang TEXT, lemma TEXT, freq_rank INTEGER);
+                CREATE TABLE inflections (form TEXT, lang TEXT, entry_id INTEGER);
+                INSERT INTO entries VALUES (1, 'da', 'miljø', 100);
+                INSERT INTO inflections VALUES ('brødet', 'da', 1);
+                """
+            )
+            con.commit()
+            con.close()
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                words2, _ = p16_prep._load_danish_lexicon_words(db_legacy)
+            self.assertNotIn("P16 SYNTH WARN", buf2.getvalue())
+            self.assertIn("miljø", words2)
+            self.assertIn("brødet", words2)
+
+    def test_colab_launcher_evicts_legacy_hymt3_30b_not_qwen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_root = os.path.join(tmp, "dkapp_p16_ocr_real")
+            work_dir = os.path.join(tmp, "p16_work")
+            img_root = os.path.join(tmp, "p16_imgs")
+            repo_dir = os.path.join(tmp, "DKApp")
+            os.makedirs(sync_root, exist_ok=True)
+            for flag in (
+                "p16_stage0_prep_done.json",
+                "g4_p16_xiaomi_base_done.json",
+                "g4_p16_teacher_qwen_done.json",
+                "g4_p16_teacher_gemma_done.json",
+                "g4_p16_curate_done.json",
+                "g4_p16_train_done.json",
+                "g4_p16_export_done.json",
+                "g4_p16_eval_done.json",
+            ):
+                with open(os.path.join(sync_root, flag), "w", encoding="utf-8") as wf:
+                    wf.write('{"PROMOTE": true}')
+
+            events: List[Any] = []
+
+            class _FakeDs:
+                @staticmethod
+                def ensure_drive_mounted(_sr: str) -> None:
+                    events.append("ensure_drive_mounted")
+
+                @staticmethod
+                def ensure_hf_token(allow_missing: bool = False) -> str:
+                    events.append(("ensure_hf_token", allow_missing))
+                    return "hf_mock"
+
+                @staticmethod
+                def sync_github_repo(*_a: Any, **_kw: Any) -> str:
+                    events.append("sync_github_repo")
+                    return "deadbee"
+
+                @staticmethod
+                def ensure_pip_packages(pkgs: Mapping[str, str], min_transformers: str = "5.6.0") -> Dict[str, Any]:
+                    events.append(("ensure_pip_packages", tuple(sorted(pkgs.keys()))))
+                    return {}
+
+                @staticmethod
+                def evict_hf_model_cache(model_id: str) -> int:
+                    events.append(("evict_hf_model_cache", model_id))
+                    return 0
+
+                @staticmethod
+                def print_disk_usage(tag: str = "DISK") -> None:
+                    events.append(("print_disk_usage", tag))
+
+                @staticmethod
+                def verify_artifact_sha256(_path: str) -> bool:
+                    return True
+
+            fake_p16 = types.SimpleNamespace(
+                assert_p16_isolated_sync_root=p16.assert_p16_isolated_sync_root
+            )
+            with mock.patch.object(
+                colab_launch_p16_g4, "_ensure_p16_mods_importable", return_value=(_FakeDs, fake_p16)
+            ):
+                rc = colab_launch_p16_g4.main(
+                    [
+                        "--sync-root",
+                        sync_root,
+                        "--repo-dir",
+                        repo_dir,
+                        "--work-dir",
+                        work_dir,
+                        "--img-root",
+                        img_root,
+                        "--allow-no-hf-token",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            evict_models = [e[1] for e in events if isinstance(e, tuple) and e[0] == "evict_hf_model_cache"]
+            self.assertIn("tencent/Hy-MT3-30B-A3B", evict_models)
+            self.assertNotIn("Qwen/Qwen3.8-27B", evict_models)
+            pip_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "ensure_pip_packages")
+            evict_idx = events.index(("evict_hf_model_cache", "tencent/Hy-MT3-30B-A3B"))
+            init_disk_idx = events.index(("print_disk_usage", "P16 G4 INITIAL"))
+            self.assertLess(pip_idx, evict_idx)
+            self.assertLess(evict_idx, init_disk_idx)
 
 
 if __name__ == "__main__":

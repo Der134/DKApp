@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import dataclasses
 import hashlib
 import importlib.util
 import io
@@ -395,6 +396,55 @@ def iter_openfoodfacts_danish_records(
 # Load P12 Baseline 7 Wild Scenes + Wikimedia + CORD-v2 Collectors
 # ---------------------------------------------------------------------------
 
+def _coerce_scene_to_dict(raw_item: Any) -> Dict[str, Any]:
+    if dataclasses.is_dataclass(raw_item) and not isinstance(raw_item, type):
+        return dataclasses.asdict(raw_item)
+    if isinstance(raw_item, Mapping):
+        return dict(raw_item)
+    out: Dict[str, Any] = {}
+    for attr in (
+        "id",
+        "scene_id",
+        "name",
+        "short_label",
+        "title",
+        "url",
+        "urls",
+        "image_url",
+        "src_url",
+        "local_path",
+        "image_path",
+        "ground_truth",
+        "gt",
+        "expected_text",
+        "is_full_transcription_gt",
+        "hard_target_terms",
+        "danish_aeoa_words",
+    ):
+        if hasattr(raw_item, attr):
+            out[attr] = getattr(raw_item, attr)
+    return out
+
+
+def _extract_scene_urls(item: Mapping[str, Any]) -> List[str]:
+    urls_list: List[str] = []
+    raw_urls = item.get("urls")
+    if isinstance(raw_urls, str):
+        u = raw_urls.strip()
+        if u:
+            urls_list.append(u)
+    elif isinstance(raw_urls, (list, tuple)):
+        for elem in raw_urls:
+            u = str(elem or "").strip()
+            if u and u not in urls_list:
+                urls_list.append(u)
+    for k in ("url", "image_url", "src_url"):
+        u = str(item.get(k) or "").strip()
+        if u and u not in urls_list:
+            urls_list.append(u)
+    return urls_list
+
+
 def load_p12_wild_scenes(retest_script_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Loads the immutable original P12 7 wild Danish test scenes from
@@ -406,31 +456,51 @@ def load_p12_wild_scenes(retest_script_path: Optional[str] = None) -> List[Dict[
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Failed to import spec from {script}")
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)  # type: ignore
+        # Register module before exec_module so Python 3.13+ `from __future__ import annotations`
+        # + @dataclasses.dataclass can resolve cls.__module__ in sys.modules cleanly.
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)  # type: ignore
+        except Exception:
+            sys.modules.pop(spec.name, None)
+            raise
         if not hasattr(mod, "get_wild_danish_scenes"):
             raise RuntimeError(f"{script} does not expose get_wild_danish_scenes()")
         raw_scenes = mod.get_wild_danish_scenes()
         if isinstance(raw_scenes, dict):
-            raw_list = [{"id": k, **v} if isinstance(v, dict) else {"id": k, "url": str(v)} for k, v in raw_scenes.items()]
+            raw_list = []
+            for k, v in raw_scenes.items():
+                if dataclasses.is_dataclass(v) and not isinstance(v, type):
+                    raw_list.append({"id": k, **dataclasses.asdict(v)})
+                elif isinstance(v, Mapping):
+                    raw_list.append({"id": k, **dict(v)})
+                else:
+                    raw_list.append({"id": k, "url": str(v)})
         else:
-            raw_list = list(raw_scenes)
+            raw_list = [_coerce_scene_to_dict(elem) for elem in raw_scenes]
         normalized: List[Dict[str, Any]] = []
         for idx, item in enumerate(raw_list):
-            sid = str(item.get("id") or item.get("scene_id") or item.get("name") or f"wild_{idx + 1:02d}")
+            sid = str(item.get("scene_id") or item.get("id") or item.get("name") or f"wild_{idx + 1:02d}")
             gt = str(item.get("ground_truth") or item.get("gt") or item.get("expected_text") or "").strip()
-            url = str(item.get("url") or item.get("image_url") or item.get("src_url") or "").strip()
+            urls_list = _extract_scene_urls(item)
+            url = urls_list[0] if urls_list else ""
             local_p = str(item.get("local_path") or item.get("image_path") or "").strip()
+            is_full_gt = bool(item.get("is_full_transcription_gt", True))
             hard_terms = list(item.get("hard_target_terms") or p16.extract_hard_target_terms(gt))
             aeoa_words = list(item.get("danish_aeoa_words") or p16.extract_danish_aeoa_words(gt))
             normalized.append(
                 {
                     "sample_id": sid,
+                    "short_label": str(item.get("short_label") or ""),
+                    "title": str(item.get("title") or ""),
                     "scene_group": "p12_orig_7",
                     "gt_immutable": True,
                     "gt_status": "locked_human",
                     "ground_truth": gt,
+                    "is_full_transcription_gt": is_full_gt,
                     "hard_target_terms": hard_terms,
                     "danish_aeoa_words": aeoa_words,
+                    "urls": urls_list,
                     "url": url,
                     "local_path": local_p,
                 }
@@ -454,14 +524,94 @@ def load_p12_wild_scenes(retest_script_path: Optional[str] = None) -> List[Dict[
                         "gt_immutable": True,
                         "gt_status": "pending_adjudication",
                         "ground_truth": "",
+                        "is_full_transcription_gt": True,
                         "hard_target_terms": [],
                         "danish_aeoa_words": [],
+                        "urls": [],
                         "url": "",
                         "local_path": os.path.join(local_dir, fn),
                     }
                 )
     print(f"[P16 EVAL WARN] {script} not found; loaded {len(out)} local wild samples from {local_dir}")
     return out
+
+
+def _fetch_p12_wild_scenes_for_eval(
+    p12_scenes: Sequence[Mapping[str, Any]],
+    *,
+    http_get_fn: Callable[[str, float], bytes] = _http_get_bytes,
+    require_min_count: int = 7,
+) -> Tuple[List[Tuple[str, bytes]], Dict[str, str], List[Dict[str, Any]]]:
+    """
+    Fetches and validates every P12 baseline wild scene, trying local_path first and then all
+    mirror URLs in `sc['urls']` (falling back to `sc['url']`). Raises RuntimeError if any
+    expected p12_orig_7 scene fails to download/validate.
+    """
+    eval_tar_entries: List[Tuple[str, bytes]] = []
+    eval_hashes: Dict[str, str] = {}
+    eval_gt_records: List[Dict[str, Any]] = []
+    failed_ids: List[str] = []
+
+    for sc in p12_scenes:
+        sid = str(sc["sample_id"])
+        val: Optional[Tuple[bytes, int, int, str]] = None
+
+        local_p = str(sc.get("local_path") or "").strip()
+        if local_p and os.path.isfile(local_p):
+            try:
+                with open(local_p, "rb") as rf:
+                    val = _validate_and_encode_jpeg(rf.read(), min_short_edge=200)
+            except Exception as exc:
+                print(f"[P16 EVAL WARN] Failed reading local {sid} ({local_p}): {exc}")
+
+        if val is None:
+            candidate_urls: List[str] = []
+            raw_urls = sc.get("urls")
+            if isinstance(raw_urls, (list, tuple)):
+                for u in raw_urls:
+                    us = str(u or "").strip()
+                    if us and us not in candidate_urls:
+                        candidate_urls.append(us)
+            single_u = str(sc.get("url") or "").strip()
+            if single_u and single_u not in candidate_urls:
+                candidate_urls.append(single_u)
+
+            for cand_url in candidate_urls:
+                try:
+                    raw_bytes = http_get_fn(cand_url, 30.0)
+                    cand_val = _validate_and_encode_jpeg(raw_bytes, min_short_edge=200)
+                    if cand_val is not None:
+                        val = cand_val
+                        break
+                    print(f"[P16 EVAL WARN] Invalid/small image for {sid} from mirror ({cand_url})")
+                except Exception as exc:
+                    print(f"[P16 EVAL WARN] Mirror failed for {sid} ({cand_url}): {exc}")
+
+        if val is None:
+            failed_ids.append(sid)
+            continue
+
+        jb, w, h, ph = val
+        rel_p = f"eval/{sid}.jpg"
+        eval_tar_entries.append((rel_p, jb))
+        eval_hashes[sid] = ph
+        eval_gt_records.append(
+            {
+                **dict(sc),
+                "is_full_transcription_gt": bool(sc.get("is_full_transcription_gt", True)),
+                "rel_path": rel_p,
+                "phash": ph,
+                "width": w,
+                "height": h,
+            }
+        )
+
+    if len(p12_scenes) < require_min_count or len(eval_gt_records) != len(p12_scenes) or failed_ids:
+        raise RuntimeError(
+            f"p12_orig_7 completeness gate failed: packaged {len(eval_gt_records)}/{len(p12_scenes)} "
+            f"(require_min_count={require_min_count}), failed_ids={failed_ids}"
+        )
+    return eval_tar_entries, eval_hashes, eval_gt_records
 
 
 def is_excluded_wikimedia_category(cat_title: str) -> bool:
@@ -676,17 +826,24 @@ def _load_danish_lexicon_words(db_path: Optional[str], limit: int = 6000) -> Tup
         return list(_FALLBACK_DANISH_WORDS), aeoa
     try:
         conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
-        cur = conn.cursor()
-        rows = cur.execute(
-            "SELECT lemma FROM entries WHERE lang = 'da' AND length(lemma) BETWEEN 3 AND 20 "
-            "ORDER BY freq_rank ASC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
-        infl = cur.execute(
-            "SELECT form FROM inflections WHERE lang = 'da' AND length(form) BETWEEN 4 AND 22 LIMIT ?",
-            (int(limit // 2),),
-        ).fetchall()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            rows = cur.execute(
+                "SELECT lemma FROM entries WHERE lang = 'da' AND length(lemma) BETWEEN 3 AND 20 "
+                "ORDER BY freq_rank ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            infl_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(inflections)").fetchall()}
+            form_col = "form_lower" if "form_lower" in infl_cols else ("form" if "form" in infl_cols else None)
+            if form_col is not None:
+                infl = cur.execute(
+                    f"SELECT {form_col} FROM inflections WHERE lang = 'da' AND length({form_col}) BETWEEN 4 AND 22 LIMIT ?",
+                    (int(limit // 2),),
+                ).fetchall()
+            else:
+                infl = []
+        finally:
+            conn.close()
         words = []
         seen: Set[str] = set()
         for (w,) in [*rows, *infl]:
@@ -1090,6 +1247,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                     "gt_immutable": i < 7,
                     "gt_status": "locked_human" if i < 7 else "pending_adjudication",
                     "ground_truth": gt if i < 7 else "",
+                    "is_full_transcription_gt": True,
                     "hard_target_terms": p16.extract_hard_target_terms(gt),
                     "danish_aeoa_words": p16.extract_danish_aeoa_words(gt),
                     "phash": ph,
@@ -1181,28 +1339,9 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
             )
     else:
         # Production Stage 0 collector
-        # 1) Load immutable P12 7 scenes
+        # 1) Load immutable P12 7 scenes (trying mirror URLs + asserting all 7 succeed)
         p12_scenes = load_p12_wild_scenes(args.p12_retest_script)
-        for sc in p12_scenes:
-            raw_bytes: Optional[bytes] = None
-            if sc.get("local_path") and os.path.isfile(sc["local_path"]):
-                with open(sc["local_path"], "rb") as rf:
-                    raw_bytes = rf.read()
-            elif sc.get("url"):
-                try:
-                    raw_bytes = _http_get_bytes(sc["url"], timeout=30.0)
-                except Exception as exc:
-                    print(f"[P16 EVAL WARN] Failed fetching {sc['sample_id']} ({sc['url']}): {exc}")
-            if not raw_bytes:
-                continue
-            val = _validate_and_encode_jpeg(raw_bytes, min_short_edge=200)
-            if not val:
-                continue
-            jb, w, h, ph = val
-            rel_p = f"eval/{sc['sample_id']}.jpg"
-            eval_tar_entries.append((rel_p, jb))
-            eval_hashes[sc["sample_id"]] = ph
-            eval_gt_records.append({**sc, "rel_path": rel_p, "phash": ph, "width": w, "height": h})
+        eval_tar_entries, eval_hashes, eval_gt_records = _fetch_p12_wild_scenes_for_eval(p12_scenes)
 
         # 2) Stream OpenFoodFacts food.parquet column-pruned (reserve top 7 for ext eval, up to args.off_target for train)
         off_target = min(args.off_target, args.limit) if args.limit > 0 else args.off_target
@@ -1275,6 +1414,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                             "gt_immutable": False,
                             "gt_status": "pending_adjudication",
                             "ground_truth": "",
+                            "is_full_transcription_gt": True,
                             "off_ingredients_hint": cand.get("ingredients_text_da", ""),
                             "hard_target_terms": [],
                             "danish_aeoa_words": [],
@@ -1339,6 +1479,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                             "gt_immutable": False,
                             "gt_status": "pending_adjudication",
                             "ground_truth": "",
+                            "is_full_transcription_gt": True,
                             "hard_target_terms": [],
                             "danish_aeoa_words": [],
                             "phash": ph,
@@ -1389,6 +1530,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                         "gt_immutable": bool(cord_gt.strip()),
                         "gt_status": "locked_human" if cord_gt.strip() else "pending_adjudication",
                         "ground_truth": cord_gt,
+                        "is_full_transcription_gt": True,
                         "hard_target_terms": [],
                         "danish_aeoa_words": [],
                         "phash": ph,
@@ -1408,6 +1550,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                 "gt_immutable": True,
                 "gt_status": "locked_exact",
                 "ground_truth": zh_gt,
+                "is_full_transcription_gt": True,
                 "hard_target_terms": [],
                 "danish_aeoa_words": [],
                 "phash": zh_ph,

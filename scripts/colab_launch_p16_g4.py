@@ -19,7 +19,7 @@ import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 GITHUB_REPO_URL = "https://github.com/Der134/DKApp.git"
 LOCAL_REPO_DIR = "/content/DKApp"
@@ -48,6 +48,10 @@ P16_OPTIONAL_OCR_PACKAGES: Dict[str, str] = {
     "rapidocr": "rapidocr",
     "onnxruntime": "onnxruntime",
 }
+
+# Reused P15 G4 runtimes often retain tencent/Hy-MT3-30B-A3B (~60 GiB); evict it before Stage 0
+# while intentionally preserving Qwen/Qwen3.8-27B so Stage 1 can reuse its cached weights.
+NON_P16_LEGACY_MODELS_TO_EVICT: Tuple[str, ...] = ("tencent/Hy-MT3-30B-A3B",)
 
 
 def install_optional_p16_packages(
@@ -325,6 +329,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ds.ensure_pip_packages(P16_G4_PACKAGES, min_transformers="5.6.0")
     install_optional_p16_packages(ds, P16_OPTIONAL_OCR_PACKAGES, min_transformers="5.6.0")
+    for legacy_model in NON_P16_LEGACY_MODELS_TO_EVICT:
+        ds.evict_hf_model_cache(legacy_model)
     ds.print_disk_usage("P16 G4 INITIAL")
 
     scripts_dir = os.path.join(os.path.abspath(args.repo_dir), "scripts")

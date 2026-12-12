@@ -1044,20 +1044,27 @@ def evaluate_promotion_gates(
 
 
 def _aggregate_mode_metrics(per_sample: Sequence[Dict[str, Any]], mode_key: str) -> Dict[str, Any]:
-    groups: Dict[str, List[Dict[str, Any]]] = {}
+    groups: Dict[str, List[Tuple[bool, Dict[str, Any]]]] = {}
     for row in per_sample:
         grp = str(row["scene_group"])
-        groups.setdefault(grp, []).append(row[mode_key])
+        is_full_gt = bool(row.get("is_full_transcription_gt", True))
+        pair = (is_full_gt, row[mode_key])
+        groups.setdefault(grp, []).append(pair)
         if grp in ("p12_orig_7", "p16_ext_da"):
-            groups.setdefault("all_da", []).append(row[mode_key])
-        groups.setdefault("all", []).append(row[mode_key])
+            groups.setdefault("all_da", []).append(pair)
+        groups.setdefault("all", []).append(pair)
 
     agg_groups: Dict[str, Any] = {}
-    for grp, items in groups.items():
+    for grp, pairs in groups.items():
+        items = [m for _, m in pairs]
+        full_gt_items = [m for is_full, m in pairs if is_full]
+        cer_items = full_gt_items if full_gt_items else items
         n = max(1, len(items))
+        n_cer = max(1, len(cer_items))
         agg_groups[grp] = {
             "count": len(items),
-            "mean_cer": round(sum(x["cer"] for x in items) / n, 6),
+            "full_gt_count": len(full_gt_items),
+            "mean_cer": round(sum(x["cer"] for x in cer_items) / n_cer, 6),
             "mean_hard_term_recall": round(sum(x["hard_term_recall"] for x in items) / n, 6),
             "mean_danish_aeoa_acc": round(sum(x["danish_aeoa_acc"] for x in items) / n, 6),
             "loops": sum(1 for x in items if x["has_loop"]),
@@ -1197,6 +1204,7 @@ def stage_eval_ab(args: argparse.Namespace) -> None:
                     {
                         "sample_id": sid,
                         "scene_group": er.get("scene_group", "unknown"),
+                        "is_full_transcription_gt": bool(er.get("is_full_transcription_gt", True)),
                         "roi_count": len(roi_boxes),
                         "snap_changes": snap_changes,
                         "raw_1008px": raw_metrics,
