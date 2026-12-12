@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +54,7 @@ import com.dkapp.data.ocr.OfflineGlossaryOcr
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.nlp.GlossaryEntry
 import com.dkapp.ui.DkTheme
+import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.launch
 
 /**
@@ -140,11 +144,14 @@ fun GlossaryOcrSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState
+        sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
+        contentWindowInsets = { WindowInsets.navigationBars }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .consumeUpwardSheetOverscroll()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 6.dp)
                 .navigationBarsPadding(),
