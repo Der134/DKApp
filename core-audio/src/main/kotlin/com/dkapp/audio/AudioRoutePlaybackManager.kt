@@ -31,40 +31,43 @@ enum class OutputRoute {
  * - 未连耳机 -> 8 秒慢放与「耳听跟读」默认走手机听筒（贴耳低声防串入麦克风）；
  * - 显式切至扬声器外放 / 「放给对方听」 -> 自动静音 ASR 输入门控，播完保留 250ms 残响保护后恢复收音。
  */
-class AudioRoutePlaybackManager(context: Context) {
+class AudioRoutePlaybackManager(
+    context: Context,
+    val speakerEchoGuardMs: Long = 250L
+) {
 
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val activeJob = AtomicReference<Job?>(null)
     private val routingModified = AtomicBoolean(false)
 
-    fun isHeadsetConnected(): Boolean {
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        return outputs.any { dev ->
-            when (dev.type) {
-                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET -> true
-                else -> {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                            dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
-                    } else {
-                        false
-                    }
-                }
+    fun hasEarpiece(): Boolean {
+        val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
+        if (outputs != null && outputs.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val comm = runCatching { audioManager.availableCommunicationDevices }.getOrNull()
+            if (comm != null && comm.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }) {
+                return true
             }
         }
+        return false
     }
 
-    fun resolveRoute(forceSpeaker: Boolean): OutputRoute {
-        return when {
-            isHeadsetConnected() && !forceSpeaker -> OutputRoute.HEADSET
-            forceSpeaker -> OutputRoute.SPEAKER
-            else -> OutputRoute.EARPIECE
-        }
+    fun isHeadsetConnected(): Boolean {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.any { dev -> isFullDuplexHeadsetDeviceType(dev.type, Build.VERSION.SDK_INT) }
     }
+
+    fun resolveRoute(
+        forceSpeaker: Boolean = false,
+        isRecordingActive: Boolean = true
+    ): OutputRoute = resolveOutputRoute(
+        headsetConnected = isHeadsetConnected(),
+        hasEarpiece = hasEarpiece(),
+        isRecordingActive = isRecordingActive,
+        forceSpeaker = forceSpeaker
+    )
 
     fun stopCurrentPlayback() {
         activeJob.getAndSet(null)?.cancel()
@@ -88,21 +91,22 @@ class AudioRoutePlaybackManager(context: Context) {
         sampleRate: Int = 16_000,
         speed: Float = 0.78f,
         forceSpeaker: Boolean = false,
+        isRecordingActive: Boolean = true,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit = {}
     ): OutputRoute = playInternal(
         samples = samples,
         sampleRate = sampleRate,
         speed = speed.coerceIn(0.65f, 1.25f),
-        route = resolveRoute(forceSpeaker),
+        route = resolveRoute(forceSpeaker = forceSpeaker, isRecordingActive = isRecordingActive),
+        isRecordingActive = isRecordingActive,
         onMuteAsrChanged = onMuteAsrChanged,
         onFinished = onFinished
     )
 
     /**
      * 播放 Piper 丹麦语 TTS 音频：
-     * - [playToOtherPerson] == false -> 有耳机走耳机，无耳机走听筒；
-     * - [playToOtherPerson] == true -> 强制外放并静音 ASR 输入门控；
+     * - 统一委托 [resolveRoute]：有耳机走耳机；无耳机且录音中且有听筒走听筒；其余走外放并在录音期自动静音 ASR；
      * - [speed] 支持 1.0f 常规与 0.72f 慢速清晰切换。
      */
     suspend fun playTtsAudio(
@@ -110,21 +114,17 @@ class AudioRoutePlaybackManager(context: Context) {
         sampleRate: Int,
         playToOtherPerson: Boolean,
         speed: Float = 1.0f,
+        isRecordingActive: Boolean = true,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit = {}
     ): OutputRoute {
-        val route = if (playToOtherPerson) {
-            OutputRoute.SPEAKER
-        } else if (isHeadsetConnected()) {
-            OutputRoute.HEADSET
-        } else {
-            OutputRoute.EARPIECE
-        }
+        val route = resolveRoute(forceSpeaker = playToOtherPerson, isRecordingActive = isRecordingActive)
         return playInternal(
             samples = samples,
             sampleRate = sampleRate,
             speed = speed.coerceIn(0.65f, 1.25f),
             route = route,
+            isRecordingActive = isRecordingActive,
             onMuteAsrChanged = onMuteAsrChanged,
             onFinished = onFinished
         )
@@ -135,6 +135,7 @@ class AudioRoutePlaybackManager(context: Context) {
         sampleRate: Int,
         speed: Float,
         route: OutputRoute,
+        isRecordingActive: Boolean,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit
     ): OutputRoute = withContext(Dispatchers.IO) {
@@ -145,7 +146,7 @@ class AudioRoutePlaybackManager(context: Context) {
         val myJob = coroutineContext[Job]
         activeJob.getAndSet(myJob)?.cancel()
 
-        val shouldMuteAsr = (route == OutputRoute.SPEAKER)
+        val shouldMuteAsr = (route == OutputRoute.SPEAKER && isRecordingActive)
         val pcmBytes = ByteArray(samples.size * 2)
         for (i in samples.indices) {
             val s = (samples[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
@@ -222,7 +223,7 @@ class AudioRoutePlaybackManager(context: Context) {
             restoreAudioRouting()
             if (didMute) {
                 // 等待扬声器物理残响消散后再解除 ASR 输入静音，防止尾音被麦克风自录
-                delay(max(250L, 0L))
+                delay(speakerEchoGuardMs.coerceAtLeast(250L))
                 onMuteAsrChanged(false)
             }
             activeJob.compareAndSet(myJob, null)
@@ -234,16 +235,22 @@ class AudioRoutePlaybackManager(context: Context) {
         routingModified.set(true)
         when (route) {
             OutputRoute.EARPIECE -> {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val earpiece = audioManager.availableCommunicationDevices
                         .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
                     if (earpiece != null) {
+                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                         audioManager.setCommunicationDevice(earpiece)
+                    } else {
+                        runCatching { audioManager.clearCommunicationDevice() }
+                        audioManager.mode = AudioManager.MODE_NORMAL
                     }
-                } else {
+                } else if (hasEarpiece()) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                     @Suppress("DEPRECATION")
                     audioManager.isSpeakerphoneOn = false
+                } else {
+                    audioManager.mode = AudioManager.MODE_NORMAL
                 }
             }
             OutputRoute.SPEAKER -> {
@@ -274,6 +281,48 @@ class AudioRoutePlaybackManager(context: Context) {
                 audioManager.isSpeakerphoneOn = false
             }
             audioManager.mode = AudioManager.MODE_NORMAL
+        }
+    }
+
+    companion object {
+        private const val TYPE_BLE_HEADSET_INT = 26
+        // Android 官方 AudioDeviceInfo 中 29 为 TYPE_HDMI_EARC（API 31，外放），33 才是 Android 17 (API 37) TYPE_BLE_HEARING_AID
+        private const val TYPE_BLE_HEARING_AID_INT = 33
+
+        /**
+         * 严格区分「全双工可同时收音的耳机/助听器」与「外放音箱/HDMI/线路输出」。
+         * 严禁将 `TYPE_BLE_SPEAKER` 判为耳机，避免蓝牙音箱外放时跳过 ASR 静音门控导致回录。
+         */
+        fun isFullDuplexHeadsetDeviceType(type: Int, sdkInt: Int): Boolean {
+            return when (type) {
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_USB_DEVICE,
+                AudioDeviceInfo.TYPE_HEARING_AID -> true
+                TYPE_BLE_HEADSET_INT -> sdkInt >= Build.VERSION_CODES.S
+                TYPE_BLE_HEARING_AID_INT -> sdkInt >= 37
+                else -> false
+            }
+        }
+
+        /**
+         * 统一声学输出路由决策：
+         * 1. 已连接全双工耳机且未强制外放 -> HEADSET（全双工不断流）；
+         * 2. 正在录音、未强制外放且设备具备物理听筒 -> EARPIECE（贴耳防回录）；
+         * 3. 其余（非录音态 / 无听筒平板 / 强制外放） -> SPEAKER（录音态触发 ASR 静音门控 + 残响保护）。
+         */
+        fun resolveOutputRoute(
+            headsetConnected: Boolean,
+            hasEarpiece: Boolean,
+            isRecordingActive: Boolean,
+            forceSpeaker: Boolean
+        ): OutputRoute = when {
+            headsetConnected && !forceSpeaker -> OutputRoute.HEADSET
+            isRecordingActive && !forceSpeaker && hasEarpiece -> OutputRoute.EARPIECE
+            else -> OutputRoute.SPEAKER
         }
     }
 }

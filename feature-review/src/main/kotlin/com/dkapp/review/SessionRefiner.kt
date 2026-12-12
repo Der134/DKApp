@@ -6,6 +6,9 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.PowerManager
 import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.data.device.DeviceProfile
+import com.dkapp.data.device.SystemMemoryProbe
+import com.dkapp.data.model.GgufVariant
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
@@ -95,6 +98,7 @@ class OfflineSessionRefiner(
     private val preferences: AppPreferences,
     private val mtEngine: HyMt3Engine,
     private val releaseLiveEngines: suspend () -> Unit,
+    private val deviceProfile: DeviceProfile? = null,
     private val onRefinementCompleted: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
@@ -104,7 +108,10 @@ class OfflineSessionRefiner(
         targetUtteranceId: String? = null,
         onProgress: (RefinementProgress) -> Unit
     ) = withContext(Dispatchers.Default) {
-        val gguf = registry.resolvePreferredRefine7bGguf()
+        val prefQuant = preferences.current().preferredRefine7bQuant
+            .takeIf { !it.equals("AUTO", ignoreCase = true) }
+            ?: deviceProfile?.defaultRefine7bQuant
+        var gguf = registry.resolvePreferredRefine7bGguf(prefQuant)
         if (gguf == null) {
             onProgress(
                 RefinementProgress(
@@ -162,8 +169,31 @@ class OfflineSessionRefiner(
             mtEngine.trimNativeMemory()
             delay(250)
 
+            // 主动物理内存水线门控：7B 独占前检查 MemAvailable，防止强行加载撞入 Swap/LMKD
+            val headroomBytes = deviceProfile?.refine7bHeadroomBufferBytes ?: 1_500_000_000L
+            val availBytes = SystemMemoryProbe.readAvailablePhysicalBytes(appContext)
+            if (availBytes > 0L && availBytes < gguf.sizeBytes + headroomBytes) {
+                val safeFallback: GgufVariant? = registry.discoverAllRefine7bGgufVariants()
+                    .filter { it.file.absolutePath != gguf.file.absolutePath }
+                    .sortedBy { it.sizeBytes }
+                    .firstOrNull { availBytes >= it.sizeBytes + headroomBytes }
+                if (safeFallback != null) {
+                    gguf = safeFallback
+                } else {
+                    val availMb = availBytes / (1024 * 1024)
+                    val needMb = (gguf.sizeBytes + headroomBytes) / (1024 * 1024)
+                    onProgress(
+                        RefinementProgress(
+                            isRunning = false,
+                            errorMessage = "当前可用物理内存不足 (${availMb} MB < 所需 ${needMb} MB)，已中止 7B 加载以避免系统 Swap 抖动或强杀，请先关闭后台占内存应用后重试。"
+                        )
+                    )
+                    return@withContext
+                }
+            }
+
             val (initTempC, _) = sampleThermal()
-            val threads = preferences.current().idleMtThreads.coerceIn(2, 8)
+            val threads = resolveRefineThreads(preferences.current().idleMtThreads, deviceProfile)
             onProgress(
                 RefinementProgress(
                     isRunning = true,
@@ -292,5 +322,16 @@ class OfflineSessionRefiner(
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val severe = (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >= PowerManager.THERMAL_STATUS_SEVERE
         return tempC to severe
+    }
+
+    companion object {
+        fun resolveRefineThreads(configuredIdleThreads: Int, deviceProfile: DeviceProfile?): Int {
+            val maxThreads = if (deviceProfile?.isXringO1 == true) {
+                deviceProfile.maxAuxiliaryThreads.coerceAtMost(6)
+            } else {
+                8
+            }
+            return configuredIdleThreads.coerceIn(2, maxThreads)
+        }
     }
 }

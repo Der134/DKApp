@@ -69,6 +69,8 @@ class DictionaryAudioController(
 
     fun isHeadsetConnected(): Boolean = routeManager.isHeadsetConnected()
 
+    fun hasEarpiece(): Boolean = routeManager.hasEarpiece()
+
     fun speakWordOrSentence(
         text: String,
         lang: String,
@@ -85,11 +87,10 @@ class DictionaryAudioController(
         val isDanish = lang.equals("da", ignoreCase = true)
 
         playJob = scope.launch {
-            val expectedRoute = when {
-                routeManager.isHeadsetConnected() && !forceSpeaker -> OutputRoute.HEADSET
-                recording && !forceSpeaker -> OutputRoute.EARPIECE
-                else -> OutputRoute.SPEAKER
-            }
+            val expectedRoute = routeManager.resolveRoute(
+                forceSpeaker = forceSpeaker,
+                isRecordingActive = recording
+            )
             _uiState.update {
                 it.copy(
                     isSpeaking = true,
@@ -130,6 +131,7 @@ class DictionaryAudioController(
                         sampleRate = syn.sampleRate,
                         playToOtherPerson = playToOther,
                         speed = 1.0f,
+                        isRecordingActive = recording,
                         onMuteAsrChanged = { muted ->
                             if (recording || !muted) {
                                 onMuteAsrChanged(muted)

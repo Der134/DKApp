@@ -48,7 +48,9 @@ class XiaomiOcrEngine(
     private val mmprojFileProvider: () -> File?,
     private val isRecordingActiveProvider: () -> Boolean = { false },
     private val idleThreadsProvider: () -> Int = { 6 },
-    private val idleUnloadMs: Long = 120_000L
+    private val idleUnloadMs: Long = 120_000L,
+    private val maxIdleThreads: Int = 6,
+    private val onBeforeLoadGuard: (suspend () -> Unit)? = null
 ) {
     private val mutex = Mutex()
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -81,12 +83,15 @@ class XiaomiOcrEngine(
         if (!isAllowedToRunVlm()) {
             return@withContext -1.0
         }
+        if (handle == 0L) {
+            onBeforeLoadGuard?.invoke()
+        }
         mutex.withLock {
             val model = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock -1.0
             val mmproj = mmprojFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock -1.0
-            val threads = idleThreadsProvider().coerceIn(2, 6)
+            val threads = idleThreadsProvider().coerceIn(2, maxIdleThreads.coerceIn(2, 8))
             if (handle != 0L && loadedModelPath == model.absolutePath && loadedMmprojPath == mmproj.absolutePath) {
                 LlamaMtmdBridge.nativeOcrSetThreads(handle, threads)
                 scheduleIdleUnloadLocked()
@@ -130,6 +135,9 @@ class XiaomiOcrEngine(
         if (width <= 0 || height <= 0 || rgbBytes.size != width * height * 3) {
             return@withContext null
         }
+        if (handle == 0L) {
+            onBeforeLoadGuard?.invoke()
+        }
         mutex.withLock {
             if (!isAllowedToRunVlm()) {
                 return@withLock null
@@ -138,7 +146,7 @@ class XiaomiOcrEngine(
                 ?: return@withLock null
             val mmproj = mmprojFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock null
-            val threads = idleThreadsProvider().coerceIn(2, 6)
+            val threads = idleThreadsProvider().coerceIn(2, maxIdleThreads.coerceIn(2, 8))
             if (handle == 0L || loadedModelPath != model.absolutePath || loadedMmprojPath != mmproj.absolutePath) {
                 if (handle != 0L) {
                     LlamaMtmdBridge.nativeOcrRelease(handle)

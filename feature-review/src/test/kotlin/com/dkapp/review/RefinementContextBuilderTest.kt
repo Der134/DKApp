@@ -1,6 +1,9 @@
 package com.dkapp.review
 
 import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.data.device.DeviceFormFactor
+import com.dkapp.data.device.DeviceHardwareSnapshot
+import com.dkapp.data.device.DeviceProfileResolver
 import com.dkapp.mt.HyMt3PromptBuilder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -85,5 +88,35 @@ class RefinementContextBuilderTest {
         assertTrue(prompt.contains("Kubernetes 翻译成 K8s 集群"))
         assertTrue(prompt.contains("【背景信息】"))
         assertTrue(prompt.contains("翻译为中文"))
+    }
+
+    @Test
+    fun `resolveRefineThreads clamps XRING O1 to 6 cores while allowing up to 8 otherwise`() {
+        val xringProfile = DeviceProfileResolver.resolve(
+            DeviceHardwareSnapshot(
+                model = "25053RP5CC",
+                manufacturer = "Xiaomi",
+                socModel = "O1",
+                smallestScreenWidthDp = 854,
+                hasEarpiece = false,
+                cpuCoreCount = 10
+            )
+        )
+        val phoneProfile = DeviceProfileResolver.resolve(
+            DeviceHardwareSnapshot(
+                model = "OPPO Find X9 Ultra",
+                manufacturer = "OPPO",
+                socModel = "SM8850",
+                smallestScreenWidthDp = 411,
+                hasEarpiece = true,
+                cpuCoreCount = 8
+            )
+        )
+        assertEquals(DeviceFormFactor.TABLET, xringProfile.formFactor)
+        assertEquals(6, OfflineSessionRefiner.resolveRefineThreads(8, xringProfile))
+        assertEquals(4, OfflineSessionRefiner.resolveRefineThreads(4, xringProfile))
+        assertEquals(2, OfflineSessionRefiner.resolveRefineThreads(1, xringProfile))
+        assertEquals(8, OfflineSessionRefiner.resolveRefineThreads(8, phoneProfile))
+        assertEquals(8, OfflineSessionRefiner.resolveRefineThreads(8, null))
     }
 }

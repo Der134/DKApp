@@ -2,15 +2,11 @@ package com.dkapp.benchmark
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.util.Log
-import com.dkapp.asr.CamppSpeakerEngine
-import com.dkapp.asr.PianissimoAsrEngine
-import com.dkapp.asr.PiperTtsEngine
-import com.dkapp.asr.SenseVoiceAsrEngine
-import com.dkapp.asr.SileroVadEngine
-import com.dkapp.asr.TtsSynthesisResult
-import com.dkapp.asr.XAsrStreamingEngine
+import com.dkapp.asr.*
 import com.dkapp.audio.WavAudioLoader
+import com.dkapp.data.device.SystemMemoryProbe
 import com.dkapp.data.export.BenchStatus
 import com.dkapp.data.export.MtComparisonResult
 import com.dkapp.data.export.MtQuantBenchDetail
@@ -1000,6 +996,13 @@ class SingleModelBenchmarkSuite(
         val mtRows = mutableListOf<Sm8850ThreadBenchRow>()
         val e2eRows = mutableListOf<P9P8E2eBenchRow>()
         val notesBuilder = StringBuilder()
+        val socName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL.orEmpty().ifBlank { Build.HARDWARE.orEmpty() }
+        } else {
+            Build.HARDWARE.orEmpty()
+        }
+        Log.i(AUDIT_LOG_TAG, "DEVICE_INFO model=${Build.MODEL} manufacturer=${Build.MANUFACTURER} soc=$socName sdk=${Build.VERSION.SDK_INT}")
+        notesBuilder.append("Device=${Build.MODEL} ($socName); ")
 
         try {
             // Step 1: 1.8B 全部量化档位 (Q8_0 / Q4_K_M / IQ4_XS) x threads {2,4,6,8}
@@ -1032,36 +1035,46 @@ class SingleModelBenchmarkSuite(
                 }
             }
 
-            // Step 2: 7B 换页与带宽上限排查（若存在）
-            val refine7b = registry.resolvePreferredRefine7bGguf()
-            if (refine7b != null) {
-                releaseAllEnginesForAudit()
-                onProgress("加载 7B (${refine7b.file.name}) 做换页与核数审计...")
-                val load7bMs = mtEngine.load(refine7b.file, nCtx = 2048, nThreads = 4)
+            // Step 2: 7B 全部已部署变体（Q4_K_M / Q6_K / Q8_0 等）换页与带宽上限排查
+            val refine7bVariants = registry.discoverAllRefine7bGgufVariants()
+            if (refine7bVariants.isNotEmpty()) {
                 val sample7b = auditSentences.take(3)
-                for (t in listOf(4, 6, 8)) {
-                    onProgress("压测 7B ${refine7b.quantizationTag} · ${t} 核...")
-                    val row = benchmarkMtMatrixRow(
-                        modelFile = refine7b.file,
-                        quantTag = "7B_${refine7b.quantizationTag}",
-                        loadMs = load7bMs,
-                        threads = t,
-                        sentences = sample7b
-                    )
-                    mtRows += row
-                    Log.i(
-                        AUDIT_LOG_TAG,
-                        "MT_7B_ROW model=${row.modelName} quant=${row.quantTag} threads=${row.threads} " +
-                            "loadMs=${"%.1f".format(row.loadMs)} prefillMs=${"%.1f".format(row.avgPrefillMs)} " +
-                            "prefillTps=${"%.1f".format(row.avgPrefillTps)} ttftMs=${"%.1f".format(row.avgTtftMs)} " +
-                            "decodeP50=${"%.1f".format(row.decodeTpsP50)} decodeMin=${"%.1f".format(row.decodeTpsMin)} " +
-                            "dMinflt=${row.deltaMinflt} dMajflt=${row.deltaMajflt} pssMb=${"%.1f".format(row.totalPssMb)} " +
-                            "vmRssMb=${"%.1f".format(row.vmRssMb)} memAvailMb=${"%.0f".format(row.memAvailableMb)} " +
-                            "swapCachedMb=${"%.1f".format(row.swapCachedMb)}"
-                    )
+                for (refine7b in refine7bVariants) {
+                    releaseAllEnginesForAudit()
+                    val availBytes = SystemMemoryProbe.readAvailablePhysicalBytes(context)
+                    if (availBytes > 0L && availBytes < refine7b.sizeBytes + 1_200_000_000L) {
+                        val availMb = availBytes / (1024 * 1024)
+                        val fileMb = refine7b.sizeBytes / (1024 * 1024)
+                        notesBuilder.append("跳过 7B ${refine7b.quantizationTag}（可用物理内存 ${availMb}MB 不足文件 ${fileMb}MB + 1200MB 安全余量）；")
+                        Log.w(AUDIT_LOG_TAG, "SKIP_7B quant=${refine7b.quantizationTag} availMb=$availMb fileMb=$fileMb")
+                        continue
+                    }
+                    onProgress("加载 7B ${refine7b.quantizationTag} (${refine7b.file.name}) 做换页与核数审计...")
+                    val load7bMs = mtEngine.load(refine7b.file, nCtx = 2048, nThreads = 4)
+                    for (t in listOf(4, 6, 8)) {
+                        onProgress("压测 7B ${refine7b.quantizationTag} · ${t} 核...")
+                        val row = benchmarkMtMatrixRow(
+                            modelFile = refine7b.file,
+                            quantTag = "7B_${refine7b.quantizationTag}",
+                            loadMs = load7bMs,
+                            threads = t,
+                            sentences = sample7b
+                        )
+                        mtRows += row
+                        Log.i(
+                            AUDIT_LOG_TAG,
+                            "MT_7B_ROW model=${row.modelName} quant=${row.quantTag} threads=${row.threads} " +
+                                "loadMs=${"%.1f".format(row.loadMs)} prefillMs=${"%.1f".format(row.avgPrefillMs)} " +
+                                "prefillTps=${"%.1f".format(row.avgPrefillTps)} ttftMs=${"%.1f".format(row.avgTtftMs)} " +
+                                "decodeP50=${"%.1f".format(row.decodeTpsP50)} decodeMin=${"%.1f".format(row.decodeTpsMin)} " +
+                                "dMinflt=${row.deltaMinflt} dMajflt=${row.deltaMajflt} pssMb=${"%.1f".format(row.totalPssMb)} " +
+                                "vmRssMb=${"%.1f".format(row.vmRssMb)} memAvailMb=${"%.0f".format(row.memAvailableMb)} " +
+                                "swapCachedMb=${"%.1f".format(row.swapCachedMb)}"
+                        )
+                    }
                 }
             } else {
-                notesBuilder.append("手机端未检测到 mt_hymt3_7b GGUF；")
+                notesBuilder.append("设备端未检测到 mt_hymt3_7b GGUF；")
             }
 
             // Step 3: 准备 Piper 奥胡斯生存句音频 -> 落盘后彻底卸载 Piper，防止污染 P9+P8 PSS

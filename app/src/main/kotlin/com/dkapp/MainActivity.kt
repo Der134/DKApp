@@ -179,12 +179,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             val container = (application as? DkAppApplication)?.container ?: return
-            CoroutineScope(Dispatchers.Default).launch {
-                runCatching { container.gemmaEmbeddingEngine.unload() }
-                runCatching { container.xiaomiOcrEngine.unload() }
-            }
+            container.releaseInactiveAuxiliaryEnginesOnBackground()
         }
     }
 
@@ -349,7 +346,8 @@ class MainActivity : ComponentActivity() {
                             onMeetingStarted = {
                                 subRoute = SubRoute.NONE
                                 activeTab = MainTab.LIVE
-                            }
+                            },
+                            deviceProfile = container.deviceProfile
                         )
                     }
 
@@ -379,6 +377,7 @@ class MainActivity : ComponentActivity() {
                                     activeTab = reviewReturnTab
                                 },
                                 initialUtteranceId = reviewInitialUtteranceId,
+                                deviceProfile = container.deviceProfile,
                                 onRefinementCompleted = { sid ->
                                     container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                                 },

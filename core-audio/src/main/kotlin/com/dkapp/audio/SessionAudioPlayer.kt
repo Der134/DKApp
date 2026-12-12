@@ -62,11 +62,10 @@ class SessionAudioPlayer {
         onMuteAsrChanged: (Boolean) -> Unit = {},
         onFinished: () -> Unit = {}
     ): OutputRoute {
-        val route = when {
-            routeManager.isHeadsetConnected() && !forceSpeaker -> OutputRoute.HEADSET
-            isRecordingActive && !forceSpeaker -> OutputRoute.EARPIECE
-            else -> OutputRoute.SPEAKER
-        }
+        val route = routeManager.resolveRoute(
+            forceSpeaker = forceSpeaker,
+            isRecordingActive = isRecordingActive
+        )
         if (!file.exists() || file.length() <= 0L) {
             _state.update { it.copy(errorMessage = "录音文件不存在或为空: ${file.name}") }
             onFinished()
@@ -303,8 +302,9 @@ class SessionAudioPlayer {
         finishCb?.invoke()
         if (didMute && muteCb != null) {
             if (waitTail) {
+                val guardMs = (rm?.speakerEchoGuardMs ?: 250L).coerceAtLeast(250L)
                 scope.launch {
-                    delay(250L)
+                    delay(guardMs)
                     muteCb(false)
                 }
             } else {

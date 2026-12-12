@@ -108,7 +108,8 @@ data class SlowReplayState(
     val speed: Float = 0.78f,
     val forceSpeaker: Boolean = false,
     val headsetConnected: Boolean = false,
-    val activeRoute: OutputRoute = OutputRoute.EARPIECE,
+    val hasEarpiece: Boolean = true,
+    val activeRoute: OutputRoute = OutputRoute.SPEAKER,
     val durationMs: Long = 0L,
     val pairedDanishText: String = "",
     val pairedChineseText: String = "",
@@ -122,6 +123,7 @@ data class SlowReplayState(
             speed == other.speed &&
             forceSpeaker == other.forceSpeaker &&
             headsetConnected == other.headsetConnected &&
+            hasEarpiece == other.hasEarpiece &&
             activeRoute == other.activeRoute &&
             durationMs == other.durationMs &&
             pairedDanishText == other.pairedDanishText &&
@@ -141,6 +143,8 @@ data class PromptSpeakState(
     val isFlipped180: Boolean = false,
     val isTtsAvailable: Boolean = false,
     val isSynthesizingOrPlaying: Boolean = false,
+    val hasEarpiece: Boolean = true,
+    val headsetConnected: Boolean = false,
     val ttsRouteNote: String = "",
     val selectedCategory: String = "全部",
     val errorMessage: String? = null
@@ -1201,8 +1205,13 @@ class DailySessionCoordinator(
         }.trim()
 
         val headset = deps.playbackManager.isHeadsetConnected()
+        val hasEarpiece = deps.playbackManager.hasEarpiece()
+        val isRecActive = _uiState.value.isRecordingActive && !_uiState.value.isPaused
         val forceSpk = _uiState.value.slowReplay.forceSpeaker
-        val route = deps.playbackManager.resolveRoute(forceSpk)
+        val route = deps.playbackManager.resolveRoute(
+            forceSpeaker = forceSpk,
+            isRecordingActive = isRecActive
+        )
         val speed = _uiState.value.slowReplay.speed
 
         _uiState.update {
@@ -1213,6 +1222,7 @@ class DailySessionCoordinator(
                     speed = speed,
                     forceSpeaker = forceSpk,
                     headsetConnected = headset,
+                    hasEarpiece = hasEarpiece,
                     activeRoute = route,
                     durationMs = durationMs,
                     pairedDanishText = pairedDa,
@@ -1229,13 +1239,19 @@ class DailySessionCoordinator(
         val targetSpeed = speed ?: cur.speed
         val targetForceSpeaker = forceSpeaker ?: cur.forceSpeaker
         val headset = deps.playbackManager.isHeadsetConnected()
-        val route = deps.playbackManager.resolveRoute(targetForceSpeaker)
+        val hasEarpiece = deps.playbackManager.hasEarpiece()
+        val isRecActive = _uiState.value.isRecordingActive && !_uiState.value.isPaused
+        val route = deps.playbackManager.resolveRoute(
+            forceSpeaker = targetForceSpeaker,
+            isRecordingActive = isRecActive
+        )
         _uiState.update {
             it.copy(
                 slowReplay = it.slowReplay.copy(
                     speed = targetSpeed,
                     forceSpeaker = targetForceSpeaker,
                     headsetConnected = headset,
+                    hasEarpiece = hasEarpiece,
                     activeRoute = route,
                     isPlaying = true
                 )
@@ -1259,6 +1275,7 @@ class DailySessionCoordinator(
 
     private fun playSlowSamples(samples: FloatArray, speed: Float, forceSpeaker: Boolean) {
         val gen = playbackGeneration.incrementAndGet()
+        val isRecActive = _uiState.value.isRecordingActive && !_uiState.value.isPaused
         scope.launch {
             try {
                 deps.playbackManager.playSlowReplay(
@@ -1266,6 +1283,7 @@ class DailySessionCoordinator(
                     sampleRate = 16_000,
                     speed = speed,
                     forceSpeaker = forceSpeaker,
+                    isRecordingActive = isRecActive,
                     onMuteAsrChanged = { muted ->
                         if (playbackGeneration.get() == gen || !muted) {
                             activeCapturer?.asrInputMuted = muted
@@ -1299,8 +1317,17 @@ class DailySessionCoordinator(
 
     fun openPromptSpeak() {
         refreshTtsAvailability()
+        val hasEarpiece = deps.playbackManager.hasEarpiece()
+        val headset = deps.playbackManager.isHeadsetConnected()
         _uiState.update {
-            it.copy(promptSpeak = it.promptSpeak.copy(isVisible = true, errorMessage = null))
+            it.copy(
+                promptSpeak = it.promptSpeak.copy(
+                    isVisible = true,
+                    hasEarpiece = hasEarpiece,
+                    headsetConnected = headset,
+                    errorMessage = null
+                )
+            )
         }
     }
 
@@ -1416,19 +1443,31 @@ class DailySessionCoordinator(
         if (danish.isEmpty()) return
         ttsAutoUnloadJob?.cancel()
         val gen = playbackGeneration.incrementAndGet()
+        val isRecActive = _uiState.value.isRecordingActive && !_uiState.value.isPaused
+        val hasEarpiece = deps.playbackManager.hasEarpiece()
+        val headsetConnected = deps.playbackManager.isHeadsetConnected()
+        val resolvedRoute = deps.playbackManager.resolveRoute(
+            forceSpeaker = playToOtherPerson,
+            isRecordingActive = isRecActive
+        )
+        val routeNote = when (resolvedRoute) {
+            OutputRoute.HEADSET -> "耳机跟读中（前台收音保持不断）"
+            OutputRoute.EARPIECE -> "听筒贴耳跟读中（防串入麦克风）"
+            OutputRoute.SPEAKER -> if (isRecActive) {
+                "外放朗读中（实时收音已自动静音防回录）"
+            } else {
+                "外放朗读中"
+            }
+        }
         scope.launch {
             _uiState.update {
                 it.copy(
                     promptSpeak = it.promptSpeak.copy(
                         isSynthesizingOrPlaying = true,
+                        hasEarpiece = hasEarpiece,
+                        headsetConnected = headsetConnected,
                         errorMessage = null,
-                        ttsRouteNote = if (playToOtherPerson) {
-                            "外放给对方听（实时收音已自动静音防回录）"
-                        } else if (deps.playbackManager.isHeadsetConnected()) {
-                            "耳机跟读中（前台收音保持不断）"
-                        } else {
-                            "听筒贴耳跟读中（防串入麦克风）"
-                        }
+                        ttsRouteNote = routeNote
                     )
                 )
             }
@@ -1442,6 +1481,7 @@ class DailySessionCoordinator(
                     samples = syn.samples,
                     sampleRate = syn.sampleRate,
                     playToOtherPerson = playToOtherPerson,
+                    isRecordingActive = isRecActive,
                     onMuteAsrChanged = { muted ->
                         if (playbackGeneration.get() == gen || !muted) {
                             activeCapturer?.asrInputMuted = muted
@@ -2329,12 +2369,21 @@ class DailySessionCoordinator(
         thermalListener = null
     }
 
+    private fun thermalProfile(): ThermalPolicyProfile {
+        val p = deps.deviceProfile ?: return SessionPowerThermalPolicy.DEFAULT_PHONE_PROFILE
+        return ThermalPolicyProfile(
+            moderateLiveCap = p.thermalModerateLiveMtThreads,
+            moderateIdleCap = p.thermalModerateIdleMtThreads
+        )
+    }
+
     private fun applyPowerThermalPolicy() {
         val settings = deps.preferences.current()
         val dec = SessionPowerThermalPolicy.evaluate(
             isScreenOff = isScreenOffState,
             thermalStatus = currentThermalStatus,
-            configuredMtThreads = settings.mtThreads
+            configuredMtThreads = settings.mtThreads,
+            profile = thermalProfile()
         )
         val wasPausedMt = pauseLiveMt
         allowLivePreview = dec.allowLivePreview

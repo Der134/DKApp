@@ -12,6 +12,9 @@ import com.dkapp.audio.AudioRoutePlaybackManager
 import com.dkapp.audio.SessionAudioPlayer
 import com.dkapp.benchmark.BenchmarkDependencies
 import com.dkapp.data.db.DkAppDatabase
+import com.dkapp.data.device.DeviceProfile
+import com.dkapp.data.device.DeviceProfileResolver
+import com.dkapp.data.device.SystemMemoryProbe
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
@@ -31,12 +34,19 @@ import com.dkapp.mt.XiaomiOcrEngine
 import com.dkapp.review.SessionSemanticSearchManager
 import com.dkapp.session.DailySessionCoordinator
 import com.dkapp.session.SessionEngineDependencies
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * 轻量纯 Kotlin 手动依赖容器（零 Hilt/KSP 注解摩擦，所有重型 C++ 模型均按需/懒加载）。
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    val containerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val deviceProfile: DeviceProfile by lazy { DeviceProfileResolver.fromContext(appContext) }
 
     val modelRegistry: ModelRegistry by lazy { ModelRegistry(appContext) }
     val appPreferences: AppPreferences by lazy { AppPreferences(appContext) }
@@ -48,7 +58,12 @@ class AppContainer(context: Context) {
     val camppEngine: CamppSpeakerEngine by lazy { CamppSpeakerEngine() }
     val mtEngine: HyMt3Engine by lazy { HyMt3Engine() }
     val gtcrnEngine: GtcrnDenoiserEngine by lazy { GtcrnDenoiserEngine() }
-    val playbackManager: AudioRoutePlaybackManager by lazy { AudioRoutePlaybackManager(appContext) }
+    val playbackManager: AudioRoutePlaybackManager by lazy {
+        AudioRoutePlaybackManager(
+            context = appContext,
+            speakerEchoGuardMs = deviceProfile.speakerEchoGuardMs
+        )
+    }
     val sessionAudioPlayer: SessionAudioPlayer by lazy { SessionAudioPlayer() }
 
     // Piper TTS 绝不随冷启动加载模型，仅保留懒加载控制器实例
@@ -67,7 +82,16 @@ class AppContainer(context: Context) {
                 st.isRecordingActive && !st.isPaused
             },
             idleThreadsProvider = {
-                appPreferences.current().idleMtThreads.coerceIn(2, 6)
+                appPreferences.current().idleMtThreads.coerceIn(2, deviceProfile.maxAuxiliaryThreads)
+            },
+            idleUnloadMs = deviceProfile.embeddingIdleUnloadMs,
+            maxIdleThreads = deviceProfile.maxAuxiliaryThreads,
+            onBeforeLoadGuard = {
+                val avail = SystemMemoryProbe.readAvailablePhysicalBytes(appContext)
+                if (avail in 1L until deviceProfile.embeddingLoadSafeAvailMemBytes) {
+                    runCatching { xiaomiOcrEngine.unload() }
+                    releaseInactivePiperIfIdle()
+                }
             }
         )
     }
@@ -82,9 +106,37 @@ class AppContainer(context: Context) {
                 st.isRecordingActive && !st.isPaused
             },
             idleThreadsProvider = {
-                appPreferences.current().idleMtThreads.coerceIn(4, 6)
+                appPreferences.current().idleMtThreads.coerceIn(4, deviceProfile.maxAuxiliaryThreads)
+            },
+            idleUnloadMs = deviceProfile.ocrIdleUnloadMs,
+            maxIdleThreads = deviceProfile.maxAuxiliaryThreads,
+            onBeforeLoadGuard = {
+                val avail = SystemMemoryProbe.readAvailablePhysicalBytes(appContext)
+                if (avail in 1L until deviceProfile.ocrLoadSafeAvailMemBytes) {
+                    runCatching { gemmaEmbeddingEngine.unload() }
+                    releaseInactivePiperIfIdle()
+                }
             }
         )
+    }
+
+    private suspend fun releaseInactivePiperIfIdle() {
+        val dictSpeaking = dictionaryAudioController.uiState.value.isSpeaking
+        val promptSpeaking = dailySessionCoordinator.uiState.value.promptSpeak.isSynthesizingOrPlaying
+        if (!dictSpeaking && !promptSpeaking && piperEngine.isLoaded()) {
+            runCatching { piperEngine.release() }
+        }
+    }
+
+    /**
+     * 退后台内存回收（仅释放非活跃辅助引擎，绝不中断正在运行的前台录音/听译管线）。
+     */
+    fun releaseInactiveAuxiliaryEnginesOnBackground() {
+        containerScope.launch {
+            runCatching { gemmaEmbeddingEngine.unload() }
+            runCatching { xiaomiOcrEngine.unload() }
+            releaseInactivePiperIfIdle()
+        }
     }
 
     val danishOcrLexiconSnapper: DanishOcrLexiconSnapper by lazy {
@@ -131,6 +183,7 @@ class AppContainer(context: Context) {
                 piperEngine = piperEngine,
                 gtcrnEngine = gtcrnEngine,
                 playbackManager = playbackManager,
+                deviceProfile = deviceProfile,
                 onReleaseAuxiliaryEngines = {
                     gemmaEmbeddingEngine.unload()
                     xiaomiOcrEngine.unload()

@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.dkapp.data.device.DeviceProfile
+import com.dkapp.data.device.OemRomFamily
 import com.dkapp.nlp.GlossaryEntry
 import com.dkapp.ui.DkTheme
 import kotlinx.coroutines.launch
@@ -78,7 +80,8 @@ fun PreMeetingScreen(
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
     onBack: () -> Unit,
-    onMeetingStarted: () -> Unit
+    onMeetingStarted: () -> Unit,
+    deviceProfile: DeviceProfile? = null
 ) {
     val state by coordinator.uiState.collectAsState()
     val context = LocalContext.current
@@ -394,11 +397,16 @@ fun PreMeetingScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = statusColor
                         )
+                        val oemRom = deviceProfile?.oemRom ?: OemRomFamily.GENERIC
                         Text(
                             text = if (isBatteryUnrestricted) {
-                                s.preMeetingBatteryOkSub
+                                if (oemRom == OemRomFamily.HYPEROS) s.preMeetingBatteryOkSubHyperOs else s.preMeetingBatteryOkSub
                             } else {
-                                s.preMeetingBatteryWarnSub
+                                when (oemRom) {
+                                    OemRomFamily.HYPEROS -> s.preMeetingBatteryWarnSubHyperOs
+                                    OemRomFamily.COLOROS -> s.preMeetingBatteryWarnSub
+                                    OemRomFamily.GENERIC -> s.preMeetingBatteryWarnSubGeneric
+                                }
                             },
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

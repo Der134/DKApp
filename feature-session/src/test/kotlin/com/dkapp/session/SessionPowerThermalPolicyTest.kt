@@ -80,4 +80,36 @@ class SessionPowerThermalPolicyTest {
         assertEquals(4, SessionPowerThermalPolicy.resolveIdleMtThreads(6, isScreenOff = false, thermalStatus = 3))
         assertEquals(2, SessionPowerThermalPolicy.resolveIdleMtThreads(6, isScreenOff = false, thermalStatus = 4))
     }
+
+    @Test
+    fun `tablet thermal profile preserves higher moderate headroom while honoring severe cap`() {
+        val tabletProfile = ThermalPolicyProfile(moderateLiveCap = 4, moderateIdleCap = 6)
+        val moderateLive = SessionPowerThermalPolicy.evaluate(
+            isScreenOff = false,
+            thermalStatus = SessionPowerThermalPolicy.THERMAL_STATUS_MODERATE,
+            configuredMtThreads = 4,
+            profile = tabletProfile
+        )
+        assertEquals(4, moderateLive.effectiveMtThreads)
+        assertFalse(moderateLive.pauseLiveMt)
+
+        assertEquals(
+            6,
+            SessionPowerThermalPolicy.resolveIdleMtThreads(
+                configuredIdleThreads = 6,
+                isScreenOff = false,
+                thermalStatus = SessionPowerThermalPolicy.THERMAL_STATUS_MODERATE,
+                profile = tabletProfile
+            )
+        )
+        assertEquals(
+            2,
+            SessionPowerThermalPolicy.resolveIdleMtThreads(
+                configuredIdleThreads = 6,
+                isScreenOff = false,
+                thermalStatus = SessionPowerThermalPolicy.THERMAL_STATUS_SEVERE,
+                profile = tabletProfile
+            )
+        )
+    }
 }

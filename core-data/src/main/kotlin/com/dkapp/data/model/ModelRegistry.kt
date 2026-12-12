@@ -139,34 +139,21 @@ class ModelRegistry(private val context: Context) {
                 ?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 0L }
                 ?.forEach { f ->
                     val tag = when {
+                        f.name.contains("Q8_0", ignoreCase = true) -> "Q8_0"
+                        f.name.contains("Q6_K", ignoreCase = true) -> "Q6_K"
                         f.name.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
                         f.name.contains("IQ2", ignoreCase = true) -> "IQ2"
-                        f.name.contains("Q8_0", ignoreCase = true) -> "Q8_0"
                         f.name.contains("Q4", ignoreCase = true) -> "Q4"
                         else -> f.nameWithoutExtension
                     }
                     found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length()))
                 }
         }
-        return found.values.sortedWith(
-            compareBy<GgufVariant> {
-                when (it.quantizationTag) {
-                    "Q4_K_M" -> 0
-                    "IQ2" -> 1
-                    "Q8_0" -> 2
-                    else -> 3
-                }
-            }.thenBy { it.file.name }
-        )
+        return sortRefine7bVariants(found.values)
     }
 
-    fun resolvePreferredRefine7bGguf(): GgufVariant? {
-        val all = discoverAllRefine7bGgufVariants()
-        if (all.isEmpty()) return null
-        return all.firstOrNull { it.quantizationTag == "Q4_K_M" }
-            ?: all.firstOrNull { it.quantizationTag == "IQ2" }
-            ?: all.first()
-    }
+    fun resolvePreferredRefine7bGguf(preferredQuant: String? = null): GgufVariant? =
+        pickPreferredRefine7bGguf(discoverAllRefine7bGgufVariants(), preferredQuant)
 
     /**
      * 查找可选 GTCRN 户外降噪模型（若未推送则优雅降级为纯 80Hz 高通滤波）。
@@ -471,6 +458,35 @@ class ModelRegistry(private val context: Context) {
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "Q8_0" }
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "Q4_K_M" }
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ4_XS" }
+                ?: sortedVariants.first()
+        }
+
+        fun sortRefine7bVariants(items: Collection<GgufVariant>): List<GgufVariant> =
+            items.sortedWith(
+                compareBy<GgufVariant> {
+                    when (it.quantizationTag) {
+                        "Q4_K_M" -> 0
+                        "Q6_K" -> 1
+                        "Q8_0" -> 2
+                        "IQ2" -> 3
+                        else -> 4
+                    }
+                }.thenBy { it.file.name }
+            )
+
+        fun pickPreferredRefine7bGguf(
+            sortedVariants: List<GgufVariant>,
+            preferredQuant: String? = null
+        ): GgufVariant? {
+            if (sortedVariants.isEmpty()) return null
+            if (!preferredQuant.isNullOrBlank() && !preferredQuant.equals("AUTO", ignoreCase = true)) {
+                sortedVariants.firstOrNull { it.quantizationTag.equals(preferredQuant, ignoreCase = true) }
+                    ?.let { return it }
+            }
+            return sortedVariants.firstOrNull { it.quantizationTag == "Q4_K_M" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "Q6_K" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "Q8_0" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ2" }
                 ?: sortedVariants.first()
         }
 

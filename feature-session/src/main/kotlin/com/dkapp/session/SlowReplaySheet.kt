@@ -123,7 +123,7 @@ fun SlowReplaySheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (!replay.headsetConnected) {
+                if (replay.hasEarpiece && !replay.headsetConnected) {
                     OutlinedButton(
                         onClick = onToggleSpeaker,
                         modifier = Modifier.weight(1f)

@@ -9,6 +9,7 @@ import com.dkapp.asr.SenseVoiceAsrEngine
 import com.dkapp.asr.SileroVadEngine
 import com.dkapp.asr.XAsrStreamingEngine
 import com.dkapp.audio.AudioRoutePlaybackManager
+import com.dkapp.data.device.DeviceProfile
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.data.prefs.AppPreferences
@@ -33,6 +34,7 @@ data class SessionEngineDependencies(
     val piperEngine: PiperTtsEngine,
     val gtcrnEngine: GtcrnDenoiserEngine,
     val playbackManager: AudioRoutePlaybackManager,
+    val deviceProfile: DeviceProfile? = null,
     val onReleaseAuxiliaryEngines: suspend () -> Unit = {},
     val onReleaseOcrEngine: suspend () -> Unit = {},
     val onRecognizeGlossaryImage: (suspend (Uri) -> OfflineOcrExtraction)? = null,

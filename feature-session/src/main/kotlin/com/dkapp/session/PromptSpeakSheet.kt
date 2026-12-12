@@ -151,12 +151,14 @@ fun PromptSpeakSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = { onPlayTts(false) },
-                        enabled = !prompt.isSynthesizingOrPlaying,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(s.promptEarPractice)
+                    if (prompt.hasEarpiece || prompt.headsetConnected) {
+                        OutlinedButton(
+                            onClick = { onPlayTts(false) },
+                            enabled = !prompt.isSynthesizingOrPlaying,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(s.promptEarPractice)
+                        }
                     }
                     Button(
                         onClick = { onPlayTts(true) },

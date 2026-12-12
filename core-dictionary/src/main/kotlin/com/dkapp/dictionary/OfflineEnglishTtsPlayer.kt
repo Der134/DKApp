@@ -227,11 +227,10 @@ class OfflineEnglishTtsPlayer(
             )
         }
 
-        val route = when {
-            routeManager.isHeadsetConnected() && !forceSpeaker -> OutputRoute.HEADSET
-            isRecordingActive && !forceSpeaker -> OutputRoute.EARPIECE
-            else -> OutputRoute.SPEAKER
-        }
+        val route = routeManager.resolveRoute(
+            forceSpeaker = forceSpeaker,
+            isRecordingActive = isRecordingActive
+        )
         val shouldMute = (route == OutputRoute.SPEAKER && isRecordingActive)
 
         val speakResult = withTimeoutOrNull(SPEAK_TIMEOUT_MS) {
@@ -248,8 +247,9 @@ class OfflineEnglishTtsPlayer(
                     activeMuteCallback = null
                     activeMuted = false
                     if (wasMuted && cb != null) {
+                        val guardMs = routeManager.speakerEchoGuardMs.coerceAtLeast(250L)
                         scope.launch {
-                            delay(250L)
+                            delay(guardMs)
                             cb(false)
                         }
                     }

@@ -98,6 +98,7 @@ import com.dkapp.audio.WavAudioLoader
 import com.dkapp.data.db.PinnedEntityRecord
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.TranslationStates
+import com.dkapp.data.device.DeviceProfile
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.data.export.SessionExportFormat
 import com.dkapp.data.export.SessionExporter
@@ -143,6 +144,7 @@ fun SessionReviewScreen(
     onReleaseLiveEngines: suspend () -> Unit,
     onBack: () -> Unit,
     initialUtteranceId: String? = null,
+    deviceProfile: DeviceProfile? = null,
     onRefinementCompleted: (String) -> Unit = {},
     onLookupWord: (
         event: WordTapEvent,
@@ -182,9 +184,14 @@ fun SessionReviewScreen(
     var showRefineConfirmDialog by remember { mutableStateOf(false) }
     var refinementProgress by remember { mutableStateOf(RefinementProgress()) }
     var refinementJob by remember { mutableStateOf<Job?>(null) }
-    val detected7bVariant = remember(showRefineConfirmDialog) { registry.resolvePreferredRefine7bGguf() }
+    val prefRefine7b = preferences.current().preferredRefine7bQuant
+        .takeIf { !it.equals("AUTO", ignoreCase = true) }
+        ?: deviceProfile?.defaultRefine7bQuant
+    val detected7bVariant = remember(showRefineConfirmDialog, prefRefine7b) {
+        registry.resolvePreferredRefine7bGguf(prefRefine7b)
+    }
 
-    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine, onRefinementCompleted) {
+    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine, deviceProfile, onRefinementCompleted) {
         OfflineSessionRefiner(
             context = context,
             repository = repository,
@@ -192,6 +199,7 @@ fun SessionReviewScreen(
             preferences = preferences,
             mtEngine = mtEngine,
             releaseLiveEngines = onReleaseLiveEngines,
+            deviceProfile = deviceProfile,
             onRefinementCompleted = onRefinementCompleted
         )
     }

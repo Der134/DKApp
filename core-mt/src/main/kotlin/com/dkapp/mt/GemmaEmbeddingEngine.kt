@@ -34,7 +34,9 @@ class GemmaEmbeddingEngine(
     private val modelFileProvider: () -> File?,
     private val isRecordingActiveProvider: () -> Boolean = { false },
     private val idleThreadsProvider: () -> Int = { 4 },
-    private val idleUnloadMs: Long = 180_000L
+    private val idleUnloadMs: Long = 180_000L,
+    private val maxIdleThreads: Int = 6,
+    private val onBeforeLoadGuard: (suspend () -> Unit)? = null
 ) {
     private val mutex = Mutex()
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -55,6 +57,9 @@ class GemmaEmbeddingEngine(
      * 确保模型已加载；返回本次加载耗时（ms），若已加载返回 0.0，文件缺失或加载失败返回 -1.0。
      */
     suspend fun ensureLoaded(): Double = withContext(Dispatchers.Default) {
+        if (handle == 0L) {
+            onBeforeLoadGuard?.invoke()
+        }
         mutex.withLock {
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock -1.0
@@ -94,6 +99,9 @@ class GemmaEmbeddingEngine(
     }
 
     private suspend fun encodePrompt(prompt: String, dim: Int): FloatArray? = withContext(Dispatchers.Default) {
+        if (handle == 0L) {
+            onBeforeLoadGuard?.invoke()
+        }
         mutex.withLock {
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock null
@@ -135,7 +143,7 @@ class GemmaEmbeddingEngine(
         return if (isRecordingActiveProvider()) {
             2
         } else {
-            idleThreadsProvider().coerceIn(2, 6)
+            idleThreadsProvider().coerceIn(2, maxIdleThreads.coerceIn(2, 8))
         }
     }
 

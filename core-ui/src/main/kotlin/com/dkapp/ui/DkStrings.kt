@@ -191,6 +191,9 @@ interface DkStrings {
     val preMeetingBatteryWarnTitle: String
     val preMeetingBatteryOkSub: String
     val preMeetingBatteryWarnSub: String
+    val preMeetingBatteryWarnSubHyperOs: String
+    val preMeetingBatteryWarnSubGeneric: String
+    val preMeetingBatteryOkSubHyperOs: String
     val preMeetingBatteryView: String
     val preMeetingBatteryAllow: String
     val addTermTitle: String
@@ -714,6 +717,9 @@ object DkStringsZh : DkStrings {
     override val preMeetingBatteryWarnTitle = "建议关闭后台省电限制"
     override val preMeetingBatteryOkSub = "长时间会议息屏期间将稳健持续录麦与本地推理。"
     override val preMeetingBatteryWarnSub = "OPPO / ColorOS 长会建议在电池优化中选择「不限制」，防止息屏后断流。"
+    override val preMeetingBatteryWarnSubHyperOs = "小米 HyperOS 4.0 长会/分屏保活清单：① 电池策略设为「无限制」；② 最近任务下拉加锁；③ 开启自启动与悬浮窗权限；④ 允许「后台弹出界面」并保留前台通知。"
+    override val preMeetingBatteryWarnSubGeneric = "长时会议建议在系统电池优化中将本应用设为「无限制」，并保留前台通知防止息屏断流。"
+    override val preMeetingBatteryOkSubHyperOs = "已豁免电池优化；HyperOS 4.0 长会建议同步在最近任务加锁并开启自启动、悬浮窗及后台弹出界面权限。"
     override val preMeetingBatteryView = "查看"
     override val preMeetingBatteryAllow = "去放行"
     override val addTermTitle = "添加常用丹麦语术语"
@@ -1164,6 +1170,9 @@ object DkStringsEn : DkStrings {
     override val preMeetingBatteryWarnTitle = "Disable Battery Optimization"
     override val preMeetingBatteryOkSub = "Recording & local inference stay resilient during long screen-off meetings."
     override val preMeetingBatteryWarnSub = "Select 'Unrestricted' in battery settings on ColorOS for screen-off sessions."
+    override val preMeetingBatteryWarnSubHyperOs = "Xiaomi HyperOS 4.0 keep-alive checklist: 1) Battery 'No restrictions'; 2) Lock app in Recents; 3) Enable Auto-start & Display over other apps; 4) Allow 'Display pop-up windows in background' & keep foreground notification."
+    override val preMeetingBatteryWarnSubGeneric = "Set battery optimization to 'Unrestricted' and keep the foreground notification active for long meetings."
+    override val preMeetingBatteryOkSubHyperOs = "Battery optimization exempted. On HyperOS 4.0, also lock in Recents and allow Auto-start, Overlay, and background pop-ups for long sessions."
     override val preMeetingBatteryView = "View"
     override val preMeetingBatteryAllow = "Allow"
     override val addTermTitle = "Add Persistent Glossary Term"

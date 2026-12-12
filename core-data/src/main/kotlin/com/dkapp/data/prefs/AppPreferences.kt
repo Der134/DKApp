@@ -28,7 +28,8 @@ data class AppSettings(
     val selfVoiceEnrolled: Boolean = false,
     val uiTheme: String = "TITANIUM",
     val uiLanguage: String = "zh",
-    val appIcon: String = "MERMAID"
+    val appIcon: String = "MERMAID",
+    val preferredRefine7bQuant: String = "AUTO"
 )
 
 /**
@@ -173,6 +174,12 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(appIcon = norm)
     }
 
+    fun setPreferredRefine7bQuant(quant: String) {
+        val norm = normalizeRefine7bQuant(quant)
+        prefs.edit().putString(KEY_REFINE_7B_QUANT, norm).apply()
+        _settings.value = _settings.value.copy(preferredRefine7bQuant = norm)
+    }
+
     private fun readFromPrefs(): AppSettings {
         val rateStr = prefs.getString(KEY_DKK_CNY_RATE_STR, null)
         val rate = rateStr?.toDoubleOrNull()
@@ -206,7 +213,8 @@ class AppPreferences(context: Context) {
                 else -> "TITANIUM"
             },
             uiLanguage = if (prefs.getString(KEY_UI_LANGUAGE, "zh").equals("en", ignoreCase = true)) "en" else "zh",
-            appIcon = normalizeAppIconKey(prefs.getString(KEY_APP_ICON, "MERMAID"))
+            appIcon = normalizeAppIconKey(prefs.getString(KEY_APP_ICON, "MERMAID")),
+            preferredRefine7bQuant = normalizeRefine7bQuant(prefs.getString(KEY_REFINE_7B_QUANT, "AUTO"))
         )
     }
 
@@ -220,6 +228,14 @@ class AppPreferences(context: Context) {
             "Q4_K_M" -> "Q4_K_M"
             "IQ4_XS" -> "IQ4_XS"
             else -> "Q8_0"
+        }
+
+        fun normalizeRefine7bQuant(raw: String?): String = when (raw?.trim()?.uppercase()) {
+            "Q4_K_M" -> "Q4_K_M"
+            "Q6_K" -> "Q6_K"
+            "Q8_0" -> "Q8_0"
+            "IQ2" -> "IQ2"
+            else -> "AUTO"
         }
 
         private const val KEY_MT_QUANT = "preferred_mt_quant"
@@ -246,5 +262,6 @@ class AppPreferences(context: Context) {
         private const val KEY_UI_THEME = "ui_theme"
         private const val KEY_UI_LANGUAGE = "ui_language"
         private const val KEY_APP_ICON = "app_icon"
+        private const val KEY_REFINE_7B_QUANT = "preferred_refine_7b_quant"
     }
 }
