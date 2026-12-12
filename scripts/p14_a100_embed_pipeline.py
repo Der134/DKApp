@@ -1312,7 +1312,11 @@ def encode_texts_hf_embeddinggemma2(
         if vecs_768.shape[1] != DIM_768:
             raise RuntimeError(f"Expected 768d from SentenceTransformer Dense head, got {vecs_768.shape}")
         return l2_normalize_fp64(vecs_768[:, :target_dim])
-    except ImportError:
+    except (ImportError, OSError) as exc:
+        print(
+            f"[P14 EMBED WARN] SentenceTransformer load failed ({exc}); "
+            "falling back to pure-text AutoModel + 768d projection"
+        )
         from transformers import AutoModel, AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(model_name_or_dir, trust_remote_code=True)
@@ -1948,6 +1952,48 @@ def _copy_or_write_st_pooling_metadata(source_model_or_dir: str, out_dir: str) -
         except Exception:
             src_dir = None
 
+    if src_dir:
+        weight_suffixes = (
+            ".safetensors",
+            ".bin",
+            ".pt",
+            ".pth",
+            ".ckpt",
+            ".gguf",
+            ".onnx",
+            ".msgpack",
+            ".h5",
+            ".ot",
+            ".tar",
+            ".gz",
+            ".zip",
+            ".index.json",
+        )
+        allowed_meta_suffixes = (
+            ".json",
+            ".jinja",
+            ".txt",
+            ".model",
+            ".vocab",
+            ".bpe",
+            ".tiktoken",
+            ".py",
+        )
+        for fname in sorted(os.listdir(src_dir)):
+            sf = os.path.join(src_dir, fname)
+            if not os.path.isfile(sf):
+                continue
+            lower = fname.lower()
+            if fname.startswith(".") or lower.endswith(".md") or lower in {"license", "license.txt", "notice"}:
+                continue
+            if lower.endswith(weight_suffixes) or "safetensors" in lower:
+                continue
+            if not lower.endswith(allowed_meta_suffixes):
+                continue
+            dst = os.path.join(out_dir, fname)
+            if not os.path.exists(dst):
+                shutil.copy2(sf, dst)
+
     if src_dir and os.path.isfile(os.path.join(src_dir, "modules.json")):
         for fname in ("modules.json", "config_sentence_transformers.json", "sentence_bert_config.json"):
             sf = os.path.join(src_dir, fname)
@@ -2038,8 +2084,21 @@ def stage_train_lora_b2(
     os.makedirs(ckpt_dir, exist_ok=True)
     resume_ckpt = find_latest_hf_checkpoint(ckpt_dir)
 
+    has_merged_hf = (
+        os.path.isdir(args.lora_out_dir)
+        and os.path.isfile(os.path.join(args.lora_out_dir, "config.json"))
+        and any(fn.endswith((".safetensors", ".bin")) for fn in os.listdir(args.lora_out_dir))
+    )
+
     if b2_trainer_fn is not None:
         train_stats = b2_trainer_fn(args, pairs, resume_ckpt)
+    elif not args.force and verify_artifact_sha256(b2_gguf_path) and has_merged_hf:
+        _copy_or_write_st_pooling_metadata(args.embed_model, args.lora_out_dir)
+        print(
+            "[P14 B2 RESUME-POSTMERGE] Verified B2 GGUF & merged HF dir exist; "
+            "backfilled metadata and resuming parity/DKEM export."
+        )
+        train_stats = {"skipped_trainer": True, "resumed_from_verified_gguf": True}
     else:
         import torch
         from peft import LoraConfig, PeftModel, TaskType, get_peft_model

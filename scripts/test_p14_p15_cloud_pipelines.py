@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import inspect
 import io
 import json
 import os
@@ -20,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1568,6 +1571,314 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 constraint_path=c2,
             )
             self.assertEqual(cmds_ok, [])
+
+    def test_p14_copy_processor_metadata_preserves_merged_and_st_oserror_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_st = os.path.join(tmp, "embed_src")
+            out_merged = os.path.join(tmp, "b2_merged")
+            os.makedirs(os.path.join(src_st, "1_Pooling"), exist_ok=True)
+            os.makedirs(os.path.join(src_st, "2_Normalize"), exist_ok=True)
+            os.makedirs(out_merged, exist_ok=True)
+
+            # Populate source HF/ST repo files mirroring google/embeddinggemma-2
+            with open(os.path.join(src_st, "modules.json"), "w", encoding="utf-8") as mf:
+                json.dump(
+                    [
+                        {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+                        {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+                        {"idx": 2, "name": "2", "path": "2_Normalize", "type": "sentence_transformers.models.Normalize"},
+                    ],
+                    mf,
+                )
+            with open(os.path.join(src_st, "1_Pooling", "config.json"), "w", encoding="utf-8") as pf:
+                json.dump({"pooling_mode_mean_tokens": True, "word_embedding_dimension": 768}, pf)
+            with open(os.path.join(src_st, "2_Normalize", "config.json"), "w", encoding="utf-8") as nf:
+                json.dump({}, nf)
+            for fname, payload in (
+                ("preprocessor_config.json", '{"processor_class": "Gemma4Processor"}'),
+                ("processor_config.json", '{"processor_class": "Gemma4Processor"}'),
+                ("chat_template.jinja", "{% for m in messages %}{{ m.content }}{% endfor %}"),
+                ("special_tokens_map.json", '{"eos_token": "<eos>"}'),
+                ("config.json", '{"source": "base"}'),
+                (".gitattributes", "*.safetensors filter=lfs"),
+                ("README.md", "# model card"),
+            ):
+                with open(os.path.join(src_st, fname), "w", encoding="utf-8") as wf:
+                    wf.write(payload)
+            for wname in ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin"):
+                with open(os.path.join(src_st, wname), "wb") as bf:
+                    bf.write(b"BASE_WEIGHT_OR_INDEX")
+
+            # Existing merged B2 weights + merged config MUST NOT be overwritten
+            with open(os.path.join(out_merged, "config.json"), "w", encoding="utf-8") as wf:
+                wf.write('{"source": "merged_b2"}')
+            with open(os.path.join(out_merged, "model-00001-of-00001.safetensors"), "wb") as bf:
+                bf.write(b"MERGED_WEIGHTS")
+
+            p14_a100._copy_or_write_st_pooling_metadata(src_st, out_merged)
+
+            for expected_meta in (
+                "preprocessor_config.json",
+                "processor_config.json",
+                "chat_template.jinja",
+                "special_tokens_map.json",
+                "modules.json",
+                os.path.join("1_Pooling", "config.json"),
+                os.path.join("2_Normalize", "config.json"),
+            ):
+                self.assertTrue(
+                    os.path.isfile(os.path.join(out_merged, expected_meta)),
+                    msg=f"Missing copied metadata: {expected_meta}",
+                )
+            with open(os.path.join(out_merged, "config.json"), "r", encoding="utf-8") as rf:
+                self.assertEqual(json.load(rf), {"source": "merged_b2"})
+            with open(os.path.join(out_merged, "model-00001-of-00001.safetensors"), "rb") as rf:
+                self.assertEqual(rf.read(), b"MERGED_WEIGHTS")
+            for forbidden in (
+                "model.safetensors",
+                "model.safetensors.index.json",
+                "pytorch_model.bin",
+                ".gitattributes",
+                "README.md",
+            ):
+                self.assertFalse(
+                    os.path.exists(os.path.join(out_merged, forbidden)),
+                    msg=f"Forbidden file leaked into merged dir: {forbidden}",
+                )
+
+            # Verify SentenceTransformer OSError falls back smoothly to pure-text AutoModel + 768d projection
+            class _FakeTensor:
+                def __init__(self, arr: np.ndarray) -> None:
+                    self.arr = np.asarray(arr)
+
+                @property
+                def shape(self) -> Tuple[int, ...]:
+                    return self.arr.shape
+
+                def float(self) -> "_FakeTensor":
+                    return _FakeTensor(self.arr.astype(np.float32))
+
+                def unsqueeze(self, axis: int) -> "_FakeTensor":
+                    return _FakeTensor(np.expand_dims(self.arr, axis=axis))
+
+                def sum(self, dim: int) -> "_FakeTensor":
+                    return _FakeTensor(self.arr.sum(axis=dim))
+
+                def clamp(self, min: float = 1e-6) -> "_FakeTensor":
+                    return _FakeTensor(np.maximum(self.arr, min))
+
+                def cpu(self) -> "_FakeTensor":
+                    return self
+
+                def numpy(self) -> np.ndarray:
+                    return np.asarray(self.arr, dtype=np.float32)
+
+                def __getitem__(self, item: Any) -> "_FakeTensor":
+                    return _FakeTensor(self.arr[item])
+
+                def __mul__(self, other: Any) -> "_FakeTensor":
+                    val = other.arr if isinstance(other, _FakeTensor) else other
+                    return _FakeTensor(self.arr * val)
+
+                def __truediv__(self, other: Any) -> "_FakeTensor":
+                    val = other.arr if isinstance(other, _FakeTensor) else other
+                    return _FakeTensor(self.arr / val)
+
+            class _FakeBatch(dict):
+                def to(self, _device: str) -> "_FakeBatch":
+                    return self
+
+            class _FakeTokenizer:
+                @classmethod
+                def from_pretrained(cls, *_a: Any, **_kw: Any) -> "_FakeTokenizer":
+                    return cls()
+
+                def __call__(self, batch: Sequence[str], **_kw: Any) -> _FakeBatch:
+                    n = len(batch)
+                    ids = _FakeTensor(np.arange(1, n * 3 + 1, dtype=np.int64).reshape(n, 3))
+                    mask = _FakeTensor(np.ones((n, 3), dtype=np.float32))
+                    return _FakeBatch({"input_ids": ids, "attention_mask": mask})
+
+            class _FakeAutoModel:
+                @classmethod
+                def from_pretrained(cls, *_a: Any, **_kw: Any) -> "_FakeAutoModel":
+                    return cls()
+
+                def to(self, _device: str) -> "_FakeAutoModel":
+                    return self
+
+                def eval(self) -> "_FakeAutoModel":
+                    return self
+
+                def __call__(self, input_ids: _FakeTensor, attention_mask: _FakeTensor, return_dict: bool = True) -> Any:
+                    b, t = input_ids.shape
+                    hidden = np.zeros((b, t, 768), dtype=np.float32)
+                    for row_i in range(b):
+                        hidden[row_i, :, row_i % 256] = 1.0
+                        hidden[row_i, :, (row_i + 10) % 256] = 0.5
+                    return types.SimpleNamespace(last_hidden_state=_FakeTensor(hidden))
+
+            class _FailingST:
+                def __init__(self, *_a: Any, **_kw: Any) -> None:
+                    raise OSError("missing Gemma4Processor config")
+
+            fake_torch = types.ModuleType("torch")
+            fake_torch.bfloat16 = "bfloat16"
+            fake_torch.float32 = "float32"
+            fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+            fake_torch.inference_mode = lambda: contextlib.nullcontext()
+
+            fake_st = types.ModuleType("sentence_transformers")
+            fake_st.SentenceTransformer = _FailingST
+
+            fake_tf = types.ModuleType("transformers")
+            fake_tf.AutoModel = _FakeAutoModel
+            fake_tf.AutoTokenizer = _FakeTokenizer
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {"torch": fake_torch, "sentence_transformers": fake_st, "transformers": fake_tf},
+                ),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                vecs = p14_a100.encode_texts_hf_embeddinggemma2(["query1", "query2"], out_merged)
+            self.assertIn("[P14 EMBED WARN] SentenceTransformer load failed", stdout_buf.getvalue())
+            self.assertEqual(vecs.shape, (2, 256))
+            self.assertEqual(vecs.dtype, np.float32)
+            self.assertTrue(np.allclose(np.linalg.norm(vecs.astype(np.float64), axis=1), 1.0, atol=1e-5))
+
+            # Verify stage_train_lora_b2 post-merge resume fast-path when b2_gguf & merged HF dir exist
+            db_path = os.path.join(tmp, "mini.db")
+            create_mini_lexicon_db(db_path, use_fts5=False)
+            sync_dir = os.path.join(tmp, "sync")
+            os.makedirs(sync_dir, exist_ok=True)
+            g4_jsonl = os.path.join(sync_dir, "g4_concepts.jsonl")
+            a100_jsonl = os.path.join(sync_dir, "a100_concepts.jsonl")
+            pairs_jsonl = os.path.join(sync_dir, "a100_p14_train_pairs.jsonl")
+            open(g4_jsonl, "w", encoding="utf-8").close()
+            open(a100_jsonl, "w", encoding="utf-8").close()
+            with open(pairs_jsonl, "w", encoding="utf-8") as pf:
+                pf.write(json.dumps({"query": "q1", "lemma": "pant", "positive_doc": "d1", "is_replay": False}) + "\n")
+                pf.write(json.dumps({"query": "q2", "lemma": "tog", "positive_doc": "d2", "is_replay": True}) + "\n")
+
+            resume_merged = os.path.join(tmp, "resume_merged")
+            os.makedirs(resume_merged, exist_ok=True)
+            with open(os.path.join(resume_merged, "config.json"), "w", encoding="utf-8") as wf:
+                wf.write('{"source": "merged_b2"}')
+            with open(os.path.join(resume_merged, "model.safetensors"), "wb") as bf:
+                bf.write(b"WEIGHTS")
+            b2_gguf = os.path.join(sync_dir, "b2.gguf")
+            drive_sync.atomic_write_bytes(b2_gguf, b"GGUF_VERIFIED", write_sha256=True)
+            b2_emb = os.path.join(sync_dir, "b2.emb")
+
+            b2_args = p14_a100.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "train_lora_b2",
+                    "--db-path",
+                    db_path,
+                    "--sync-root",
+                    sync_dir,
+                    "--embed-model",
+                    src_st,
+                    "--g4-concepts-jsonl",
+                    g4_jsonl,
+                    "--a100-concepts-jsonl",
+                    a100_jsonl,
+                    "--train-pairs-jsonl",
+                    pairs_jsonl,
+                    "--lora-out-dir",
+                    resume_merged,
+                    "--candidate-gguf",
+                    b2_gguf,
+                    "--candidate-emb",
+                    b2_emb,
+                ]
+            )
+            rep = p14_a100.stage_train_lora_b2(
+                b2_args,
+                py_encoder_fn=lambda ts, _: _deterministic_text_embedder(ts, 256),
+                gguf_encoder_fn=lambda ts, _: _deterministic_text_embedder(ts, 256),
+            )
+            self.assertTrue(rep["train"].get("skipped_trainer"))
+            self.assertTrue(rep["train"].get("resumed_from_verified_gguf"))
+            self.assertTrue(os.path.isfile(os.path.join(resume_merged, "preprocessor_config.json")))
+            self.assertEqual(rep["candidate_emb"]["count"], 25)
+
+    def test_p15_from_pretrained_dtype_compat_transformers_5_24(self) -> None:
+        seen_calls: List[Tuple[str, Dict[str, Any]]] = []
+
+        class _Transformers5Model:
+            @classmethod
+            def from_pretrained(cls, name: str, **kwargs: Any) -> Tuple[str, str, Dict[str, Any]]:
+                if "torch_dtype" in kwargs:
+                    raise TypeError("from_pretrained() got an unexpected keyword argument 'torch_dtype'")
+                seen_calls.append(("v5", dict(kwargs)))
+                return ("v5", name, kwargs)
+
+        class _LegacyTransformersModel:
+            @classmethod
+            def from_pretrained(cls, name: str, **kwargs: Any) -> Tuple[str, str, Dict[str, Any]]:
+                if "dtype" in kwargs:
+                    raise TypeError("from_pretrained() got an unexpected keyword argument 'dtype'")
+                seen_calls.append(("legacy", dict(kwargs)))
+                return ("legacy", name, kwargs)
+
+        out_v5 = p15._from_pretrained_with_dtype(_Transformers5Model, "m5", dtype="mock_bf16", device_map="auto")
+        self.assertEqual(out_v5[0], "v5")
+        self.assertEqual(out_v5[2]["dtype"], "mock_bf16")
+
+        out_legacy = p15._from_pretrained_with_dtype(_LegacyTransformersModel, "m4", dtype="mock_bf16", device_map="auto")
+        self.assertEqual(out_legacy[0], "legacy")
+        self.assertEqual(out_legacy[2]["torch_dtype"], "mock_bf16")
+
+        # Verify MetricX24Scorer._lazy_load works on transformers 5.24+ (`dtype=` only + tokenizer legacy fallback)
+        class _FakeMT5:
+            called_kwargs: Dict[str, Any] = {}
+
+            @classmethod
+            def from_pretrained(cls, _name: str, **kwargs: Any) -> Any:
+                if "torch_dtype" in kwargs:
+                    raise TypeError("got an unexpected keyword argument 'torch_dtype'")
+                cls.called_kwargs = dict(kwargs)
+                return types.SimpleNamespace(eval=lambda: None)
+
+        class _FakeTok:
+            @classmethod
+            def from_pretrained(cls, name: str, **kwargs: Any) -> Any:
+                if name == p15.METRICX_MODEL_ID:
+                    raise OSError("no tokenizer in metricx repo")
+                if "legacy" in kwargs:
+                    raise TypeError("legacy unsupported")
+                return types.SimpleNamespace(eos_token_id=1, pad_token_id=0)
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "mock_bf16"
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = _FakeTok
+        fake_tf.MT5ForConditionalGeneration = _FakeMT5
+
+        scorer = p15.MetricX24Scorer()
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+            scorer._lazy_load()
+
+        self.assertIsNotNone(scorer._model)
+        self.assertIsNotNone(scorer._tok)
+        self.assertEqual(_FakeMT5.called_kwargs.get("dtype"), "mock_bf16")
+
+        # Verify stage_a100_train_and_export and p15 module use _from_pretrained_with_dtype without bare torch_dtype=
+        train_src = inspect.getsource(p15.stage_a100_train_and_export)
+        self.assertIn("_from_pretrained_with_dtype", train_src)
+        self.assertNotIn("torch_dtype=", train_src)
+        with open(os.path.join(SCRIPT_DIR, "p15_g4_a100_mt_distill.py"), "r", encoding="utf-8") as rf:
+            p15_src = rf.read()
+        for call_pat in (
+            "MT5ForConditionalGeneration.from_pretrained",
+            "AutoModelForCausalLM.from_pretrained",
+        ):
+            self.assertNotIn(call_pat, p15_src, msg=f"Unexpected direct {call_pat} in p15_g4_a100_mt_distill.py")
 
 
 if __name__ == "__main__":

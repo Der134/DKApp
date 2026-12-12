@@ -615,6 +615,27 @@ def _decode_hf_audio_to_16k(audio_obj: Any) -> Optional[Any]:
     return arr
 
 
+def _from_pretrained_with_dtype(
+    model_cls: Any,
+    model_name_or_path: str,
+    *,
+    dtype: Any,
+    **kwargs: Any,
+) -> Any:
+    """Prefer `dtype=` for transformers>=5.x, falling back to `torch_dtype=` on older versions."""
+    try:
+        return model_cls.from_pretrained(model_name_or_path, dtype=dtype, **kwargs)
+    except TypeError:
+        return model_cls.from_pretrained(model_name_or_path, torch_dtype=dtype, **kwargs)
+
+
+def _asr_pipeline_with_dtype(pipeline_fn: Any, model_name: str, *, dtype: Any, device: int) -> Any:
+    try:
+        return pipeline_fn("automatic-speech-recognition", model=model_name, dtype=dtype, device=device)
+    except TypeError:
+        return pipeline_fn("automatic-speech-recognition", model=model_name, torch_dtype=dtype, device=device)
+
+
 def stage_prepare_corpora(
     args: argparse.Namespace,
     *,
@@ -908,16 +929,16 @@ def stage_prepare_corpora(
             import torch
             from transformers import pipeline
 
-            p_whisper = pipeline(
-                "automatic-speech-recognition",
-                model="CoRal-project/roest-whisper-1.5b-v2",
-                torch_dtype=torch.bfloat16,
+            p_whisper = _asr_pipeline_with_dtype(
+                pipeline,
+                "CoRal-project/roest-whisper-1.5b-v2",
+                dtype=torch.bfloat16,
                 device=0 if torch.cuda.is_available() else -1,
             )
-            p_ctc = pipeline(
-                "automatic-speech-recognition",
-                model="CoRal-project/roest-wav2vec2-315m-v3",
-                torch_dtype=torch.bfloat16,
+            p_ctc = _asr_pipeline_with_dtype(
+                pipeline,
+                "CoRal-project/roest-wav2vec2-315m-v3",
+                dtype=torch.bfloat16,
                 device=0 if torch.cuda.is_available() else -1,
             )
             for fname in sorted(os.listdir(args.unlabeled_audio_dir)):
@@ -1467,8 +1488,12 @@ def stage_g4_teacher_hymt3_30b(args: argparse.Namespace) -> Dict[str, Any]:
             if tok.pad_token_id is None:
                 tok.pad_token = tok.eos_token
             tok.padding_side = "left"
-            model = AutoModelForCausalLM.from_pretrained(
-                args.g4_hymt_model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+            model = _from_pretrained_with_dtype(
+                AutoModelForCausalLM,
+                args.g4_hymt_model,
+                dtype=torch.bfloat16,
+                device_map="auto",
+                trust_remote_code=True,
             )
             model.eval()
             bs = max(1, min(args.workers, 16))
@@ -1667,8 +1692,11 @@ def stage_a100_teacher_da_en(args: argparse.Namespace) -> Dict[str, Any]:
             if tok.pad_token_id is None:
                 tok.pad_token = tok.eos_token
             tok.padding_side = "left"
-            model = AutoModelForCausalLM.from_pretrained(
-                args.a100_teacher_model, torch_dtype=torch.bfloat16, device_map="auto"
+            model = _from_pretrained_with_dtype(
+                AutoModelForCausalLM,
+                args.a100_teacher_model,
+                dtype=torch.bfloat16,
+                device_map="auto",
             )
             model.eval()
             bs = max(1, min(args.workers, 16))
@@ -1746,9 +1774,15 @@ class MetricX24Scorer:
         try:
             self._tok = AutoTokenizer.from_pretrained(self.model_name, legacy=False)
         except Exception:
-            self._tok = AutoTokenizer.from_pretrained("google/mt5-xl", legacy=False)
-        self._model = MT5ForConditionalGeneration.from_pretrained(
-            self.model_name, torch_dtype=torch.bfloat16, device_map="auto"
+            try:
+                self._tok = AutoTokenizer.from_pretrained("google/mt5-xl", legacy=False)
+            except TypeError:
+                self._tok = AutoTokenizer.from_pretrained("google/mt5-xl")
+        self._model = _from_pretrained_with_dtype(
+            MT5ForConditionalGeneration,
+            self.model_name,
+            dtype=torch.bfloat16,
+            device_map="auto",
         )
         self._model.eval()
 
@@ -2227,7 +2261,13 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     tok = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(args.base_model, torch_dtype=torch.bfloat16, device_map="cuda")
+    model = _from_pretrained_with_dtype(
+        AutoModelForCausalLM,
+        args.base_model,
+        dtype=torch.bfloat16,
+        device_map="cuda",
+        trust_remote_code=True,
+    )
     lora = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=32,
