@@ -42,6 +42,7 @@ import hashlib
 import io
 import json
 import os
+import queue
 import random
 import re
 import shutil
@@ -971,132 +972,384 @@ def stage_prepare_corpora(
 # ---------------------------------------------------------------------------
 # Stage 2: a100_harvest_p11 (Append-Only Resumable P11 ASR + Procedural OCR Merge)
 # ---------------------------------------------------------------------------
+def _resolve_asr_worker_plan(
+    requested_workers: int = 0,
+    cpu_count: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Chooses `(num_workers, threads_per_worker)` for batched CPU sherpa_onnx inference."""
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 8)))
+    if int(requested_workers) <= 0:
+        workers = max(1, min(4, cpus // 3))
+    else:
+        workers = max(1, min(8, int(requested_workers)))
+    threads = max(1, min(8, cpus // workers))
+    return workers, threads
+
+
+def _transcribe_sherpa_batch(
+    rec_engine: Any,
+    items: Sequence[Tuple[str, str, str]],
+    *,
+    sf_read_fn: Callable[[str], Tuple[Any, int]],
+    max_clip_sec: float = 35.0,
+) -> Tuple[List[Tuple[str, str, str]], int]:
+    """
+    Loads WAVs as contiguous float32 NumPy arrays (no `.tolist()`), skips `<0.2s` or
+    `> max_clip_sec` outlier clips (preventing FastConformer O(T^2) stalls), and decodes
+    the whole chunk in one `decode_streams(...)` batch call.
+    """
+    import numpy as np
+
+    valid: List[Tuple[str, str, Any]] = []
+    skipped_long = 0
+    for sid, clean_ref, wav_path in items:
+        samples, sr = sf_read_fn(wav_path)
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        sr_int = max(1, int(sr))
+        if arr.size < int(sr_int * 0.2):
+            continue
+        if max_clip_sec > 0.0 and arr.size > int(sr_int * float(max_clip_sec)):
+            skipped_long += 1
+            continue
+        stream = rec_engine.create_stream()
+        try:
+            stream.accept_waveform(sr_int, arr)
+        except TypeError:
+            stream.accept_waveform(sr_int, arr.tolist())
+        valid.append((sid, clean_ref, stream))
+
+    if not valid:
+        return [], skipped_long
+
+    streams = [st for _, _, st in valid]
+    if hasattr(rec_engine, "decode_streams"):
+        try:
+            rec_engine.decode_streams(streams)
+        except Exception:
+            for st in streams:
+                rec_engine.decode_stream(st)
+    else:
+        for st in streams:
+            rec_engine.decode_stream(st)
+
+    decoded: List[Tuple[str, str, str]] = []
+    for sid, clean_ref, st in valid:
+        txt = str(getattr(getattr(st, "result", None), "text", "") or "").strip()
+        if txt:
+            decoded.append((sid, clean_ref, txt))
+    return decoded, skipped_long
+
+
 def stage_a100_harvest_p11(
     args: argparse.Namespace,
     *,
     asr_transcribe_fn: Optional[Callable[[str], str]] = None,
+    recognizer_factory: Optional[Callable[[int], Any]] = None,
+    sf_read_fn: Optional[Callable[[str], Tuple[Any, int]]] = None,
 ) -> Dict[str, Any]:
     noisy_out = resolve_sync_path(
         args.sync_root, args.noisy_jsonl, args.writer_id, "p15_noisy_sources.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
     )
     hb_path = os.path.join(os.path.dirname(os.path.abspath(noisy_out)), f"{args.writer_id}_heartbeat.json")
-    _done_recs, done_ids = load_resumable_jsonl(
+    done_recs, done_ids = load_resumable_jsonl(
         [noisy_out] + list(args.extra_done_jsonl or []),
         key_fn=lambda o: o.get("sample_id"),
         repair_primary=True,
     )
+    done_refs: Set[str] = {
+        (r.get("clean_src") or "").strip()
+        for r in done_recs
+        if r.get("kind") == "p11_asr_real" and (r.get("clean_src") or "").strip()
+    }
 
-    rec_engine = None
-    if asr_transcribe_fn is None:
-        import sherpa_onnx
+    pending_manifest: List[Tuple[str, str, str]] = []
+    if os.path.exists(args.audio_manifest_jsonl):
+        manifest_rows, _ = load_resumable_jsonl(args.audio_manifest_jsonl, repair_primary=False)
+        for idx, item in enumerate(manifest_rows):
+            wav_path = item.get("audio_path") or ""
+            clean_ref = (item.get("ref_text") or "").strip()
+            sid = item.get("sample_id") or make_sample_id("p11_asr", idx, clean_ref + wav_path)
+            if not clean_ref or not wav_path or not os.path.exists(wav_path):
+                continue
+            if sid in done_ids or clean_ref in done_refs:
+                continue
+            pending_manifest.append((str(sid), clean_ref, str(wav_path)))
+
+    limit_val = int(getattr(args, "limit", 0) or 0)
+    if limit_val > 0:
+        pending_manifest = pending_manifest[:limit_val]
+
+    def _safe_file_size(path: str) -> int:
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+
+    for start in range(0, len(pending_manifest), 64):
+        pending_manifest[start : start + 64] = sorted(
+            pending_manifest[start : start + 64],
+            key=lambda row: _safe_file_size(row[2]),
+        )
+
+    num_workers, threads_per_worker = _resolve_asr_worker_plan(int(getattr(args, "asr_workers", 0) or 0))
+    batch_size = max(1, int(getattr(args, "asr_batch_size", 8) or 8))
+    max_clip_sec = float(getattr(args, "max_asr_clip_sec", 35.0))
+    active_workers = num_workers if asr_transcribe_fn is None else 1
+
+    print(
+        f"[P15 A100 harvest_p11] starting: pending={len(pending_manifest)} already_done={len(done_ids)} "
+        f"workers={active_workers} threads_per_worker={threads_per_worker} batch_size={batch_size} -> {noisy_out}",
+        flush=True,
+    )
+
+    read_fn = sf_read_fn
+    if read_fn is None and asr_transcribe_fn is None:
         import soundfile as sf
 
-        rec_engine = sherpa_onnx.OfflineRecognizer.from_transducer(
+        read_fn = lambda wav_path: sf.read(wav_path, dtype="float32")  # noqa: E731
+
+    def _make_recognizer(n_threads: int) -> Any:
+        if recognizer_factory is not None:
+            return recognizer_factory(n_threads)
+        import sherpa_onnx
+
+        kw = dict(
             encoder=os.path.join(args.p11_dir, "encoder.int8.onnx"),
             decoder=os.path.join(args.p11_dir, "decoder.int8.onnx"),
             joiner=os.path.join(args.p11_dir, "joiner.int8.onnx"),
             tokens=os.path.join(args.p11_dir, "tokens.txt"),
-            num_threads=8,
+            num_threads=n_threads,
             sample_rate=16000,
             feature_dim=80,
             decoding_method="greedy_search",
             model_type="nemo_transducer",
         )
+        try:
+            return sherpa_onnx.OfflineRecognizer.from_transducer(**kw, provider="cpu")
+        except TypeError:
+            return sherpa_onnx.OfflineRecognizer.from_transducer(**kw)
 
-        def default_transcribe(wav_path: str) -> str:
-            samples, sr = sf.read(wav_path, dtype="float32")
-            if samples.ndim > 1:
-                samples = samples.mean(axis=1)
-            stream = rec_engine.create_stream()
-            stream.accept_waveform(sr, samples.tolist())
-            rec_engine.decode_stream(stream)
-            return stream.result.text.strip()
+    engines: List[Any] = []
+    engine_pool: "queue.Queue[Any]" = queue.Queue()
 
-        asr_fn = default_transcribe
-    else:
-        asr_fn = asr_transcribe_fn
+    def _ensure_engine_pool(count: int) -> None:
+        while len(engines) < count:
+            eng = _make_recognizer(threads_per_worker)
+            engines.append(eng)
+            engine_pool.put(eng)
 
     written = 0
-    with ResumableDriveJsonlWriter(
-        noisy_out,
-        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
-        flush_every_rows=args.flush_every_rows,
-        flush_every_sec=args.flush_every_sec,
-        heartbeat_path=hb_path,
-        stage_name="p15_a100_harvest_p11",
-        initial_done_count=len(done_ids),
-    ) as writer:
-        # 1. Harvest frozen P11 ASR transcriptions over real audio manifest
-        if os.path.exists(args.audio_manifest_jsonl):
-            manifest_rows, _ = load_resumable_jsonl(args.audio_manifest_jsonl, repair_primary=False)
-            for idx, item in enumerate(manifest_rows):
-                wav_path = item["audio_path"]
-                clean_ref = (item.get("ref_text") or "").strip()
-                sid = item.get("sample_id") or make_sample_id("p11_asr", idx, clean_ref + wav_path)
-                if sid in done_ids or not clean_ref or not os.path.exists(wav_path):
-                    continue
-                asr_text = asr_fn(wav_path).strip()
-                if asr_text:
-                    writer.write_record(
-                        {
-                            "sample_id": sid,
-                            "kind": "p11_asr_real",
-                            "noisy_src": asr_text,
-                            "clean_src": clean_ref,
-                            "src_lang": "da",
-                        }
-                    )
+    processed = 0
+    skipped_long = 0
+    eval_p11_transcribed = 0
+    t_start = time.monotonic()
+    last_log_t = t_start
+    last_log_proc = 0
+    total_pending = len(pending_manifest)
+
+    def _log_progress(force: bool = False) -> None:
+        nonlocal last_log_t, last_log_proc
+        if total_pending <= 0:
+            return
+        now = time.monotonic()
+        if force or (processed - last_log_proc >= 100) or (now - last_log_t >= 20.0):
+            elapsed = max(1e-3, now - t_start)
+            rate = float(processed) / elapsed
+            rem = max(0, total_pending - processed)
+            eta_min = (float(rem) / rate / 60.0) if rate > 1e-6 else 0.0
+            pct = 100.0 * float(processed) / float(total_pending)
+            print(
+                f"[P15 A100 harvest_p11] progress={processed}/{total_pending} ({pct:.1f}%) "
+                f"written={written} skipped_long={skipped_long} rate={rate:.2f} clips/s "
+                f"eta={eta_min:.1f}m total_done={len(done_ids)}",
+                flush=True,
+            )
+            last_log_t = now
+            last_log_proc = processed
+
+    try:
+        if asr_transcribe_fn is None and pending_manifest:
+            _ensure_engine_pool(num_workers)
+
+        with ResumableDriveJsonlWriter(
+            noisy_out,
+            writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+            flush_every_rows=args.flush_every_rows,
+            flush_every_sec=args.flush_every_sec,
+            heartbeat_path=hb_path,
+            stage_name="p15_a100_harvest_p11",
+            initial_done_count=len(done_ids),
+        ) as writer:
+            # 1. Harvest frozen P11 ASR transcriptions over real audio manifest
+            if pending_manifest:
+                if asr_transcribe_fn is not None:
+                    for sid, clean_ref, wav_path in pending_manifest:
+                        asr_text = (asr_transcribe_fn(wav_path) or "").strip()
+                        processed += 1
+                        if asr_text and sid not in done_ids and clean_ref not in done_refs:
+                            writer.write_record(
+                                {
+                                    "sample_id": sid,
+                                    "kind": "p11_asr_real",
+                                    "noisy_src": asr_text,
+                                    "clean_src": clean_ref,
+                                    "src_lang": "da",
+                                }
+                            )
+                            done_ids.add(sid)
+                            done_refs.add(clean_ref)
+                            written += 1
+                        _log_progress()
+                    if processed > last_log_proc:
+                        _log_progress(force=True)
+                else:
+                    assert read_fn is not None
+                    chunks = [
+                        pending_manifest[i : i + batch_size]
+                        for i in range(0, len(pending_manifest), batch_size)
+                    ]
+                    max_in_flight = max(2, num_workers * 2)
+
+                    def _worker_task(
+                        chunk_items: List[Tuple[str, str, str]],
+                    ) -> Tuple[List[Tuple[str, str, str]], int, int]:
+                        eng = engine_pool.get()
+                        try:
+                            dec, n_long = _transcribe_sherpa_batch(
+                                eng,
+                                chunk_items,
+                                sf_read_fn=read_fn,
+                                max_clip_sec=max_clip_sec,
+                            )
+                            return dec, n_long, len(chunk_items)
+                        finally:
+                            engine_pool.put(eng)
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
+                        chunk_iter = iter(chunks)
+                        in_flight: Set[concurrent.futures.Future] = set()
+                        for _ in range(min(max_in_flight, len(chunks))):
+                            try:
+                                in_flight.add(pool.submit(_worker_task, next(chunk_iter)))
+                            except StopIteration:
+                                break
+                        while in_flight:
+                            done_futs, in_flight = concurrent.futures.wait(
+                                in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                            )
+                            for fut in done_futs:
+                                dec_list, n_long, n_chunk = fut.result()
+                                processed += n_chunk
+                                skipped_long += n_long
+                                for sid, clean_ref, asr_text in dec_list:
+                                    if sid in done_ids or clean_ref in done_refs:
+                                        continue
+                                    writer.write_record(
+                                        {
+                                            "sample_id": sid,
+                                            "kind": "p11_asr_real",
+                                            "noisy_src": asr_text,
+                                            "clean_src": clean_ref,
+                                            "src_lang": "da",
+                                        }
+                                    )
+                                    done_ids.add(sid)
+                                    done_refs.add(clean_ref)
+                                    written += 1
+                                _log_progress()
+                                try:
+                                    in_flight.add(pool.submit(_worker_task, next(chunk_iter)))
+                                except StopIteration:
+                                    pass
+                    if processed > last_log_proc:
+                        _log_progress(force=True)
+
+            # 2. Merge procedural diverse P12 OCR pairs
+            ocr_path = resolve_sync_path(
+                args.sync_root, args.ocr_pairs_jsonl, args.writer_id, "p15_ocr_pairs.jsonl", enforce_isolation=False
+            )
+            if os.path.exists(ocr_path):
+                ocr_rows, _ = load_resumable_jsonl(ocr_path, repair_primary=False)
+                for item in ocr_rows:
+                    sid = item.get("sample_id")
+                    if not sid or sid in done_ids:
+                        continue
+                    writer.write_record(item)
                     done_ids.add(sid)
                     written += 1
 
-        # 2. Merge procedural diverse P12 OCR pairs
-        ocr_path = resolve_sync_path(
-            args.sync_root, args.ocr_pairs_jsonl, args.writer_id, "p15_ocr_pairs.jsonl", enforce_isolation=False
-        )
-        if os.path.exists(ocr_path):
-            ocr_rows, _ = load_resumable_jsonl(ocr_path, repair_primary=False)
-            for item in ocr_rows:
-                sid = item.get("sample_id")
-                if not sid or sid in done_ids:
-                    continue
-                writer.write_record(item)
-                done_ids.add(sid)
-                written += 1
+        # 3. Also run frozen P11 ASR on `eval_p11_jsonl` so `eval_ab_1p8b` tests REAL P11 noisy errors!
+        if args.eval_p11_jsonl and os.path.exists(args.eval_p11_jsonl):
+            eval_rows, _ = load_resumable_jsonl(args.eval_p11_jsonl, repair_primary=False)
+            changed = False
+            enriched_eval: List[Dict[str, Any]] = [dict(er) for er in eval_rows]
+            to_decode: List[Tuple[int, Tuple[str, str, str]]] = []
+            for idx, row in enumerate(enriched_eval):
+                clean_ref = (row.get("clean_src") or row.get("ref_text") or "").strip()
+                wav_path = row.get("audio_path") or ""
+                if not row.get("noisy_src") and clean_ref and wav_path and os.path.exists(wav_path):
+                    tag = f"{idx}::{row.get('sample_id') or make_sample_id('p11_eval', idx, clean_ref + wav_path)}"
+                    to_decode.append((idx, (tag, clean_ref, str(wav_path))))
 
-    # 3. Also run frozen P11 ASR on `eval_p11_jsonl` so `eval_ab_1p8b` tests REAL P11 noisy errors!
-    eval_p11_transcribed = 0
-    if args.eval_p11_jsonl and os.path.exists(args.eval_p11_jsonl):
-        eval_rows, _ = load_resumable_jsonl(args.eval_p11_jsonl, repair_primary=False)
-        changed = False
-        enriched_eval: List[Dict[str, Any]] = []
-        for idx, er in enumerate(eval_rows):
-            row = dict(er)
-            clean_ref = (row.get("clean_src") or row.get("ref_text") or "").strip()
-            wav_path = row.get("audio_path") or ""
-            if not row.get("noisy_src") and clean_ref and wav_path and os.path.exists(wav_path):
-                asr_text = asr_fn(wav_path).strip()
-                if asr_text:
-                    row["kind"] = "p11_asr_real"
-                    row["src_lang"] = "da"
-                    row["clean_src"] = clean_ref
-                    row["noisy_src"] = asr_text
-                    row["target_lang"] = row.get("target_lang") or "中文"
-                    changed = True
-                    eval_p11_transcribed += 1
-            enriched_eval.append(row)
-        if changed:
-            atomic_write_bytes(
-                args.eval_p11_jsonl,
-                ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in enriched_eval)).encode("utf-8"),
-                write_sha256=True,
-            )
+            if to_decode:
+                if asr_transcribe_fn is not None:
+                    for idx, (_tag, clean_ref, wav_path) in to_decode:
+                        asr_text = (asr_transcribe_fn(wav_path) or "").strip()
+                        if asr_text:
+                            row = enriched_eval[idx]
+                            row["kind"] = "p11_asr_real"
+                            row["src_lang"] = "da"
+                            row["clean_src"] = clean_ref
+                            row["noisy_src"] = asr_text
+                            row["target_lang"] = row.get("target_lang") or "中文"
+                            changed = True
+                            eval_p11_transcribed += 1
+                else:
+                    assert read_fn is not None
+                    _ensure_engine_pool(1)
+                    eval_eng = engines[0]
+                    idx_by_tag = {item[0]: idx for idx, item in to_decode}
+                    eval_items = [item for _idx, item in to_decode]
+                    for start in range(0, len(eval_items), batch_size):
+                        dec_eval, n_long_eval = _transcribe_sherpa_batch(
+                            eval_eng,
+                            eval_items[start : start + batch_size],
+                            sf_read_fn=read_fn,
+                            max_clip_sec=max_clip_sec,
+                        )
+                        skipped_long += n_long_eval
+                        for tag, clean_ref, asr_text in dec_eval:
+                            idx = idx_by_tag.get(tag)
+                            if idx is not None and asr_text:
+                                row = enriched_eval[idx]
+                                row["kind"] = "p11_asr_real"
+                                row["src_lang"] = "da"
+                                row["clean_src"] = clean_ref
+                                row["noisy_src"] = asr_text
+                                row["target_lang"] = row.get("target_lang") or "中文"
+                                changed = True
+                                eval_p11_transcribed += 1
+
+            if changed:
+                atomic_write_bytes(
+                    args.eval_p11_jsonl,
+                    ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in enriched_eval)).encode("utf-8"),
+                    write_sha256=True,
+                )
+    finally:
+        engines.clear()
 
     print(
-        f"[P15 A100 harvest_p11] new_written={written} eval_p11_transcribed={eval_p11_transcribed} "
-        f"total={len(done_ids)} -> {noisy_out}"
+        f"[P15 A100 harvest_p11] new_written={written} skipped_long={skipped_long} "
+        f"eval_p11_transcribed={eval_p11_transcribed} total={len(done_ids)} -> {noisy_out}",
+        flush=True,
     )
     return {
         "new_written": written,
+        "skipped_long": skipped_long,
         "eval_p11_transcribed": eval_p11_transcribed,
         "total": len(done_ids),
         "output_jsonl": noisy_out,
@@ -2334,6 +2587,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--p11-dir", default="asr_pianissimo_da_int8")
     parser.add_argument("--audio-manifest-jsonl", default="p15_audio_manifest.jsonl")
     parser.add_argument("--noisy-jsonl", default=None)
+    parser.add_argument("--asr-workers", type=int, default=0)
+    parser.add_argument("--asr-batch-size", type=int, default=8)
+    parser.add_argument("--max-asr-clip-sec", type=float, default=35.0)
 
     # Teachers
     parser.add_argument("--endpoint", default="http://127.0.0.1:8000")

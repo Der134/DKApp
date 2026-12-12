@@ -162,6 +162,36 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def is_prepare_corpora_ready(
+    ds: Any,
+    *,
+    clean_parallel_jsonl: str,
+    ocr_pairs_jsonl: str,
+    eval_clean_jsonl: str,
+    eval_p11_jsonl: str,
+    eval_p12_jsonl: str,
+    audio_manifest_jsonl: str,
+    audio_wav_dir: str,
+) -> bool:
+    """Returns True when all 6 prepare_corpora JSONLs pass .sha256 check and WAV dir has audio clips."""
+    required = (
+        clean_parallel_jsonl,
+        ocr_pairs_jsonl,
+        eval_clean_jsonl,
+        eval_p11_jsonl,
+        eval_p12_jsonl,
+        audio_manifest_jsonl,
+    )
+    if not all(ds.verify_artifact_sha256(p) for p in required):
+        return False
+    if not os.path.isdir(audio_wav_dir):
+        return False
+    try:
+        return any(fn.lower().endswith(".wav") for fn in os.listdir(audio_wav_dir))
+    except OSError:
+        return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     ds = _ensure_sync_mod_importable()
@@ -230,58 +260,69 @@ def main(argv: Optional[List[str]] = None) -> int:
             "P11 ASR",
             ds,
         )
-        subprocess.run(
-            [
-                sys.executable,
-                p15_script,
-                "--stage",
-                "prepare_corpora",
-                "--sync-root",
-                args.sync_root,
-                "--writer-id",
-                "a100",
-                "--db-path",
-                local_db,
-                "--clean-parallel-jsonl",
-                clean_parallel_jsonl,
-                "--ocr-pairs-jsonl",
-                ocr_pairs_jsonl,
-                "--eval-clean-jsonl",
-                eval_clean_jsonl,
-                "--eval-p11-jsonl",
-                eval_p11_jsonl,
-                "--eval-p12-jsonl",
-                eval_p12_jsonl,
-                "--audio-manifest-jsonl",
-                audio_manifest_jsonl,
-                "--audio-out-dir",
-                audio_wav_dir,
-            ],
-            env=child_env,
-            check=True,
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                p15_script,
-                "--stage",
-                "a100_harvest_p11",
-                "--sync-root",
-                args.sync_root,
-                "--writer-id",
-                "a100",
-                "--p11-dir",
-                p11_dir,
-                "--audio-manifest-jsonl",
-                audio_manifest_jsonl,
-                "--ocr-pairs-jsonl",
-                ocr_pairs_jsonl,
-                "--eval-p11-jsonl",
-                eval_p11_jsonl,
-            ],
-            env=child_env,
-            check=True,
-        )
+        if args.limit == 0 and is_prepare_corpora_ready(
+            ds,
+            clean_parallel_jsonl=clean_parallel_jsonl,
+            ocr_pairs_jsonl=ocr_pairs_jsonl,
+            eval_clean_jsonl=eval_clean_jsonl,
+            eval_p11_jsonl=eval_p11_jsonl,
+            eval_p12_jsonl=eval_p12_jsonl,
+            audio_manifest_jsonl=audio_manifest_jsonl,
+            audio_wav_dir=audio_wav_dir,
+        ):
+            print("[A100 SKIP prepare_corpora] Verified local WAVs + corpus JSONLs already present; resuming a100_harvest_p11 directly.")
+        else:
+            subprocess.run(
+                [
+                    sys.executable,
+                    p15_script,
+                    "--stage",
+                    "prepare_corpora",
+                    "--sync-root",
+                    args.sync_root,
+                    "--writer-id",
+                    "a100",
+                    "--db-path",
+                    local_db,
+                    "--clean-parallel-jsonl",
+                    clean_parallel_jsonl,
+                    "--ocr-pairs-jsonl",
+                    ocr_pairs_jsonl,
+                    "--eval-clean-jsonl",
+                    eval_clean_jsonl,
+                    "--eval-p11-jsonl",
+                    eval_p11_jsonl,
+                    "--eval-p12-jsonl",
+                    eval_p12_jsonl,
+                    "--audio-manifest-jsonl",
+                    audio_manifest_jsonl,
+                    "--audio-out-dir",
+                    audio_wav_dir,
+                ],
+                env=child_env,
+                check=True,
+            )
+        harvest_cmd = [
+            sys.executable,
+            p15_script,
+            "--stage",
+            "a100_harvest_p11",
+            "--sync-root",
+            args.sync_root,
+            "--writer-id",
+            "a100",
+            "--p11-dir",
+            p11_dir,
+            "--audio-manifest-jsonl",
+            audio_manifest_jsonl,
+            "--ocr-pairs-jsonl",
+            ocr_pairs_jsonl,
+            "--eval-p11-jsonl",
+            eval_p11_jsonl,
+        ]
+        if args.limit > 0:
+            harvest_cmd.extend(["--limit", str(args.limit)])
+        subprocess.run(harvest_cmd, env=child_env, check=True)
         ds.write_done_flag(
             args.sync_root,
             "a100",

@@ -10,7 +10,9 @@ Runs completely without GPUs, HuggingFace weights, or network access using:
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import sqlite3
@@ -836,6 +838,139 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
             rule_fail_rep = p15.stage_eval_ab_1p8b(ev_args, translate_fn=bad_rule_translate, metricx_score_fn=mock_mx_promote)
             self.assertFalse(rule_fail_rep["PROMOTE"])
 
+    def test_p15_harvest_batched_multiworker_resume_and_long_clip_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_dir = os.path.join(tmp, "drive_sync")
+            wav_dir = os.path.join(tmp, "wavs")
+            os.makedirs(sync_dir, exist_ok=True)
+            os.makedirs(wav_dir, exist_ok=True)
+
+            # Create 7 dummy WAV files: 5 train (1 already done on Drive by clean_src, 1 >35s outlier, 3 pending) + 2 eval_p11
+            clip_names = ["done_ref", "long_45s", "pend_1", "pend_2", "pend_3", "eval_1", "eval_2"]
+            wav_paths: Dict[str, str] = {}
+            for cname in clip_names:
+                wp = os.path.join(wav_dir, f"{cname}.wav")
+                with open(wp, "wb") as wf:
+                    wf.write(b"RIFF" + b"\x00" * (2048 if cname != "long_45s" else 4096))
+                wav_paths[cname] = wp
+
+            manifest_rows = [
+                {"sample_id": "new_sid_0", "audio_path": wav_paths["done_ref"], "ref_text": "Jeg vil gerne have en kop kaffe", "source": "s"},
+                {"sample_id": "new_sid_1", "audio_path": wav_paths["long_45s"], "ref_text": "Alt for langt lydklip skal springes over", "source": "s"},
+                {"sample_id": "new_sid_2", "audio_path": wav_paths["pend_1"], "ref_text": "Vi mødes ved hovedbanegården", "source": "s"},
+                {"sample_id": "new_sid_3", "audio_path": wav_paths["pend_2"], "ref_text": "Billetten koster halvfems kroner", "source": "s"},
+                {"sample_id": "new_sid_4", "audio_path": wav_paths["pend_3"], "ref_text": "Har du husket dit sundhedskort", "source": "s"},
+            ]
+            manifest_path = os.path.join(tmp, "audio_manifest.jsonl")
+            drive_sync.atomic_write_bytes(
+                manifest_path,
+                ("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in manifest_rows)).encode("utf-8"),
+                write_sha256=False,
+            )
+
+            eval_p11_rows = [
+                {"sample_id": "ev_0", "audio_path": wav_paths["eval_1"], "ref_text": "Tak for i dag"},
+                {"sample_id": "ev_1", "audio_path": wav_paths["eval_2"], "ref_text": "God weekend i Aarhus"},
+            ]
+            eval_p11_path = os.path.join(sync_dir, "a100_p15_eval_p11.jsonl")
+            drive_sync.atomic_write_bytes(
+                eval_p11_path,
+                ("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in eval_p11_rows)).encode("utf-8"),
+                write_sha256=True,
+            )
+
+            # Pre-populate Drive noisy JSONL with a DIFFERENT sample_id but matching clean_src (`done_refs` resume)
+            noisy_jsonl = os.path.join(sync_dir, "a100_p15_noisy_sources.jsonl")
+            with open(noisy_jsonl, "w", encoding="utf-8") as nf:
+                nf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "old_runtime_sid_999",
+                            "kind": "p11_asr_real",
+                            "noisy_src": "Jeg vil gerne ha en kop kaffe",
+                            "clean_src": "Jeg vil gerne have en kop kaffe",
+                            "src_lang": "da",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            def fake_sf_read(path: str) -> Tuple[np.ndarray, int]:
+                if path == wav_paths["long_45s"]:
+                    return np.zeros(45 * 16000, dtype=np.float32), 16000
+                return np.ones(2 * 16000, dtype=np.float32) * 0.05, 16000
+
+            batch_sizes_seen: List[int] = []
+            numpy_flags_seen: List[bool] = []
+            factory_threads_seen: List[int] = []
+            lock = threading.Lock()
+
+            class _FakeStream:
+                def __init__(self) -> None:
+                    self.result = type("R", (), {"text": ""})()
+
+                def accept_waveform(self, _sr: int, samples: Any) -> None:
+                    with lock:
+                        numpy_flags_seen.append(isinstance(samples, np.ndarray))
+
+            class _FakeRec:
+                def create_stream(self) -> _FakeStream:
+                    return _FakeStream()
+
+                def decode_streams(self, streams: List[_FakeStream]) -> None:
+                    with lock:
+                        batch_sizes_seen.append(len(streams))
+                    for st in streams:
+                        st.result.text = "Vi modes ved hovedbanegarden"
+
+            def fake_factory(n_threads: int) -> _FakeRec:
+                with lock:
+                    factory_threads_seen.append(n_threads)
+                return _FakeRec()
+
+            args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage", "a100_harvest_p11",
+                    "--sync-root", sync_dir,
+                    "--writer-id", "a100",
+                    "--audio-manifest-jsonl", manifest_path,
+                    "--eval-p11-jsonl", eval_p11_path,
+                    "--noisy-jsonl", noisy_jsonl,
+                    "--ocr-pairs-jsonl", os.path.join(sync_dir, "missing_ocr.jsonl"),
+                    "--asr-workers", "2",
+                    "--asr-batch-size", "2",
+                    "--max-asr-clip-sec", "35.0",
+                ]
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rep = p15.stage_a100_harvest_p11(
+                    args,
+                    recognizer_factory=fake_factory,
+                    sf_read_fn=fake_sf_read,
+                )
+
+            out_log = buf.getvalue()
+            self.assertIn("[P15 A100 harvest_p11] starting:", out_log)
+            self.assertIn("[P15 A100 harvest_p11] progress=", out_log)
+            self.assertEqual(len(factory_threads_seen), 2)
+            self.assertEqual(rep["skipped_long"], 1)
+            self.assertEqual(rep["new_written"], 3)
+            self.assertEqual(rep["eval_p11_transcribed"], 2)
+            self.assertEqual(rep["total"], 4)  # 1 prior resumed + 3 newly decoded
+            self.assertTrue(numpy_flags_seen and all(numpy_flags_seen), "Must pass np.ndarray without .tolist()")
+            self.assertGreaterEqual(max(batch_sizes_seen), 2)
+
+            noisy_rows, _ = drive_sync.load_resumable_jsonl(noisy_jsonl, repair_primary=False)
+            self.assertEqual(len(noisy_rows), 4)
+            clean_srcs = [r["clean_src"] for r in noisy_rows]
+            self.assertEqual(clean_srcs.count("Jeg vil gerne have en kop kaffe"), 1)
+            self.assertNotIn("Alt for langt lydklip skal springes over", clean_srcs)
+
+            eval_rows_after, _ = drive_sync.load_resumable_jsonl(eval_p11_path, repair_primary=False)
+            self.assertTrue(all(r.get("noisy_src") == "Vi modes ved hovedbanegarden" and r.get("clean_src") for r in eval_rows_after))
+
 
 class TestColabLaunchersAudit(unittest.TestCase):
     def test_launcher_static_fixes_torch_guard_drive_check_and_dry_run(self) -> None:
@@ -1245,6 +1380,42 @@ class TestColabLaunchersAudit(unittest.TestCase):
             g4_src = gf.read()
         self.assertIn("--attention-backend", g4_src)
         self.assertIn("TRITON_ATTN", g4_src)
+
+    def test_a100_launcher_skips_prepare_corpora_when_verified_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sync_dir = os.path.join(tmp, "drive_sync")
+            wav_dir = os.path.join(tmp, "p15_audio_wavs")
+            os.makedirs(sync_dir, exist_ok=True)
+            os.makedirs(wav_dir, exist_ok=True)
+
+            files = {
+                "clean_parallel_jsonl": os.path.join(sync_dir, "a100_p15_clean_parallel.jsonl"),
+                "ocr_pairs_jsonl": os.path.join(sync_dir, "a100_p15_ocr_pairs.jsonl"),
+                "eval_clean_jsonl": os.path.join(sync_dir, "a100_p15_eval_clean.jsonl"),
+                "eval_p11_jsonl": os.path.join(sync_dir, "a100_p15_eval_p11_coral.jsonl"),
+                "eval_p12_jsonl": os.path.join(sync_dir, "a100_p15_eval_p12_wild.jsonl"),
+                "audio_manifest_jsonl": os.path.join(tmp, "p15_audio_manifest.jsonl"),
+            }
+            for fp in files.values():
+                drive_sync.atomic_write_bytes(fp, b'{"ok":true}\n', write_sha256=True)
+
+            # Missing WAV -> False
+            self.assertFalse(colab_launch_a100.is_prepare_corpora_ready(drive_sync, **files, audio_wav_dir=wav_dir))
+
+            # Add WAV -> True
+            with open(os.path.join(wav_dir, "clip_000001.wav"), "wb") as wf:
+                wf.write(b"RIFF")
+            self.assertTrue(colab_launch_a100.is_prepare_corpora_ready(drive_sync, **files, audio_wav_dir=wav_dir))
+
+            # Missing/tampered .sha256 -> False
+            os.remove(files["audio_manifest_jsonl"] + ".sha256")
+            self.assertFalse(colab_launch_a100.is_prepare_corpora_ready(drive_sync, **files, audio_wav_dir=wav_dir))
+
+            # Verify --limit forwarding in a100 launcher source
+            with open(os.path.join(SCRIPT_DIR, "colab_launch_a100.py"), encoding="utf-8") as af:
+                a100_src = af.read()
+            self.assertIn("is_prepare_corpora_ready", a100_src)
+            self.assertIn('harvest_cmd.extend(["--limit", str(args.limit)])', a100_src)
 
 
 if __name__ == "__main__":
