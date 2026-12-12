@@ -1,0 +1,835 @@
+#!/usr/bin/env python3
+"""
+Offline CPU unit & contract test suite for DKApp Milestone P16 (Xiaomi-OCR-0 Danish OCR).
+Runs with zero GPUs, zero internet, and zero Google Drive required.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import pickle
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+from unittest import mock
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import colab_launch_p16_g4  # noqa: E402
+import p14_p15_drive_sync as ds  # noqa: E402
+import p16_g4_label_and_curate as p16_label  # noqa: E402
+import p16_g4_train_export_eval as p16_train  # noqa: E402
+import p16_ocr_common as p16  # noqa: E402
+import p16_prepare_ocr_dataset as p16_prep  # noqa: E402
+
+
+def _create_mini_p14_lexicon_db(db_path: str) -> None:
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE entries (
+            id INTEGER PRIMARY KEY,
+            lang TEXT NOT NULL,
+            lemma TEXT NOT NULL,
+            lemma_lower TEXT NOT NULL,
+            search_ascii TEXT NOT NULL,
+            pos TEXT NOT NULL,
+            freq_rank INTEGER DEFAULT 999999
+        );
+        CREATE TABLE inflections (
+            form_lower TEXT NOT NULL,
+            form_ascii TEXT NOT NULL,
+            lang TEXT NOT NULL,
+            entry_id INTEGER NOT NULL,
+            form TEXT,
+            PRIMARY KEY (form_lower, lang, entry_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX idx_entries_lang_lemma ON entries(lang, lemma_lower);
+        CREATE INDEX idx_entries_ascii ON entries(search_ascii, freq_rank);
+        CREATE INDEX idx_inflections_ascii ON inflections(form_ascii);
+        """
+    )
+    entries = [
+        (1, "da", "hørfrø", "hørfrø", "horfro", "noun", 400),
+        (2, "da", "tørret", "tørret", "torret", "adj", 450),
+        (3, "da", "miljø", "miljø", "miljo", "noun", 120),
+        (4, "da", "rugbrød", "rugbrød", "rugbrod", "noun", 180),
+        (5, "da", "gulerod", "gulerod", "gulerod", "noun", 300),
+        (6, "da", "sukker", "sukker", "sukker", "noun", 200),
+        (7, "da", "art", "art", "art", "noun", 250),
+        (8, "da", "cykel", "cykel", "cykel", "noun", 150),
+        (9, "da", "forbyde", "forbyde", "forbyde", "verb", 500),
+        (10, "da", "før", "før", "for", "adv", 30),
+        (11, "da", "tørt", "tørt", "tort", "adj", 600),
+        (12, "da", "børn", "børn", "born", "noun", 50),
+        (13, "da", "emballage", "emballage", "emballage", "noun", 700),
+        (14, "da", "københavn", "københavn", "kobenhavn", "noun", 80),
+        (15, "da", "århus", "århus", "aarhus", "noun", 90),
+        (16, "da", "familie", "familie", "familie", "noun", 110),
+    ]
+    cur.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", entries)
+    infls = [
+        ("arter", "arter", "da", 7, "arter"),
+        ("cykler", "cykler", "da", 8, "cykler"),
+        ("københavns", "kobenhavns", "da", 14, "københavns"),
+        ("rugbrødet", "rugbrodet", "da", 4, "rugbrødet"),
+        ("gulerødder", "gulerodder", "da", 5, "gulerødder"),
+    ]
+    cur.executemany("INSERT INTO inflections VALUES (?, ?, ?, ?, ?)", infls)
+    con.commit()
+    con.close()
+
+
+# ---------------------------------------------------------------------------
+# Lightweight NumPy-backed Torch / PEFT Simulation for Windows CPU Verification
+# ---------------------------------------------------------------------------
+
+class _FakeTensor:
+    def __init__(self, arr: np.ndarray, requires_grad: bool = False) -> None:
+        self.arr = np.array(arr, dtype=np.float32, copy=True)
+        self.requires_grad = requires_grad
+        self.device = "cpu"
+        self.dtype = np.float32
+
+    def numel(self) -> int:
+        return int(self.arr.size)
+
+    def detach(self) -> "_FakeTensor":
+        return _FakeTensor(self.arr, requires_grad=False)
+
+    def cpu(self) -> "_FakeTensor":
+        return self
+
+    def clone(self) -> "_FakeTensor":
+        return _FakeTensor(self.arr.copy(), requires_grad=self.requires_grad)
+
+    def float(self) -> "_FakeTensor":
+        return _FakeTensor(self.arr.astype(np.float32), requires_grad=self.requires_grad)
+
+    def contiguous(self) -> "_FakeTensor":
+        return self
+
+    def to(self, device: Any = None, dtype: Any = None) -> "_FakeTensor":
+        return _FakeTensor(self.arr, requires_grad=self.requires_grad)
+
+    def copy_(self, other: "_FakeTensor") -> "_FakeTensor":
+        self.arr[...] = other.arr
+        return self
+
+    def abs(self) -> "_FakeTensor":
+        return _FakeTensor(np.abs(self.arr))
+
+    def max(self) -> "_FakeTensor":
+        return _FakeTensor(np.array(float(np.max(self.arr)), dtype=np.float32))
+
+    def sum(self) -> "_FakeTensor":
+        return _FakeTensor(np.array(float(np.sum(self.arr)), dtype=np.float32))
+
+    def item(self) -> float:
+        return float(np.asarray(self.arr).reshape(-1)[0])
+
+    def __mul__(self, other: Any) -> "_FakeTensor":
+        ov = other.arr if isinstance(other, _FakeTensor) else other
+        return _FakeTensor(self.arr * ov)
+
+    def __sub__(self, other: Any) -> "_FakeTensor":
+        ov = other.arr if isinstance(other, _FakeTensor) else other
+        return _FakeTensor(self.arr - ov)
+
+
+class _FakeTorchMod:
+    @staticmethod
+    @contextlib.contextmanager
+    def no_grad():
+        yield
+
+    @staticmethod
+    def save(obj: Any, path: str) -> None:
+        with open(path, "wb") as wf:
+            pickle.dump(obj, wf)
+
+    @staticmethod
+    def load(path: str, map_location: Any = "cpu", weights_only: bool = False) -> Any:
+        with open(path, "rb") as rf:
+            return pickle.load(rf)
+
+
+class _FakeModule:
+    def __init__(self) -> None:
+        pass
+
+
+class _FakeXiaomiModel:
+    """Mimics HF Qwen3_5ForConditionalGeneration hierarchy (ViT blocks + visual.merger + LLM)."""
+
+    def __init__(self, seed: int = 7) -> None:
+        rng = np.random.default_rng(seed)
+        self._modules: Dict[str, Any] = {
+            "model.visual.patch_embed.proj": _FakeModule(),
+            "model.visual.blocks.0.attn.qkv": _FakeModule(),
+            "model.visual.merger.norm": _FakeModule(),
+            "model.visual.merger.linear_fc1": _FakeModule(),
+            "model.visual.merger.linear_fc2": _FakeModule(),
+            "model.language_model.layers.0.self_attn.q_proj": _FakeModule(),
+            "model.language_model.layers.0.mlp.down_proj": _FakeModule(),
+        }
+        self._params: Dict[str, _FakeTensor] = {
+            "model.visual.patch_embed.proj.weight": _FakeTensor(rng.normal(0, 0.1, (4, 4))),
+            "model.visual.pos_embed.weight": _FakeTensor(rng.normal(0, 0.1, (4, 4))),
+            "model.visual.blocks.0.attn.qkv.weight": _FakeTensor(rng.normal(0, 0.1, (4, 4))),
+            "model.visual.merger.norm.weight": _FakeTensor(np.ones((4,), dtype=np.float32)),
+            "model.visual.merger.linear_fc1.weight": _FakeTensor(rng.normal(0, 0.2, (4, 4))),
+            "model.visual.merger.linear_fc2.weight": _FakeTensor(rng.normal(0, 0.2, (4, 4))),
+            "model.language_model.layers.0.self_attn.q_proj.weight": _FakeTensor(rng.normal(0, 0.1, (4, 4))),
+            "model.language_model.layers.0.mlp.down_proj.weight": _FakeTensor(rng.normal(0, 0.1, (4, 4))),
+        }
+
+    def named_modules(self):
+        return list(self._modules.items())
+
+    def named_parameters(self):
+        return list(self._params.items())
+
+    def state_dict(self) -> Dict[str, _FakeTensor]:
+        return {k: v.clone() for k, v in self._params.items()}
+
+    def save_pretrained(self, out_dir: str) -> None:
+        os.makedirs(out_dir, exist_ok=True)
+        _FakeTorchMod.save(self.state_dict(), os.path.join(out_dir, "merged_state.pt"))
+
+
+class _FakePeftXiaomiModel:
+    """
+    Mimics PEFT PeftModel wrapping `_FakeXiaomiModel`:
+    - Wraps params under `base_model.model.*`, injects `lora_A`/`lora_B` on LLM linears,
+    - `save_pretrained` saves ONLY `lora_` weights (simulating PEFT dropping non-LoRA visual.merger!),
+    - `merge_and_unload()` intentionally returns a fresh `_FakeXiaomiModel` whose `visual.merger`
+      stays at PRETRAINED INIT weights unless caller explicitly restores trained `visual.merger`!
+    """
+
+    def __init__(self, base: _FakeXiaomiModel) -> None:
+        self._init_snapshot = base.state_dict()
+        self._params: Dict[str, _FakeTensor] = {}
+        for k, v in base.named_parameters():
+            self._params[f"base_model.model.{k}"] = v
+        # Add LLM LoRA adapters (excluded from visual.*)
+        self._params["base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.default.weight"] = _FakeTensor(
+            np.full((2, 4), 0.05, dtype=np.float32)
+        )
+        self._params["base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.default.weight"] = _FakeTensor(
+            np.full((4, 2), 0.02, dtype=np.float32)
+        )
+
+    def named_parameters(self):
+        return list(self._params.items())
+
+    def state_dict(self):
+        return {k: v.clone() for k, v in self._params.items()}
+
+    def save_pretrained(self, out_dir: str) -> None:
+        os.makedirs(out_dir, exist_ok=True)
+        lora_only = {k: v.clone() for k, v in self._params.items() if "lora_" in k}
+        _FakeTorchMod.save(lora_only, os.path.join(out_dir, "adapter_model.pt"))
+
+    def load_adapter(self, out_dir: str, adapter_name: str = "default", is_trainable: bool = True) -> None:
+        loaded = _FakeTorchMod.load(os.path.join(out_dir, "adapter_model.pt"))
+        for k, v in loaded.items():
+            if k in self._params:
+                self._params[k].copy_(v)
+
+    def merge_and_unload(self) -> _FakeXiaomiModel:
+        # Deliberately revert base to initial pretrained weights + delta LLM LoRA
+        # to prove merge_and_save_p16_hf_model protects visual.merger against PEFT revert!
+        fresh = _FakeXiaomiModel(seed=7)
+        for k, t in self._init_snapshot.items():
+            fresh._params[k].copy_(t)
+        return fresh
+
+
+class P16OcrPipelineTests(unittest.TestCase):
+
+    def test_on_device_prompt_resize_and_cleaning(self) -> None:
+        prompt = p16.build_xiaomi_mtmd_prompt("<__media__>")
+        self.assertEqual(
+            prompt,
+            "<|im_start|>user\n<__media__>Extract the text in the image.<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        )
+        hf_pref = p16.build_xiaomi_hf_train_prefix()
+        self.assertIn("<|vision_start|><|image_pad|><|vision_end|>Extract the text in the image.", hf_pref)
+
+        img = Image.new("RGB", (2400, 1350), (240, 240, 240))
+        scaled = p16.resize_for_xiaomi_ocr(img, max_long_edge=1008, align=28)
+        self.assertLessEqual(max(scaled.size), 1008)
+        self.assertEqual(scaled.width % 28, 0)
+        self.assertEqual(scaled.height % 28, 0)
+
+        dirty = "<|channel>thought\nplanning...\n<channel|>### **Aarhus Kommune**\n\n| Dato | Pris |\n| --- | --- |\n| 12.12 | 24,95 kr. |\ngule-\nrødder\n<|im_end|>"
+        cleaned = p16.strip_teacher_markdown(dirty)
+        self.assertNotIn("thought", cleaned)
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("###", cleaned)
+        self.assertNotIn("| --- |", cleaned)
+        self.assertIn("gulerødder", cleaned)
+        self.assertIn("12.12 24,95 kr.", cleaned)
+
+        self.assertTrue(p16.detect_repetition_loop("P " * 30))
+        self.assertTrue(p16.detect_repetition_loop("abcdef " * 12))
+        self.assertFalse(p16.detect_repetition_loop("100 g: Energi 850 kJ\nFedt 2,5 g\nProtein 8,0 g\nSalt 1,1 g"))
+
+    def test_phash64_and_zero_leakage_gate(self) -> None:
+        img_a = Image.new("RGB", (480, 360), (245, 240, 220))
+        d = ImageDraw.Draw(img_a)
+        d.rectangle([40, 40, 200, 120], fill=(20, 30, 50))
+        d.ellipse([240, 140, 420, 300], fill=(160, 40, 40))
+
+        buf = io.BytesIO()
+        img_a.save(buf, format="JPEG", quality=75)
+        buf.seek(0)
+        img_a_recomp = Image.open(buf)
+
+        h1 = p16.compute_phash64(img_a)
+        h2 = p16.compute_phash64(img_a_recomp)
+        self.assertEqual(len(h1), 16)
+        self.assertLessEqual(p16.phash_hamming_distance(h1, h2), 4)
+
+        with self.assertRaises(RuntimeError):
+            p16.assert_zero_eval_leakage({"t1": h1}, {"e1": h2}, max_hamming=10)
+
+        # Distinct pattern should pass
+        img_b = Image.new("RGB", (480, 360), (30, 40, 60))
+        db = ImageDraw.Draw(img_b)
+        for y in range(20, 340, 32):
+            db.line([20, y, 460, y], fill=(240, 240, 120), width=6)
+        h3 = p16.compute_phash64(img_b)
+        # Ensure h3 bit-flipped distance > 10 for strict determinism check
+        h3_far = f"{(int(h1, 16) ^ 0xFFFFFFFF0000FFFF):016x}"
+        rep = p16.assert_zero_eval_leakage({"t1": h3_far}, {"e1": h1}, max_hamming=10)
+        self.assertEqual(rep["collisions"], 0)
+        self.assertGreater(rep["min_observed_hamming"], 10)
+
+    def test_openfoodfacts_column_pruned_streaming(self) -> None:
+        """Requirement #2: verifies food.parquet ONLY requests minimal pruned columns and streams batches."""
+        captured_calls: Dict[str, Any] = {"columns": None, "batch_sizes": [], "read_called": False}
+
+        class _FakeBatch:
+            def __init__(self, rows: List[Dict[str, Any]]) -> None:
+                self._rows = rows
+
+            def to_pylist(self) -> List[Dict[str, Any]]:
+                return self._rows
+
+        class _FakeSchema:
+            names = [
+                *p16_prep.OFF_REQUIRED_COLUMNS,
+                "nutriments",
+                "additives_tags",
+                "categories_tags",
+                "traces_tags",
+                "stores",
+                "brands",
+                "emb_codes",
+                "nova_group",
+                "ecoscore_score",
+                "packaging_text",
+                "states_tags",
+            ]
+
+        full_rows = [
+            {
+                "code": "5701205009731",
+                "countries_tags": ["en:denmark", "en:sweden"],
+                "images": [
+                    {"key": "front_da", "imgid": 2, "rev": 10},
+                    {"key": "ingredients_da", "imgid": 5, "rev": 17},
+                ],
+                "ingredients_text": [
+                    {"lang": "sv", "text": "Vatten, rågmjöl"},
+                    {"lang": "da", "text": "Vand, fuldkornsrugmel, hørfrø 5%"},
+                ],
+                "product_name": [{"lang": "da", "text": "Økologisk Rugbrød"}],
+                "lang": "da",
+                "nutriments": {"huge_blob": True},
+            },
+            {
+                "code": "3017620422003",
+                "countries_tags": ["en:france"],  # Must be filtered out
+                "images": [{"key": "front_fr", "imgid": 1, "rev": 3}],
+                "ingredients_text": [{"lang": "fr", "text": "Sucre"}],
+                "product_name": [{"lang": "fr", "text": "Chocolat"}],
+                "lang": "fr",
+                "nutriments": {"huge_blob": True},
+            },
+        ]
+
+        class _FakeParquetFile:
+            schema_arrow = _FakeSchema()
+
+            def read(self, *args: Any, **kwargs: Any) -> Any:
+                captured_calls["read_called"] = True
+                raise AssertionError("Full Parquet read() must NEVER be called!")
+
+            def iter_batches(self, batch_size: int = 4096, columns: Optional[Sequence[str]] = None) -> Any:
+                captured_calls["batch_sizes"].append(batch_size)
+                captured_calls["columns"] = list(columns or [])
+                pruned = [{c: row.get(c) for c in (columns or [])} for row in full_rows]
+                yield _FakeBatch(pruned[:1])
+                yield _FakeBatch(pruned[1:])
+
+        records = list(
+            p16_prep.iter_openfoodfacts_danish_records(
+                "mock://food.parquet",
+                batch_size=1,
+                parquet_file_factory=lambda _src: _FakeParquetFile(),
+            )
+        )
+        self.assertFalse(captured_calls["read_called"])
+        self.assertEqual(captured_calls["columns"], list(p16_prep.OFF_REQUIRED_COLUMNS))
+        self.assertNotIn("nutriments", captured_calls["columns"])
+        self.assertNotIn("additives_tags", captured_calls["columns"])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["image_key"], "ingredients_da")
+        self.assertEqual(
+            records[0]["url"],
+            "https://images.openfoodfacts.org/images/products/570/120/500/9731/ingredients_da.17.full.jpg",
+        )
+        self.assertIn("hørfrø", records[0]["ingredients_text_da"])
+
+    def test_synthetic_hard_cases_and_mock_tar_prep(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "dk_lexicon_full_p14.db")
+            _create_mini_p14_lexicon_db(db_path)
+            sync_root = os.path.join(tmp, "dkapp_p16_ocr_real")
+            work_dir = os.path.join(tmp, "work")
+            summary = p16_prep.run_prepare_dataset(
+                p16_prep.parse_args(
+                    [
+                        "--sync-root",
+                        sync_root,
+                        "--work-dir",
+                        work_dir,
+                        "--db-path",
+                        db_path,
+                        "--mock-offline",
+                        "--limit",
+                        "8",
+                    ]
+                )
+            )
+            self.assertEqual(summary["leakage_gate"]["collisions"], 0)
+            for fname in ("eval_p16_wild.tar", "p16_train_real.tar", "p16_train_synth.tar", "eval_p16_gt.json", "p16_train_manifest.jsonl"):
+                fp = os.path.join(sync_root, fname)
+                self.assertTrue(os.path.isfile(fp), f"Missing {fp}")
+                self.assertTrue(ds.verify_artifact_sha256(fp), f"Bad sha256 sidecar for {fp}")
+            # --limit > 0 MUST NOT write stage0 full done flag
+            self.assertFalse(os.path.isfile(os.path.join(sync_root, "p16_stage0_prep_done.json")))
+
+            # Run full (--limit 0) with --mock-offline -> done flag written
+            p16_prep.run_prepare_dataset(
+                p16_prep.parse_args(
+                    [
+                        "--sync-root",
+                        sync_root,
+                        "--work-dir",
+                        work_dir,
+                        "--db-path",
+                        db_path,
+                        "--mock-offline",
+                    ]
+                )
+            )
+            self.assertTrue(os.path.isfile(os.path.join(sync_root, "p16_stage0_prep_done.json")))
+
+    def test_three_way_consensus_and_hard_example_mining(self) -> None:
+        train_manifest = [
+            # Real Tier A: Qwen + Gemma agree, Xiaomi dropped ø -> hørfrø
+            {
+                "sample_id": "off_hard",
+                "rel_path": "train_real/off_hard.jpg",
+                "source": "openfoodfacts_da",
+                "off_ingredients_hint": "hørfrø rugbrød",
+            },
+            # Real Tier B: clean agreement
+            {
+                "sample_id": "wiki_easy",
+                "rel_path": "train_real/wiki_easy.jpg",
+                "source": "wikimedia_da",
+            },
+            # Rejected hallucination/disagreement
+            {
+                "sample_id": "off_noise",
+                "rel_path": "train_real/off_noise.jpg",
+                "source": "openfoodfacts_da",
+            },
+            # Exact synthetic GT
+            {
+                "sample_id": "synth_1",
+                "rel_path": "train_synth/synth_1.jpg",
+                "source": "synthetic_hard",
+                "exact_gt": "Afgang København H kl. 07:15 · Brøndbyøster",
+            },
+            # General replay pool
+            *[
+                {"sample_id": f"rp_{i}", "rel_path": f"train_real/rp_{i}.jpg", "source": "general_replay"}
+                for i in range(6)
+            ],
+        ]
+        eval_rows = [
+            {
+                "sample_id": "wild_01",
+                "scene_group": "p12_orig_7",
+                "gt_immutable": True,
+                "ground_truth": "ORIGINAL P12 HUMAN GT",
+                "hard_target_terms": ["ORIGINAL"],
+                "danish_aeoa_words": [],
+            },
+            {
+                "sample_id": "ext_da_01",
+                "scene_group": "p16_ext_da",
+                "gt_immutable": False,
+                "ground_truth": "",
+                "off_ingredients_hint": "hørfrø rugbrød",
+            },
+        ]
+        xiaomi_by_id = {
+            "off_hard": {"text": "Ingredienser: horfro, rugbrod, salt."},
+            "wiki_easy": {"text": "Aarhus Kommune · Pas på børn"},
+            "off_noise": {"text": "P P P P P P P P P P P P P P P P P P"},
+            **{f"rp_{i}": {"text": f"Receipt #{i} Total 12.50 USD"} for i in range(6)},
+        }
+        qwen_by_id = {
+            "off_hard": {"text": "**Ingredienser**: hørfrø, rugbrød, salt."},
+            "wiki_easy": {"text": "Aarhus Kommune · Pas på børn"},
+            "off_noise": {"text": "Completely unrelated text abc"},
+            "ext_da_01": {"text": "Økologisk rugbrød med hørfrø"},
+        }
+        gemma_by_id = {
+            "off_hard": {"text": "Ingredienser: hørfrø, rugbrød, salt."},
+            "wiki_easy": {"text": "Aarhus Kommune · Pas på børn"},
+            "off_noise": {"text": "Another long hallucinated paragraph about nothing similar"},
+            "ext_da_01": {"text": "Økologisk rugbrød med hørfrø"},
+        }
+
+        locked_eval, curated_train, stats = p16_label.curate_p16_dataset(
+            train_manifest_rows=train_manifest,
+            eval_gt_rows=eval_rows,
+            xiaomi_by_id=xiaomi_by_id,
+            qwen_by_id=qwen_by_id,
+            gemma_by_id=gemma_by_id,
+            target_replay_ratio=0.20,
+        )
+        by_eval = {r["sample_id"]: r for r in locked_eval}
+        self.assertEqual(by_eval["wild_01"]["ground_truth"], "ORIGINAL P12 HUMAN GT")
+        self.assertEqual(by_eval["ext_da_01"]["ground_truth"], "Økologisk rugbrød med hørfrø")
+        self.assertIn("hørfrø", by_eval["ext_da_01"]["danish_aeoa_words"])
+
+        hard_hits = [r for r in curated_train if r.get("base_sample_id") == "off_hard"]
+        self.assertEqual(len(hard_hits), 2, "Tier A hard example must be upweighted 2x")
+        self.assertEqual(hard_hits[0]["tier"], "hard_disagreement")
+        self.assertEqual(stats["real_rejected"], 1)
+        self.assertGreater(stats["general_replay_selected"], 0)
+        self.assertLessEqual(abs(stats["replay_fraction"] - 0.20), 0.12)
+
+    def test_visual_merger_persistence_checkpoint_resume_and_merge(self) -> None:
+        """
+        Requirement #1: verifies ViT backbone freeze, 0.15x merger LR, preemption checkpoint
+        saving/reloading `visual.merger` weights bit-for-bit, and `merge_and_save_p16_hf_model`
+        preserving trained `visual.merger` weights even when `merge_and_unload()` reverts base tensors!
+        """
+        fake_torch = _FakeTorchMod()
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            base = _FakeXiaomiModel(seed=7)
+            init_merger = p16_train.extract_visual_merger_state_dict(base)
+
+            wrapped, param_groups, report = p16_train.configure_xiaomi_trainable_params(
+                base,
+                llm_lr=1e-4,
+                merger_lr_ratio=0.15,
+                peft_wrapper_fn=lambda m: _FakePeftXiaomiModel(m),
+            )
+            self.assertEqual(report["vit_backbone_trainable_params"], 0)
+            self.assertAlmostEqual(param_groups[0]["lr"], 1e-4)
+            self.assertAlmostEqual(param_groups[1]["lr"], 1.5e-5)
+
+            # Verify ViT backbone truly frozen
+            for name, p in wrapped.named_parameters():
+                if p16_train.is_vit_backbone_param(name):
+                    self.assertFalse(p.requires_grad, f"ViT backbone leaked requires_grad: {name}")
+
+            # Reject out-of-range merger LR ratios outside 1/10..1/5
+            with self.assertRaises(ValueError):
+                p16_train.configure_xiaomi_trainable_params(
+                    _FakeXiaomiModel(seed=7), llm_lr=1e-4, merger_lr_ratio=0.50,
+                    peft_wrapper_fn=lambda m: _FakePeftXiaomiModel(m),
+                )
+
+            # Simulate optimizer step mutating BOTH LLM LoRA and visual.merger
+            for grp in param_groups:
+                for p in grp["params"]:
+                    p.arr += 0.25
+            trained_merger = p16_train.extract_visual_merger_state_dict(wrapped)
+            _, delta_l2 = p16_train.compute_merger_l2_and_delta(trained_merger, init_merger)
+            self.assertGreater(delta_l2 or 0.0, 0.5)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ckpt_root = os.path.join(tmp, "checkpoints")
+                ckpt_dir = p16_train.save_p16_preemption_checkpoint(
+                    wrapped,
+                    None,
+                    None,
+                    global_step=150,
+                    epoch=0,
+                    checkpoints_root=ckpt_root,
+                    initial_merger_state=init_merger,
+                )
+                self.assertTrue(
+                    os.path.isfile(os.path.join(ckpt_dir, "visual_merger.pt"))
+                    or os.path.isfile(os.path.join(ckpt_dir, "visual_merger.safetensors"))
+                )
+
+                # Create a fresh pretrained model & verify resume restores visual.merger bit-for-bit
+                fresh_wrapped, _, _ = p16_train.configure_xiaomi_trainable_params(
+                    _FakeXiaomiModel(seed=7),
+                    llm_lr=1e-4,
+                    merger_lr_ratio=0.15,
+                    peft_wrapper_fn=lambda m: _FakePeftXiaomiModel(m),
+                )
+                resumed = p16_train.load_p16_preemption_checkpoint(fresh_wrapped, None, None, ckpt_dir)
+                self.assertEqual(resumed["global_step"], 150)
+                restored_merger = p16_train.extract_visual_merger_state_dict(fresh_wrapped)
+                for k, tv in trained_merger.items():
+                    self.assertTrue(
+                        np.allclose(restored_merger[k].arr, tv.arr),
+                        f"Resumed visual.merger tensor mismatch for {k}",
+                    )
+
+                # Verify merge_and_save_p16_hf_model preserves trained visual.merger even though
+                # _FakePeftXiaomiModel.merge_and_unload() resets base tensors back to seed=7!
+                merged_dir = os.path.join(tmp, "merged_hf")
+                manifest = p16_train.merge_and_save_p16_hf_model(
+                    fresh_wrapped,
+                    None,
+                    merged_dir,
+                    initial_merger_state=init_merger,
+                    require_nonzero_merger_delta=True,
+                )
+                self.assertGreater(manifest["visual_merger_delta_l2_from_init"], 0.5)
+                saved_merged = _FakeTorchMod.load(os.path.join(merged_dir, "merged_state.pt"))
+                for ck, tv in trained_merger.items():
+                    full_k = f"model.{ck}"
+                    self.assertIn(full_k, saved_merged)
+                    self.assertTrue(
+                        np.allclose(saved_merged[full_k].arr, tv.arr),
+                        f"Merged HF reverted visual.merger tensor {full_k}!",
+                    )
+
+    def test_sft_loss_masking_alignment(self) -> None:
+        # Tokens: [prompt(0..4)=10..14] + [answer(5..7)=101,102,151645] + [pad(8)=151643]
+        input_ids = [10, 11, 12, 13, 14, 101, 102, 151645, 151643]
+        labels = p16_train.build_ocr_sft_labels(input_ids, prompt_len=5, pad_token_id=151643)
+        self.assertEqual(labels, [-100, -100, -100, -100, -100, 101, 102, 151645, -100])
+
+    def test_p12_roi_and_lexicon_snapper_mirror(self) -> None:
+        # 1) Uniform medium text canvas -> 0 micro ROIs
+        uniform = Image.new("RGB", (500, 320), (242, 238, 224))
+        du = ImageDraw.Draw(uniform)
+        for y in range(40, 280, 30):
+            for x in range(40, 420, 22):
+                du.rectangle([x, y, x + 12, y + 20], fill=(24, 24, 28))
+        self.assertEqual(p16.detect_edge_micro_text_rois_py(uniform), [])
+
+        # 2) Multi-scale canvas (50px bold main chars + 8px footer micro chars) -> detects FOOTER ROI
+        ms_img = Image.new("RGB", (600, 460), (246, 222, 76))
+        dm = ImageDraw.Draw(ms_img)
+        for y in (120, 195):
+            for x in range(60, 520, 34):
+                dm.rectangle([x, y, x + 18, y + 48], fill=(18, 18, 22))
+        for x in range(80, 440, 11):
+            dm.rectangle([x, 380, x + 6, y_bot := 388], fill=(42, 40, 36))
+        rois = p16.detect_edge_micro_text_rois_py(ms_img)
+        self.assertTrue(any(r["zone"] == "FOOTER" for r in rois), f"Expected FOOTER ROI, got {rois}")
+
+        # 3) Lexicon snapper 5-guard verification
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "dk.db")
+            _create_mini_p14_lexicon_db(db_path)
+            snap = p16.DanishOcrLexiconSnapperPy(db_path)
+            try:
+                sample = (
+                    "Ingredienser: horfro, terret rugbrød i Miljo.\n"
+                    "Bedst for (uåbnet): 12.12.2027. Opbevaring: Tort.\n"
+                    "sukkerarter 5 g · naturogmiljo@aarhus.dk\n"
+                    "Zutaten: Wasser, Roggenkörner 25%, trocken.\n"
+                    "BE CAREFUL! The stags are rutting and can be aggressive."
+                )
+                snapped, changes = snap.snap_document(sample)
+                self.assertIn("hørfrø", snapped)
+                self.assertIn("tørret", snapped)
+                self.assertIn("Miljø", snapped)
+                self.assertIn("Bedst før", snapped)
+                self.assertIn("Opbevaring: Tørt", snapped)
+                self.assertIn("sukkerarter", snapped)
+                self.assertIn("naturogmiljo@aarhus.dk", snapped)
+                self.assertIn("Zutaten: Wasser, Roggenkörner 25%, trocken.", snapped)
+                self.assertIn("BE CAREFUL! The stags are rutting and can be aggressive.", snapped)
+                self.assertGreater(len(changes), 0)
+            finally:
+                snap.close()
+
+    def test_eval_ab_four_promotion_gates(self) -> None:
+        def _mk(cer7: float, cer_ext: float, cer_ez: float, aeoa: float, term: float, loops: int = 0) -> Dict[str, Any]:
+            return {
+                "total_loops": loops,
+                "groups": {
+                    "p12_orig_7": {"mean_cer": cer7, "mean_danish_aeoa_acc": aeoa, "mean_hard_term_recall": term},
+                    "p16_ext_da": {"mean_cer": cer_ext, "mean_danish_aeoa_acc": aeoa, "mean_hard_term_recall": term},
+                    "all_da": {"mean_cer": (cer7 + cer_ext) / 2.0, "mean_danish_aeoa_acc": aeoa, "mean_hard_term_recall": term},
+                    "anti_reg_en_zh": {"mean_cer": cer_ez},
+                },
+            }
+
+        summary = {
+            "p12_base_q8_0": {
+                "raw_1008px": _mk(0.11, 0.14, 0.02, 0.84, 0.85, 0),
+                "p12_roi_plus_lexicon": _mk(0.05, 0.09, 0.02, 0.90, 0.88, 0),
+            },
+            "p16_cand_q8_0": {
+                "raw_1008px": _mk(0.06, 0.07, 0.022, 0.94, 0.93, 0),
+                "p12_roi_plus_lexicon": _mk(0.03, 0.05, 0.022, 0.96, 0.95, 0),
+            },
+        }
+        pass_rep = p16_train.evaluate_promotion_gates(summary, hf_gguf_parity_cer=0.008)
+        self.assertTrue(pass_rep["PROMOTE"])
+
+        # Gate 2: loop > 0
+        s_loop = json.loads(json.dumps(summary))
+        s_loop["p16_cand_q8_0"]["raw_1008px"]["total_loops"] = 1
+        self.assertFalse(p16_train.evaluate_promotion_gates(s_loop, 0.008)["PROMOTE"])
+
+        # Gate 3: EN/ZH degradation > 0.5%
+        s_ez = json.loads(json.dumps(summary))
+        s_ez["p16_cand_q8_0"]["raw_1008px"]["groups"]["anti_reg_en_zh"]["mean_cer"] = 0.030
+        self.assertFalse(p16_train.evaluate_promotion_gates(s_ez, 0.008)["PROMOTE"])
+
+        # Gate 4: HF vs GGUF parity > 1.5%
+        self.assertFalse(p16_train.evaluate_promotion_gates(summary, 0.020)["PROMOTE"])
+
+        # Gate 1: Danish ext CER regresses
+        s_da = json.loads(json.dumps(summary))
+        s_da["p16_cand_q8_0"]["raw_1008px"]["groups"]["p16_ext_da"]["mean_cer"] = 0.16
+        self.assertFalse(p16_train.evaluate_promotion_gates(s_da, 0.008)["PROMOTE"])
+
+    def test_colab_launcher_dry_run_and_isolation(self) -> None:
+        # 1. Valid dry-run
+        self.assertEqual(colab_launch_p16_g4.main(["--dry-run"]), 0)
+
+        # 2. Subprocess CLI dry-run
+        proc = subprocess.run(
+            [sys.executable, os.path.join(SCRIPT_DIR, "colab_launch_p16_g4.py"), "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("stage0_prepare", proc.stdout)
+        self.assertIn("stage5_eval_ab", proc.stdout)
+
+        # 3. Hard isolation refusal on P14/P15 or P12 directories
+        with self.assertRaises(ValueError):
+            colab_launch_p16_g4.main(["--sync-root", "/content/drive/MyDrive/dkapp_p14_p15_sync", "--dry-run"])
+        with self.assertRaises(ValueError):
+            colab_launch_p16_g4.main(["--sync-root", "/content/drive/MyDrive/dkapp_p12_ocr", "--dry-run"])
+
+    def test_wikimedia_recursive_allowlist_and_svg_diagram_exclusion(self) -> None:
+        expected_top8 = (
+            "Bus_stop_signs_in_Denmark",
+            "Movia",
+            "Parking_signs_in_Denmark",
+            "Informational_road_signs_in_Denmark",
+            "Street_signs_in_Denmark",
+            "City_limit_signs_in_Denmark",
+            "Road_signs_in_Copenhagen",
+            "Plaques_in_Denmark",
+        )
+        self.assertEqual(p16_prep.WIKIMEDIA_CATEGORIES_DA[:8], expected_top8)
+        self.assertTrue(p16_prep.is_excluded_wikimedia_category("Category:Diagrams_of_parking_signs_in_Denmark"))
+        self.assertTrue(p16_prep.is_excluded_wikimedia_category("SVG_road_signs_in_Denmark"))
+        self.assertFalse(p16_prep.is_excluded_wikimedia_category("Category:Movia_bus_stops"))
+
+        queried_titles: List[str] = []
+
+        def _mock_wiki_api(params: Dict[str, Any]) -> Dict[str, Any]:
+            if params.get("list") == "categorymembers" and params.get("cmtype") == "subcat":
+                cmtitle = str(params.get("cmtitle") or "")
+                if cmtitle == "Category:Movia":
+                    return {
+                        "query": {
+                            "categorymembers": [
+                                {"title": "Category:Movia_bus_stops"},
+                                {"title": "Category:Diagrams_of_parking_signs_in_Denmark"},
+                                {"title": "Category:SVG_road_signs_in_Denmark"},
+                            ]
+                        }
+                    }
+                return {"query": {"categorymembers": []}}
+
+            gcm = str(params.get("gcmtitle") or "")
+            queried_titles.append(gcm)
+            if gcm == "Category:Movia":
+                return {
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "title": "File:Movia_stop_01.jpg",
+                                "imageinfo": [{"thumburl": "https://upload.wikimedia.org/a/Movia_stop_01.jpg", "mime": "image/jpeg", "width": 1200, "height": 900}],
+                            },
+                            "2": {
+                                "title": "File:Danish_sign_vector.svg",
+                                "imageinfo": [{"thumburl": "https://upload.wikimedia.org/b/Danish_sign_vector.svg.png", "mime": "image/svg+xml", "width": 1200, "height": 900}],
+                            },
+                            "3": {
+                                "title": "File:Parking_diagram.SVG",
+                                "imageinfo": [{"url": "https://upload.wikimedia.org/c/Parking_diagram.SVG", "mime": "image/png", "width": 1200, "height": 900}],
+                            },
+                        }
+                    }
+                }
+            if gcm == "Category:Movia_bus_stops":
+                return {
+                    "query": {
+                        "pages": {
+                            "4": {
+                                "title": "File:Stop_Copenhagen.JPG",
+                                "imageinfo": [{"thumburl": "https://upload.wikimedia.org/d/Stop_Copenhagen.JPG", "mime": "image/jpeg", "width": 1000, "height": 800}],
+                            }
+                        }
+                    }
+                }
+            return {"query": {"pages": {}}}
+
+        cands = p16_prep.fetch_wikimedia_candidates(
+            categories=("Movia",),
+            max_depth=2,
+            api_get_json_fn=_mock_wiki_api,
+        )
+        titles = [c["title"] for c in cands]
+        self.assertEqual(titles, ["File:Movia_stop_01.jpg", "File:Stop_Copenhagen.JPG"])
+        self.assertNotIn("Category:Diagrams_of_parking_signs_in_Denmark", queried_titles)
+        self.assertNotIn("Category:SVG_road_signs_in_Denmark", queried_titles)
+        self.assertTrue(all(".svg" not in c["url"].lower() for c in cands))
+
+
+if __name__ == "__main__":
+    unittest.main()

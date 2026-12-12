@@ -43,3 +43,6 @@ dkapp_p11_asr_pianissimo_large/
 # P12 离线视觉 OCR 模型暂存目录
 dkapp_p12_ocr/
 models_staging/ocr_xiaomi_0.8b/
+
+# P16 丹麦语实拍视觉 OCR 暂存与数据包目录
+dkapp_p16_ocr_real/
