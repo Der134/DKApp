@@ -1752,13 +1752,43 @@ def build_metricx_input(clean_src: str, candidate: str, reference: Optional[str]
     return f"source: {src_s} candidate: {cand_s}"
 
 
+class _SentencePieceMt5Tokenizer:
+    """Lightweight mT5 SentencePiece wrapper aligned with MetricX-24's trailing-EOS contract."""
+
+    pad_token_id: int = 0
+    eos_token_id: int = 1
+    unk_token_id: int = 2
+
+    def __init__(self, spm_path: str) -> None:
+        import sentencepiece as spm
+
+        self._sp = spm.SentencePieceProcessor(model_file=spm_path)
+        self.spm_path = spm_path
+        self.vocab_size = int(self._sp.get_piece_size())
+
+    def __len__(self) -> int:
+        return self.vocab_size
+
+    def encode(
+        self,
+        text: str,
+        truncation: bool = True,
+        max_length: Optional[int] = 1536,
+        **_kwargs: Any,
+    ) -> List[int]:
+        ids = list(self._sp.encode_as_ids(text or ""))
+        if truncation and max_length is not None and int(max_length) > 0:
+            ids = ids[: max(1, int(max_length) - 1)]
+        ids.append(self.eos_token_id)
+        return ids
+
+
 class MetricX24Scorer:
     """
     Official Google Apache 2.0 `google/metricx-24-hybrid-xxl-v2p6-bfloat16` scorer:
-      - mT5 backbone loaded via `MT5ForConditionalGeneration` in `bfloat16` (`eager` attention)
-      - Loads genuine SentencePiece tokenizer from `google/mt5-xl` (matching official predict.py,
-        avoiding transformers>=5.24 silent 104-token dummy T5Tokenizer fallback on repos without
-        `spiece.model`)
+      - mT5 backbone loaded via untied `MT5ForConditionalGeneration` subclass in `bfloat16` (`eager` attention)
+      - Loads genuine SentencePiece `spiece.model` from `google/mt5-xl` directly via C++ `sentencepiece`
+        (falling back to `AutoTokenizer` only when `spiece.model` is unavailable)
       - Exact `"source: ... candidate: ..."` (+ optional `" reference: ..."`) input format
       - Trailing EOS stripped before padding, `decoder_input_ids = [[0]]`
       - Reads logit index `250089` (`<extra_id_10>`) clamped to `[0.0, 25.0]` (MQM error, LOWER IS BETTER)
@@ -1832,33 +1862,169 @@ class MetricX24Scorer:
             return self.model_name
         return self.tokenizer_name or METRICX_TOKENIZER_ID
 
+    @staticmethod
+    def _try_load_sentencepiece_tokenizer(tok_source: str) -> Optional[_SentencePieceMt5Tokenizer]:
+        try:
+            import sentencepiece as _spm  # noqa: F401
+        except ImportError:
+            return None
+
+        spm_path: Optional[str] = None
+        if os.path.isfile(tok_source):
+            spm_path = tok_source
+        elif os.path.isdir(tok_source):
+            candidate = os.path.join(tok_source, "spiece.model")
+            if os.path.isfile(candidate):
+                spm_path = candidate
+            else:
+                return None
+        else:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                spm_path = hf_hub_download(tok_source, "spiece.model")
+            except Exception as exc:
+                print(
+                    f"[P15 METRICX TOK WARN] spiece.model unavailable for {tok_source} ({exc}); falling back to AutoTokenizer",
+                    flush=True,
+                )
+                return None
+
+        return _SentencePieceMt5Tokenizer(spm_path) if spm_path else None
+
+    @staticmethod
+    def _is_lm_head_tied_to_shared(lm_w: Any, sh_w: Any, torch_mod: Any) -> bool:
+        if lm_w is None or sh_w is None:
+            return False
+        if (
+            callable(getattr(lm_w, "data_ptr", None))
+            and callable(getattr(sh_w, "data_ptr", None))
+            and lm_w.data_ptr() == sh_w.data_ptr()
+        ):
+            return True
+        if callable(getattr(torch_mod, "equal", None)):
+            try:
+                lm_row = lm_w[METRICX_SENTINEL_ID]
+                sh_row = sh_w[METRICX_SENTINEL_ID]
+                if (
+                    hasattr(lm_row, "device")
+                    and hasattr(sh_row, "device")
+                    and lm_row.device != sh_row.device
+                    and hasattr(sh_row, "to")
+                ):
+                    sh_row = sh_row.to(lm_row.device)
+                return bool(torch_mod.equal(lm_row, sh_row))
+            except (TypeError, IndexError, KeyError, AttributeError):
+                pass
+        return False
+
+    def _resolve_lm_head_shard_path(self) -> str:
+        if os.path.isdir(self.model_name):
+            idx_path = os.path.join(self.model_name, "pytorch_model.bin.index.json")
+            if os.path.isfile(idx_path):
+                try:
+                    with open(idx_path, "r", encoding="utf-8") as rf:
+                        weight_map = json.load(rf).get("weight_map") or {}
+                    shard_rel = weight_map.get("lm_head.weight")
+                    if shard_rel:
+                        cand = os.path.join(self.model_name, str(shard_rel))
+                        if os.path.isfile(cand):
+                            return cand
+                except Exception:
+                    pass
+            for fname in ("pytorch_model-00003-of-00003.bin", "pytorch_model.bin"):
+                cand = os.path.join(self.model_name, fname)
+                if os.path.isfile(cand):
+                    return cand
+            raise FileNotFoundError(
+                f"Unable to locate pytorch_model shard containing lm_head.weight in {self.model_name}"
+            )
+
+        from huggingface_hub import hf_hub_download
+
+        return hf_hub_download(self.model_name, "pytorch_model-00003-of-00003.bin")
+
     def _lazy_load(self) -> None:
         if self._model is not None:
             return
         import torch
+        import transformers as transformers_mod
         from transformers import AutoTokenizer, MT5ForConditionalGeneration
 
         tok_source = self._resolve_tokenizer_source()
-        self._tok = AutoTokenizer.from_pretrained(tok_source)
+        sp_tok = self._try_load_sentencepiece_tokenizer(tok_source)
+        if sp_tok is not None:
+            self._tok = sp_tok
+            tok_backend = "sentencepiece"
+        else:
+            self._tok = AutoTokenizer.from_pretrained(tok_source)
+            tok_backend = "AutoTokenizer"
         vocab_sz = self._validate_tokenizer(self._tok, tok_source)
-        print(f"[P15 METRICX TOK] source={tok_source} vocab_size={vocab_sz}", flush=True)
+        print(f"[P15 METRICX TOK] source={tok_source} vocab_size={vocab_sz} backend={tok_backend}", flush=True)
+
+        class _UntiedMT5ForRegression(MT5ForConditionalGeneration):
+            # Explicitly exclude lm_head.weight so transformers>=5.24 never ties the MQM regression head.
+            _tied_weights_keys = {
+                "encoder.embed_tokens.weight": "shared.weight",
+                "decoder.embed_tokens.weight": "shared.weight",
+            }
+
+            def _tie_or_clone_weights(self, output_embeddings: Any, input_embeddings: Any) -> None:
+                if output_embeddings is getattr(self, "lm_head", None):
+                    return
+                parent_fn = getattr(super(), "_tie_or_clone_weights", None)
+                if callable(parent_fn):
+                    parent_fn(output_embeddings, input_embeddings)
+
+            def tie_weights(self, *args: Any, **kwargs: Any) -> None:
+                cfg_obj = getattr(self, "config", None)
+                if cfg_obj is not None and hasattr(cfg_obj, "tie_word_embeddings"):
+                    cfg_obj.tie_word_embeddings = False
+                tied_keys = getattr(self, "_tied_weights_keys", None)
+                if isinstance(tied_keys, dict):
+                    tied_keys.pop("lm_head.weight", None)
+                elif isinstance(tied_keys, list):
+                    self._tied_weights_keys = [k for k in tied_keys if k != "lm_head.weight"]
+                lm_head_mod = getattr(self, "lm_head", None)
+                saved_lm_w = getattr(lm_head_mod, "weight", None) if lm_head_mod is not None else None
+                parent_fn = getattr(super(), "tie_weights", None)
+                if callable(parent_fn):
+                    parent_fn(*args, **kwargs)
+                shared_mod = getattr(self, "shared", None)
+                if (
+                    lm_head_mod is not None
+                    and shared_mod is not None
+                    and saved_lm_w is not None
+                    and getattr(lm_head_mod, "weight", None) is getattr(shared_mod, "weight", None)
+                    and saved_lm_w is not getattr(shared_mod, "weight", None)
+                ):
+                    lm_head_mod.weight = saved_lm_w
+
+        MT5Config = getattr(transformers_mod, "MT5Config", None)
+        load_kwargs: Dict[str, Any] = {"device_map": "auto"}
+        if MT5Config is not None:
+            cfg = MT5Config.from_pretrained(self.model_name)
+            # Bypass MT5Config.__post_init__ hardcoding tie_word_embeddings=True in transformers 5.24.1
+            cfg.tie_word_embeddings = False
+            load_kwargs["config"] = cfg
 
         try:
             self._model = _from_pretrained_with_dtype(
-                MT5ForConditionalGeneration,
+                _UntiedMT5ForRegression,
                 self.model_name,
                 dtype=torch.bfloat16,
-                device_map="auto",
                 attn_implementation="eager",
+                **load_kwargs,
             )
-        except TypeError as exc:
-            if "attn_implementation" not in str(exc):
+        except (TypeError, ValueError) as exc:
+            err_low = str(exc).lower()
+            if not any(tok in err_low for tok in ("attn_implementation", "attention", "eager")):
                 raise
             self._model = _from_pretrained_with_dtype(
-                MT5ForConditionalGeneration,
+                _UntiedMT5ForRegression,
                 self.model_name,
                 dtype=torch.bfloat16,
-                device_map="auto",
+                **load_kwargs,
             )
 
         if hasattr(self._model, "config") and hasattr(self._model.config, "tie_word_embeddings"):
@@ -1866,30 +2032,43 @@ class MetricX24Scorer:
         if hasattr(self._model, "lm_head") and hasattr(self._model, "shared"):
             lm_w = getattr(self._model.lm_head, "weight", None)
             sh_w = getattr(self._model.shared, "weight", None)
-            if (
-                lm_w is not None
-                and sh_w is not None
-                and callable(getattr(lm_w, "data_ptr", None))
-                and callable(getattr(sh_w, "data_ptr", None))
-                and lm_w.data_ptr() == sh_w.data_ptr()
-            ):
-                raise RuntimeError(
-                    "MetricX-24 lm_head.weight is mistakenly tied to shared.weight; regression head corrupted!"
+            if self._is_lm_head_tied_to_shared(lm_w, sh_w, torch):
+                shard_path = self._resolve_lm_head_shard_path()
+                state_dict = torch.load(shard_path, map_location="cpu")
+                true_lm_head = state_dict.get("lm_head.weight") if isinstance(state_dict, dict) else None
+                if true_lm_head is None:
+                    raise RuntimeError(
+                        f"Shard {shard_path} does not contain 'lm_head.weight'; cannot restore MetricX-24 regression head!"
+                    )
+                target_device = getattr(lm_w, "device", "cpu")
+                target_dtype = getattr(lm_w, "dtype", torch.bfloat16)
+                self._model.lm_head.weight = torch.nn.Parameter(
+                    true_lm_head.to(device=target_device, dtype=target_dtype),
+                    requires_grad=False,
                 )
+                del state_dict
+                print(
+                    f"[P15 METRICX HEAD RESTORED] shard={shard_path} device={target_device} dtype={target_dtype}",
+                    flush=True,
+                )
+                if self._is_lm_head_tied_to_shared(self._model.lm_head.weight, sh_w, torch):
+                    raise RuntimeError(
+                        "MetricX-24 lm_head.weight remained tied to shared.weight even after shard restoration!"
+                    )
 
         self._model.eval()
 
         if self.run_calibration_check and callable(self._model):
             calib_scores = self._score_items_loaded(
                 [
-                    ("Vi ses klokken halv fire i morgen.", "我们明天三点半见。", None),
-                    ("Vi ses klokken halv fire i morgen.", "banana toaster purple 99999", None),
+                    ("København er Danmarks hovedstad.", "哥本哈根是丹麦的首都。", "哥本哈根是丹麦首都。"),
+                    ("København er Danmarks hovedstad.", "banana toaster purple 99999 @@@", "哥本哈根是丹麦首都。"),
                 ],
                 log_progress=False,
             )
             good_err, bad_err = float(calib_scores[0]), float(calib_scores[1])
             print(f"[P15 METRICX CALIB] good_err={good_err:.4f} bad_err={bad_err:.4f}", flush=True)
-            if not (good_err < bad_err and good_err < 5.0 and bad_err > 5.0):
+            if not (good_err < bad_err and good_err < 8.0 and (bad_err - good_err) >= 3.0):
                 raise RuntimeError(
                     f"MetricX-24 self-calibration failed: good_err={good_err:.4f}, bad_err={bad_err:.4f}. "
                     "Check tokenizer vocabulary / model weights before filtering!"

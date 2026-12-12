@@ -444,7 +444,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pairs_flag = os.path.join(args.sync_root, "a100_p14_pairs_done.json")
 
         if args.limit > 0 or not (os.path.exists(pairs_flag) and ds.verify_artifact_sha256(pairs_jsonl)):
-            subprocess.run(
+            ds.run_logged_subprocess(
                 [
                     sys.executable,
                     p14_script,
@@ -472,7 +472,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     pairs_jsonl,
                 ],
                 env=child_env,
-                check=True,
             )
             ds.write_done_flag(
                 args.sync_root,
@@ -485,7 +484,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ds.evict_hf_model_cache(args.harrier_model)
             ds.evict_hf_model_cache(args.reranker_model)
 
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p14_script,
@@ -513,10 +512,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 b1_emb,
             ],
             env=child_env,
-            check=True,
         )
 
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p14_script,
@@ -548,10 +546,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 b2_emb,
             ],
             env=child_env,
-            check=True,
         )
 
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p14_script,
@@ -577,7 +574,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 os.path.join(args.sync_root, "a100_p14_eval_ab_report.json"),
             ],
             env=child_env,
-            check=True,
         )
         ds.write_done_flag(
             args.sync_root,
@@ -613,7 +609,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mbr_jsonl = os.path.join(args.sync_root, "a100_p15_mbr_gold.jsonl")
 
         if args.limit > 0 or not (os.path.exists(mbr_flag) and os.path.exists(mbr_jsonl) and os.path.getsize(mbr_jsonl) > 0):
-            subprocess.run(
+            ds.run_logged_subprocess(
                 [
                     sys.executable,
                     p15_script,
@@ -627,7 +623,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.metricx_model,
                 ],
                 env=child_env,
-                check=True,
             )
             ds.write_done_flag(
                 args.sync_root,
@@ -639,7 +634,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         mix_jsonl = os.path.join(args.sync_root, "a100_p15_train_mix.jsonl")
         calib_txt = os.path.join(args.sync_root, "a100_p15_imatrix_calib.txt")
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p15_script,
@@ -659,10 +654,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 calib_txt,
             ],
             env=child_env,
-            check=True,
         )
 
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p15_script,
@@ -688,13 +682,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 calib_txt,
             ],
             env=child_env,
-            check=True,
         )
         ds.evict_hf_model_cache("tencent/Hy-MT3-1.8B")
         ds.evict_local_path("/content/p15_1p8b_out", "P15 MERGED HF")
         ds.evict_local_path("/content/p15_gguf_work", "P15 GGUF WORK")
 
-        subprocess.run(
+        ds.run_logged_subprocess(
             [
                 sys.executable,
                 p15_script,
@@ -722,7 +715,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 os.path.join(args.sync_root, "a100_p15_eval_ab_report.json"),
             ],
             env=child_env,
-            check=True,
         )
         ds.evict_hf_model_cache(args.metricx_model)
         ds.write_done_flag(

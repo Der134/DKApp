@@ -1895,7 +1895,7 @@ class TestColabLaunchersAudit(unittest.TestCase):
             def from_pretrained(cls, _name: str, **kwargs: Any) -> Any:
                 if "torch_dtype" in kwargs:
                     raise TypeError("got an unexpected keyword argument 'torch_dtype'")
-                cls.called_kwargs = dict(kwargs)
+                _FakeMT5.called_kwargs = dict(kwargs)
                 return types.SimpleNamespace(
                     config=types.SimpleNamespace(tie_word_embeddings=True),
                     eval=lambda: None,
@@ -1924,7 +1924,7 @@ class TestColabLaunchersAudit(unittest.TestCase):
         fake_tf.MT5ForConditionalGeneration = _FakeMT5
 
         scorer = p15.MetricX24Scorer()
-        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf, "sentencepiece": None}):
             scorer._lazy_load()
 
         self.assertIsNotNone(scorer._model)
@@ -2045,7 +2045,7 @@ class TestColabLaunchersAudit(unittest.TestCase):
         fake_tf.AutoTokenizer = _FakeValidTok
         fake_tf.MT5ForConditionalGeneration = _FakeCalibMT5
 
-        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf, "sentencepiece": None}):
             bad_scorer = p15.MetricX24Scorer()
             with self.assertRaises(RuntimeError):
                 bad_scorer._lazy_load()
@@ -2189,6 +2189,335 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 runner_fn=staged_runner,
             )
             self.assertEqual(len(cmds), 0)
+
+    def test_p15_sentencepiece_mt5_tokenizer_encode_padding_and_fallback(self) -> None:
+        seen_model_files: List[str] = []
+
+        class _FakeSentencePieceProcessor:
+            def __init__(self, model_file: str) -> None:
+                seen_model_files.append(model_file)
+
+            def get_piece_size(self) -> int:
+                return 250100
+
+            def encode_as_ids(self, text: str) -> List[int]:
+                if "long" in text:
+                    return [101, 102, 103, 104, 105, 106]
+                return [201, 202]
+
+        fake_sp = types.ModuleType("sentencepiece")
+        fake_sp.SentencePieceProcessor = _FakeSentencePieceProcessor
+
+        hub_downloads: List[Tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            local_spm_dir = os.path.join(tmp, "local_mt5")
+            os.makedirs(local_spm_dir, exist_ok=True)
+            local_spm_file = os.path.join(local_spm_dir, "spiece.model")
+            with open(local_spm_file, "wb") as wf:
+                wf.write(b"SPM")
+
+            json_only_dir = os.path.join(tmp, "json_only")
+            os.makedirs(json_only_dir, exist_ok=True)
+            with open(os.path.join(json_only_dir, "tokenizer.json"), "w", encoding="utf-8") as wf:
+                wf.write("{}")
+
+            def fake_hf_hub_download(repo_id: str, filename: str) -> str:
+                hub_downloads.append((repo_id, filename))
+                return local_spm_file
+
+            fake_hub = types.ModuleType("huggingface_hub")
+            fake_hub.hf_hub_download = fake_hf_hub_download
+
+            with mock.patch.dict(sys.modules, {"sentencepiece": fake_sp, "huggingface_hub": fake_hub}):
+                tok = p15._SentencePieceMt5Tokenizer(local_spm_file)
+                self.assertEqual(tok.pad_token_id, 0)
+                self.assertEqual(tok.eos_token_id, 1)
+                self.assertEqual(tok.unk_token_id, 2)
+                self.assertEqual(tok.vocab_size, 250100)
+                self.assertEqual(len(tok), 250100)
+
+                # Truncation keeps max_length-1 content IDs and appends eos_token_id=1
+                self.assertEqual(tok.encode("long text", truncation=True, max_length=4), [101, 102, 103, 1])
+                self.assertEqual(tok.encode("short", truncation=True, max_length=1536), [201, 202, 1])
+
+                # prepare_mt5_input_ids strips trailing EOS and pads with 0
+                padded, masks = p15.MetricX24Scorer.prepare_mt5_input_ids(tok, ["long text", "short"], 4)
+                self.assertEqual(padded, [[101, 102, 103], [201, 202, 0]])
+                self.assertEqual(masks, [[1, 1, 1], [1, 1, 0]])
+
+                # Local dir with spiece.model loads directly without hub download
+                hub_downloads.clear()
+                tok_local = p15.MetricX24Scorer._try_load_sentencepiece_tokenizer(local_spm_dir)
+                self.assertIsNotNone(tok_local)
+                self.assertEqual(hub_downloads, [])
+
+                # Remote repo ID downloads spiece.model via hf_hub_download
+                tok_remote = p15.MetricX24Scorer._try_load_sentencepiece_tokenizer("google/mt5-xl")
+                self.assertIsNotNone(tok_remote)
+                self.assertEqual(hub_downloads, [("google/mt5-xl", "spiece.model")])
+
+                # Pure tokenizer.json directory returns None -> falls back to AutoTokenizer
+                self.assertIsNone(p15.MetricX24Scorer._try_load_sentencepiece_tokenizer(json_only_dir))
+
+    def test_p15_metricx_untied_mt5_config_and_lm_head_shard_hotfix(self) -> None:
+        class _FakeParam:
+            def __init__(
+                self,
+                rows: Dict[int, List[float]],
+                *,
+                ptr: int,
+                device: str = "cuda:0",
+                dtype: str = "mock_bf16",
+                requires_grad: bool = True,
+            ) -> None:
+                self.rows = {k: list(v) for k, v in rows.items()}
+                self._ptr = ptr
+                self.device = device
+                self.dtype = dtype
+                self.requires_grad = requires_grad
+
+            def data_ptr(self) -> int:
+                return self._ptr
+
+            def __getitem__(self, idx: int) -> "_FakeParam":
+                return _FakeParam({0: self.rows[idx]}, ptr=self._ptr, device=self.device, dtype=self.dtype)
+
+            def to(self, device: Any = None, dtype: Any = None) -> "_FakeParam":
+                return _FakeParam(
+                    self.rows,
+                    ptr=self._ptr + 1000,
+                    device=device or self.device,
+                    dtype=dtype or self.dtype,
+                    requires_grad=self.requires_grad,
+                )
+
+        class _FakeScoreTensor:
+            def __init__(self, vals: List[float]) -> None:
+                self.vals = list(vals)
+
+            def float(self) -> "_FakeScoreTensor":
+                return self
+
+            def clamp(self, lo: float, hi: float) -> "_FakeScoreTensor":
+                return _FakeScoreTensor([max(lo, min(hi, float(v))) for v in self.vals])
+
+            def cpu(self) -> "_FakeScoreTensor":
+                return self
+
+            def tolist(self) -> List[float]:
+                return list(self.vals)
+
+        class _FakeInputTensor:
+            def __init__(self, data: Any) -> None:
+                self.data = data
+
+        class _ForcedTiedMT5Config:
+            seen_configs: List[Any] = []
+
+            @classmethod
+            def from_pretrained(cls, _name: str) -> Any:
+                # Simulates transformers 5.24.1 MT5Config.__post_init__ forcing tie_word_embeddings=True
+                cfg = types.SimpleNamespace(tie_word_embeddings=True)
+                cls.seen_configs.append(cfg)
+                return cfg
+
+        shared_row = [0.25, -0.5]
+        true_head_row = [4.0, 8.0]
+        state_holder: Dict[str, Any] = {"simulate_tied": False, "seen_prompts": [], "hub_calls": [], "loaded_shards": []}
+
+        class _FakeBaseMT5:
+            last_instance: Any = None
+            last_kwargs: Dict[str, Any] = {}
+            last_subclass_tied_keys: Any = None
+
+            def __init__(self, config: Any, tied_mode: bool) -> None:
+                self.config = config
+                sh_w = _FakeParam({p15.METRICX_SENTINEL_ID: shared_row}, ptr=1111)
+                if tied_mode:
+                    # Simulate distinct tensor ptr but identical row values copied from shared.weight
+                    lm_w = _FakeParam({p15.METRICX_SENTINEL_ID: shared_row}, ptr=2222)
+                else:
+                    lm_w = _FakeParam({p15.METRICX_SENTINEL_ID: true_head_row}, ptr=3333)
+                self.shared = types.SimpleNamespace(weight=sh_w)
+                self.lm_head = types.SimpleNamespace(weight=lm_w)
+
+            def _tie_or_clone_weights(self, output_embeddings: Any, input_embeddings: Any) -> None:
+                output_embeddings.weight = input_embeddings.weight
+
+            def tie_weights(self, *_args: Any, **_kwargs: Any) -> None:
+                # Simulate aggressive transformers tie_weights trying to alias lm_head to shared
+                self.lm_head.weight = self.shared.weight
+
+            def eval(self) -> None:
+                return None
+
+            def __call__(self, input_ids: Any, **_kw: Any) -> Any:
+                # Verify self-calibration probes and return realistic scores when head is restored
+                scores = [1.2 if "哥本哈根是丹麦的首都" in p else 16.5 for p in state_holder["seen_prompts"][-len(input_ids.data) :]]
+                return types.SimpleNamespace(
+                    logits={slice(None): None} if False else type(
+                        "_Logits",
+                        (),
+                        {"__getitem__": lambda _s, _idx: _FakeScoreTensor(scores)},
+                    )()
+                )
+
+            @classmethod
+            def from_pretrained(cls, _name: str, **kwargs: Any) -> Any:
+                if "attn_implementation" in kwargs:
+                    raise ValueError("attn_implementation='eager' rejected in mock")
+                _FakeBaseMT5.last_kwargs = dict(kwargs)
+                _FakeBaseMT5.last_subclass_tied_keys = dict(getattr(cls, "_tied_weights_keys", {}))
+                inst = cls.__new__(cls)
+                _FakeBaseMT5.__init__(inst, kwargs["config"], state_holder["simulate_tied"])
+                # Exercise subclass _tie_or_clone_weights and tie_weights hooks
+                inst._tie_or_clone_weights(inst.lm_head, inst.shared)
+                inst.tie_weights()
+                _FakeBaseMT5.last_instance = inst
+                return inst
+
+        class _FakeValidTok:
+            @classmethod
+            def from_pretrained(cls, _name: str, **_kw: Any) -> Any:
+                return types.SimpleNamespace(
+                    vocab_size=250100,
+                    eos_token_id=1,
+                    pad_token_id=0,
+                    unk_token_id=2,
+                    encode=lambda txt, **_kw: (
+                        state_holder["seen_prompts"].append(txt) or [10, 20, 30, 40, 50, 60, 1]
+                    ),
+                )
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "mock_bf16"
+        fake_torch.long = "mock_long"
+        fake_torch.tensor = lambda data, **_kw: _FakeInputTensor(data)
+        fake_torch.zeros = lambda shape, **_kw: _FakeInputTensor([[0] * shape[1] for _ in range(shape[0])])
+        fake_torch.inference_mode = contextlib.nullcontext
+        fake_torch.equal = lambda a, b: getattr(a, "rows", None) == getattr(b, "rows", None)
+        fake_torch.nn = types.SimpleNamespace(
+            Parameter=lambda data, requires_grad=True: _FakeParam(
+                data.rows, ptr=9999, device=data.device, dtype=data.dtype, requires_grad=requires_grad
+            )
+        )
+        fake_torch.load = lambda path, map_location="cpu": (
+            state_holder["loaded_shards"].append((path, map_location))
+            or {"lm_head.weight": _FakeParam({p15.METRICX_SENTINEL_ID: true_head_row}, ptr=5555, device="cpu")}
+        )
+
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = _FakeValidTok
+        fake_tf.MT5Config = _ForcedTiedMT5Config
+        fake_tf.MT5ForConditionalGeneration = _FakeBaseMT5
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_hub_shard = os.path.join(tmp, "hub_shard.bin")
+            with open(fake_hub_shard, "wb") as wf:
+                wf.write(b"HUB")
+
+            fake_hub = types.ModuleType("huggingface_hub")
+            fake_hub.hf_hub_download = lambda repo, fname: (
+                state_holder["hub_calls"].append((repo, fname)) or fake_hub_shard
+            )
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "torch": fake_torch,
+                    "transformers": fake_tf,
+                    "huggingface_hub": fake_hub,
+                    "sentencepiece": None,
+                },
+            ):
+                # 1. Clean untied load: cfg.tie_word_embeddings=False passed in, lm_head excluded from _tied_weights_keys
+                state_holder["simulate_tied"] = False
+                scorer1 = p15.MetricX24Scorer()
+                scorer1._lazy_load()
+                self.assertFalse(_FakeBaseMT5.last_kwargs["config"].tie_word_embeddings)
+                self.assertEqual(
+                    _FakeBaseMT5.last_subclass_tied_keys,
+                    {
+                        "encoder.embed_tokens.weight": "shared.weight",
+                        "decoder.embed_tokens.weight": "shared.weight",
+                    },
+                )
+                self.assertNotIn("lm_head.weight", _FakeBaseMT5.last_subclass_tied_keys)
+                self.assertEqual(state_holder["hub_calls"], [])
+                self.assertTrue(any("København er Danmarks hovedstad." in p for p in state_holder["seen_prompts"]))
+                self.assertTrue(any("banana toaster purple 99999 @@@" in p for p in state_holder["seen_prompts"]))
+
+                # 2. Tied sentinel hotfix via Hub shard
+                state_holder["simulate_tied"] = True
+                stdout_buf = io.StringIO()
+                with contextlib.redirect_stdout(stdout_buf):
+                    scorer2 = p15.MetricX24Scorer()
+                    scorer2._lazy_load()
+                self.assertIn("[P15 METRICX HEAD RESTORED]", stdout_buf.getvalue())
+                self.assertEqual(
+                    state_holder["hub_calls"],
+                    [(p15.METRICX_MODEL_ID, "pytorch_model-00003-of-00003.bin")],
+                )
+                self.assertEqual(scorer2._model.lm_head.weight.rows[p15.METRICX_SENTINEL_ID], true_head_row)
+                self.assertFalse(scorer2._model.lm_head.weight.requires_grad)
+
+                # 3. Local model directory reads local pytorch_model-00003-of-00003.bin directly
+                local_model_dir = os.path.join(tmp, "local_metricx")
+                os.makedirs(local_model_dir, exist_ok=True)
+                local_shard = os.path.join(local_model_dir, "pytorch_model-00003-of-00003.bin")
+                with open(local_shard, "wb") as wf:
+                    wf.write(b"LOCAL")
+                with open(os.path.join(local_model_dir, "tokenizer.json"), "w", encoding="utf-8") as wf:
+                    wf.write("{}")
+                state_holder["hub_calls"].clear()
+                scorer3 = p15.MetricX24Scorer(model_name=local_model_dir)
+                scorer3._lazy_load()
+                self.assertEqual(state_holder["hub_calls"], [])
+                self.assertEqual(state_holder["loaded_shards"][-1][0], local_shard)
+
+    def test_run_logged_subprocess_streaming_tail_and_a100_wiring(self) -> None:
+        caller_env = {"DKAPP_TEST_MARKER": "yes"}
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            rc = drive_sync.run_logged_subprocess(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys; print('unbuf=' + os.environ.get('PYTHONUNBUFFERED', ''), flush=True); "
+                    "print('err_line', file=sys.stderr, flush=True)",
+                ],
+                env=caller_env,
+            )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("PYTHONUNBUFFERED", caller_env)
+        self.assertIn("unbuf=1", out_buf.getvalue())
+        self.assertIn("err_line", out_buf.getvalue())
+
+        fail_buf = io.StringIO()
+        fail_script = (
+            "import sys\n"
+            "for i in range(80):\n"
+            "    print(f'line_{i:03d}')\n"
+            "print('Traceback (most recent call last):\\nValueError: boom', file=sys.stderr)\n"
+            "sys.exit(2)\n"
+        )
+        with contextlib.redirect_stdout(fail_buf):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                drive_sync.run_logged_subprocess([sys.executable, "-c", fail_script])
+
+        self.assertEqual(ctx.exception.returncode, 2)
+        self.assertIn("line_079", fail_buf.getvalue())
+        self.assertIn("line_079", ctx.exception.output)
+        self.assertIn("ValueError: boom", str(ctx.exception))
+        self.assertNotIn("line_000", ctx.exception.output)
+        self.assertNotIn("line_000", str(ctx.exception))
+
+        # Verify colab_launch_a100.py Step 3 and Step 4 use ds.run_logged_subprocess exclusively
+        with open(os.path.join(SCRIPT_DIR, "colab_launch_a100.py"), encoding="utf-8") as af:
+            a100_src = af.read()
+        step3_src = a100_src.split("# Step 3:", 1)[1]
+        self.assertEqual(step3_src.count("ds.run_logged_subprocess("), 8)
+        self.assertNotIn("subprocess.run(", step3_src)
 
 
 if __name__ == "__main__":

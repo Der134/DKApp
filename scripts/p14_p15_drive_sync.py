@@ -37,6 +37,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 DEFAULT_SYNC_ROOT = "/content/drive/MyDrive/dkapp_p14_p15_sync"
@@ -714,6 +715,50 @@ def print_disk_usage(tag: str = "DISK", path: str = "/content") -> None:
         )
     except OSError:
         pass
+
+
+class LoggedCalledProcessError(subprocess.CalledProcessError):
+    """CalledProcessError whose string representation includes captured tail output."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        if self.output:
+            return f"{base}\n--- Subprocess output tail (last 60 lines) ---\n{str(self.output).rstrip()}"
+        return base
+
+
+def run_logged_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Optional[Dict[str, str]] = None,
+    cwd: Optional[str] = None,
+) -> int:
+    """
+    Runs a child process while streaming merged stdout/stderr line-by-line with flush=True,
+    injecting PYTHONUNBUFFERED=1, and attaching the last 60 lines to CalledProcessError on failure.
+    """
+    child_env = dict(os.environ if env is None else env)
+    child_env["PYTHONUNBUFFERED"] = "1"
+    tail_lines: deque[str] = deque(maxlen=60)
+    with subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=child_env,
+        cwd=cwd,
+    ) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            tail_lines.append(line)
+        rc = proc.wait()
+    if rc != 0:
+        raise LoggedCalledProcessError(rc, list(cmd), output="".join(tail_lines))
+    return 0
 
 
 def evict_hf_model_cache(model_id: str, hf_home: Optional[str] = None) -> int:
