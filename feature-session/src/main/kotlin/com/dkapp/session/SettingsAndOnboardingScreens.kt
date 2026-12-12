@@ -501,23 +501,24 @@ fun SettingsScreen(
                 }
             }
 
-            // 5. 端侧离线模型清单（精简点 + 等宽右对齐容量）
+            // 5. 端侧离线模型清单（双行结构：标题 + 右侧短状态胶囊 + 换行完整元信息）
             SettingsGroupCard(title = s.settingsModelsTitle) {
                 ModelStatusLine(
                     name = "Silero VAD v5",
                     ready = overview.sileroVadBuiltIn,
-                    detail = if (overview.sileroVadBuiltIn) s.builtIn else s.missing
+                    statusLabel = if (overview.sileroVadBuiltIn) s.builtIn else s.missing
                 )
                 overview.slotStatuses.forEach { slot ->
-                    val detail = when {
-                        slot.ready -> "${s.okReady} · ${slot.detailText}"
-                        slot.detailText.startsWith("未导入") -> if (s.isEnglish) "${s.notImported}" else slot.detailText
-                        else -> "${s.notImported} · ${slot.detailText}"
+                    val detailText = when {
+                        slot.ready -> slot.detailText
+                        slot.detailText.startsWith("未导入") && s.isEnglish -> null
+                        else -> slot.detailText
                     }
                     ModelStatusLine(
                         name = slot.slot.displayName,
                         ready = slot.ready,
-                        detail = detail
+                        statusLabel = if (slot.ready) s.okReady else s.notImported,
+                        detail = detailText
                     )
                 }
             }
@@ -575,34 +576,52 @@ private fun SettingsGroupCard(
 private fun ModelStatusLine(
     name: String,
     ready: Boolean,
-    detail: String
+    statusLabel: String,
+    detail: String? = null
 ) {
     val c = DkTheme.colors
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(if (ready) c.accent else c.warm)
-        )
-        Text(
-            text = name,
-            fontSize = 13.sp,
-            color = c.ink,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = detail,
-            style = DkType.monoMeta.copy(fontSize = 11.5.sp),
-            color = if (ready) c.inkSecondary else c.warm,
-            textAlign = TextAlign.End
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (ready) c.accent else c.warm)
+            )
+            Text(
+                text = name,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.ink,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = statusLabel,
+                style = DkType.monoMeta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                color = if (ready) c.accent else c.warm,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        if (!detail.isNullOrBlank()) {
+            Text(
+                text = detail,
+                style = DkType.monoMeta.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
+                color = if (ready) c.inkSecondary else c.inkMuted,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp)
+            )
+        }
     }
 }
 
@@ -651,7 +670,7 @@ fun ModelOnboardingScreen(
                     ModelStatusLine(
                         name = slotSt.slot.displayName,
                         ready = slotSt.ready,
-                        detail = if (slotSt.ready) s.okReady else s.missing
+                        statusLabel = if (slotSt.ready) s.okReady else s.missing
                     )
                 }
             }
