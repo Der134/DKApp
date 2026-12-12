@@ -70,15 +70,18 @@ class SqliteLexiconEngine(
             SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
         )
         AndroidSqliteLexiconDriver(db)
-    }
+    },
+    private val embFileProvider: () -> File? = { null }
 ) {
     private val lock = Any()
     @Volatile
     private var driver: LexiconSqlDriver? = null
     @Volatile
     private var openedPath: String? = null
+    @Volatile
+    private var vectorIndex: DkemMappedVectorIndex? = null
 
-    private val _dbInfo = MutableStateFlow(computeInfoLocked(null, null))
+    private val _dbInfo = MutableStateFlow(computeInfoLocked(null, null, null))
     val dbInfo: StateFlow<LexiconDatabaseInfo> = _dbInfo.asStateFlow()
 
     init {
@@ -87,22 +90,31 @@ class SqliteLexiconEngine(
 
     constructor(
         context: Context,
-        dbFileProvider: () -> File?
+        dbFileProvider: () -> File?,
+        embFileProvider: () -> File? = { null }
     ) : this(
         dbFileProvider = dbFileProvider,
-        starterFallback = StarterLexiconFallback.fromContext(context)
+        starterFallback = StarterLexiconFallback.fromContext(context),
+        embFileProvider = embFileProvider
     )
 
     fun reload(): LexiconDatabaseInfo = synchronized(lock) {
         driver?.let { runCatching { it.close() } }
         driver = null
         openedPath = null
+        vectorIndex?.let { runCatching { it.close() } }
+        vectorIndex = null
+
+        val openedIdx = embFileProvider()?.takeIf { it.isFile && it.length() >= 102_400L }?.let { embFile ->
+            runCatching { DkemMappedVectorIndex.open(embFile, verifyCrc32 = false) }.getOrNull()
+        }
+        vectorIndex = openedIdx
 
         val target = dbFileProvider()
         if (target != null && target.isFile && target.length() > 1024L) {
             runCatching {
                 val opened = driverOpener(target)
-                val info = computeInfoLocked(target, opened)
+                val info = computeInfoLocked(target, opened, openedIdx)
                 if (info.daCount > 0 || info.enCount > 0) {
                     driver = opened
                     openedPath = target.absolutePath
@@ -113,7 +125,7 @@ class SqliteLexiconEngine(
                 }
             }
         }
-        val fallbackInfo = computeInfoLocked(null, null)
+        val fallbackInfo = computeInfoLocked(null, null, openedIdx)
         _dbInfo.value = fallbackInfo
         fallbackInfo
     }
@@ -424,10 +436,64 @@ class SqliteLexiconEngine(
 
     fun isFullDbLoaded(): Boolean = ensureDriver() != null
 
+    /**
+     * 按词条主键批量反查（供 DKEM 256d 语义检索与 Benchmark 校验复用）。
+     */
+    fun lookupEntriesByIds(ids: List<Long>): Map<Long, LexiconEntry> {
+        val activeDriver = ensureDriver() ?: return emptyMap()
+        val distinct = ids.distinct()
+        if (distinct.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<Long, LexiconEntry>(distinct.size)
+        distinct.chunked(200).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = chunk.map { it.toString() }.toTypedArray()
+            querySafely(
+                activeDriver,
+                "SELECT * FROM entries WHERE id IN ($placeholders)",
+                args
+            ).forEach { row ->
+                val entry = mapEntry(row, DictMatchTier.SEMANTIC_CONCEPT)
+                map[entry.id] = entry
+            }
+        }
+        return map
+    }
+
+    /**
+     * P7 零拷贝 DKEM 256d 丹麦语概念语义检索（仅召回丹麦语词条，EN 过滤时直接返回空列表）。
+     */
+    suspend fun semanticSearch(
+        queryUnitVec: FloatArray,
+        langFilter: DictLangFilter = DictLangFilter.ALL,
+        limit: Int = 20,
+        minCosine: Float = 0.34f
+    ): List<LexiconEntry> = withContext(Dispatchers.Default) {
+        if (langFilter == DictLangFilter.EN || langFilter == DictLangFilter.SAVED) {
+            return@withContext emptyList()
+        }
+        val idx = vectorIndex ?: return@withContext emptyList()
+        if (ensureDriver() == null) return@withContext emptyList()
+
+        val hits = idx.searchTopK(queryUnitVec, topK = limit.coerceAtLeast(1), minCosine = minCosine)
+        if (hits.isEmpty()) return@withContext emptyList()
+
+        val entryMap = withContext(Dispatchers.IO) {
+            lookupEntriesByIds(hits.map { it.entryId })
+        }
+        hits.mapNotNull { hit ->
+            entryMap[hit.entryId]?.copy(
+                matchTier = DictMatchTier.SEMANTIC_CONCEPT,
+                semanticScore = hit.cosine
+            )
+        }
+    }
+
     fun close() = synchronized(lock) {
         driver?.let { runCatching { it.close() } }
         driver = null
         openedPath = null
+        vectorIndex?.let { runCatching { it.close() } }
+        vectorIndex = null
     }
 
     private fun ensureDriver(): LexiconSqlDriver? {
@@ -545,11 +611,17 @@ class SqliteLexiconEngine(
         }.getOrDefault(emptyList())
     }
 
-    private fun computeInfoLocked(file: File?, opened: LexiconSqlDriver?): LexiconDatabaseInfo {
+    private fun computeInfoLocked(
+        file: File?,
+        opened: LexiconSqlDriver?,
+        idx: DkemMappedVectorIndex?
+    ): LexiconDatabaseInfo {
         if (file == null || opened == null) {
             return LexiconDatabaseInfo(
                 isFullDbLoaded = false,
-                topicCount = starterFallback.allEntries().size
+                topicCount = starterFallback.allEntries().size,
+                isVectorIndexLoaded = idx != null,
+                vectorCount = idx?.count ?: 0
             )
         }
         var ver = ""
@@ -579,7 +651,9 @@ class SqliteLexiconEngine(
             builder = builder,
             daCount = da,
             enCount = en,
-            topicCount = tCount
+            topicCount = tCount,
+            isVectorIndexLoaded = idx != null,
+            vectorCount = idx?.count ?: 0
         )
     }
 

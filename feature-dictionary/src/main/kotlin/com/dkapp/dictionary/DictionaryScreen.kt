@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeQuickSwitcher
@@ -68,6 +69,7 @@ import com.dkapp.ui.DkType
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * P6 完整离线词典工作台：
@@ -85,6 +87,8 @@ fun DictionaryScreen(
     audioController: DictionaryAudioController,
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository,
+    embeddingEngine: GemmaEmbeddingEngine? = null,
+    isRecordingActiveProvider: () -> Boolean = { false },
     externalQueryRequest: String? = null,
     onConsumeExternalQueryRequest: () -> Unit = {},
     onSelectTheme: (DkThemeVariant) -> Unit = {},
@@ -121,6 +125,8 @@ fun DictionaryScreen(
 
     var importStatus by remember { mutableStateOf<String?>(null) }
     var isImporting by remember { mutableStateOf(false) }
+    var conceptModeEnabled by rememberSaveable { mutableStateOf(false) }
+    var isSemanticSearching by remember { mutableStateOf(false) }
     var aiFallbackTranslation by remember { mutableStateOf("") }
     var isAiTranslating by remember { mutableStateOf(false) }
 
@@ -147,9 +153,16 @@ fun DictionaryScreen(
         }
     }
 
-    // 实时搜索防抖（80ms 响应）
-    LaunchedEffect(searchQuery, langFilter, dbInfo.isFullDbLoaded) {
+    // 实时搜索防抖（80ms 常规检索 + Q2 空闲智能语义兜底 / 手动概念双路合并）
+    LaunchedEffect(
+        searchQuery,
+        langFilter,
+        dbInfo.isFullDbLoaded,
+        dbInfo.isVectorIndexLoaded,
+        conceptModeEnabled
+    ) {
         aiFallbackTranslation = ""
+        isSemanticSearching = false
         val clean = searchQuery.trim()
         if (clean.isEmpty()) {
             searchOutcome = null
@@ -159,7 +172,63 @@ fun DictionaryScreen(
             return@LaunchedEffect
         }
         delay(80L)
-        searchOutcome = lexiconEngine.search(clean, langFilter, limit = 30)
+        val base = lexiconEngine.search(clean, langFilter, limit = 30)
+        searchOutcome = base
+
+        val hasEmb = dbInfo.isVectorIndexLoaded
+        val hasEmbedModel = embeddingEngine?.isModelAvailable() == true
+        if (!hasEmb || !hasEmbedModel || langFilter == DictLangFilter.EN) {
+            return@LaunchedEffect
+        }
+
+        val cjkCount = clean.count { ch -> ch in '\u4E00'..'\u9FFF' }
+        val latinCount = clean.count { ch ->
+            ch in 'a'..'z' || ch in 'A'..'Z' || ch in '\u00C0'..'\u024F'
+        }
+        val shouldAutoFallback = !conceptModeEnabled &&
+            !isRecordingActiveProvider() &&
+            base.results.size < 3 &&
+            (cjkCount >= 3 || latinCount >= 5)
+
+        if (!conceptModeEnabled && !shouldAutoFallback) {
+            return@LaunchedEffect
+        }
+
+        // 统一总防抖：手动模式约 180ms、自动兜底 220ms
+        delay(if (conceptModeEnabled) 100L else 140L)
+        isSemanticSearching = true
+        val semT0 = System.nanoTime()
+        val semHits = runCatching {
+            val qVec = embeddingEngine?.embedQuery(clean) ?: return@runCatching emptyList()
+            lexiconEngine.semanticSearch(qVec, langFilter, limit = 20, minCosine = 0.34f)
+        }.getOrDefault(emptyList())
+        val semMs = (System.nanoTime() - semT0) / 1_000_000.0
+        isSemanticSearching = false
+
+        if (semHits.isNotEmpty()) {
+            val merged = LinkedHashMap<Long, LexiconEntry>(base.results.size + semHits.size)
+            val semScoreMap = semHits.associate { it.id to it.semanticScore }
+            base.results.forEach { existing ->
+                val sc = semScoreMap[existing.id]
+                merged[existing.id] = if (sc != null) existing.copy(semanticScore = sc) else existing
+            }
+            semHits.forEach { hit ->
+                if (!merged.containsKey(hit.id)) {
+                    merged[hit.id] = hit
+                }
+            }
+            val sortedMerged = merged.values.sortedWith(
+                compareBy<LexiconEntry> {
+                    if (it.matchTier.priority <= DictMatchTier.INFLECTION.priority) 0 else 1
+                }.thenByDescending { it.semanticScore ?: -1f }
+                    .thenBy { it.matchTier.priority }
+                    .thenBy { it.freqRank }
+            )
+            searchOutcome = base.copy(
+                results = sortedMerged,
+                elapsedMs = base.elapsedMs + semMs
+            )
+        }
     }
 
     // 加载当前丹麦实战场景词单
@@ -180,6 +249,25 @@ fun DictionaryScreen(
                     importStatus = s.dictImportSuccessFmt.format(res.info.daCount, res.info.enCount)
                 }.onFailure { err ->
                     importStatus = err.message ?: "Import failed"
+                }
+                isImporting = false
+            }
+        }
+    }
+
+    val embImportPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            isImporting = true
+            importStatus = s.dictImportingHint
+            scope.launch {
+                runCatching {
+                    lexiconImporter.importVectorIndexFromUri(uri) { msg -> importStatus = msg }
+                }.onSuccess { res ->
+                    importStatus = s.dictVectorIndexReadyFmt.format(res.vectorCount)
+                }.onFailure { err ->
+                    importStatus = err.message ?: "Import .emb failed"
                 }
                 isImporting = false
             }
@@ -332,6 +420,15 @@ fun DictionaryScreen(
                             )
                         )
                     }
+                    FilterChip(
+                        selected = conceptModeEnabled,
+                        onClick = { conceptModeEnabled = !conceptModeEnabled },
+                        label = { Text(s.dictConceptChip, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = c.accent.copy(alpha = 0.22f),
+                            selectedLabelColor = c.accent
+                        )
+                    )
                 }
             }
 
@@ -396,12 +493,58 @@ fun DictionaryScreen(
                     }
                 }
             } else {
+                val baseBanner = s.dictLoadedBannerFmt.format(dbInfo.daCount, dbInfo.enCount)
+                val fullBanner = if (dbInfo.isVectorIndexLoaded) {
+                    "$baseBanner · ${s.dictVectorIndexReadyFmt.format(dbInfo.vectorCount)}"
+                } else baseBanner
                 Text(
-                    text = s.dictLoadedBannerFmt.format(dbInfo.daCount, dbInfo.enCount),
+                    text = fullBanner,
                     style = DkType.monoMeta.copy(fontSize = 11.sp),
                     color = c.inkMuted,
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp)
                 )
+            }
+
+            // 点亮 🧠 概念搜词但缺失 .emb 或 EmbeddingGemma 2 模型时的轻提示与一键导入入口（Q4）
+            val embedModelReady = embeddingEngine?.isModelAvailable() == true
+            if (conceptModeEnabled && (!dbInfo.isVectorIndexLoaded || !embedModelReady)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.s1,
+                    border = BorderStroke(1.dp, c.pillBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (!dbInfo.isVectorIndexLoaded) {
+                            Text(s.dictConceptMissingEmb, fontSize = 12.sp, color = c.warm)
+                            OutlinedButton(
+                                onClick = { embImportPickerLauncher.launch(arrayOf("*/*")) },
+                                enabled = !isImporting,
+                                border = BorderStroke(1.dp, c.accent),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 38.dp)
+                            ) {
+                                Text(s.dictImportEmbButton, fontSize = 12.sp, color = c.accent)
+                            }
+                        } else {
+                            Text(s.dictConceptMissingModel, fontSize = 12.sp, color = c.warm)
+                        }
+                    }
+                }
+            } else if (isSemanticSearching) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = c.accent)
+                    Text(s.dictConceptSearchingHint, fontSize = 11.5.sp, color = c.accent)
+                }
             }
 
             // 内容列表区：搜索态 / Saved 过滤态 / 空首页
@@ -550,7 +693,8 @@ fun DictionaryScreen(
                                         val full = lexiconEngine.getEntryById(item.id)?.copy(
                                             matchedInflectionForm = item.matchedInflectionForm,
                                             matchedInflectionTag = item.matchedInflectionTag,
-                                            matchTier = item.matchTier
+                                            matchTier = item.matchTier,
+                                            semanticScore = item.semanticScore
                                         ) ?: item
                                         wordbookRepository.addSearchHistory(full)
                                         val comp = if (full.lang == "da" && full.lemma.length >= 6) {
@@ -603,6 +747,21 @@ fun DictionaryScreen(
                                             maxLines = 1,
                                             modifier = Modifier.align(Alignment.CenterVertically)
                                         )
+                                    }
+                                    item.semanticScore?.let { sc ->
+                                        val pct = (sc.coerceIn(0f, 1f) * 100f).roundToInt()
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = c.accent.copy(alpha = 0.16f),
+                                            border = BorderStroke(0.5.dp, c.accent.copy(alpha = 0.45f))
+                                        ) {
+                                            Text(
+                                                text = "🧠 $pct%",
+                                                style = DkType.monoMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                                                color = c.accent,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
                                     Text(
                                         text = "🔊",

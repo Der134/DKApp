@@ -33,3 +33,9 @@ dkapp_p6_lexicon/
 *.db
 *.db.gz
 *.jsonl*
+
+# P7 离线语义向量索引与 P11 ASR 暂存目录
+dkapp_p7_embeddings/
+dkapp_p11_asr_pianissimo_large/
+*.emb
+*.emb.gz

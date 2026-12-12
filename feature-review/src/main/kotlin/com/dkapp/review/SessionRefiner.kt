@@ -94,7 +94,8 @@ class OfflineSessionRefiner(
     private val registry: ModelRegistry,
     private val preferences: AppPreferences,
     private val mtEngine: HyMt3Engine,
-    private val releaseLiveEngines: suspend () -> Unit
+    private val releaseLiveEngines: suspend () -> Unit,
+    private val onRefinementCompleted: (String) -> Unit = {}
 ) {
     private val appContext = context.applicationContext
 
@@ -248,6 +249,9 @@ class OfflineSessionRefiner(
 
             if (!abortedForThermal && targetUtteranceId == null && coroutineContext.isActive) {
                 repository.markSessionRefinedBy7b(sessionId, true)
+            }
+            if (completedCount > 0 && coroutineContext.isActive) {
+                runCatching { onRefinementCompleted(sessionId) }
             }
             if (!abortedForThermal) {
                 val (endTempC, _) = sampleThermal()

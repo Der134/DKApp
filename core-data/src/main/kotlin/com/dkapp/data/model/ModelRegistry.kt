@@ -23,7 +23,8 @@ enum class ModelSlot(val dirName: String, val displayName: String, val requiredF
     MT_REFINE_7B("mt_hymt3_7b", "会后精校翻译 (Hy-MT3-7B GGUF 可选)", false),
     SPEAKER("speaker_campp_int8", "说话人声纹 (CAM++ INT8)", true),
     TTS("tts_piper_da", "丹麦语朗读 (Piper VITS 可选)", false),
-    DICTIONARY("dict_da_en_zh", "丹英中离线词典 (dk_lexicon_full.db)", false)
+    DICTIONARY("dict_da_en_zh", "丹英中离线词典 (dk_lexicon_full.db)", false),
+    EMBEDDING("embed_gemma2_270m", "多语语义向量 (EmbeddingGemma 2 270M Q8_0 可选)", false)
 }
 
 data class GgufVariant(
@@ -205,6 +206,46 @@ class ModelRegistry(private val context: Context) {
         (externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
             ?: File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)).apply { mkdirs() }
 
+    /**
+     * 解析离线 EmbeddingGemma 2 GGUF 模型（外部专属目录优先于内部 filesDir）。
+     */
+    fun resolveEmbeddingGgufFile(): File? {
+        val dirs = listOfNotNull(
+            externalModelsRoot()?.let { File(it, ModelSlot.EMBEDDING.dirName) },
+            File(internalModelsRoot(), ModelSlot.EMBEDDING.dirName)
+        )
+        for (dir in dirs) {
+            val files = dir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 1024L }
+                .orEmpty()
+            val preferred = files.firstOrNull {
+                it.name.contains("embeddinggemma-2", ignoreCase = true) &&
+                    it.name.contains("Q8_0", ignoreCase = true)
+            } ?: files.firstOrNull()
+            if (preferred != null) return preferred
+        }
+        return null
+    }
+
+    /**
+     * 解析 P7 词典 256d DKEM 向量索引（优先 DICTIONARY 槽位，回退 EMBEDDING 槽位）。
+     */
+    fun resolveDictionaryEmbeddingFile(): File? {
+        val candidateDirs = listOfNotNull(
+            externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) },
+            File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName),
+            externalModelsRoot()?.let { File(it, ModelSlot.EMBEDDING.dirName) },
+            File(internalModelsRoot(), ModelSlot.EMBEDDING.dirName)
+        )
+        for (dir in candidateDirs) {
+            val f = File(dir, "dk_lexicon_da_256d.emb")
+            if (f.isFile && f.length() >= 102_400L) {
+                return f
+            }
+        }
+        return null
+    }
+
     private fun isSlotDirReady(slot: ModelSlot, dir: File): Boolean {
         return when (slot) {
             ModelSlot.ASR -> PianissimoAsrEngine.resolveModelFiles(dir) != null
@@ -216,6 +257,9 @@ class ModelRegistry(private val context: Context) {
             ModelSlot.SPEAKER -> CamppSpeakerEngine.resolveModelFile(dir) != null
             ModelSlot.TTS -> PiperTtsEngine.resolveModelFiles(dir) != null
             ModelSlot.DICTIONARY -> File(dir, "dk_lexicon_full.db").let { it.isFile && it.length() > 1024L }
+            ModelSlot.EMBEDDING -> dir.listFiles()?.any {
+                it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 1024L
+            } == true
         }
     }
 
@@ -230,6 +274,7 @@ class ModelRegistry(private val context: Context) {
                 ModelSlot.SPEAKER -> "缺少 CAM++ .onnx 模型"
                 ModelSlot.TTS -> "未导入（可选，导入后解锁提词朗读与内存回落压测）"
                 ModelSlot.DICTIONARY -> "未导入完整库（可选；内置 92 词丹麦场景引导表已就绪，可通过 SAF 导入 .db/.db.gz）"
+                ModelSlot.EMBEDDING -> "未导入（可选，运行 scripts/push_p8_p9_assets.ps1 导入 EmbeddingGemma 2 270M Q8_0 解锁概念搜词与语义搜句）"
             }
         }
         return "${files.size} 个文件 · ${formatBytes(files.sumOf { it.length() })} (${dir.parentFile?.parentFile?.name ?: "models"})"

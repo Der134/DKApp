@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -32,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,11 +53,14 @@ import com.dkapp.data.db.SessionModes
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private enum class HistoryFilterTab {
     ALL,
@@ -79,29 +85,64 @@ fun SessionHistoryScreen(
     onBack: () -> Unit,
     onOpenSession: (String) -> Unit,
     onOpenPreMeeting: () -> Unit,
-    embeddedInMainTabs: Boolean = false
+    embeddedInMainTabs: Boolean = false,
+    semanticSearchManager: SessionSemanticSearchManager? = null,
+    onOpenSessionAtUtterance: (sessionId: String, utteranceId: String) -> Unit = { sid, _ -> onOpenSession(sid) }
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
     val sessions by repository.observeAllSessions().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
+    val emptyIndexingFlow = remember { MutableStateFlow(SemanticIndexingState()) }
+    val indexingState by (semanticSearchManager?.indexingState ?: emptyIndexingFlow).collectAsState()
 
     var selectedTab by remember { mutableStateOf(HistoryFilterTab.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var sessionPendingDelete by remember { mutableStateOf<SessionEntity?>(null) }
+    var semanticHits by remember { mutableStateOf<List<SemanticUtteranceHit>>(emptyList()) }
+    var isSearchingSemantic by remember { mutableStateOf(false) }
 
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
 
+    val tabFilteredSessionIds = remember(sessions, selectedTab) {
+        sessions.filter { item ->
+            when (selectedTab) {
+                HistoryFilterTab.ALL -> true
+                HistoryFilterTab.MEETING -> item.mode == SessionModes.MEETING
+                HistoryFilterTab.DAILY -> item.mode == SessionModes.DAILY
+                HistoryFilterTab.STARRED -> item.isStarred
+            }
+        }.map { it.id }.toSet()
+    }
+
+    LaunchedEffect(sessions.size, semanticSearchManager) {
+        semanticSearchManager?.triggerBackgroundIndexing()
+    }
+
+    LaunchedEffect(searchQuery, selectedTab, sessions.size, semanticSearchManager) {
+        val clean = searchQuery.trim()
+        if (clean.isEmpty() || semanticSearchManager == null) {
+            semanticHits = emptyList()
+            isSearchingSemantic = false
+            return@LaunchedEffect
+        }
+        delay(220L)
+        isSearchingSemantic = true
+        semanticHits = runCatching {
+            semanticSearchManager.searchUtterances(
+                rawQuery = clean,
+                allowedSessionIds = tabFilteredSessionIds,
+                limit = 20
+            )
+        }.getOrDefault(emptyList())
+        isSearchingSemantic = false
+    }
+
     val filteredSessions = remember(sessions, selectedTab, searchQuery) {
         val q = searchQuery.trim().lowercase()
-        sessions.filter { s ->
-            val tabOk = when (selectedTab) {
-                HistoryFilterTab.ALL -> true
-                HistoryFilterTab.MEETING -> s.mode == SessionModes.MEETING
-                HistoryFilterTab.DAILY -> s.mode == SessionModes.DAILY
-                HistoryFilterTab.STARRED -> s.isStarred
-            }
-            val queryOk = q.isEmpty() || s.title.lowercase().contains(q)
+        sessions.filter { item ->
+            val tabOk = item.id in tabFilteredSessionIds
+            val queryOk = q.isEmpty() || item.title.lowercase().contains(q)
             tabOk && queryOk
         }
     }
@@ -186,7 +227,21 @@ fun SessionHistoryScreen(
                 }
             }
 
-            if (filteredSessions.isEmpty()) {
+            if (indexingState.isIndexing) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = c.accent)
+                    Text(
+                        text = s.historySemanticIndexingFmt.format(indexingState.completed, indexingState.total),
+                        fontSize = 11.5.sp,
+                        color = c.accent
+                    )
+                }
+            }
+
+            if (filteredSessions.isEmpty() && semanticHits.isEmpty() && !isSearchingSemantic) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -216,6 +271,98 @@ fun SessionHistoryScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
+                    if (isSearchingSemantic && semanticHits.isEmpty()) {
+                        item(key = "sem_searching") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp, color = c.accent)
+                                Text(s.dictConceptSearchingHint, fontSize = 12.sp, color = c.accent)
+                            }
+                        }
+                    }
+
+                    if (semanticHits.isNotEmpty()) {
+                        item(key = "sem_section_hdr") {
+                            Text(
+                                text = s.historySemanticSectionTitle,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.accent,
+                                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                            )
+                        }
+                        items(semanticHits, key = { "sem_${it.utteranceId}" }) { hit ->
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { onOpenSessionAtUtterance(hit.sessionId, hit.utteranceId) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = c.s1,
+                                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f))
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "${hit.sessionTitle} · [${formatReviewMmSs(hit.startMs)}]",
+                                            style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                                            color = c.inkMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        hit.semanticScore?.let { sc ->
+                                            val pct = (sc.coerceIn(0f, 1f) * 100f).roundToInt()
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = c.accent.copy(alpha = 0.16f),
+                                                border = BorderStroke(0.5.dp, c.accent.copy(alpha = 0.45f))
+                                            ) {
+                                                Text(
+                                                    text = "🧠 $pct%",
+                                                    style = DkType.monoMeta.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                                                    color = c.accent,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (hit.danishText.isNotBlank()) {
+                                        Text(
+                                            text = hit.danishText,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = c.ink,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (hit.translationText.isNotBlank()) {
+                                        Text(
+                                            text = hit.translationText,
+                                            fontSize = 12.5.sp,
+                                            color = c.inkSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     items(filteredSessions, key = { it.id }) { session ->
                         val hasAudio = remember(session.audioPath) {
                             val p = session.audioPath

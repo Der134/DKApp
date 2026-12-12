@@ -14,7 +14,8 @@ enum class DictMatchTier(val priority: Int) {
     ASCII_DIGRAPH_FTS(3),
     REVERSE_ZH_EN_FTS(4),
     STARTER_FALLBACK(5),
-    COMPOUND_ANALYSIS(6)
+    COMPOUND_ANALYSIS(6),
+    SEMANTIC_CONCEPT(7)
 }
 
 enum class SurvivalTopic(val key: String) {
@@ -65,7 +66,8 @@ data class LexiconEntry(
     val matchedInflectionForm: String? = null,
     val matchedInflectionTag: String? = null,
     val matchTier: DictMatchTier = DictMatchTier.EXACT_LEMMA,
-    val isFromStarterFallback: Boolean = false
+    val isFromStarterFallback: Boolean = false,
+    val semanticScore: Float? = null
 )
 
 data class TopicWordItem(
@@ -154,5 +156,7 @@ data class LexiconDatabaseInfo(
     val builder: String = "",
     val daCount: Int = 0,
     val enCount: Int = 0,
-    val topicCount: Int = 92
+    val topicCount: Int = 92,
+    val isVectorIndexLoaded: Boolean = false,
+    val vectorCount: Int = 0
 )

@@ -137,6 +137,7 @@ fun SessionReviewScreen(
     onReleaseLiveEngines: suspend () -> Unit,
     onBack: () -> Unit,
     initialUtteranceId: String? = null,
+    onRefinementCompleted: (String) -> Unit = {},
     onLookupWord: (
         event: WordTapEvent,
         sessionId: String,
@@ -175,14 +176,15 @@ fun SessionReviewScreen(
     var refinementJob by remember { mutableStateOf<Job?>(null) }
     val detected7bVariant = remember(showRefineConfirmDialog) { registry.resolvePreferredRefine7bGguf() }
 
-    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine) {
+    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine, onRefinementCompleted) {
         OfflineSessionRefiner(
             context = context,
             repository = repository,
             registry = registry,
             preferences = preferences,
             mtEngine = mtEngine,
-            releaseLiveEngines = onReleaseLiveEngines
+            releaseLiveEngines = onReleaseLiveEngines,
+            onRefinementCompleted = onRefinementCompleted
         )
     }
 

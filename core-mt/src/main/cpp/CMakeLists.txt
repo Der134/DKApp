@@ -34,7 +34,7 @@ add_compile_options(-O3 -DNDEBUG -ffunction-sections -fdata-sections)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp llama_build)
 
-add_library(llama_jni SHARED llama_jni.cpp)
+add_library(llama_jni SHARED llama_jni.cpp llama_embed_jni.cpp)
 
 target_include_directories(llama_jni PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp/include

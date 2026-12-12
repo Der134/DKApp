@@ -30,5 +30,7 @@ data class SessionEngineDependencies(
     val mtEngine: HyMt3Engine,
     val piperEngine: PiperTtsEngine,
     val gtcrnEngine: GtcrnDenoiserEngine,
-    val playbackManager: AudioRoutePlaybackManager
+    val playbackManager: AudioRoutePlaybackManager,
+    val onReleaseAuxiliaryEngines: suspend () -> Unit = {},
+    val onSessionStoppedForIndexing: (String) -> Unit = {}
 )

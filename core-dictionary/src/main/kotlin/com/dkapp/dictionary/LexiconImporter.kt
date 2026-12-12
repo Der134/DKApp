@@ -20,6 +20,15 @@ data class LexiconImportResult(
     val info: LexiconDatabaseInfo
 )
 
+data class VectorIndexImportResult(
+    val embFile: File,
+    val sizeBytes: Long,
+    val sha256: String,
+    val wasCompressedGzip: Boolean,
+    val vectorCount: Int,
+    val info: LexiconDatabaseInfo
+)
+
 /**
  * 离线词库 SAF 导入器：
  * - 支持直接选择 `dk_lexicon_full.db` 或从 Drive 下载的 `dk_lexicon_full.db.gz`；
@@ -128,6 +137,78 @@ class LexiconImporter(
             sizeBytes = totalWritten,
             sha256 = sha,
             wasCompressedGzip = wasGzip,
+            info = info
+        )
+    }
+
+    /**
+     * 导入 P7 离线 256d DKEM 语义向量索引（支持 `.emb` 或 `.emb.gz`，强制通过 IEEE CRC32 校验后原子落盘生效）。
+     */
+    suspend fun importVectorIndexFromUri(
+        uri: Uri,
+        onProgress: (String) -> Unit = {}
+    ): VectorIndexImportResult = withContext(Dispatchers.IO) {
+        val targetDir = registry.preferredDictionaryDir()
+        val finalFile = File(targetDir, "dk_lexicon_da_256d.emb")
+        val tempFile = File(targetDir, "dk_lexicon_da_256d.emb.tmp")
+        if (tempFile.exists()) tempFile.delete()
+
+        val rawStream = appContext.contentResolver.openInputStream(uri)
+            ?: error("无法打开所选向量索引文件")
+
+        var wasGzip = false
+        val digest = MessageDigest.getInstance("SHA-256")
+        var totalWritten = 0L
+
+        rawStream.use { baseIn ->
+            val buffered = BufferedInputStream(baseIn, 256 * 1024)
+            buffered.mark(4)
+            val b0 = buffered.read()
+            val b1 = buffered.read()
+            buffered.reset()
+            wasGzip = (b0 == 0x1F && b1 == 0x8B)
+            onProgress(if (wasGzip) "检测到 .emb.gz 压缩包，正在解压并校验 CRC32..." else "正在写入并校验 DKEM 向量索引...")
+
+            val dataIn = if (wasGzip) GZIPInputStream(buffered, 256 * 1024) else buffered
+            val buf = ByteArray(128 * 1024)
+            dataIn.use { src ->
+                FileOutputStream(tempFile).use { fos ->
+                    while (true) {
+                        val read = src.read(buf)
+                        if (read <= 0) break
+                        fos.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        totalWritten += read
+                    }
+                    fos.fd.sync()
+                }
+            }
+        }
+
+        val vecCount = try {
+            DkemMappedVectorIndex.open(tempFile, verifyCrc32 = true).use { idx ->
+                idx.count
+            }
+        } catch (err: Throwable) {
+            tempFile.delete()
+            error("DKEM 向量索引校验失败: ${err.message}")
+        }
+
+        engine.close()
+        if (finalFile.exists()) finalFile.delete()
+        if (!tempFile.renameTo(finalFile)) {
+            tempFile.copyTo(finalFile, overwrite = true)
+            tempFile.delete()
+        }
+
+        val info = engine.reload()
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        VectorIndexImportResult(
+            embFile = finalFile,
+            sizeBytes = totalWritten,
+            sha256 = sha,
+            wasCompressedGzip = wasGzip,
+            vectorCount = vecCount,
             info = info
         )
     }

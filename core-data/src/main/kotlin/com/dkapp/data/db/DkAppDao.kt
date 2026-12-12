@@ -20,6 +20,9 @@ interface SessionDao {
     @Query("SELECT * FROM sessions ORDER BY createdAt DESC")
     fun observeAllSessions(): Flow<List<SessionEntity>>
 
+    @Query("SELECT * FROM sessions ORDER BY createdAt DESC")
+    suspend fun listAllSessions(): List<SessionEntity>
+
     @Query("UPDATE sessions SET mode = :newMode WHERE id = :sessionId")
     suspend fun updateSessionMode(sessionId: String, newMode: String)
 
@@ -67,6 +70,12 @@ interface UtteranceDao {
 
     @Query("SELECT * FROM utterances WHERE id = :utteranceId LIMIT 1")
     suspend fun getById(utteranceId: String): UtteranceEntity?
+
+    @Query("SELECT * FROM utterances ORDER BY sessionId, seqIndex ASC")
+    suspend fun listAllUtterances(): List<UtteranceEntity>
+
+    @Query("SELECT * FROM utterances WHERE id IN (:ids)")
+    suspend fun listByIds(ids: List<String>): List<UtteranceEntity>
 
     @Query("UPDATE utterances SET speakerClusterId = :clusterId WHERE id = :utteranceId")
     suspend fun updateSpeakerCluster(utteranceId: String, clusterId: String)
@@ -240,4 +249,22 @@ interface DictHistoryDao {
 
     @Query("DELETE FROM dict_search_history")
     suspend fun clearAll()
+}
+
+@Dao
+interface UtteranceEmbeddingDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: UtteranceEmbeddingEntity)
+
+    @Query("SELECT * FROM utterance_embeddings")
+    suspend fun listAll(): List<UtteranceEmbeddingEntity>
+
+    @Query("SELECT * FROM utterance_embeddings WHERE sessionId = :sessionId")
+    suspend fun listBySession(sessionId: String): List<UtteranceEmbeddingEntity>
+
+    @Query("DELETE FROM utterance_embeddings WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
+
+    @Query("SELECT COUNT(*) FROM utterance_embeddings")
+    suspend fun count(): Int
 }

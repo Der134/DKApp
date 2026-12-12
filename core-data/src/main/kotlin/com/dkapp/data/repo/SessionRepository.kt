@@ -16,6 +16,7 @@ import com.dkapp.data.db.SessionEntity
 import com.dkapp.data.db.SessionModes
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.TranslationStates
+import com.dkapp.data.db.UtteranceEmbeddingEntity
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.nlp.DanishEntity
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,7 @@ class SessionRepository(
     private val pinnedEntityDao = db.pinnedEntityDao()
     private val glossaryDao = db.glossaryDao()
     private val quickPhraseDao = db.quickPhraseDao()
+    private val utteranceEmbeddingDao = db.utteranceEmbeddingDao()
 
     fun recordingsDir(): File = File(appContext.filesDir, "recordings").apply { mkdirs() }
 
@@ -377,6 +379,24 @@ class SessionRepository(
     /**
      * 清理超过 [retentionDays] 天的非星标日常模式 M4A 音频文件，但永久保留文字记录。
      */
+    suspend fun listAllSessionsSnapshot(): List<SessionEntity> = sessionDao.listAllSessions()
+
+    suspend fun listAllUtterances(): List<UtteranceEntity> = utteranceDao.listAllUtterances()
+
+    suspend fun listUtterancesByIds(ids: List<String>): List<UtteranceEntity> {
+        if (ids.isEmpty()) return emptyList()
+        return ids.distinct().chunked(200).flatMap { chunk -> utteranceDao.listByIds(chunk) }
+    }
+
+    suspend fun listAllUtteranceEmbeddings(): List<UtteranceEmbeddingEntity> = utteranceEmbeddingDao.listAll()
+
+    suspend fun listUtteranceEmbeddingsBySession(sessionId: String): List<UtteranceEmbeddingEntity> =
+        utteranceEmbeddingDao.listBySession(sessionId)
+
+    suspend fun upsertUtteranceEmbedding(entity: UtteranceEmbeddingEntity) {
+        utteranceEmbeddingDao.upsert(entity)
+    }
+
     suspend fun cleanupExpiredDailyAudio(retentionDays: Int = 7): Int = withContext(Dispatchers.IO) {
         val cutoffMs = System.currentTimeMillis() - retentionDays * 24L * 60L * 60L * 1000L
         val expired = sessionDao.findExpiredUnstarredDailySessions(cutoffMs)

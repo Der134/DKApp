@@ -89,7 +89,9 @@ class BenchmarkLabController(
         senseVoiceEngine = deps.senseVoiceEngine,
         camppEngine = deps.camppEngine,
         mtEngine = deps.mtEngine,
-        piperEngine = deps.piperEngine
+        piperEngine = deps.piperEngine,
+        gemmaEmbeddingEngine = deps.gemmaEmbeddingEngine,
+        lexiconEngine = deps.lexiconEngine
     )
 
     private val _uiState = MutableStateFlow(BenchmarkUiState())
@@ -195,7 +197,7 @@ class BenchmarkLabController(
             _uiState.update {
                 it.copy(
                     isSingleRunning = true,
-                    singleProgressText = "正在初始化 8 模块体检...",
+                    singleProgressText = "正在初始化 9 模块体检...",
                     lastError = null
                 )
             }
@@ -224,7 +226,7 @@ class BenchmarkLabController(
                 _uiState.update {
                     it.copy(
                         isSingleRunning = false,
-                        singleProgressText = "全量 8 模块体检完成",
+                        singleProgressText = "全量 9 模块体检完成",
                         singleResults = output.results,
                         lastPiperAudio = output.lastPiperAudio,
                         currentMemory = memAfter,

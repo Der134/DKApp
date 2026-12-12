@@ -62,5 +62,9 @@ class DkStringsTest {
         assertTrue(DkStringsEn.settingsQuantIq4.isNotBlank())
         assertTrue(DkStringsZh.benchRunSm8850AuditBtn.isNotBlank())
         assertTrue(DkStringsEn.benchRunSm8850AuditBtn.isNotBlank())
+        assertTrue(DkStringsZh.dictConceptChip.isNotBlank())
+        assertTrue(DkStringsEn.dictConceptChip.isNotBlank())
+        assertTrue(DkStringsZh.historySemanticSectionTitle.isNotBlank())
+        assertTrue(DkStringsEn.historySemanticSectionTitle.isNotBlank())
     }
 }

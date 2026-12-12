@@ -16,9 +16,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         GlossaryTermEntity::class,
         QuickPhraseEntity::class,
         WordbookEntryEntity::class,
-        DictSearchHistoryEntity::class
+        DictSearchHistoryEntity::class,
+        UtteranceEmbeddingEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class DkAppDatabase : RoomDatabase() {
@@ -30,6 +31,7 @@ abstract class DkAppDatabase : RoomDatabase() {
     abstract fun quickPhraseDao(): QuickPhraseDao
     abstract fun wordbookDao(): WordbookDao
     abstract fun dictHistoryDao(): DictHistoryDao
+    abstract fun utteranceEmbeddingDao(): UtteranceEmbeddingDao
 
     companion object {
         @Volatile
@@ -111,6 +113,31 @@ abstract class DkAppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 无损升级 v3 -> v4：新增历史语句语义向量表 utterance_embeddings（严格零 SQL DEFAULT，级联删除对齐 sessions）。
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `utterance_embeddings` (
+                        `utteranceId` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `dim` INTEGER NOT NULL,
+                        `quantVec` BLOB NOT NULL,
+                        `textHash` TEXT NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`utteranceId`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_utterance_embeddings_sessionId` ON `utterance_embeddings` (`sessionId`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): DkAppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -119,7 +146,7 @@ abstract class DkAppDatabase : RoomDatabase() {
                     "dkapp_offline.db"
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

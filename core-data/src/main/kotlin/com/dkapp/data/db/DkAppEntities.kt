@@ -233,3 +233,45 @@ data class DictSearchHistoryEntity(
     val summary: String = "",
     val queriedAtMs: Long
 )
+
+@Entity(
+    tableName = "utterance_embeddings",
+    foreignKeys = [
+        ForeignKey(
+            entity = SessionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["sessionId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["sessionId"])]
+)
+data class UtteranceEmbeddingEntity(
+    @PrimaryKey val utteranceId: String,
+    val sessionId: String,
+    val dim: Int,
+    val quantVec: ByteArray,
+    val textHash: String,
+    val updatedAtMs: Long
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is UtteranceEmbeddingEntity) return false
+        return utteranceId == other.utteranceId &&
+            sessionId == other.sessionId &&
+            dim == other.dim &&
+            textHash == other.textHash &&
+            updatedAtMs == other.updatedAtMs &&
+            quantVec.contentEquals(other.quantVec)
+    }
+
+    override fun hashCode(): Int {
+        var result = utteranceId.hashCode()
+        result = 31 * result + sessionId.hashCode()
+        result = 31 * result + dim
+        result = 31 * result + quantVec.contentHashCode()
+        result = 31 * result + textHash.hashCode()
+        result = 31 * result + updatedAtMs.hashCode()
+        return result
+    }
+}

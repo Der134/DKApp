@@ -283,6 +283,8 @@ interface DkStrings {
     val historyDeleteTitle: String
     val historyDeleteBodyFmt: String
     val historyDeleteConfirm: String
+    val historySemanticSectionTitle: String
+    val historySemanticIndexingFmt: String
     // Session Review Screen
     val reviewBackHistory: String
     val reviewLoading: String
@@ -398,6 +400,12 @@ interface DkStrings {
     val dictImportingHint: String
     val dictImportSuccessFmt: String
     val dictLoadedBannerFmt: String
+    val dictVectorIndexReadyFmt: String
+    val dictConceptChip: String
+    val dictConceptMissingEmb: String
+    val dictConceptMissingModel: String
+    val dictImportEmbButton: String
+    val dictConceptSearchingHint: String
     val dictNoResultHint: String
     val dictFallbackMtBtn: String
     val dictFallbackMtTitle: String
@@ -778,6 +786,8 @@ object DkStringsZh : DkStrings {
     override val historyDeleteTitle = "确认删除会话？"
     override val historyDeleteBodyFmt = "将永久删除「%s」的字幕、实体记录与关联 M4A 原声文件，此操作不可恢复。"
     override val historyDeleteConfirm = "确认删除"
+    override val historySemanticSectionTitle = "跨语种语义命中原句"
+    override val historySemanticIndexingFmt = "正在后台建立语义索引 %d/%d..."
     override val reviewBackHistory = "← 历史"
     override val reviewLoading = "复盘加载中..."
     override val reviewRefinedBadgeFmt = "7B 精校 %d/%d"
@@ -841,7 +851,7 @@ object DkStringsZh : DkStrings {
     override val benchPickImage = "换自定义图片"
     override val benchPickedImage = "已选自定义图"
     override val benchResetImage = "恢复内置PNG"
-    override val benchRunAllBtn = "一键全量 8 模块体检"
+    override val benchRunAllBtn = "一键全量 9 模块体检"
     override val benchRunAllRunning = "体检运行中..."
     override val benchCompareQ4Q8Btn = "Hy-MT3 Q4/Q8 对比"
     override val benchCompareRunning = "对比运行中..."
@@ -890,6 +900,12 @@ object DkStringsZh : DkStrings {
     override val dictImportingHint = "正在校验并导入词库..."
     override val dictImportSuccessFmt = "已导入全量词库：%d 丹麦语 + %d 英语"
     override val dictLoadedBannerFmt = "全量离线库已挂载 · 丹 %d / 英 %d"
+    override val dictVectorIndexReadyFmt = "%,d 语义索引已挂载"
+    override val dictConceptChip = "🧠 概念搜词"
+    override val dictConceptMissingEmb = "尚未导入 256d 语义索引 (dk_lexicon_da_256d.emb)，请一键导入后开启概念反查。"
+    override val dictConceptMissingModel = "尚未检测到 EmbeddingGemma 2 (270M Q8_0) 向量模型，请运行 push_p8_p9_assets.ps1 推送或通过 Benchmark Lab 导入。"
+    override val dictImportEmbButton = "导入 .emb 向量索引"
+    override val dictConceptSearchingHint = "正在执行端侧语义概念联想..."
     override val dictNoResultHint = "词库未收录该整句或新造词，可使用端侧 Hy-MT3 离线直译"
     override val dictFallbackMtBtn = "✨ Hy-MT3 离线翻译"
     override val dictFallbackMtTitle = "Hy-MT3 端侧离线直译"
@@ -1203,6 +1219,8 @@ object DkStringsEn : DkStrings {
     override val historyDeleteTitle = "Delete Session?"
     override val historyDeleteBodyFmt = "Permanently remove \"%s\", including subtitles, entities and M4A audio. This cannot be undone."
     override val historyDeleteConfirm = "Delete"
+    override val historySemanticSectionTitle = "Cross-Lingual Semantic Matches"
+    override val historySemanticIndexingFmt = "Indexing semantic vectors %d/%d..."
     override val reviewBackHistory = "← History"
     override val reviewLoading = "Loading session..."
     override val reviewRefinedBadgeFmt = "7B Refined %d/%d"
@@ -1266,7 +1284,7 @@ object DkStringsEn : DkStrings {
     override val benchPickImage = "Pick Image"
     override val benchPickedImage = "Custom Image"
     override val benchResetImage = "Reset PNG"
-    override val benchRunAllBtn = "Run All 8 Modules"
+    override val benchRunAllBtn = "Run All 9 Modules"
     override val benchRunAllRunning = "Running suite..."
     override val benchCompareQ4Q8Btn = "Compare Q4 vs Q8"
     override val benchCompareRunning = "Comparing..."
@@ -1315,6 +1333,12 @@ object DkStringsEn : DkStrings {
     override val dictImportingHint = "Verifying & importing lexicon..."
     override val dictImportSuccessFmt = "Lexicon loaded: %d Danish + %d English"
     override val dictLoadedBannerFmt = "Full Offline DB · DA %d / EN %d"
+    override val dictVectorIndexReadyFmt = "%,d semantic vectors"
+    override val dictConceptChip = "🧠 Concept"
+    override val dictConceptMissingEmb = "256d vector index (dk_lexicon_da_256d.emb) not imported yet."
+    override val dictConceptMissingModel = "EmbeddingGemma 2 (270M Q8_0) GGUF missing. Push via push_p8_p9_assets.ps1 or Benchmark Lab."
+    override val dictImportEmbButton = "Import .emb Index"
+    override val dictConceptSearchingHint = "Running on-device semantic concept search..."
     override val dictNoResultHint = "No exact dictionary match. Use on-device Hy-MT3 offline translation:"
     override val dictFallbackMtBtn = "✨ Translate with Hy-MT3"
     override val dictFallbackMtTitle = "Hy-MT3 Offline Translation"

@@ -1,6 +1,7 @@
 package com.dkapp
 
 import android.Manifest
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -92,6 +93,8 @@ import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
 import com.dkapp.ui.WordTapEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -171,6 +174,16 @@ class MainActivity : ComponentActivity() {
         val extDictQ = intent.getStringExtra(ProcessTextLookupActivity.EXTRA_OPEN_DICT_QUERY)?.trim()
         if (!extDictQ.isNullOrEmpty()) {
             externalDictQueryState.value = extDictQ
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val container = (application as? DkAppApplication)?.container ?: return
+            CoroutineScope(Dispatchers.Default).launch {
+                runCatching { container.gemmaEmbeddingEngine.unload() }
+            }
         }
     }
 
@@ -365,6 +378,9 @@ class MainActivity : ComponentActivity() {
                                     activeTab = reviewReturnTab
                                 },
                                 initialUtteranceId = reviewInitialUtteranceId,
+                                onRefinementCompleted = { sid ->
+                                    container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
+                                },
                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                     activeLookupRequest = ActiveLookupRequest(
                                         query = ev.tappedWord,
@@ -520,6 +536,11 @@ class MainActivity : ComponentActivity() {
                                             audioController = container.dictionaryAudioController,
                                             aiHelper = container.dictionaryAiHelper,
                                             sessionRepository = container.sessionRepository,
+                                            embeddingEngine = container.gemmaEmbeddingEngine,
+                                            isRecordingActiveProvider = {
+                                                val st = coordinator.uiState.value
+                                                st.isRecordingActive && !st.isPaused
+                                            },
                                             externalQueryRequest = extDictQuery,
                                             onConsumeExternalQueryRequest = {
                                                 externalDictQueryState.value = null
@@ -550,7 +571,14 @@ class MainActivity : ComponentActivity() {
                                                 subRoute = SubRoute.REVIEW
                                             },
                                             onOpenPreMeeting = { subRoute = SubRoute.PRE_MEETING },
-                                            embeddedInMainTabs = true
+                                            embeddedInMainTabs = true,
+                                            semanticSearchManager = container.sessionSemanticSearchManager,
+                                            onOpenSessionAtUtterance = { sid, uid ->
+                                                reviewSessionId = sid
+                                                reviewInitialUtteranceId = uid
+                                                reviewReturnTab = MainTab.HISTORY
+                                                subRoute = SubRoute.REVIEW
+                                            }
                                         )
                                     }
                                 }

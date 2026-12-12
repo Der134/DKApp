@@ -21,8 +21,10 @@ import com.dkapp.dictionary.LexiconImporter
 import com.dkapp.dictionary.OfflineEnglishTtsPlayer
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.dictionary.WordbookRepository
+import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
+import com.dkapp.review.SessionSemanticSearchManager
 import com.dkapp.session.DailySessionCoordinator
 import com.dkapp.session.SessionEngineDependencies
 
@@ -52,6 +54,20 @@ class AppContainer(context: Context) {
     val xAsrEngine: XAsrStreamingEngine by lazy { XAsrStreamingEngine() }
     val senseVoiceEngine: SenseVoiceAsrEngine by lazy { SenseVoiceAsrEngine() }
 
+    // P7 离线多语语义向量引擎（EmbeddingGemma 2 270M Q8_0，冷启动 0 加载，录音切 2 核）
+    val gemmaEmbeddingEngine: GemmaEmbeddingEngine by lazy {
+        GemmaEmbeddingEngine(
+            modelFileProvider = { modelRegistry.resolveEmbeddingGgufFile() },
+            isRecordingActiveProvider = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isRecordingActive && !st.isPaused
+            },
+            idleThreadsProvider = {
+                appPreferences.current().idleMtThreads.coerceIn(2, 6)
+            }
+        )
+    }
+
     val benchmarkDependencies: BenchmarkDependencies by lazy {
         BenchmarkDependencies(
             registry = modelRegistry,
@@ -61,7 +77,9 @@ class AppContainer(context: Context) {
             senseVoiceEngine = senseVoiceEngine,
             camppEngine = camppEngine,
             mtEngine = mtEngine,
-            piperEngine = piperEngine
+            piperEngine = piperEngine,
+            gemmaEmbeddingEngine = gemmaEmbeddingEngine,
+            lexiconEngine = lexiconEngine
         )
     }
 
@@ -80,13 +98,31 @@ class AppContainer(context: Context) {
                 mtEngine = mtEngine,
                 piperEngine = piperEngine,
                 gtcrnEngine = gtcrnEngine,
-                playbackManager = playbackManager
+                playbackManager = playbackManager,
+                onReleaseAuxiliaryEngines = { gemmaEmbeddingEngine.unload() },
+                onSessionStoppedForIndexing = { sid ->
+                    sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
+                }
             )
         )
     }
 
     val lexiconEngine: SqliteLexiconEngine by lazy {
-        SqliteLexiconEngine(appContext) { modelRegistry.resolveDictionaryDbFile() }
+        SqliteLexiconEngine(
+            context = appContext,
+            dbFileProvider = { modelRegistry.resolveDictionaryDbFile() },
+            embFileProvider = { modelRegistry.resolveDictionaryEmbeddingFile() }
+        )
+    }
+    val sessionSemanticSearchManager: SessionSemanticSearchManager by lazy {
+        SessionSemanticSearchManager(
+            repository = sessionRepository,
+            embeddingEngine = gemmaEmbeddingEngine,
+            isRecordingActiveProvider = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isRecordingActive && !st.isPaused
+            }
+        )
     }
     val wordbookRepository: WordbookRepository by lazy { WordbookRepository(database) }
     val lexiconImporter: LexiconImporter by lazy {

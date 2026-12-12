@@ -31,6 +31,8 @@ import com.dkapp.data.export.StressTestConfig
 import com.dkapp.data.export.ThermalSnapshot
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
+import com.dkapp.dictionary.SqliteLexiconEngine
+import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
@@ -57,7 +59,9 @@ data class BenchmarkDependencies(
     val senseVoiceEngine: SenseVoiceAsrEngine,
     val camppEngine: CamppSpeakerEngine,
     val mtEngine: HyMt3Engine,
-    val piperEngine: PiperTtsEngine
+    val piperEngine: PiperTtsEngine,
+    val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
+    val lexiconEngine: SqliteLexiconEngine? = null
 )
 
 interface BenchmarkDependenciesProvider {

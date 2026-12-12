@@ -22,7 +22,10 @@ import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
+import com.dkapp.dictionary.DkemMappedVectorIndex
+import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.nlp.DanishEntityEngine
+import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
@@ -55,7 +58,9 @@ class SingleModelBenchmarkSuite(
     private val senseVoiceEngine: SenseVoiceAsrEngine,
     private val camppEngine: CamppSpeakerEngine,
     private val mtEngine: HyMt3Engine,
-    private val piperEngine: PiperTtsEngine
+    private val piperEngine: PiperTtsEngine,
+    private val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
+    private val lexiconEngine: SqliteLexiconEngine? = null
 ) {
 
     suspend fun runAll(
@@ -403,6 +408,111 @@ class SingleModelBenchmarkSuite(
             SingleModuleBenchResult("sensevoice", "8. SenseVoice INT8 中英 (含卸载回落)", BenchStatus.FAILED, errorMessage = it.message)
         }
         update(svRes)
+
+        // 9. P7 EmbeddingGemma 2 (270M Q8_0 + DKEM 256d 语义索引)
+        update(SingleModuleBenchResult("embedding_gemma2", "9. EmbeddingGemma 2 (270M Q8_0 + DKEM 256d)", BenchStatus.RUNNING))
+        val embRes = runCatching {
+            val ggufFile = registry.resolveEmbeddingGgufFile()
+            val embFile = registry.resolveDictionaryEmbeddingFile()
+            val engine = gemmaEmbeddingEngine
+            if (ggufFile == null || embFile == null || engine == null) {
+                SingleModuleBenchResult(
+                    moduleId = "embedding_gemma2",
+                    moduleName = "9. EmbeddingGemma 2 (270M Q8_0 + DKEM 256d)",
+                    status = BenchStatus.SKIPPED,
+                    extraNotes = "未检测到 embeddinggemma-2-Q8_0.gguf 或 dk_lexicon_da_256d.emb（请运行 scripts/push_p8_p9_assets.ps1）"
+                )
+            } else {
+                releaseAllEnginesForAudit()
+                val mem0 = SystemTelemetryCollector.sampleMemory()
+                val loadMs = engine.ensureLoaded()
+                require(loadMs >= 0.0) { "EmbeddingGemma 2 加载失败: ${ggufFile.name}" }
+
+                DkemMappedVectorIndex.open(embFile, verifyCrc32 = true).use { idx ->
+                    val q1 = "退瓶子押金"
+                    val encT0 = System.nanoTime()
+                    val v1 = engine.embedQuery(q1) ?: error("查询编码失败: $q1")
+                    val enc1Ms = (System.nanoTime() - encT0) / 1_000_000.0
+                    val scanT0 = System.nanoTime()
+                    val hits1 = idx.searchTopK(v1, topK = 10, minCosine = 0.25f)
+                    val scan1Ms = (System.nanoTime() - scanT0) / 1_000_000.0
+
+                    val q2 = "看病黄卡"
+                    val encT1 = System.nanoTime()
+                    val v2 = engine.embedQuery(q2) ?: error("查询编码失败: $q2")
+                    val enc2Ms = (System.nanoTime() - encT1) / 1_000_000.0
+                    val scanT1 = System.nanoTime()
+                    val hits2 = idx.searchTopK(v2, topK = 10, minCosine = 0.25f)
+                    val scan2Ms = (System.nanoTime() - scanT1) / 1_000_000.0
+
+                    val memPeak = SystemTelemetryCollector.sampleMemory()
+
+                    val entryMap = lexiconEngine?.lookupEntriesByIds((hits1 + hits2).map { it.entryId }) ?: emptyMap()
+                    val top1Labels = hits1.take(3).map { h ->
+                        val lemma = entryMap[h.entryId]?.lemma ?: "#${h.entryId}"
+                        lemma to h.cosine
+                    }
+                    val top2Labels = hits2.take(3).map { h ->
+                        val lemma = entryMap[h.entryId]?.lemma ?: "#${h.entryId}"
+                        lemma to h.cosine
+                    }
+
+                    val bottleLemmas = setOf("flaskeautomat", "flaskesamler", "flaskedreng", "pant", "depositum", "flaske")
+                    val q1Ok = hits1.isNotEmpty() &&
+                        hits1.first().cosine >= 0.50f &&
+                        (entryMap.isEmpty() || hits1.take(10).any {
+                            entryMap[it.entryId]?.lemma?.lowercase() in bottleLemmas
+                        })
+                    val q2Ok = hits2.isNotEmpty() && hits2.first().cosine >= 0.45f
+
+                    engine.unload()
+                    System.gc()
+                    runCatching { mtEngine.trimNativeMemory() }
+                    delay(200)
+                    val memAfter = SystemTelemetryCollector.sampleMemory()
+                    val dropKb = (memPeak.vmRssKb - memAfter.vmRssKb).coerceAtLeast(0)
+                    val unloadOk = dropKb > 0L
+                    val avgEncMs = (enc1Ms + enc2Ms) / 2.0
+                    val avgScanMs = (scan1Ms + scan2Ms) / 2.0
+
+                    fun fmtTop(items: List<Pair<String, Float>>): String =
+                        items.joinToString(", ") { (w, s) -> "$w(${"%.0f%%".format(s * 100f)})" }
+
+                    val passed = q1Ok && q2Ok && unloadOk
+                    SingleModuleBenchResult(
+                        moduleId = "embedding_gemma2",
+                        moduleName = "9. EmbeddingGemma 2 (270M Q8_0 + DKEM 256d)",
+                        status = if (passed) BenchStatus.PASSED else BenchStatus.FAILED,
+                        loadMs = loadMs,
+                        inferenceMs = avgEncMs + avgScanMs,
+                        primaryMetricLabel = "编码 %.1fms · DKEM %.1fms · 回落 %.1fMB".format(
+                            avgEncMs,
+                            avgScanMs,
+                            dropKb / 1024.0
+                        ),
+                        totalPssDeltaKb = (memPeak.totalPssKb - mem0.totalPssKb).coerceAtLeast(0),
+                        nativeRssDeltaKb = (memPeak.vmRssKb - mem0.vmRssKb).coerceAtLeast(0),
+                        peakNativeRssKb = memPeak.vmRssKb,
+                        unloadedNativeRssDropKb = dropKb,
+                        outputText = "索引词数: ${idx.count} (${idx.dim}d, CRC32校验通过)\n" +
+                            "查询1 \"$q1\" Top-3: ${fmtTop(top1Labels)}\n" +
+                            "查询2 \"$q2\" Top-3: ${fmtTop(top2Labels)}\n" +
+                            "卸载后 VmRSS 回落 ${"%.1f".format(dropKb / 1024.0)}MB (PSS ${memPeak.totalPssKb / 1024}→${memAfter.totalPssKb / 1024}MB)",
+                        errorMessage = if (passed) null else "语义检出/卸载未达标 (q1Ok=$q1Ok, q2Ok=$q2Ok, unloadOk=$unloadOk)",
+                        extraNotes = "${ggufFile.name} · ${embFile.name}"
+                    )
+                }
+            }
+        }.getOrElse { err ->
+            runCatching { gemmaEmbeddingEngine?.unload() }
+            SingleModuleBenchResult(
+                moduleId = "embedding_gemma2",
+                moduleName = "9. EmbeddingGemma 2 (270M Q8_0 + DKEM 256d)",
+                status = BenchStatus.FAILED,
+                errorMessage = err.message ?: err::class.java.simpleName
+            )
+        }
+        update(embRes)
 
         FullSuiteOutput(current.toList(), piperAudio)
     }
@@ -1097,6 +1207,7 @@ class SingleModelBenchmarkSuite(
         runCatching { camppEngine.release() }
         runCatching { piperEngine.release() }
         runCatching { mtEngine.release() }
+        runCatching { gemmaEmbeddingEngine?.unload() }
         System.gc()
         runCatching { mtEngine.trimNativeMemory() }
         delay(250)

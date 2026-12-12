@@ -484,6 +484,7 @@ class DailySessionCoordinator(
             runCatching { deps.piperEngine.release() }
             runCatching { deps.gtcrnEngine.release() }
             runCatching { deps.mtEngine.release() }
+            runCatching { deps.onReleaseAuxiliaryEngines() }
             System.gc()
             runCatching { deps.mtEngine.trimNativeMemory() }
         }
@@ -809,6 +810,9 @@ class DailySessionCoordinator(
             if (deps.mtEngine.isLoaded()) {
                 runCatching { deps.mtEngine.setThreads(deps.preferences.current().idleMtThreads) }
             }
+            currentSession?.id?.let { finishedId ->
+                runCatching { deps.onSessionStoppedForIndexing(finishedId) }
+            }
         }
         AudioSessionService.stopService(appContext)
         _uiState.update {
@@ -876,6 +880,7 @@ class DailySessionCoordinator(
             if (hasUtts) {
                 runCatching { deps.repository.refineSessionSpeakersWithHac(sid) }
             }
+            runCatching { deps.onSessionStoppedForIndexing(sid) }
 
             _uiState.update {
                 it.copy(
