@@ -60,6 +60,7 @@ try:
     from scripts.p14_p15_drive_sync import (
         DEFAULT_SYNC_ROOT,
         ResumableDriveJsonlWriter,
+        atomic_copy_file,
         atomic_write_bytes,
         atomic_write_json,
         find_latest_hf_checkpoint,
@@ -74,6 +75,7 @@ except ImportError:
     from p14_p15_drive_sync import (
         DEFAULT_SYNC_ROOT,
         ResumableDriveJsonlWriter,
+        atomic_copy_file,
         atomic_write_bytes,
         atomic_write_json,
         find_latest_hf_checkpoint,
@@ -90,6 +92,7 @@ PROMPT_STATIC_PREFIX_EN = "将以下文本翻译为英语，注意只需要输�
 PROMPT_STATIC_PREFIX_DA = "将以下文本翻译为丹麦语，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 
 METRICX_MODEL_ID = "google/metricx-24-hybrid-xxl-v2p6-bfloat16"
+METRICX_TOKENIZER_ID = "google/mt5-xl"
 METRICX_SENTINEL_ID = 250089  # mT5 <extra_id_10> regression head logit index
 
 DANISH_ONES = {
@@ -1752,18 +1755,82 @@ def build_metricx_input(clean_src: str, candidate: str, reference: Optional[str]
 class MetricX24Scorer:
     """
     Official Google Apache 2.0 `google/metricx-24-hybrid-xxl-v2p6-bfloat16` scorer:
-      - mT5 backbone loaded via `MT5ForConditionalGeneration` in `bfloat16`
+      - mT5 backbone loaded via `MT5ForConditionalGeneration` in `bfloat16` (`eager` attention)
+      - Loads genuine SentencePiece tokenizer from `google/mt5-xl` (matching official predict.py,
+        avoiding transformers>=5.24 silent 104-token dummy T5Tokenizer fallback on repos without
+        `spiece.model`)
       - Exact `"source: ... candidate: ..."` (+ optional `" reference: ..."`) input format
       - Trailing EOS stripped before padding, `decoder_input_ids = [[0]]`
       - Reads logit index `250089` (`<extra_id_10>`) clamped to `[0.0, 25.0]` (MQM error, LOWER IS BETTER)
     """
 
-    def __init__(self, model_name: str = METRICX_MODEL_ID, max_input_length: int = 1536, batch_size: int = 16) -> None:
+    def __init__(
+        self,
+        model_name: str = METRICX_MODEL_ID,
+        max_input_length: int = 1536,
+        batch_size: int = 16,
+        tokenizer_name: str = METRICX_TOKENIZER_ID,
+        run_calibration_check: bool = True,
+    ) -> None:
         self.model_name = model_name
         self.max_input_length = max_input_length
         self.batch_size = batch_size
+        self.tokenizer_name = tokenizer_name or METRICX_TOKENIZER_ID
+        self.run_calibration_check = run_calibration_check
         self._tok = None
         self._model = None
+
+    @staticmethod
+    def _validate_tokenizer(tokenizer: Any, source_label: str) -> int:
+        vocab_size: Optional[int] = None
+        if hasattr(tokenizer, "__len__"):
+            try:
+                vocab_size = int(len(tokenizer))
+            except Exception:
+                vocab_size = None
+        if vocab_size is None:
+            raw_v = getattr(tokenizer, "vocab_size", None)
+            if raw_v is not None:
+                vocab_size = int(raw_v)
+        if vocab_size is not None and vocab_size < 200_000:
+            raise RuntimeError(
+                f"MetricX-24 tokenizer from '{source_label}' has truncated/dummy vocab_size={vocab_size} "
+                "(< 200000); refusing to encode prompts as <unk>!"
+            )
+
+        if hasattr(tokenizer, "encode"):
+            probe = "source: Vi ses klokken halv fire. candidate: 我们三点半见。"
+            try:
+                ids = list(tokenizer.encode(probe, truncation=True, max_length=128))
+            except TypeError:
+                ids = list(tokenizer.encode(probe))
+            eos_id = getattr(tokenizer, "eos_token_id", 1)
+            if len(ids) > 1 and eos_id is not None and ids[-1] == eos_id:
+                ids = ids[:-1]
+            if len(ids) < 6:
+                raise RuntimeError(
+                    f"MetricX-24 tokenizer from '{source_label}' produced too few tokens ({len(ids)}) on probe prompt!"
+                )
+            unk_id = getattr(tokenizer, "unk_token_id", 2)
+            if unk_id is not None:
+                unk_ratio = sum(1 for t in ids if int(t) == int(unk_id)) / float(len(ids))
+                if unk_ratio >= 0.25:
+                    raise RuntimeError(
+                        f"MetricX-24 tokenizer from '{source_label}' produced {unk_ratio:.1%} <unk> tokens "
+                        f"({ids[:16]}); refusing broken tokenizer!"
+                    )
+        return int(vocab_size) if vocab_size is not None else -1
+
+    def _resolve_tokenizer_source(self) -> str:
+        # ONLY load tokenizer from self.model_name if it is a local directory that physically ships
+        # SentencePiece/HF tokenizer files; remote MetricX-24 repos lack spiece.model and cause
+        # transformers>=5.24 to silently construct a 104-token dummy T5Tokenizer(vocab=None).
+        if os.path.isdir(self.model_name) and (
+            os.path.isfile(os.path.join(self.model_name, "spiece.model"))
+            or os.path.isfile(os.path.join(self.model_name, "tokenizer.json"))
+        ):
+            return self.model_name
+        return self.tokenizer_name or METRICX_TOKENIZER_ID
 
     def _lazy_load(self) -> None:
         if self._model is not None:
@@ -1771,20 +1838,62 @@ class MetricX24Scorer:
         import torch
         from transformers import AutoTokenizer, MT5ForConditionalGeneration
 
+        tok_source = self._resolve_tokenizer_source()
+        self._tok = AutoTokenizer.from_pretrained(tok_source)
+        vocab_sz = self._validate_tokenizer(self._tok, tok_source)
+        print(f"[P15 METRICX TOK] source={tok_source} vocab_size={vocab_sz}", flush=True)
+
         try:
-            self._tok = AutoTokenizer.from_pretrained(self.model_name, legacy=False)
-        except Exception:
-            try:
-                self._tok = AutoTokenizer.from_pretrained("google/mt5-xl", legacy=False)
-            except TypeError:
-                self._tok = AutoTokenizer.from_pretrained("google/mt5-xl")
-        self._model = _from_pretrained_with_dtype(
-            MT5ForConditionalGeneration,
-            self.model_name,
-            dtype=torch.bfloat16,
-            device_map="auto",
-        )
+            self._model = _from_pretrained_with_dtype(
+                MT5ForConditionalGeneration,
+                self.model_name,
+                dtype=torch.bfloat16,
+                device_map="auto",
+                attn_implementation="eager",
+            )
+        except TypeError as exc:
+            if "attn_implementation" not in str(exc):
+                raise
+            self._model = _from_pretrained_with_dtype(
+                MT5ForConditionalGeneration,
+                self.model_name,
+                dtype=torch.bfloat16,
+                device_map="auto",
+            )
+
+        if hasattr(self._model, "config") and hasattr(self._model.config, "tie_word_embeddings"):
+            self._model.config.tie_word_embeddings = False
+        if hasattr(self._model, "lm_head") and hasattr(self._model, "shared"):
+            lm_w = getattr(self._model.lm_head, "weight", None)
+            sh_w = getattr(self._model.shared, "weight", None)
+            if (
+                lm_w is not None
+                and sh_w is not None
+                and callable(getattr(lm_w, "data_ptr", None))
+                and callable(getattr(sh_w, "data_ptr", None))
+                and lm_w.data_ptr() == sh_w.data_ptr()
+            ):
+                raise RuntimeError(
+                    "MetricX-24 lm_head.weight is mistakenly tied to shared.weight; regression head corrupted!"
+                )
+
         self._model.eval()
+
+        if self.run_calibration_check and callable(self._model):
+            calib_scores = self._score_items_loaded(
+                [
+                    ("Vi ses klokken halv fire i morgen.", "我们明天三点半见。", None),
+                    ("Vi ses klokken halv fire i morgen.", "banana toaster purple 99999", None),
+                ],
+                log_progress=False,
+            )
+            good_err, bad_err = float(calib_scores[0]), float(calib_scores[1])
+            print(f"[P15 METRICX CALIB] good_err={good_err:.4f} bad_err={bad_err:.4f}", flush=True)
+            if not (good_err < bad_err and good_err < 5.0 and bad_err > 5.0):
+                raise RuntimeError(
+                    f"MetricX-24 self-calibration failed: good_err={good_err:.4f}, bad_err={bad_err:.4f}. "
+                    "Check tokenizer vocabulary / model weights before filtering!"
+                )
 
     @staticmethod
     def prepare_mt5_input_ids(tokenizer: Any, prompts: Sequence[str], max_input_length: int) -> Tuple[List[List[int]], List[List[int]]]:
@@ -1802,18 +1911,34 @@ class MetricX24Scorer:
         masks = [[1] * len(s) + [0] * (max_len - len(s)) for s in seqs]
         return padded, masks
 
-    def score_batch(self, items: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
-        """Returns MQM error scores in [0.0, 25.0] (lower is better). Each tuple is `(clean_src, cand, ref)`."""
-        if not items:
-            return []
-        self._lazy_load()
+    def _resolve_model_device(self) -> Any:
+        if hasattr(self._model, "shared") and hasattr(self._model.shared, "weight") and hasattr(self._model.shared.weight, "device"):
+            return self._model.shared.weight.device
+        if hasattr(self._model, "parameters"):
+            try:
+                return next(self._model.parameters()).device
+            except StopIteration:
+                pass
+        return "cpu"
+
+    def _score_items_loaded(
+        self,
+        items: Sequence[Tuple[str, str, Optional[str]]],
+        *,
+        log_progress: bool = True,
+    ) -> List[float]:
         import torch
 
         prompts = [build_metricx_input(clean_s, cand_s, ref_s) for clean_s, cand_s, ref_s in items]
         all_scores: List[float] = []
-        device = next(self._model.parameters()).device
-        for i in range(0, len(prompts), max(1, self.batch_size)):
-            chunk = prompts[i : i + max(1, self.batch_size)]
+        device = self._resolve_model_device()
+        bs = max(1, self.batch_size)
+        total = len(prompts)
+        t0 = time.time()
+        next_log_pct = 10
+        last_log_t = t0
+        for i in range(0, total, bs):
+            chunk = prompts[i : i + bs]
             padded, masks = self.prepare_mt5_input_ids(self._tok, chunk, self.max_input_length)
             enc_ids = torch.tensor(padded, dtype=torch.long, device=device)
             att_mask = torch.tensor(masks, dtype=torch.long, device=device)
@@ -1827,7 +1952,23 @@ class MetricX24Scorer:
                 )
                 preds = out.logits[:, 0, METRICX_SENTINEL_ID].float().clamp(0.0, 25.0)
                 all_scores.extend(preds.cpu().tolist())
+            if log_progress and total >= 100:
+                done = len(all_scores)
+                now = time.time()
+                pct = (done * 100) // total
+                if pct >= next_log_pct or (now - last_log_t) >= 30.0 or done >= total:
+                    print(f"[P15 METRICX] scored {done}/{total} ({now - t0:.1f}s)", flush=True)
+                    while next_log_pct <= pct:
+                        next_log_pct += 10
+                    last_log_t = now
         return all_scores
+
+    def score_batch(self, items: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+        """Returns MQM error scores in [0.0, 25.0] (lower is better). Each tuple is `(clean_src, cand, ref)`."""
+        if not items:
+            return []
+        self._lazy_load()
+        return self._score_items_loaded(items, log_progress=True)
 
 
 def _populate_default_paths(args: argparse.Namespace) -> argparse.Namespace:
@@ -1904,7 +2045,11 @@ def stage_qe_mbr_filter(
             )
 
     if metricx_score_fn is None:
-        scorer = MetricX24Scorer(model_name=args.metricx_model, batch_size=args.metricx_batch_size)
+        scorer = MetricX24Scorer(
+            model_name=args.metricx_model,
+            batch_size=args.metricx_batch_size,
+            tokenizer_name=getattr(args, "metricx_tokenizer", METRICX_TOKENIZER_ID),
+        )
         score_fn = scorer.score_batch
     else:
         score_fn = metricx_score_fn
@@ -1942,6 +2087,11 @@ def stage_qe_mbr_filter(
 
     kept = 0
     metricx_rejected = 0
+    best_errs: List[float] = []
+    kept_by_kind: Counter = Counter()
+    kept_by_target: Counter = Counter()
+    sample_previews: List[Dict[str, Any]] = []
+
     with ResumableDriveJsonlWriter(
         out_jsonl,
         writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
@@ -1955,11 +2105,24 @@ def stage_qe_mbr_filter(
             # CRITICAL: argmin (lower MetricX-24 MQM error score = higher quality)
             best = min(valid_cands, key=lambda c: c.get("metricx_err", 25.0))
             best_err = float(best.get("metricx_err", 25.0))
+            best_errs.append(best_err)
+            grp = grouped[key]
+            if len(sample_previews) < 3:
+                sample_previews.append(
+                    {
+                        "sample_id": grp["sample_id"],
+                        "kind": grp["kind"],
+                        "target_lang": grp["target_lang"],
+                        "best_err": round(best_err, 4),
+                        "teacher": best["teacher_model"],
+                        "clean_src": grp["clean_src"][:120],
+                        "cand": best["text"][:120],
+                    }
+                )
             # CRITICAL: Reject ONLY if min(err) > max_metricx (best candidate still unacceptable)
             if best_err > float(args.max_metricx):
                 metricx_rejected += 1
                 continue
-            grp = grouped[key]
             writer.write_record(
                 {
                     "sample_id": grp["sample_id"],
@@ -1981,15 +2144,57 @@ def stage_qe_mbr_filter(
                 }
             )
             kept += 1
+            kept_by_kind[str(grp.get("kind", "?"))] += 1
+            kept_by_target[str(grp.get("target_lang", "?"))] += 1
+
+    if best_errs:
+        s_errs = sorted(best_errs)
+        n_e = len(s_errs)
+
+        def _pct(q: float) -> float:
+            idx = min(n_e - 1, max(0, int(round(q * (n_e - 1)))))
+            return round(s_errs[idx], 4)
+
+        score_dist = {
+            "n_items": n_e,
+            "min": round(s_errs[0], 4),
+            "p10": _pct(0.10),
+            "p25": _pct(0.25),
+            "p50": _pct(0.50),
+            "p75": _pct(0.75),
+            "p90": _pct(0.90),
+            "max": round(s_errs[-1], 4),
+            "le_1": sum(1 for v in s_errs if v <= 1.0),
+            "le_2": sum(1 for v in s_errs if v <= 2.0),
+            "le_3": sum(1 for v in s_errs if v <= 3.0),
+            "le_5": sum(1 for v in s_errs if v <= 5.0),
+            "gt_5": sum(1 for v in s_errs if v > 5.0),
+        }
+        print("[P15 qe_mbr_filter SCORES]", json.dumps(score_dist, ensure_ascii=False), flush=True)
+    for sp in sample_previews:
+        print("[P15 qe_mbr_filter SAMPLE]", json.dumps(sp, ensure_ascii=False), flush=True)
 
     summary = {
         "already_done": len(done_keys),
         "kept": kept,
         "rule_rejected": rule_rejected,
         "metricx_rejected": metricx_rejected,
+        "kept_by_kind": dict(kept_by_kind),
+        "kept_by_target": dict(kept_by_target),
         "output_jsonl": out_jsonl,
     }
-    print("[P15 qe_mbr_filter DONE]", json.dumps(summary, ensure_ascii=False))
+    print("[P15 qe_mbr_filter DONE]", json.dumps(summary, ensure_ascii=False), flush=True)
+
+    if len(rule_passing_by_key) > 0:
+        min_keep_rate = float(getattr(args, "min_keep_rate", 0.05))
+        keep_rate = float(kept) / float(len(rule_passing_by_key))
+        if kept == 0 or (len(rule_passing_by_key) >= 100 and keep_rate < min_keep_rate):
+            raise RuntimeError(
+                f"stage_qe_mbr_filter kept only {kept}/{len(rule_passing_by_key)} "
+                f"({keep_rate:.1%} < min_keep_rate={min_keep_rate:.1%}); "
+                "refusing to emit empty/collapsed MBR output!"
+            )
+
     return summary
 
 
@@ -2026,6 +2231,25 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
     n_clean = int(round(total * 0.60))
     n_asr = int(round(total * 0.30))
     n_ocr = max(0, total - n_clean - n_asr)
+
+    using_mbr = bool(args.mbr_gold_jsonl and os.path.exists(args.mbr_gold_jsonl))
+    if not getattr(args, "allow_empty_noisy", False):
+        if using_mbr:
+            if n_asr > 0 and len(asr_pool) == 0:
+                raise RuntimeError(
+                    f"stage_a100_build_mix found 0 p11_asr_real rows in {args.mbr_gold_jsonl} "
+                    f"(needed {n_asr}); refusing clean-only P15 training!"
+                )
+            if n_ocr > 0 and len(ocr_pool) == 0:
+                raise RuntimeError(
+                    f"stage_a100_build_mix found 0 p12_ocr_noise rows in {args.mbr_gold_jsonl} "
+                    f"(needed {n_ocr}); refusing clean-only P15 training!"
+                )
+        elif (n_asr > 0 or n_ocr > 0) and not gold_noisy:
+            raise RuntimeError(
+                "stage_a100_build_mix found 0 noisy gold rows across candidate sources; "
+                "refusing clean-only P15 training!"
+            )
 
     def sample_capped(pool: List[dict], k: int, max_repeat: int = 0) -> List[dict]:
         if not pool or k <= 0:
@@ -2151,14 +2375,33 @@ def export_p15_gguf_tiers_atomic(
     *,
     tiers: Sequence[str] = ("Q8_0", "Q4_K_M", "IQ4_XS"),
     force: bool = False,
+    local_work_dir: Optional[str] = None,
     runner_fn: Optional[Callable[[List[str]], None]] = None,
 ) -> Dict[str, str]:
     """
     Exports FP16 GGUF -> computes `p15_imatrix.dat` -> quantizes `Q8_0`, `Q4_K_M`, `IQ4_XS` one by one.
-    Every single completed file uses `.part -> fsync -> os.replace` + `.sha256` sidecar, skipping
-    any file already verified on Drive!
+    When `gguf_out_dir` is on Google Drive (`/content/drive/...`) or `local_work_dir` is supplied,
+    stages the temporary 3.6 GiB `F16` GGUF and `.part` quantization files on fast local SSD, then
+    atomically copies ONLY final verified outputs (`p15_imatrix.dat` & quantized tiers) to `gguf_out_dir`
+    so Drive FUSE never evicts/drops the intermediate F16 file during multi-tier quantization.
     """
+    if not force and all(
+        verify_artifact_sha256(os.path.join(gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf"))
+        for qtype in tiers
+    ):
+        print(f"[P15 GGUF SKIP] All requested tiers verified in {gguf_out_dir}")
+        return {qtype: os.path.join(gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf") for qtype in tiers}
+
+    def _is_drive_fuse_path(p: str) -> bool:
+        norm = (p or "").replace("\\", "/")
+        abs_norm = os.path.abspath(p).replace("\\", "/") if p else ""
+        return norm.startswith("/content/drive/") or abs_norm.startswith("/content/drive/")
+
+    work_dir = local_work_dir or ("/content/p15_gguf_work" if _is_drive_fuse_path(gguf_out_dir) else gguf_out_dir)
+    use_local_stage = os.path.abspath(work_dir) != os.path.abspath(gguf_out_dir)
+
     os.makedirs(gguf_out_dir, exist_ok=True)
+    os.makedirs(work_dir, exist_ok=True)
     exec_fn = runner_fn or (lambda cmd: subprocess.run(cmd, check=True))
 
     convert_script = os.path.join(llama_cpp_bin_dir, "convert_hf_to_gguf.py")
@@ -2169,7 +2412,7 @@ def export_p15_gguf_tiers_atomic(
         p = os.path.join(llama_cpp_bin_dir, name)
         return p + ".exe" if (not os.path.exists(p) and os.path.exists(p + ".exe")) else p
 
-    f16_gguf = os.path.join(gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
+    f16_gguf = os.path.join(work_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
     if force or not verify_artifact_sha256(f16_gguf):
         part_f16 = f16_gguf + ".part"
         exec_fn([sys.executable, convert_script, merged_dir, "--outfile", part_f16, "--outtype", "f16"])
@@ -2181,8 +2424,11 @@ def export_p15_gguf_tiers_atomic(
     else:
         print(f"[P15 GGUF SKIP] Verified F16 base: {f16_gguf}")
 
-    imatrix_dat = os.path.join(gguf_out_dir, "p15_imatrix.dat")
+    imatrix_dat = os.path.join(work_dir, "p15_imatrix.dat")
+    drive_imatrix = os.path.join(gguf_out_dir, "p15_imatrix.dat")
     if imatrix_calib_txt and os.path.exists(imatrix_calib_txt):
+        if use_local_stage and not force and not verify_artifact_sha256(imatrix_dat) and verify_artifact_sha256(drive_imatrix):
+            atomic_copy_file(drive_imatrix, imatrix_dat, write_sha256=True)
         if force or not verify_artifact_sha256(imatrix_dat):
             part_im = imatrix_dat + ".part"
             exec_fn([resolve_bin("llama-imatrix"), "-m", f16_gguf, "-f", imatrix_calib_txt, "-o", part_im, "-ngl", "99"])
@@ -2191,8 +2437,12 @@ def export_p15_gguf_tiers_atomic(
                 os.fsync(rwf.fileno())
             os.replace(part_im, imatrix_dat)
             write_sha256_sidecar(imatrix_dat)
+            if use_local_stage:
+                atomic_copy_file(imatrix_dat, drive_imatrix, write_sha256=True)
         else:
             print(f"[P15 IMATRIX SKIP] Verified {imatrix_dat}")
+            if use_local_stage and not verify_artifact_sha256(drive_imatrix):
+                atomic_copy_file(imatrix_dat, drive_imatrix, write_sha256=True)
 
     exported: Dict[str, str] = {}
     for qtype in tiers:
@@ -2201,7 +2451,8 @@ def export_p15_gguf_tiers_atomic(
             print(f"[P15 GGUF SKIP] Verified tier {qtype}: {out_gguf}")
             exported[qtype] = out_gguf
             continue
-        part_q = out_gguf + ".part"
+        q_target = os.path.join(work_dir, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf") if use_local_stage else out_gguf
+        part_q = q_target + ".part"
         cmd = [resolve_bin("llama-quantize")]
         if os.path.exists(imatrix_dat):
             cmd.extend(["--imatrix", imatrix_dat])
@@ -2210,10 +2461,22 @@ def export_p15_gguf_tiers_atomic(
         with open(part_q, "r+b") as rwf:
             rwf.flush()
             os.fsync(rwf.fileno())
-        os.replace(part_q, out_gguf)
-        sha = write_sha256_sidecar(out_gguf)
+        os.replace(part_q, q_target)
+        if use_local_stage:
+            sha = atomic_copy_file(q_target, out_gguf, write_sha256=True)
+            for p_rm in (q_target, q_target + ".sha256"):
+                if os.path.exists(p_rm):
+                    os.remove(p_rm)
+        else:
+            sha = write_sha256_sidecar(out_gguf)
         exported[qtype] = out_gguf
         print(f"[P15 GGUF ATOMIC] Exported {qtype}: {out_gguf} sha256={sha}")
+
+    if use_local_stage:
+        for p_rm in (f16_gguf, f16_gguf + ".sha256"):
+            if os.path.exists(p_rm):
+                os.remove(p_rm)
+        print(f"[P15 GGUF CLEANUP] Reclaimed temporary local F16 staging file in {work_dir}")
 
     return exported
 
@@ -2231,10 +2494,32 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
             "exported_ggufs": {t: os.path.join(args.gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{t}.gguf") for t in tiers},
         }
 
-    f16_gguf = os.path.join(args.gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
+    gguf_out_norm = (args.gguf_out_dir or "").replace("\\", "/")
+    gguf_out_abs = os.path.abspath(args.gguf_out_dir).replace("\\", "/") if args.gguf_out_dir else ""
+    gguf_work_dir = getattr(args, "gguf_work_dir", "") or (
+        "/content/p15_gguf_work"
+        if (gguf_out_norm.startswith("/content/drive/") or gguf_out_abs.startswith("/content/drive/"))
+        else ""
+    )
     merged_dir = os.path.join(args.hf_out_dir, "merged")
-    if not args.force and args.llama_cpp_bin_dir and verify_artifact_sha256(f16_gguf):
-        print(f"[P15 TRAIN RESUME-GGUF] Verified F16 GGUF exists ({f16_gguf}); resuming remaining GGUF tiers only.")
+    work_f16 = os.path.join(gguf_work_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf") if gguf_work_dir else ""
+    drive_f16 = os.path.join(args.gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf") if args.gguf_out_dir else ""
+    has_verified_f16 = bool(
+        (work_f16 and verify_artifact_sha256(work_f16))
+        or (drive_f16 and verify_artifact_sha256(drive_f16))
+    )
+    has_merged_hf = os.path.isfile(os.path.join(merged_dir, "config.json")) and any(
+        os.path.isfile(os.path.join(merged_dir, fn))
+        for fn in ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json")
+    )
+    if not args.force and args.llama_cpp_bin_dir and (has_verified_f16 or has_merged_hf):
+        print(
+            f"[P15 TRAIN RESUME-GGUF] Verified artifacts exist "
+            f"(has_f16={has_verified_f16}, has_merged_hf={has_merged_hf}); resuming GGUF export only."
+        )
+        if gguf_work_dir and not has_merged_hf and not (work_f16 and verify_artifact_sha256(work_f16)) and drive_f16 and verify_artifact_sha256(drive_f16):
+            os.makedirs(gguf_work_dir, exist_ok=True)
+            atomic_copy_file(drive_f16, work_f16, write_sha256=True)
         exported = export_p15_gguf_tiers_atomic(
             merged_dir,
             args.gguf_out_dir,
@@ -2242,6 +2527,7 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
             args.imatrix_calib_txt,
             tiers=tiers,
             force=args.force,
+            local_work_dir=gguf_work_dir or None,
         )
         return {"skipped_trainer": True, "exported_ggufs": exported}
 
@@ -2324,6 +2610,7 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
             args.imatrix_calib_txt,
             tiers=("Q8_0", "Q4_K_M", "IQ4_XS"),
             force=args.force,
+            local_work_dir=gguf_work_dir or None,
         )
     return {"merged_dir": merged_dir, "resume_ckpt": resume_ckpt, "exported_ggufs": exported}
 
@@ -2469,7 +2756,11 @@ def stage_eval_ab_1p8b(
     p12_eval, _ = load_resumable_jsonl(args.eval_p12_jsonl, repair_primary=False)
 
     if metricx_score_fn is None:
-        scorer = MetricX24Scorer(model_name=args.metricx_model, batch_size=args.metricx_batch_size)
+        scorer = MetricX24Scorer(
+            model_name=args.metricx_model,
+            batch_size=args.metricx_batch_size,
+            tokenizer_name=getattr(args, "metricx_tokenizer", METRICX_TOKENIZER_ID),
+        )
         mx_fn = scorer.score_batch
     else:
         mx_fn = metricx_score_fn
@@ -2650,17 +2941,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mix-jsonl", default=None)
     parser.add_argument("--total-samples", type=int, default=60000)
     parser.add_argument("--max-ocr-repeat", type=int, default=3)
+    parser.add_argument("--allow-empty-noisy", action="store_true")
 
     # MetricX-24 Apache 2.0 Judge
     parser.add_argument("--metricx-model", default=METRICX_MODEL_ID)
+    parser.add_argument("--metricx-tokenizer", default=METRICX_TOKENIZER_ID)
     parser.add_argument("--metricx-batch-size", type=int, default=16)
     parser.add_argument("--max-metricx", type=float, default=3.0)
+    parser.add_argument("--min-keep-rate", type=float, default=0.05)
 
     # Training & Export
     parser.add_argument("--base-model", default="tencent/Hy-MT3-1.8B")
     parser.add_argument("--hf-out-dir", default="p15_1p8b_out")
     parser.add_argument("--checkpoint-dir", default="")
     parser.add_argument("--gguf-out-dir", default="p15_gguf_out")
+    parser.add_argument("--gguf-work-dir", default="")
     parser.add_argument("--llama-cpp-bin-dir", default="")
     parser.add_argument("--imatrix-calib-txt", default="")
     parser.add_argument("--epochs", type=int, default=2)

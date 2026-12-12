@@ -1886,7 +1886,8 @@ class TestColabLaunchersAudit(unittest.TestCase):
         self.assertEqual(out_legacy[0], "legacy")
         self.assertEqual(out_legacy[2]["torch_dtype"], "mock_bf16")
 
-        # Verify MetricX24Scorer._lazy_load works on transformers 5.24+ (`dtype=` only + tokenizer legacy fallback)
+        # Verify MetricX24Scorer._lazy_load loads google/mt5-xl tokenizer directly (no legacy=False,
+        # never loading dummy 104-token T5Tokenizer from metricx repo) and passes dtype= + attn_implementation=eager
         class _FakeMT5:
             called_kwargs: Dict[str, Any] = {}
 
@@ -1895,16 +1896,26 @@ class TestColabLaunchersAudit(unittest.TestCase):
                 if "torch_dtype" in kwargs:
                     raise TypeError("got an unexpected keyword argument 'torch_dtype'")
                 cls.called_kwargs = dict(kwargs)
-                return types.SimpleNamespace(eval=lambda: None)
+                return types.SimpleNamespace(
+                    config=types.SimpleNamespace(tie_word_embeddings=True),
+                    eval=lambda: None,
+                )
 
         class _FakeTok:
+            called_names: List[str] = []
+            called_kwargs: List[Dict[str, Any]] = []
+
             @classmethod
             def from_pretrained(cls, name: str, **kwargs: Any) -> Any:
-                if name == p15.METRICX_MODEL_ID:
-                    raise OSError("no tokenizer in metricx repo")
-                if "legacy" in kwargs:
-                    raise TypeError("legacy unsupported")
-                return types.SimpleNamespace(eos_token_id=1, pad_token_id=0)
+                cls.called_names.append(name)
+                cls.called_kwargs.append(dict(kwargs))
+                return types.SimpleNamespace(
+                    vocab_size=250100,
+                    eos_token_id=1,
+                    pad_token_id=0,
+                    unk_token_id=2,
+                    encode=lambda _txt, **_kw: [10, 20, 30, 40, 50, 60, 70, 1],
+                )
 
         fake_torch = types.ModuleType("torch")
         fake_torch.bfloat16 = "mock_bf16"
@@ -1918,7 +1929,11 @@ class TestColabLaunchersAudit(unittest.TestCase):
 
         self.assertIsNotNone(scorer._model)
         self.assertIsNotNone(scorer._tok)
+        self.assertEqual(_FakeTok.called_names, [p15.METRICX_TOKENIZER_ID])
+        self.assertNotIn("legacy", _FakeTok.called_kwargs[0])
         self.assertEqual(_FakeMT5.called_kwargs.get("dtype"), "mock_bf16")
+        self.assertEqual(_FakeMT5.called_kwargs.get("attn_implementation"), "eager")
+        self.assertFalse(scorer._model.config.tie_word_embeddings)
 
         # Verify stage_a100_train_and_export and p15 module use _from_pretrained_with_dtype without bare torch_dtype=
         train_src = inspect.getsource(p15.stage_a100_train_and_export)
@@ -1931,6 +1946,249 @@ class TestColabLaunchersAudit(unittest.TestCase):
             "AutoModelForCausalLM.from_pretrained",
         ):
             self.assertNotIn(call_pat, p15_src, msg=f"Unexpected direct {call_pat} in p15_g4_a100_mt_distill.py")
+
+    def test_p15_metricx_v5_dummy_vocab_guard_empty_mbr_guard_and_local_gguf_staging(self) -> None:
+        # 1. Dummy 104-token tokenizer and high-<unk> tokenizer MUST be rejected
+        dummy_tok = types.SimpleNamespace(
+            vocab_size=104,
+            eos_token_id=1,
+            pad_token_id=0,
+            unk_token_id=2,
+            encode=lambda _txt, **_kw: [2, 2, 2, 2, 2, 2, 2, 1],
+        )
+        with self.assertRaises(RuntimeError):
+            p15.MetricX24Scorer._validate_tokenizer(dummy_tok, "google/metricx-24-dummy")
+
+        high_unk_tok = types.SimpleNamespace(
+            vocab_size=250100,
+            eos_token_id=1,
+            pad_token_id=0,
+            unk_token_id=2,
+            encode=lambda _txt, **_kw: [2, 2, 2, 2, 2, 2, 1],
+        )
+        with self.assertRaises(RuntimeError):
+            p15.MetricX24Scorer._validate_tokenizer(high_unk_tok, "broken_spm")
+
+        # 2. MetricX-24 self-calibration sanity check: fail on flat/inverted scores, pass on good<bad
+        class _FakeScoreTensor:
+            def __init__(self, vals: List[float]) -> None:
+                self.vals = list(vals)
+
+            def float(self) -> "_FakeScoreTensor":
+                return self
+
+            def clamp(self, lo: float, hi: float) -> "_FakeScoreTensor":
+                return _FakeScoreTensor([max(lo, min(hi, float(v))) for v in self.vals])
+
+            def cpu(self) -> "_FakeScoreTensor":
+                return self
+
+            def tolist(self) -> List[float]:
+                return list(self.vals)
+
+        class _FakeLogits:
+            def __init__(self, scores: List[float]) -> None:
+                self._scores = scores
+
+            def __getitem__(self, idx: Any) -> _FakeScoreTensor:
+                self._test_idx = idx
+                return _FakeScoreTensor(self._scores)
+
+        class _FakeCalibModel:
+            def __init__(self, scores_pair: List[float]) -> None:
+                self._scores_pair = scores_pair
+                self.config = types.SimpleNamespace(tie_word_embeddings=True)
+                self.shared = types.SimpleNamespace(weight=types.SimpleNamespace(device="cpu", data_ptr=lambda: 1001))
+                self.lm_head = types.SimpleNamespace(weight=types.SimpleNamespace(device="cpu", data_ptr=lambda: 2002))
+
+            def eval(self) -> None:
+                return None
+
+            def __call__(self, input_ids: Any, **_kw: Any) -> Any:
+                n = len(input_ids.data)
+                return types.SimpleNamespace(logits=_FakeLogits(self._scores_pair[:n]))
+
+        import contextlib
+
+        class _FakeInputTensor:
+            def __init__(self, data: Any) -> None:
+                self.data = data
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "mock_bf16"
+        fake_torch.long = "mock_long"
+        fake_torch.tensor = lambda data, **_kw: _FakeInputTensor(data)
+        fake_torch.zeros = lambda shape, **_kw: _FakeInputTensor([[0] * shape[1] for _ in range(shape[0])])
+        fake_torch.inference_mode = contextlib.nullcontext
+
+        calib_scores_state: Dict[str, List[float]] = {"pair": [18.0, 18.0]}
+
+        class _FakeCalibMT5:
+            @classmethod
+            def from_pretrained(cls, _name: str, **kwargs: Any) -> Any:
+                if "attn_implementation" in kwargs:
+                    raise TypeError("unexpected keyword argument 'attn_implementation'")
+                return _FakeCalibModel(calib_scores_state["pair"])
+
+        class _FakeValidTok:
+            @classmethod
+            def from_pretrained(cls, _name: str, **_kw: Any) -> Any:
+                return types.SimpleNamespace(
+                    vocab_size=250100,
+                    eos_token_id=1,
+                    pad_token_id=0,
+                    unk_token_id=2,
+                    encode=lambda _txt, **_kw: [10, 20, 30, 40, 50, 60, 1],
+                )
+
+        fake_tf = types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = _FakeValidTok
+        fake_tf.MT5ForConditionalGeneration = _FakeCalibMT5
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+            bad_scorer = p15.MetricX24Scorer()
+            with self.assertRaises(RuntimeError):
+                bad_scorer._lazy_load()
+
+            calib_scores_state["pair"] = [0.8, 19.2]
+            good_scorer = p15.MetricX24Scorer()
+            good_scorer._lazy_load()
+            self.assertFalse(good_scorer._model.config.tie_word_embeddings)
+
+        # 3. stage_qe_mbr_filter MUST raise RuntimeError when 100% of items fail MetricX-24 (kept == 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            cand_qwen = os.path.join(tmp, "qwen.jsonl")
+            mbr_out = os.path.join(tmp, "mbr_out.jsonl")
+            with open(cand_qwen, "w", encoding="utf-8") as wf:
+                wf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "s_bad",
+                            "kind": "p11_asr_real",
+                            "noisy_src": "Vi modes halv fire",
+                            "clean_src": "Vi mødes halv fire",
+                            "target_lang": "中文",
+                            "candidate": "我们03:30见。",
+                            "teacher_model": "Qwen3.8-27B",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            mbr_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "qe_mbr_filter",
+                    "--sync-root",
+                    tmp,
+                    "--zh-gold-jsonl",
+                    cand_qwen,
+                    "--mbr-gold-jsonl",
+                    mbr_out,
+                    "--max-metricx",
+                    "3.0",
+                ]
+            )
+            with self.assertRaises(RuntimeError):
+                p15.stage_qe_mbr_filter(mbr_args, metricx_score_fn=lambda triples: [15.0] * len(triples))
+
+            # 4. stage_a100_build_mix MUST raise RuntimeError when mbr_gold_jsonl has 0 ASR or 0 OCR rows
+            clean_p = os.path.join(tmp, "clean.jsonl")
+            with open(clean_p, "w", encoding="utf-8") as wf:
+                wf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "c0",
+                            "kind": "clean_parallel",
+                            "src_lang": "da",
+                            "clean_src": "Godmorgen",
+                            "target_lang": "中文",
+                            "gold_translation": "早上好",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            empty_mbr = os.path.join(tmp, "empty_mbr.jsonl")
+            with open(empty_mbr, "w", encoding="utf-8") as wf:
+                wf.write("")
+            mix_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "a100_build_mix",
+                    "--sync-root",
+                    tmp,
+                    "--clean-parallel-jsonl",
+                    clean_p,
+                    "--mbr-gold-jsonl",
+                    empty_mbr,
+                    "--mix-jsonl",
+                    os.path.join(tmp, "mix.jsonl"),
+                    "--total-samples",
+                    "20",
+                ]
+            )
+            with self.assertRaises(RuntimeError):
+                p15.stage_a100_build_mix(mix_args)
+
+            # 5. export_p15_gguf_tiers_atomic local_work_dir: F16 & .part live ONLY in local_stage,
+            # finalized tiers + .sha256 copied atomically to drive_out, temp F16 cleaned up, and 2nd run skips!
+            local_stage = os.path.join(tmp, "local_stage")
+            drive_out = os.path.join(tmp, "drive_out")
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            calib_txt = os.path.join(tmp, "calib.txt")
+            with open(calib_txt, "w", encoding="utf-8") as wf:
+                wf.write("hello\n")
+
+            cmds: List[List[str]] = []
+
+            def staged_runner(cmd: List[str]) -> None:
+                cmds.append(cmd)
+                # Confirm Drive destination never holds temporary F16 GGUF at any point!
+                self.assertFalse(os.path.exists(os.path.join(drive_out, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")))
+                if "--outfile" in cmd:
+                    out_target = cmd[cmd.index("--outfile") + 1]
+                elif "-o" in cmd:
+                    out_target = cmd[cmd.index("-o") + 1]
+                else:
+                    out_target = cmd[-2]
+                self.assertTrue(os.path.abspath(out_target).startswith(os.path.abspath(local_stage)))
+                self.assertFalse(os.path.abspath(out_target).startswith(os.path.abspath(drive_out)))
+                with open(out_target, "wb") as bf:
+                    bf.write(b"STAGED_" + os.path.basename(out_target).encode("utf-8"))
+
+            res_map = p15.export_p15_gguf_tiers_atomic(
+                "merged",
+                drive_out,
+                bin_dir,
+                calib_txt,
+                tiers=("Q8_0", "Q4_K_M", "IQ4_XS"),
+                local_work_dir=local_stage,
+                runner_fn=staged_runner,
+            )
+            self.assertEqual(len(cmds), 5)
+            self.assertEqual(set(res_map.keys()), {"Q8_0", "Q4_K_M", "IQ4_XS"})
+            for qtype in ("Q8_0", "Q4_K_M", "IQ4_XS"):
+                drv_file = os.path.join(drive_out, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf")
+                self.assertTrue(drive_sync.verify_artifact_sha256(drv_file))
+                self.assertFalse(os.path.exists(os.path.join(local_stage, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf")))
+            self.assertTrue(drive_sync.verify_artifact_sha256(os.path.join(drive_out, "p15_imatrix.dat")))
+            self.assertFalse(os.path.exists(os.path.join(drive_out, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")))
+            self.assertFalse(os.path.exists(os.path.join(local_stage, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")))
+
+            # Second run MUST skip all 5 steps when final Drive tiers are verified!
+            cmds.clear()
+            p15.export_p15_gguf_tiers_atomic(
+                "merged",
+                drive_out,
+                bin_dir,
+                calib_txt,
+                tiers=("Q8_0", "Q4_K_M", "IQ4_XS"),
+                local_work_dir=local_stage,
+                runner_fn=staged_runner,
+            )
+            self.assertEqual(len(cmds), 0)
 
 
 if __name__ == "__main__":

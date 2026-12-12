@@ -612,7 +612,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mbr_flag = os.path.join(args.sync_root, "a100_p15_mbr_done.json")
         mbr_jsonl = os.path.join(args.sync_root, "a100_p15_mbr_gold.jsonl")
 
-        if args.limit > 0 or not (os.path.exists(mbr_flag) and os.path.exists(mbr_jsonl)):
+        if args.limit > 0 or not (os.path.exists(mbr_flag) and os.path.exists(mbr_jsonl) and os.path.getsize(mbr_jsonl) > 0):
             subprocess.run(
                 [
                     sys.executable,
@@ -680,6 +680,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "/content/p15_1p8b_out",
                 "--gguf-out-dir",
                 gguf_out_dir,
+                "--gguf-work-dir",
+                "/content/p15_gguf_work",
                 "--llama-cpp-bin-dir",
                 llama_bin_dir,
                 "--imatrix-calib-txt",
@@ -690,6 +692,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         ds.evict_hf_model_cache("tencent/Hy-MT3-1.8B")
         ds.evict_local_path("/content/p15_1p8b_out", "P15 MERGED HF")
+        ds.evict_local_path("/content/p15_gguf_work", "P15 GGUF WORK")
 
         subprocess.run(
             [
