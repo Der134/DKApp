@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -43,7 +44,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -79,9 +83,65 @@ fun DictionaryQuickLookupSheet(
     onDismiss: () -> Unit
 ) {
     val c = DkTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
+        containerColor = c.s1,
+        contentWindowInsets = { WindowInsets.navigationBars }
+    ) {
+        DictionaryQuickLookupContent(
+            initialQuery = initialQuery,
+            initialContext = initialContext,
+            isCjkTap = isCjkTap,
+            lexiconEngine = lexiconEngine,
+            wordbookRepository = wordbookRepository,
+            audioController = audioController,
+            aiHelper = aiHelper,
+            sessionRepository = sessionRepository,
+            onExpandToFullDict = onExpandToFullDict,
+            onNotifyGlossaryUpdated = onNotifyGlossaryUpdated,
+            onDismiss = onDismiss,
+            embeddedInSidePane = false,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+                .consumeUpwardSheetOverscroll()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 6.dp)
+                .navigationBarsPadding()
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun DictionaryQuickLookupContent(
+    initialQuery: String,
+    initialContext: LookupContext = LookupContext(),
+    isCjkTap: Boolean = false,
+    lexiconEngine: SqliteLexiconEngine,
+    wordbookRepository: WordbookRepository,
+    audioController: DictionaryAudioController,
+    aiHelper: DictionaryAiHelper,
+    sessionRepository: SessionRepository? = null,
+    onExpandToFullDict: (String) -> Unit,
+    onNotifyGlossaryUpdated: () -> Unit,
+    onDismiss: () -> Unit,
+    embeddedInSidePane: Boolean = false,
+    requestFocusSignal: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val c = DkTheme.colors
     val s = DkTheme.strings
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val focusRequester = remember { FocusRequester() }
+    val reportTextInputFocus = com.dkapp.ui.LocalTextInputFocusReporter.current
+
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
 
     var searchQuery by remember(initialQuery) { mutableStateOf(initialQuery.trim()) }
     var outcome by remember { mutableStateOf<LexiconSearchOutcome?>(null) }
@@ -94,6 +154,12 @@ fun DictionaryQuickLookupSheet(
     var isAiTranslating by remember { mutableStateOf(false) }
 
     val historyStack = remember { mutableStateListOf<String>() }
+
+    LaunchedEffect(requestFocusSignal) {
+        if (requestFocusSignal > 0) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
 
     suspend fun runLookup(q: String) {
         val clean = q.trim()
@@ -127,21 +193,8 @@ fun DictionaryQuickLookupSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        modifier = Modifier.statusBarsPadding(),
-        containerColor = c.s1,
-        contentWindowInsets = { WindowInsets.navigationBars }
-    ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 640.dp)
-                .consumeUpwardSheetOverscroll()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 6.dp)
-                .navigationBarsPadding(),
+            modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // 顶部：标题/返回栈 + 完整词条入口
@@ -176,8 +229,10 @@ fun DictionaryQuickLookupSheet(
                             Text(s.dictFullEntryBtn, fontSize = 12.5.sp, color = c.accent)
                         }
                     }
-                    TextButton(onClick = onDismiss) {
-                        Text(s.close, fontSize = 12.5.sp, color = c.inkMuted)
+                    if (!embeddedInSidePane) {
+                        TextButton(onClick = onDismiss) {
+                            Text(s.close, fontSize = 12.5.sp, color = c.inkMuted)
+                        }
                     }
                 }
             }
@@ -207,7 +262,10 @@ fun DictionaryQuickLookupSheet(
                     }
                 },
                 shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { reportTextInputFocus(it.isFocused) }
             )
 
             // 短语 vs 单词切换胶囊（如 [i stedet for] / [stedet]）
@@ -405,5 +463,4 @@ fun DictionaryQuickLookupSheet(
                 }
             }
         }
-    }
 }

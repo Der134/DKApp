@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -44,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +56,9 @@ import com.dkapp.data.db.SessionModes
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
+import com.dkapp.ui.DkWindowWidthTier
+import com.dkapp.ui.LocalTextInputFocusReporter
+import com.dkapp.ui.LocalWindowWidthTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -87,10 +93,18 @@ fun SessionHistoryScreen(
     onOpenPreMeeting: () -> Unit,
     embeddedInMainTabs: Boolean = false,
     semanticSearchManager: SessionSemanticSearchManager? = null,
+    selectedSessionId: String? = null,
+    onSessionDeleted: (String) -> Unit = {},
     onOpenSessionAtUtterance: (sessionId: String, utteranceId: String) -> Unit = { sid, _ -> onOpenSession(sid) }
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
+    val reportTextInputFocus = LocalTextInputFocusReporter.current
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
+    val widthTier = LocalWindowWidthTier.current
+    val isMediumTier = widthTier == DkWindowWidthTier.MEDIUM && !embeddedInMainTabs
     val sessions by repository.observeAllSessions().collectAsState(initial = emptyList())
     val scope = rememberCoroutineScope()
     val emptyIndexingFlow = remember { MutableStateFlow(SemanticIndexingState()) }
@@ -193,21 +207,29 @@ fun SessionHistoryScreen(
             }
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(c.bg)
                 .padding(innerPadding)
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .navigationBarsPadding(),
+            contentAlignment = Alignment.TopCenter
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (isMediumTier) Modifier.widthIn(max = 720.dp) else Modifier)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 placeholder = { Text(s.historySearchPlaceholder, fontSize = 13.sp, color = c.inkMuted) },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { reportTextInputFocus(it.isFocused) }
             )
 
             Row(
@@ -372,6 +394,7 @@ fun SessionHistoryScreen(
                             session = session,
                             formattedTime = dateFmt.format(Date(session.createdAt)),
                             hasAudio = hasAudio,
+                            isSelected = (selectedSessionId == session.id),
                             onClick = { onOpenSession(session.id) },
                             onToggleStar = {
                                 scope.launch {
@@ -384,6 +407,7 @@ fun SessionHistoryScreen(
                 }
             }
         }
+        }
     }
 
     sessionPendingDelete?.let { target ->
@@ -395,7 +419,10 @@ fun SessionHistoryScreen(
                 Button(
                     onClick = {
                         sessionPendingDelete = null
-                        scope.launch { repository.deleteSession(target.id) }
+                        scope.launch {
+                            repository.deleteSession(target.id)
+                            onSessionDeleted(target.id)
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.warm, contentColor = c.onAccent)
                 ) { Text(s.historyDeleteConfirm) }
@@ -412,12 +439,17 @@ private fun SessionHistoryCard(
     session: SessionEntity,
     formattedTime: String,
     hasAudio: Boolean,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onToggleStar: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
+    val reportTextInputFocus = LocalTextInputFocusReporter.current
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
     val isMeeting = session.mode == SessionModes.MEETING
     Surface(
         modifier = Modifier
@@ -425,8 +457,8 @@ private fun SessionHistoryCard(
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(18.dp),
-        color = c.s1,
-        border = BorderStroke(0.5.dp, c.divider)
+        color = if (isSelected) c.s2 else c.s1,
+        border = BorderStroke(if (isSelected) 1.2.dp else 0.5.dp, if (isSelected) c.accent.copy(alpha = 0.65f) else c.divider)
     ) {
         Column(
             modifier = Modifier

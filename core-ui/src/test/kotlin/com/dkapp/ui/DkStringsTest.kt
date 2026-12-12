@@ -70,5 +70,9 @@ class DkStringsTest {
         assertTrue(DkStringsEn.historySemanticSectionTitle.isNotBlank())
         assertTrue(DkStringsZh.dictOcrTranslateZhBtn.isNotBlank())
         assertTrue(DkStringsEn.dictOcrTranslateZhBtn.isNotBlank())
+        assertTrue(DkStringsZh.promptTtsRouteSpeakerMuted.isNotBlank())
+        assertTrue(DkStringsEn.promptTtsRouteSpeakerMuted.isNotBlank())
+        assertTrue(DkStringsZh.reviewRefineLiveRecordingWarning.isNotBlank())
+        assertTrue(DkStringsEn.reviewRefineLiveRecordingWarning.isNotBlank())
     }
 }

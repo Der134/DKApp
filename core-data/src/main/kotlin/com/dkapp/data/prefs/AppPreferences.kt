@@ -29,7 +29,12 @@ data class AppSettings(
     val uiTheme: String = "TITANIUM",
     val uiLanguage: String = "zh",
     val appIcon: String = "MERMAID",
-    val preferredRefine7bQuant: String = "AUTO"
+    val preferredRefine7bQuant: String = "AUTO",
+    val overlayWidthPreset: String = "STANDARD",
+    val overlayCardXPortrait: Int = -1,
+    val overlayCardYPortrait: Int = -1,
+    val overlayCardXLandscape: Int = -1,
+    val overlayCardYLandscape: Int = -1
 )
 
 /**
@@ -180,6 +185,58 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(preferredRefine7bQuant = norm)
     }
 
+    fun setOverlayWidthPreset(preset: String) {
+        val norm = normalizeOverlayWidthPreset(preset)
+        prefs.edit().putString(KEY_OVERLAY_WIDTH_PRESET, norm).apply()
+        _settings.value = _settings.value.copy(overlayWidthPreset = norm)
+    }
+
+    fun setOverlayCardPosition(isLandscape: Boolean, xPx: Int, yPx: Int) {
+        val clampedX = xPx.coerceAtLeast(0)
+        val clampedY = yPx.coerceAtLeast(0)
+        if (isLandscape) {
+            prefs.edit()
+                .putInt(KEY_OVERLAY_CARD_X_LAND, clampedX)
+                .putInt(KEY_OVERLAY_CARD_Y_LAND, clampedY)
+                .apply()
+            _settings.value = _settings.value.copy(
+                overlayCardXLandscape = clampedX,
+                overlayCardYLandscape = clampedY
+            )
+        } else {
+            prefs.edit()
+                .putInt(KEY_OVERLAY_CARD_X_PORT, clampedX)
+                .putInt(KEY_OVERLAY_CARD_Y_PORT, clampedY)
+                .apply()
+            _settings.value = _settings.value.copy(
+                overlayCardXPortrait = clampedX,
+                overlayCardYPortrait = clampedY
+            )
+        }
+    }
+
+    fun resetOverlayCardPosition(isLandscape: Boolean) {
+        if (isLandscape) {
+            prefs.edit()
+                .putInt(KEY_OVERLAY_CARD_X_LAND, -1)
+                .putInt(KEY_OVERLAY_CARD_Y_LAND, -1)
+                .apply()
+            _settings.value = _settings.value.copy(
+                overlayCardXLandscape = -1,
+                overlayCardYLandscape = -1
+            )
+        } else {
+            prefs.edit()
+                .putInt(KEY_OVERLAY_CARD_X_PORT, -1)
+                .putInt(KEY_OVERLAY_CARD_Y_PORT, -1)
+                .apply()
+            _settings.value = _settings.value.copy(
+                overlayCardXPortrait = -1,
+                overlayCardYPortrait = -1
+            )
+        }
+    }
+
     private fun readFromPrefs(): AppSettings {
         val rateStr = prefs.getString(KEY_DKK_CNY_RATE_STR, null)
         val rate = rateStr?.toDoubleOrNull()
@@ -214,7 +271,12 @@ class AppPreferences(context: Context) {
             },
             uiLanguage = if (prefs.getString(KEY_UI_LANGUAGE, "zh").equals("en", ignoreCase = true)) "en" else "zh",
             appIcon = normalizeAppIconKey(prefs.getString(KEY_APP_ICON, "MERMAID")),
-            preferredRefine7bQuant = normalizeRefine7bQuant(prefs.getString(KEY_REFINE_7B_QUANT, "AUTO"))
+            preferredRefine7bQuant = normalizeRefine7bQuant(prefs.getString(KEY_REFINE_7B_QUANT, "AUTO")),
+            overlayWidthPreset = normalizeOverlayWidthPreset(prefs.getString(KEY_OVERLAY_WIDTH_PRESET, "STANDARD")),
+            overlayCardXPortrait = prefs.getInt(KEY_OVERLAY_CARD_X_PORT, -1),
+            overlayCardYPortrait = prefs.getInt(KEY_OVERLAY_CARD_Y_PORT, -1),
+            overlayCardXLandscape = prefs.getInt(KEY_OVERLAY_CARD_X_LAND, -1),
+            overlayCardYLandscape = prefs.getInt(KEY_OVERLAY_CARD_Y_LAND, -1)
         )
     }
 
@@ -237,6 +299,9 @@ class AppPreferences(context: Context) {
             "IQ2" -> "IQ2"
             else -> "AUTO"
         }
+
+        fun normalizeOverlayWidthPreset(raw: String?): String =
+            if (raw.equals("CINEMA", ignoreCase = true)) "CINEMA" else "STANDARD"
 
         private const val KEY_MT_QUANT = "preferred_mt_quant"
         private const val KEY_DKK_CNY_RATE = "dkk_to_cny_rate"
@@ -263,5 +328,10 @@ class AppPreferences(context: Context) {
         private const val KEY_UI_LANGUAGE = "ui_language"
         private const val KEY_APP_ICON = "app_icon"
         private const val KEY_REFINE_7B_QUANT = "preferred_refine_7b_quant"
+        private const val KEY_OVERLAY_WIDTH_PRESET = "overlay_width_preset"
+        private const val KEY_OVERLAY_CARD_X_PORT = "overlay_card_x_portrait"
+        private const val KEY_OVERLAY_CARD_Y_PORT = "overlay_card_y_portrait"
+        private const val KEY_OVERLAY_CARD_X_LAND = "overlay_card_x_landscape"
+        private const val KEY_OVERLAY_CARD_Y_LAND = "overlay_card_y_landscape"
     }
 }

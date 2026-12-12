@@ -480,6 +480,19 @@ interface DkStrings {
     val dictOcrTranslateEnBtn: String
     val dictOcrTranslating: String
     val processTextTitle: String
+    val promptTtsRouteHeadset: String
+    val promptTtsRouteEarpiece: String
+    val promptTtsRouteSpeakerMuted: String
+    val promptTtsRouteSpeakerIdle: String
+    val liveFocusModeToggle: String
+    val liveSplitPaneToggle: String
+    val liveToolTabLookup: String
+    val liveToolTabPrompt: String
+    val liveToolTabOcr: String
+    val historySelectSessionHint: String
+    val historyEmptyDetailTitle: String
+    val dictEmptyDetailHint: String
+    val reviewRefineLiveRecordingWarning: String
     val isEnglish: Boolean get() = language == AppUiLanguage.EN
 
     fun langShort(code: String): String = when (code.lowercase()) {
@@ -1000,6 +1013,19 @@ object DkStringsZh : DkStrings {
     override val dictOcrTranslateEnBtn = "English"
     override val dictOcrTranslating = "正在调用 Hy-MT3 分段离线翻译（视觉引擎已卸载）..."
     override val processTextTitle = "DKApp 离线划词速查"
+    override val promptTtsRouteHeadset = "耳机跟读中（前台收音保持不断）"
+    override val promptTtsRouteEarpiece = "听筒贴耳跟读中（防串入麦克风）"
+    override val promptTtsRouteSpeakerMuted = "外放朗读中（实时收音已自动静音防回录）"
+    override val promptTtsRouteSpeakerIdle = "外放朗读中"
+    override val liveFocusModeToggle = "专注模式"
+    override val liveSplitPaneToggle = "工具工作台"
+    override val liveToolTabLookup = "速查"
+    override val liveToolTabPrompt = "提词"
+    override val liveToolTabOcr = "白板识词"
+    override val historySelectSessionHint = "请在左侧选择一条会话记录以查看逐句译文、声纹聚类与 7B 上下文精校。"
+    override val historyEmptyDetailTitle = "未选择会话"
+    override val dictEmptyDetailHint = "点按左侧任意词条，或输入丹麦语/英语/中文即可在此查看完整百科、变形与例句。"
+    override val reviewRefineLiveRecordingWarning = "当前后台正在进行实时听译，开始 7B 离线精校将自动结束本次录音并释放实时引擎。"
 }
 
 object DkStringsEn : DkStrings {
@@ -1453,6 +1479,19 @@ object DkStringsEn : DkStrings {
     override val dictOcrTranslateEnBtn = "English"
     override val dictOcrTranslating = "Streaming Hy-MT3 translation (vision engine unloaded)..."
     override val processTextTitle = "DKApp Instant Lookup"
+    override val promptTtsRouteHeadset = "Playing via headset (live capture active)"
+    override val promptTtsRouteEarpiece = "Playing via earpiece (echo-isolated)"
+    override val promptTtsRouteSpeakerMuted = "Playing on speaker (live ASR muted)"
+    override val promptTtsRouteSpeakerIdle = "Playing on speaker"
+    override val liveFocusModeToggle = "Focus"
+    override val liveSplitPaneToggle = "Workbench"
+    override val liveToolTabLookup = "Lookup"
+    override val liveToolTabPrompt = "Prompt"
+    override val liveToolTabOcr = "OCR"
+    override val historySelectSessionHint = "Select a session on the left to inspect utterances, speakers, and 7B refinement."
+    override val historyEmptyDetailTitle = "No Session Selected"
+    override val dictEmptyDetailHint = "Tap any entry on the left or search Danish / English / Chinese to inspect full senses here."
+    override val reviewRefineLiveRecordingWarning = "Live listening is currently active. Starting 7B refinement will automatically stop the active recording session and release live engines."
 }
 
 fun stringsForLanguage(language: AppUiLanguage): DkStrings = when (language) {

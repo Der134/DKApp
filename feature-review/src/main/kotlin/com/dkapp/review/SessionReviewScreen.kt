@@ -57,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -112,10 +113,12 @@ import com.dkapp.mt.TrilingualLanguageRouter
 import com.dkapp.nlp.DanishEntity
 import com.dkapp.nlp.DanishEntityEngine
 import com.dkapp.ui.DkEntityPill
+import com.dkapp.ui.DkRenderThrottlePolicy
 import com.dkapp.ui.DkShimmerProgressBar
 import com.dkapp.ui.DkTappableWordText
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
+import com.dkapp.ui.LocalRenderThrottlePolicy
 import com.dkapp.ui.WordTapEvent
 import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.CancellationException
@@ -145,6 +148,8 @@ fun SessionReviewScreen(
     onBack: () -> Unit,
     initialUtteranceId: String? = null,
     deviceProfile: DeviceProfile? = null,
+    embeddedInDualPane: Boolean = false,
+    isLiveRecordingActive: Boolean = false,
     onRefinementCompleted: (String) -> Unit = {},
     onLookupWord: (
         event: WordTapEvent,
@@ -169,25 +174,25 @@ fun SessionReviewScreen(
     val pinnedEntities by repository.observePinnedEntities(sessionId).collectAsState(initial = emptyList())
     val playback by audioPlayer.state.collectAsState()
 
-    var selectedSpeakerFilter by remember { mutableStateOf<String?>(null) }
-    var isPinnedExpanded by remember { mutableStateOf(true) }
-    var showInitialDraft by remember { mutableStateOf(true) }
-    var highlightedUtteranceId by remember { mutableStateOf<String?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-    var isRefining by remember { mutableStateOf(false) }
-    var showReclusterSheet by remember { mutableStateOf(false) }
-    var reclusterProgressText by remember { mutableStateOf<String?>(null) }
+    var selectedSpeakerFilter by remember(sessionId) { mutableStateOf<String?>(null) }
+    var isPinnedExpanded by remember(sessionId) { mutableStateOf(true) }
+    var showInitialDraft by remember(sessionId) { mutableStateOf(true) }
+    var highlightedUtteranceId by remember(sessionId) { mutableStateOf<String?>(null) }
+    var statusBanner by remember(sessionId) { mutableStateOf<String?>(null) }
+    var isRefining by remember(sessionId) { mutableStateOf(false) }
+    var showReclusterSheet by remember(sessionId) { mutableStateOf(false) }
+    var reclusterProgressText by remember(sessionId) { mutableStateOf<String?>(null) }
 
-    var showTitleEditDialog by remember { mutableStateOf(false) }
-    var renamingSpeaker by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var showExportSheet by remember { mutableStateOf(false) }
-    var showRefineConfirmDialog by remember { mutableStateOf(false) }
-    var refinementProgress by remember { mutableStateOf(RefinementProgress()) }
-    var refinementJob by remember { mutableStateOf<Job?>(null) }
+    var showTitleEditDialog by remember(sessionId) { mutableStateOf(false) }
+    var renamingSpeaker by remember(sessionId) { mutableStateOf<Pair<String, String>?>(null) }
+    var showExportSheet by remember(sessionId) { mutableStateOf(false) }
+    var showRefineConfirmDialog by remember(sessionId) { mutableStateOf(false) }
+    var refinementProgress by remember(sessionId) { mutableStateOf(RefinementProgress()) }
+    var refinementJob by remember(sessionId) { mutableStateOf<Job?>(null) }
     val prefRefine7b = preferences.current().preferredRefine7bQuant
         .takeIf { !it.equals("AUTO", ignoreCase = true) }
         ?: deviceProfile?.defaultRefine7bQuant
-    val detected7bVariant = remember(showRefineConfirmDialog, prefRefine7b) {
+    val detected7bVariant = remember(sessionId, showRefineConfirmDialog, prefRefine7b) {
         registry.resolvePreferredRefine7bGguf(prefRefine7b)
     }
 
@@ -223,7 +228,7 @@ fun SessionReviewScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(sessionId) {
         onDispose {
             refinementJob?.cancel()
             audioPlayer.stop()
@@ -265,7 +270,7 @@ fun SessionReviewScreen(
         session?.audioPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
     }
     val attachments = remember(sessionId) { repository.listSessionAttachments(sessionId) }
-    var inspectedAttachment by remember { mutableStateOf<File?>(null) }
+    var inspectedAttachment by remember(sessionId) { mutableStateOf<File?>(null) }
     val refinedCount = remember(utterances) { utterances.count { it.refinedTranslation.isNotBlank() } }
 
     fun runGlobalHacRefinement(
@@ -324,6 +329,12 @@ fun SessionReviewScreen(
         }
     }
 
+    val activeThrottlePolicy = if (refinementProgress.isRunning) {
+        DkRenderThrottlePolicy(minFrameIntervalMs = 33L)
+    } else {
+        LocalRenderThrottlePolicy.current
+    }
+    CompositionLocalProvider(LocalRenderThrottlePolicy provides activeThrottlePolicy) {
     Scaffold(
         containerColor = c.bg,
         topBar = {
@@ -331,7 +342,7 @@ fun SessionReviewScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.s1)
-                    .statusBarsPadding()
+                    .then(if (embeddedInDualPane) Modifier else Modifier.statusBarsPadding())
                     .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -340,15 +351,19 @@ fun SessionReviewScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = s.reviewBackHistory,
-                        style = DkType.meta.copy(fontSize = 13.sp),
-                        color = c.inkSecondary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onBack)
-                            .padding(horizontal = 4.dp, vertical = 6.dp)
-                    )
+                    if (!embeddedInDualPane) {
+                        Text(
+                            text = s.reviewBackHistory,
+                            style = DkType.meta.copy(fontSize = 13.sp),
+                            color = c.inkSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onBack)
+                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                        )
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
                     if (session?.isRefinedBy7b == true) {
                         Text(
                             text = s.reviewRefinedBadgeFmt.format(refinedCount, utterances.size),
@@ -783,6 +798,14 @@ fun SessionReviewScreen(
             title = { Text(s.reviewRefineDialogTitle) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isLiveRecordingActive) {
+                        Text(
+                            text = s.reviewRefineLiveRecordingWarning,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = c.warm
+                        )
+                    }
                     if (detected7bVariant != null) {
                         Text(s.reviewRefineDetectedFmt.format(detected7bVariant.file.name, ModelRegistry.formatBytes(detected7bVariant.sizeBytes)))
                         Text(
@@ -1022,6 +1045,7 @@ fun SessionReviewScreen(
             },
             onDismiss = { inspectedAttachment = null }
         )
+    }
     }
 }
 

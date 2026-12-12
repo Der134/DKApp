@@ -134,6 +134,13 @@ data class SlowReplayState(
     override fun hashCode(): Int = samples.contentHashCode() + durationMs.hashCode()
 }
 
+enum class PromptTtsRouteHint {
+    HEADSET,
+    EARPIECE,
+    SPEAKER_MUTED,
+    SPEAKER_IDLE
+}
+
 data class PromptSpeakState(
     val isVisible: Boolean = false,
     val chineseInput: String = "",
@@ -145,6 +152,7 @@ data class PromptSpeakState(
     val isSynthesizingOrPlaying: Boolean = false,
     val hasEarpiece: Boolean = true,
     val headsetConnected: Boolean = false,
+    val ttsRouteHint: PromptTtsRouteHint? = null,
     val ttsRouteNote: String = "",
     val selectedCategory: String = "全部",
     val errorMessage: String? = null
@@ -1450,14 +1458,20 @@ class DailySessionCoordinator(
             forceSpeaker = playToOtherPerson,
             isRecordingActive = isRecActive
         )
-        val routeNote = when (resolvedRoute) {
-            OutputRoute.HEADSET -> "耳机跟读中（前台收音保持不断）"
-            OutputRoute.EARPIECE -> "听筒贴耳跟读中（防串入麦克风）"
+        val routeHint = when (resolvedRoute) {
+            OutputRoute.HEADSET -> PromptTtsRouteHint.HEADSET
+            OutputRoute.EARPIECE -> PromptTtsRouteHint.EARPIECE
             OutputRoute.SPEAKER -> if (isRecActive) {
-                "外放朗读中（实时收音已自动静音防回录）"
+                PromptTtsRouteHint.SPEAKER_MUTED
             } else {
-                "外放朗读中"
+                PromptTtsRouteHint.SPEAKER_IDLE
             }
+        }
+        val routeNote = when (routeHint) {
+            PromptTtsRouteHint.HEADSET -> "耳机跟读中（前台收音保持不断）"
+            PromptTtsRouteHint.EARPIECE -> "听筒贴耳跟读中（防串入麦克风）"
+            PromptTtsRouteHint.SPEAKER_MUTED -> "外放朗读中（实时收音已自动静音防回录）"
+            PromptTtsRouteHint.SPEAKER_IDLE -> "外放朗读中"
         }
         scope.launch {
             _uiState.update {
@@ -1467,6 +1481,7 @@ class DailySessionCoordinator(
                         hasEarpiece = hasEarpiece,
                         headsetConnected = headsetConnected,
                         errorMessage = null,
+                        ttsRouteHint = routeHint,
                         ttsRouteNote = routeNote
                     )
                 )

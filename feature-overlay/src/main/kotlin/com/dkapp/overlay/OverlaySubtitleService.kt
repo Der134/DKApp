@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -30,6 +31,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -128,6 +130,11 @@ class OverlaySubtitleService : Service() {
     private lateinit var ttSrcCallBtn: TextView
     private lateinit var ttReturnBtn: TextView
     private lateinit var ttSeekFillDrawable: GradientDrawable
+    private var ttWidthRowContainer: LinearLayout? = null
+    private var ttWidthRowLabel: TextView? = null
+    private var ttWidthStdBtn: TextView? = null
+    private var ttWidthCinemaBtn: TextView? = null
+    private var ttResetPosBtn: TextView? = null
 
     // 语言与提词内联面板动态文案引用
     private lateinit var langSrcRowLabel: TextView
@@ -219,20 +226,128 @@ class OverlaySubtitleService : Service() {
 
     private fun ensureWindowsCreated(): Boolean {
         if (expandedRoot != null) return true
-        val dm = resources.displayMetrics
-        val cardWidth = (dm.widthPixels * 0.92f).toInt().coerceAtMost(dp(440))
+        val safeBounds = readSafeOverlayBounds()
+        val screenW = resources.displayMetrics.widthPixels
+        val cardWidth = OverlayGeometryCalculator.resolveCardWidthPx(
+            isTablet = isTabletDevice(),
+            preset = latestSettings.overlayWidthPreset,
+            safeBounds = safeBounds,
+            screenWidthPx = screenW,
+            density = density
+        )
 
-        buildExpandedCardWindow(cardWidth, dm.heightPixels)
+        buildExpandedCardWindow(cardWidth, safeBounds)
         buildMinimalStripWindow(cardWidth)
-        buildEdgeHandleWindow(dm.heightPixels)
+        buildEdgeHandleWindow(safeBounds.bottom)
+        syncOverlayGeometry(resetToBottomCenter = false)
 
         applyOverlayStyle(latestSettings)
         renderOverlayState(latestState)
         return false
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (expandedRoot != null) {
+            syncOverlayGeometry(resetToBottomCenter = false)
+        }
+    }
+
+    private fun isTabletDevice(): Boolean =
+        resources.configuration.smallestScreenWidthDp >= 600
+
+    private fun isLandscapeNow(): Boolean {
+        val dm = resources.displayMetrics
+        return dm.widthPixels > dm.heightPixels
+    }
+
+    private fun readSafeOverlayBounds(): SafeOverlayBounds {
+        val pad = dp(8)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val b = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            SafeOverlayBounds(
+                left = b.left + insets.left + pad,
+                top = b.top + insets.top + pad,
+                right = (b.right - insets.right - pad).coerceAtLeast(b.left + dp(280)),
+                bottom = (b.bottom - insets.bottom - pad).coerceAtLeast(b.top + dp(280))
+            )
+        } else {
+            val dm = resources.displayMetrics
+            SafeOverlayBounds(
+                left = pad,
+                top = getStatusBarHeight() + pad,
+                right = (dm.widthPixels - pad).coerceAtLeast(dp(280)),
+                bottom = (dm.heightPixels - dp(48) - pad).coerceAtLeast(dp(320))
+            )
+        }
+    }
+
+    private fun estimatedExpandedHeightPx(): Int {
+        val measured = expandedRoot?.height ?: 0
+        return if (measured > dp(120)) measured else dp(280)
+    }
+
+    private fun syncOverlayGeometry(resetToBottomCenter: Boolean = false) {
+        if (!::expandedLp.isInitialized || !::minimalLp.isInitialized) return
+        val safeBounds = readSafeOverlayBounds()
+        val dm = resources.displayMetrics
+        val cardWidth = OverlayGeometryCalculator.resolveCardWidthPx(
+            isTablet = isTabletDevice(),
+            preset = latestSettings.overlayWidthPreset,
+            safeBounds = safeBounds,
+            screenWidthPx = dm.widthPixels,
+            density = density
+        )
+        val estH = estimatedExpandedHeightPx()
+        val isLand = isLandscapeNow()
+        val (targetX, targetY) = if (resetToBottomCenter) {
+            OverlayGeometryCalculator.computeBottomCenterPosition(
+                cardWidthPx = cardWidth,
+                estimatedCardHeightPx = estH,
+                safeBounds = safeBounds,
+                bottomMarginPx = dp(20)
+            )
+        } else {
+            val savedX = if (isLand) latestSettings.overlayCardXLandscape else latestSettings.overlayCardXPortrait
+            val savedY = if (isLand) latestSettings.overlayCardYLandscape else latestSettings.overlayCardYPortrait
+            OverlayGeometryCalculator.resolveAndClampPosition(
+                savedX = savedX,
+                savedY = savedY,
+                legacyY = latestSettings.overlayCardY,
+                cardWidthPx = cardWidth,
+                estimatedCardHeightPx = estH,
+                safeBounds = safeBounds,
+                bottomMarginPx = dp(20)
+            )
+        }
+
+        expandedLp.gravity = Gravity.TOP or Gravity.LEFT
+        expandedLp.width = cardWidth
+        expandedLp.x = targetX
+        expandedLp.y = targetY
+        updateViewLayoutSafe(expandedRoot, expandedLp)
+
+        minimalLp.gravity = Gravity.TOP or Gravity.LEFT
+        minimalLp.width = cardWidth
+        minimalLp.x = targetX
+        minimalLp.y = targetY
+        updateViewLayoutSafe(minimalRoot, minimalLp)
+
+        if (::edgeHandleLp.isInitialized && edgeHandleView != null) {
+            edgeHandleLp.y = edgeHandleLp.y.coerceIn(
+                safeBounds.top + dp(40),
+                (safeBounds.bottom - dp(100)).coerceAtLeast(safeBounds.top + dp(80))
+            )
+            updateViewLayoutSafe(edgeHandleView, edgeHandleLp)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun buildExpandedCardWindow(cardWidth: Int, screenH: Int) {
+    private fun buildExpandedCardWindow(cardWidth: Int, safeBounds: SafeOverlayBounds) {
         val root = object : FrameLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && isPromptPanelOpen) {
@@ -299,13 +414,30 @@ class OverlaySubtitleService : Service() {
             layoutParams = FrameLayout.LayoutParams(dp(42), dp(4), Gravity.CENTER)
         }
         dragContainer.addView(dragPill)
-        attachVerticalDrag(
+        attach2dDrag(
             target = dragContainer,
-            onDragDeltaY = { dy ->
-                expandedLp.y = (expandedLp.y + dy).coerceIn(dp(24), (screenH - dp(240)).coerceAtLeast(dp(120)))
+            onDragDelta = { dx, dy ->
+                val bounds = readSafeOverlayBounds()
+                val estH = estimatedExpandedHeightPx()
+                val (cx, cy) = OverlayGeometryCalculator.clampPosition(
+                    rawX = expandedLp.x + dx,
+                    rawY = expandedLp.y + dy,
+                    cardWidthPx = expandedLp.width,
+                    estimatedCardHeightPx = estH,
+                    safeBounds = bounds
+                )
+                expandedLp.x = cx
+                expandedLp.y = cy
                 updateViewLayoutSafe(expandedRoot, expandedLp)
+                if (::minimalLp.isInitialized) {
+                    minimalLp.x = cx
+                    minimalLp.y = cy
+                    minimalLp.width = expandedLp.width
+                    updateViewLayoutSafe(minimalRoot, minimalLp)
+                }
             },
             onRelease = {
+                preferences?.setOverlayCardPosition(isLandscapeNow(), expandedLp.x, expandedLp.y)
                 preferences?.setOverlayCardY(expandedLp.y)
             }
         )
@@ -463,8 +595,9 @@ class OverlaySubtitleService : Service() {
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = latestSettings.overlayCardY.coerceAtLeast(dp(36))
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = safeBounds.left + ((safeBounds.width - cardWidth).coerceAtLeast(0) / 2)
+            y = latestSettings.overlayCardY.coerceIn(safeBounds.top, (safeBounds.bottom - dp(240)).coerceAtLeast(safeBounds.top))
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
@@ -501,6 +634,57 @@ class OverlaySubtitleService : Service() {
         modeRow.addView(ttModeBiBtn)
         modeRow.addView(spaceH(6))
         modeRow.addView(ttModeTargetBtn)
+
+        // 平板专属：宽度档位（520dp 标准 / 760dp 影院）与底部居中重置（手机端 < 600dp 严格隐藏保持零回归）
+        val widthRowContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (isTabletDevice()) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        val widthTitleTv = TextView(this).apply {
+            text = "幅面"
+            setTextColor(0xAAFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val widthScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            background = pillDrawable(0x0DFFFFFF, radiusDp = 12)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val widthInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val stdBtn = chipTextButton("标准 520dp") {
+            preferences?.setOverlayWidthPreset(OverlayGeometryCalculator.PRESET_STANDARD)
+        }
+        val cinemaBtn = chipTextButton("影院 760dp") {
+            preferences?.setOverlayWidthPreset(OverlayGeometryCalculator.PRESET_CINEMA)
+        }
+        val resetPosBtn = chipTextButton("底部居中") {
+            preferences?.resetOverlayCardPosition(isLandscapeNow())
+            syncOverlayGeometry(resetToBottomCenter = true)
+        }
+        widthInner.addView(stdBtn)
+        widthInner.addView(spaceH(6))
+        widthInner.addView(cinemaBtn)
+        widthInner.addView(spaceH(6))
+        widthInner.addView(resetPosBtn)
+        widthScroll.addView(widthInner)
+        widthRowContainer.addView(widthTitleTv)
+        widthRowContainer.addView(widthScroll)
+        panel.addView(widthRowContainer)
+        ttWidthRowContainer = widthRowContainer
+        ttWidthRowLabel = widthTitleTv
+        ttWidthStdBtn = stdBtn
+        ttWidthCinemaBtn = cinemaBtn
+        ttResetPosBtn = resetPosBtn
 
         // 透明度滑条
         val alphaRow = LinearLayout(this).apply {
@@ -784,8 +968,9 @@ class OverlaySubtitleService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = latestSettings.overlayCardY.coerceAtLeast(dp(36))
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = expandedLp.x
+            y = expandedLp.y
         }
         root.visibility = View.GONE
         minimalRoot = root
@@ -858,6 +1043,9 @@ class OverlaySubtitleService : Service() {
             closePromptPanel()
             updateSubPanelVisibility()
             expandedRoot?.visibility = View.GONE
+            minimalLp.gravity = Gravity.TOP or Gravity.LEFT
+            minimalLp.width = expandedLp.width
+            minimalLp.x = expandedLp.x
             minimalLp.y = expandedLp.y
             updateViewLayoutSafe(minimalRoot, minimalLp)
             minimalRoot?.visibility = View.VISIBLE
@@ -978,6 +1166,10 @@ class OverlaySubtitleService : Service() {
         ttSrcPlaybackBtn.text = if (isEn) "System Audio" else "系统内录"
         ttSrcCallBtn.text = if (isEn) "Speaker" else "免提通话"
         ttReturnBtn.text = if (isEn) "Open Main App · Seamless Handoff ›" else "打开主界面 · 无缝接管当前会话 ›"
+        ttWidthRowLabel?.text = if (isEn) "Width" else "幅面"
+        ttWidthStdBtn?.text = if (isEn) "Standard 520dp" else "标准 520dp"
+        ttWidthCinemaBtn?.text = if (isEn) "Cinema 760dp" else "影院 760dp"
+        ttResetPosBtn?.text = if (isEn) "Bottom Center" else "底部居中"
 
         langSrcRowLabel.text = if (isEn) "From" else "听写"
         langSrcBtns[SpokenLanguage.DA]?.text = if (isEn) "Danish" else "丹麦"
@@ -1032,6 +1224,12 @@ class OverlaySubtitleService : Service() {
         styleChip(ttModeBiBtn, !targetOnly)
         styleChip(ttModeTargetBtn, targetOnly)
         sourceStreamTv.visibility = if (targetOnly) View.GONE else View.VISIBLE
+
+        ttWidthRowContainer?.visibility = if (isTabletDevice()) View.VISIBLE else View.GONE
+        val isCinema = s.overlayWidthPreset.equals(OverlayGeometryCalculator.PRESET_CINEMA, ignoreCase = true)
+        ttWidthStdBtn?.let { styleChip(it, !isCinema) }
+        ttWidthCinemaBtn?.let { styleChip(it, isCinema) }
+        syncOverlayGeometry(resetToBottomCenter = false)
 
         applyOverlayLanguage(s)
         if (ttAlphaSeek.progress != (s.overlayAlphaPercent - 65).coerceIn(0, 27)) {
@@ -1312,23 +1510,27 @@ class OverlaySubtitleService : Service() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private inline fun attachVerticalDrag(
+    private inline fun attach2dDrag(
         target: View,
-        crossinline onDragDeltaY: (Int) -> Unit,
+        crossinline onDragDelta: (Int, Int) -> Unit,
         crossinline onRelease: () -> Unit
     ) {
+        var lastRawX = 0f
         var lastRawY = 0f
         target.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    lastRawX = ev.rawX
                     lastRawY = ev.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - lastRawX).toInt()
                     val dy = (ev.rawY - lastRawY).toInt()
-                    if (dy != 0) {
+                    if (dx != 0 || dy != 0) {
+                        lastRawX = ev.rawX
                         lastRawY = ev.rawY
-                        onDragDeltaY(dy)
+                        onDragDelta(dx, dy)
                     }
                     true
                 }

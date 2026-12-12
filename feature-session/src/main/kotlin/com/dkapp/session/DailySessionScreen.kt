@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,12 +29,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -102,6 +106,7 @@ import com.dkapp.nlp.DanishEntity
 import com.dkapp.ui.AcousticLevelHairline
 import com.dkapp.ui.AppUiLanguage
 import com.dkapp.ui.DkEntityPill
+import com.dkapp.ui.DkRightSideSheet
 import com.dkapp.ui.DkStrings
 import com.dkapp.ui.DkStringsZh
 import com.dkapp.ui.DkTappableWordText
@@ -109,13 +114,22 @@ import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeQuickSwitcher
 import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
+import com.dkapp.ui.DkWindowWidthTier
+import com.dkapp.ui.LocalWindowWidthTier
 import com.dkapp.ui.SilkOrb
 import com.dkapp.ui.SilkOrbMode
 import com.dkapp.ui.WordTapEvent
+import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
+private enum class LiveToolPaneTab {
+    LOOKUP,
+    PROMPT,
+    OCR
+}
 
 internal data class PromptDockSpec(
     val targetLang: SpokenLanguage,
@@ -170,7 +184,12 @@ fun DailySessionScreen(
         endMs: Long,
         sourceSentence: String
     ) -> Unit = { _, _, _, _, _, _ -> },
-    onSaveOcrTermToWordbook: ((danish: String, chinese: String) -> Unit)? = null
+    onSaveOcrTermToWordbook: ((danish: String, chinese: String) -> Unit)? = null,
+    quickLookupContent: (@Composable (Modifier) -> Unit)? = null,
+    externalToolPaneTab: String? = null,
+    onExternalToolPaneTabConsumed: () -> Unit = {},
+    collapseToolPaneSignal: Int = 0,
+    onBlockingModalStateChanged: (Boolean) -> Unit = {}
 ) {
     val state by remember(coordinator) {
         coordinator.uiState
@@ -190,6 +209,9 @@ fun DailySessionScreen(
 
     val c = DkTheme.colors
     val s = DkTheme.strings
+    val widthTier = LocalWindowWidthTier.current
+    val isExpandedTier = widthTier == DkWindowWidthTier.EXPANDED
+    val isMediumTier = widthTier == DkWindowWidthTier.MEDIUM
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
@@ -202,6 +224,65 @@ fun DailySessionScreen(
     var isPinnedBarExpanded by remember { mutableStateOf(true) }
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showControlDrawer by remember { mutableStateOf(false) }
+    var isToolPaneExpanded by remember { mutableStateOf(true) }
+    var activeToolTab by remember { mutableStateOf(LiveToolPaneTab.LOOKUP) }
+
+    LaunchedEffect(externalToolPaneTab, isExpandedTier) {
+        when (externalToolPaneTab?.uppercase()) {
+            "LOOKUP" -> {
+                if (isExpandedTier) {
+                    isToolPaneExpanded = true
+                    activeToolTab = LiveToolPaneTab.LOOKUP
+                }
+                onExternalToolPaneTabConsumed()
+            }
+            "PROMPT" -> {
+                if (isExpandedTier) {
+                    isToolPaneExpanded = true
+                    activeToolTab = LiveToolPaneTab.PROMPT
+                } else {
+                    coordinator.openPromptSpeak()
+                }
+                onExternalToolPaneTabConsumed()
+            }
+            "OCR" -> {
+                if (isExpandedTier) {
+                    isToolPaneExpanded = true
+                    activeToolTab = LiveToolPaneTab.OCR
+                } else {
+                    showRuntimeOcrSheet = true
+                }
+                onExternalToolPaneTabConsumed()
+            }
+        }
+    }
+
+    LaunchedEffect(collapseToolPaneSignal) {
+        if (collapseToolPaneSignal > 0) {
+            when {
+                showControlDrawer -> showControlDrawer = false
+                showLanguagePicker -> showLanguagePicker = false
+                state.slowReplay.isVisible -> coordinator.closeSlowReplay()
+                state.promptSpeak.isVisible -> coordinator.closePromptSpeak()
+                showRuntimeOcrSheet -> showRuntimeOcrSheet = false
+                inspectedEntity != null -> inspectedEntity = null
+                renamingSpeaker != null -> renamingSpeaker = null
+                isExpandedTier && isToolPaneExpanded -> isToolPaneExpanded = false
+            }
+        }
+    }
+
+    val hasAnyBlockingModal = showControlDrawer ||
+        showLanguagePicker ||
+        state.slowReplay.isVisible ||
+        state.promptSpeak.isVisible ||
+        showRuntimeOcrSheet ||
+        inspectedEntity != null ||
+        renamingSpeaker != null
+
+    LaunchedEffect(hasAnyBlockingModal) {
+        onBlockingModalStateChanged(hasAnyBlockingModal)
+    }
 
     LaunchedEffect(highlightedUtteranceId) {
         if (highlightedUtteranceId != null) {
@@ -242,54 +323,92 @@ fun DailySessionScreen(
         Brush.verticalGradient(colors = listOf(c.bgTopGlow, c.bg, c.bg))
     }
 
-    Scaffold(
-        containerColor = c.bg,
-        topBar = {
-            DailyTopBar(
-                state = state,
-                applyStatusBarPadding = !embeddedInMainTabs,
-                onOpenLanguagePicker = { showLanguagePicker = true },
-                onLaunchOverlay = onLaunchOverlay,
-                onOpenDrawer = { showControlDrawer = true }
-            )
-        },
-        bottomBar = {
-            DailyBottomDock(
-                coordinator = coordinator,
-                state = state,
-                rmsProvider = { rmsState.value },
-                frozen = isAnimFrozen,
-                hasMicPermission = hasMicPermission,
-                onSlowReplay = { coordinator.openSlowReplay() },
-                onCenterAction = {
-                    if (!hasMicPermission) {
-                        onRequestMicPermissionAndStart()
-                    } else {
-                        coordinator.togglePauseResume()
-                    }
-                },
-                onOpenPromptSpeak = { targetLang ->
-                    coordinator.setPromptTargetLang(targetLang)
-                    coordinator.openPromptSpeak()
-                },
-                onOpenRuntimeOcr = { showRuntimeOcrSheet = true },
-                onStopOrFinish = {
-                    if (state.isMeetingUpgraded) {
-                        coordinator.stopSessionAndRefineForReview(onFinishedToReview)
-                    } else {
-                        coordinator.stopSession()
-                    }
+    val mainStageContent: @Composable (Modifier) -> Unit = { stageModifier ->
+        Scaffold(
+            modifier = stageModifier,
+            containerColor = c.bg,
+            topBar = {
+                DailyTopBar(
+                    state = state,
+                    applyStatusBarPadding = !embeddedInMainTabs,
+                    showFocusToggle = isExpandedTier,
+                    isToolPaneExpanded = isToolPaneExpanded,
+                    onToggleToolPane = { isToolPaneExpanded = !isToolPaneExpanded },
+                    onOpenLanguagePicker = { showLanguagePicker = true },
+                    onLaunchOverlay = onLaunchOverlay,
+                    onOpenDrawer = { showControlDrawer = true }
+                )
+            },
+            bottomBar = {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    DailyBottomDock(
+                        coordinator = coordinator,
+                        state = state,
+                        rmsProvider = { rmsState.value },
+                        frozen = isAnimFrozen,
+                        hasMicPermission = hasMicPermission,
+                        onSlowReplay = { coordinator.openSlowReplay() },
+                        onCenterAction = {
+                            if (!hasMicPermission) {
+                                onRequestMicPermissionAndStart()
+                            } else {
+                                coordinator.togglePauseResume()
+                            }
+                        },
+                        onOpenPromptSpeak = { targetLang ->
+                            coordinator.setPromptTargetLang(targetLang)
+                            if (isExpandedTier) {
+                                isToolPaneExpanded = true
+                                activeToolTab = LiveToolPaneTab.PROMPT
+                            } else {
+                                coordinator.openPromptSpeak()
+                            }
+                        },
+                        onOpenRuntimeOcr = {
+                            if (isExpandedTier) {
+                                isToolPaneExpanded = true
+                                activeToolTab = LiveToolPaneTab.OCR
+                            } else {
+                                showRuntimeOcrSheet = true
+                            }
+                        },
+                        onStopOrFinish = {
+                            if (state.isMeetingUpgraded) {
+                                coordinator.stopSessionAndRefineForReview(onFinishedToReview)
+                            } else {
+                                coordinator.stopSession()
+                            }
+                        },
+                        modifier = if (isMediumTier || (isExpandedTier && !isToolPaneExpanded)) {
+                            Modifier.widthIn(max = if (isExpandedTier) 840.dp else 720.dp)
+                        } else {
+                            Modifier
+                        }
+                    )
                 }
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(bgBrush)
-                .padding(innerPadding)
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bgBrush)
+                    .padding(innerPadding),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (isMediumTier || (isExpandedTier && !isToolPaneExpanded)) {
+                                Modifier.widthIn(max = if (isExpandedTier) 840.dp else 720.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
                 TransientStatusNotice(
                     isAsrMuted = state.isAsrInputMuted,
                     captureBlockReason = state.captureBlockReason,
@@ -416,6 +535,37 @@ fun DailySessionScreen(
             }
         }
     }
+    }
+
+    if (isExpandedTier && isToolPaneExpanded) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(c.bg)
+        ) {
+            mainStageContent(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+            )
+            VerticalDivider(thickness = 0.5.dp, color = c.divider)
+            LiveRightToolPane(
+                activeTab = activeToolTab,
+                onSelectTab = { activeToolTab = it },
+                onCollapse = { isToolPaneExpanded = false },
+                prompt = state.promptSpeak,
+                quickPhrases = state.quickPhrases,
+                coordinator = coordinator,
+                quickLookupContent = quickLookupContent,
+                onSaveOcrTermToWordbook = onSaveOcrTermToWordbook,
+                modifier = Modifier
+                    .width(380.dp)
+                    .fillMaxHeight()
+            )
+        }
+    } else {
+        mainStageContent(Modifier.fillMaxSize())
+    }
 
     if (showControlDrawer) {
         SessionControlDrawerSheet(
@@ -481,19 +631,45 @@ fun DailySessionScreen(
     }
 
     if (state.promptSpeak.isVisible) {
-        PromptSpeakSheet(
-            prompt = state.promptSpeak,
-            quickPhrases = state.quickPhrases,
-            onChineseChange = { coordinator.updatePromptChineseInput(it) },
-            onTargetLangSelected = { lang -> coordinator.setPromptTargetLang(lang) },
-            onTranslate = { coordinator.translatePromptChineseToDanish() },
-            onToggleFlip180 = { coordinator.togglePromptFlip180() },
-            onCategorySelected = { coordinator.selectPromptCategory(it) },
-            onQuickPhraseSelected = { coordinator.applyQuickPhrase(it) },
-            onSaveCustomPhrase = { coordinator.saveCurrentPromptAsQuickPhrase() },
-            onPlayTts = { toOther -> coordinator.playPromptTts(toOther) },
-            onDismiss = { coordinator.closePromptSpeak() }
-        )
+        if (isMediumTier) {
+            DkRightSideSheet(
+                visible = true,
+                onDismiss = { coordinator.closePromptSpeak() }
+            ) {
+                PromptSpeakPanelContent(
+                    prompt = state.promptSpeak,
+                    quickPhrases = state.quickPhrases,
+                    onChineseChange = { coordinator.updatePromptChineseInput(it) },
+                    onTargetLangSelected = { lang -> coordinator.setPromptTargetLang(lang) },
+                    onTranslate = { coordinator.translatePromptChineseToDanish() },
+                    onToggleFlip180 = { coordinator.togglePromptFlip180() },
+                    onCategorySelected = { coordinator.selectPromptCategory(it) },
+                    onQuickPhraseSelected = { coordinator.applyQuickPhrase(it) },
+                    onSaveCustomPhrase = { coordinator.saveCurrentPromptAsQuickPhrase() },
+                    onPlayTts = { toOther -> coordinator.playPromptTts(toOther) },
+                    onDismiss = { coordinator.closePromptSpeak() },
+                    showDismissButton = true,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+        } else {
+            PromptSpeakSheet(
+                prompt = state.promptSpeak,
+                quickPhrases = state.quickPhrases,
+                onChineseChange = { coordinator.updatePromptChineseInput(it) },
+                onTargetLangSelected = { lang -> coordinator.setPromptTargetLang(lang) },
+                onTranslate = { coordinator.translatePromptChineseToDanish() },
+                onToggleFlip180 = { coordinator.togglePromptFlip180() },
+                onCategorySelected = { coordinator.selectPromptCategory(it) },
+                onQuickPhraseSelected = { coordinator.applyQuickPhrase(it) },
+                onSaveCustomPhrase = { coordinator.saveCurrentPromptAsQuickPhrase() },
+                onPlayTts = { toOther -> coordinator.playPromptTts(toOther) },
+                onDismiss = { coordinator.closePromptSpeak() }
+            )
+        }
     }
 
     inspectedEntity?.let { ent ->
@@ -527,27 +703,61 @@ fun DailySessionScreen(
     }
 
     if (showRuntimeOcrSheet) {
-        GlossaryOcrSheet(
-            title = s.runtimeOcrTitle,
-            defaultSavePersistent = false,
-            onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
-            onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
-            onSaveTermToWordbook = onSaveOcrTermToWordbook,
-            onConfirmTerms = { entries, savePersistent ->
-                coordinator.injectSessionGlossaryTerms(entries)
-                if (savePersistent) {
-                    entries.forEach { e ->
-                        coordinator.saveGlossaryTerm(
-                            danish = e.danishTerm,
-                            chinese = e.preferredChinese ?: "",
-                            aliasesCsv = e.aliases.joinToString(","),
-                            persistent = true
-                        )
+        if (isMediumTier) {
+            DkRightSideSheet(
+                visible = true,
+                onDismiss = { showRuntimeOcrSheet = false }
+            ) {
+                GlossaryOcrPanelContent(
+                    title = s.runtimeOcrTitle,
+                    defaultSavePersistent = false,
+                    onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
+                    onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
+                    onSaveTermToWordbook = onSaveOcrTermToWordbook,
+                    onConfirmTerms = { entries, savePersistent ->
+                        coordinator.injectSessionGlossaryTerms(entries)
+                        if (savePersistent) {
+                            entries.forEach { e ->
+                                coordinator.saveGlossaryTerm(
+                                    danish = e.danishTerm,
+                                    chinese = e.preferredChinese ?: "",
+                                    aliasesCsv = e.aliases.joinToString(","),
+                                    persistent = true
+                                )
+                            }
+                        }
+                    },
+                    onDismiss = { showRuntimeOcrSheet = false },
+                    showDismissButton = true,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                )
+            }
+        } else {
+            GlossaryOcrSheet(
+                title = s.runtimeOcrTitle,
+                defaultSavePersistent = false,
+                onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
+                onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
+                onSaveTermToWordbook = onSaveOcrTermToWordbook,
+                onConfirmTerms = { entries, savePersistent ->
+                    coordinator.injectSessionGlossaryTerms(entries)
+                    if (savePersistent) {
+                        entries.forEach { e ->
+                            coordinator.saveGlossaryTerm(
+                                danish = e.danishTerm,
+                                chinese = e.preferredChinese ?: "",
+                                aliasesCsv = e.aliases.joinToString(","),
+                                persistent = true
+                            )
+                        }
                     }
-                }
-            },
-            onDismiss = { showRuntimeOcrSheet = false }
-        )
+                },
+                onDismiss = { showRuntimeOcrSheet = false }
+            )
+        }
     }
 
     renamingSpeaker?.let { (clusterId, currentName) ->
@@ -564,9 +774,124 @@ fun DailySessionScreen(
 }
 
 @Composable
+private fun LiveRightToolPane(
+    activeTab: LiveToolPaneTab,
+    onSelectTab: (LiveToolPaneTab) -> Unit,
+    onCollapse: () -> Unit,
+    prompt: PromptSpeakState,
+    quickPhrases: List<com.dkapp.data.db.QuickPhraseEntity>,
+    coordinator: DailySessionCoordinator,
+    quickLookupContent: (@Composable (Modifier) -> Unit)?,
+    onSaveOcrTermToWordbook: ((danish: String, chinese: String) -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val c = DkTheme.colors
+    val s = DkTheme.strings
+    Column(
+        modifier = modifier
+            .background(c.s1)
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(
+                LiveToolPaneTab.LOOKUP to s.liveToolTabLookup,
+                LiveToolPaneTab.PROMPT to s.liveToolTabPrompt,
+                LiveToolPaneTab.OCR to s.liveToolTabOcr
+            ).forEach { (tab, label) ->
+                FilterChip(
+                    selected = activeTab == tab,
+                    onClick = { onSelectTab(tab) },
+                    label = { Text(label, fontSize = 12.sp, maxLines = 1, softWrap = false) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = c.accent.copy(alpha = 0.18f),
+                        selectedLabelColor = c.accent
+                    )
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = onCollapse,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text(s.collapseBtn, fontSize = 12.sp, color = c.inkMuted)
+            }
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = c.divider)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            when (activeTab) {
+                LiveToolPaneTab.LOOKUP -> {
+                    if (quickLookupContent != null) {
+                        quickLookupContent(Modifier.fillMaxSize())
+                    }
+                }
+                LiveToolPaneTab.PROMPT -> {
+                    PromptSpeakPanelContent(
+                        prompt = prompt,
+                        quickPhrases = quickPhrases,
+                        onChineseChange = { coordinator.updatePromptChineseInput(it) },
+                        onTargetLangSelected = { lang -> coordinator.setPromptTargetLang(lang) },
+                        onTranslate = { coordinator.translatePromptChineseToDanish() },
+                        onToggleFlip180 = { coordinator.togglePromptFlip180() },
+                        onCategorySelected = { coordinator.selectPromptCategory(it) },
+                        onQuickPhraseSelected = { coordinator.applyQuickPhrase(it) },
+                        onSaveCustomPhrase = { coordinator.saveCurrentPromptAsQuickPhrase() },
+                        onPlayTts = { toOther -> coordinator.playPromptTts(toOther) },
+                        onDismiss = onCollapse,
+                        showDismissButton = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+                LiveToolPaneTab.OCR -> {
+                    GlossaryOcrPanelContent(
+                        title = s.runtimeOcrTitle,
+                        defaultSavePersistent = false,
+                        onRecognizeUri = { uri -> coordinator.recognizeGlossaryImage(uri) },
+                        onImageCaptured = { uri -> coordinator.archiveOcrAttachmentForCurrentSession(uri) },
+                        onSaveTermToWordbook = onSaveOcrTermToWordbook,
+                        onConfirmTerms = { entries, savePersistent ->
+                            coordinator.injectSessionGlossaryTerms(entries)
+                            if (savePersistent) {
+                                entries.forEach { e ->
+                                    coordinator.saveGlossaryTerm(
+                                        danish = e.danishTerm,
+                                        chinese = e.preferredChinese ?: "",
+                                        aliasesCsv = e.aliases.joinToString(","),
+                                        persistent = true
+                                    )
+                                }
+                            }
+                        },
+                        onDismiss = onCollapse,
+                        showDismissButton = false,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DailyTopBar(
     state: DailySessionUiState,
     applyStatusBarPadding: Boolean,
+    showFocusToggle: Boolean = false,
+    isToolPaneExpanded: Boolean = true,
+    onToggleToolPane: () -> Unit = {},
     onOpenLanguagePicker: () -> Unit,
     onLaunchOverlay: () -> Unit,
     onOpenDrawer: () -> Unit
@@ -699,6 +1024,27 @@ private fun DailyTopBar(
         }
 
         // 4. 控制抽屉 ⋯ 入口
+        if (showFocusToggle) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (isToolPaneExpanded) c.accent.copy(alpha = 0.14f) else c.pillBg,
+                border = BorderStroke(1.dp, if (isToolPaneExpanded) c.accent.copy(alpha = 0.35f) else c.pillBorder),
+                modifier = Modifier
+                    .heightIn(min = 38.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(onClick = onToggleToolPane)
+            ) {
+                Text(
+                    text = if (isToolPaneExpanded) s.liveFocusModeToggle else s.liveSplitPaneToggle,
+                    fontSize = 12.sp,
+                    color = if (isToolPaneExpanded) c.accent else c.inkSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+        }
+
         Box(
             modifier = Modifier
                 .sizeIn(minWidth = 40.dp, minHeight = 40.dp)
@@ -1205,7 +1551,8 @@ private fun DailyBottomDock(
     onCenterAction: () -> Unit,
     onOpenPromptSpeak: (SpokenLanguage) -> Unit,
     onOpenRuntimeOcr: () -> Unit,
-    onStopOrFinish: () -> Unit
+    onStopOrFinish: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -1225,7 +1572,7 @@ private fun DailyBottomDock(
         resolvePromptDockAction(state.sourceLang, state.targetLang, s)
     }
 
-    Surface(color = c.bg) {
+    Surface(modifier = modifier, color = c.bg) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

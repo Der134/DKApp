@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.nlp.EntityType
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -147,12 +148,17 @@ fun DkShimmerProgressBar(
     modifier: Modifier = Modifier
 ) {
     val sweepPhase = remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(frozen) {
+    val minFrameIntervalMs = LocalRenderThrottlePolicy.current.minFrameIntervalMs
+    LaunchedEffect(frozen, minFrameIntervalMs) {
         if (frozen) return@LaunchedEffect
         var last = withFrameMillis { it }
+        val maxDt = maxOf(128L, minFrameIntervalMs * 2L)
         while (true) {
+            if (minFrameIntervalMs > 0L) {
+                delay(minFrameIntervalMs)
+            }
             withFrameMillis { now ->
-                val dt = (now - last).coerceIn(0L, 64L)
+                val dt = (now - last).coerceIn(0L, maxDt)
                 sweepPhase.floatValue = (sweepPhase.floatValue + dt / 1_450f) % 1f
                 last = now
             }

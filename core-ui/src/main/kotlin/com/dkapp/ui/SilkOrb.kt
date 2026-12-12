@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.cos
@@ -72,6 +73,7 @@ fun SilkOrb(
     val breath = remember { mutableFloatStateOf(0f) }
     val silkAlpha = remember { Animatable(if (mode == SilkOrbMode.LISTENING) 1f else 0.56f) }
     val pressScale = remember { Animatable(1f) }
+    val minFrameIntervalMs = LocalRenderThrottlePolicy.current.minFrameIntervalMs
 
     LaunchedEffect(mode) {
         val target = when (mode) {
@@ -82,7 +84,7 @@ fun SilkOrb(
         silkAlpha.animateTo(target, tween(durationMillis = 850))
     }
 
-    LaunchedEffect(mode, frozen) {
+    LaunchedEffect(mode, frozen, minFrameIntervalMs) {
         if (frozen) return@LaunchedEffect
         val degPerMs = when (mode) {
             SilkOrbMode.LISTENING -> 360f / 6_500f
@@ -90,9 +92,13 @@ fun SilkOrb(
             SilkOrbMode.IDLE -> 360f / 42_000f
         }
         var last = withFrameMillis { it }
+        val maxDt = maxOf(128L, minFrameIntervalMs * 2L)
         while (true) {
+            if (minFrameIntervalMs > 0L) {
+                delay(minFrameIntervalMs)
+            }
             withFrameMillis { now ->
-                val dt = (now - last).coerceIn(0L, 64L)
+                val dt = (now - last).coerceIn(0L, maxDt)
                 angle.floatValue = (angle.floatValue + dt * degPerMs) % 360f
                 breath.floatValue = (now % 5_200L) / 5_200f
                 last = now

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -31,8 +32,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +62,10 @@ fun PromptSpeakSheet(
     onDismiss: () -> Unit
 ) {
     val s = DkTheme.strings
+    val reportTextInputFocus = com.dkapp.ui.LocalTextInputFocusReporter.current
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
     val categories = listOf("全部", "日常", "出行", "餐饮", "就医", "会议")
     val filteredPhrases = if (prompt.selectedCategory == "全部") {
         quickPhrases
@@ -73,30 +80,78 @@ fun PromptSpeakSheet(
         modifier = Modifier.statusBarsPadding(),
         contentWindowInsets = { WindowInsets.navigationBars }
     ) {
-        Column(
+        PromptSpeakPanelContent(
+            prompt = prompt,
+            quickPhrases = quickPhrases,
+            onChineseChange = onChineseChange,
+            onTargetLangSelected = onTargetLangSelected,
+            onTranslate = onTranslate,
+            onToggleFlip180 = onToggleFlip180,
+            onCategorySelected = onCategorySelected,
+            onQuickPhraseSelected = onQuickPhraseSelected,
+            onSaveCustomPhrase = onSaveCustomPhrase,
+            onPlayTts = onPlayTts,
+            onDismiss = onDismiss,
+            showDismissButton = true,
             modifier = Modifier
                 .fillMaxWidth()
                 .consumeUpwardSheetOverscroll()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .navigationBarsPadding()
+        )
+    }
+}
+
+@Composable
+fun PromptSpeakPanelContent(
+    prompt: PromptSpeakState,
+    quickPhrases: List<QuickPhraseEntity>,
+    onChineseChange: (String) -> Unit,
+    onTargetLangSelected: (SpokenLanguage) -> Unit,
+    onTranslate: () -> Unit,
+    onToggleFlip180: () -> Unit,
+    onCategorySelected: (String) -> Unit,
+    onQuickPhraseSelected: (QuickPhraseEntity) -> Unit,
+    onSaveCustomPhrase: () -> Unit,
+    onPlayTts: (playToOtherPerson: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    showDismissButton: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val s = DkTheme.strings
+    val reportTextInputFocus = com.dkapp.ui.LocalTextInputFocusReporter.current
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
+    val categories = listOf("全部", "日常", "出行", "餐饮", "就医", "会议")
+    val filteredPhrases = if (prompt.selectedCategory == "全部") {
+        quickPhrases
+    } else {
+        quickPhrases.filter { it.category == prompt.selectedCategory }
+    }
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = s.promptTitleFmt.format(s.langName(prompt.targetLang.code)),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onToggleFlip180) {
-                        Text(if (prompt.isFlipped180) s.promptRestoreFlip else s.promptFlip180)
-                    }
+            Text(
+                text = s.promptTitleFmt.format(s.langName(prompt.targetLang.code)),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onToggleFlip180) {
+                    Text(if (prompt.isFlipped180) s.promptRestoreFlip else s.promptFlip180)
+                }
+                if (showDismissButton) {
                     TextButton(onClick = onDismiss) { Text(s.close) }
                 }
             }
+        }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(SpokenLanguage.DA to s.promptDirZhDa, SpokenLanguage.EN to s.promptDirZhEn).forEach { (lang, label) ->
@@ -176,9 +231,16 @@ fun PromptSpeakSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (prompt.ttsRouteNote.isNotBlank() && prompt.isSynthesizingOrPlaying) {
+            val localizedRouteNote = when (prompt.ttsRouteHint) {
+                PromptTtsRouteHint.HEADSET -> s.promptTtsRouteHeadset
+                PromptTtsRouteHint.EARPIECE -> s.promptTtsRouteEarpiece
+                PromptTtsRouteHint.SPEAKER_MUTED -> s.promptTtsRouteSpeakerMuted
+                PromptTtsRouteHint.SPEAKER_IDLE -> s.promptTtsRouteSpeakerIdle
+                null -> prompt.ttsRouteNote
+            }
+            if (localizedRouteNote.isNotBlank() && prompt.isSynthesizingOrPlaying) {
                 Text(
-                    text = prompt.ttsRouteNote,
+                    text = localizedRouteNote,
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -203,7 +265,9 @@ fun PromptSpeakSheet(
                     placeholder = { Text(s.promptInputPlaceholder) },
                     singleLine = false,
                     maxLines = 3,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { reportTextInputFocus(it.isFocused) }
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Button(
@@ -266,6 +330,5 @@ fun PromptSpeakSheet(
                 }
             }
             Spacer(Modifier.height(10.dp))
-        }
     }
 }

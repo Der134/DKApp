@@ -56,6 +56,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk {
+                debugSymbolLevel = "NONE"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -77,6 +82,9 @@ android {
     }
 
     packaging {
+        dex {
+            useLegacyPackaging = true
+        }
         jniLibs {
             useLegacyPackaging = true
             pickFirsts += "**/libc++_shared.so"

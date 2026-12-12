@@ -38,6 +38,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,6 +57,7 @@ import com.dkapp.data.ocr.OfflineGlossaryOcr
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.nlp.GlossaryEntry
 import com.dkapp.ui.DkTheme
+import com.dkapp.ui.LocalTextInputFocusReporter
 import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.launch
 
@@ -77,6 +81,47 @@ fun GlossaryOcrSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        modifier = Modifier.statusBarsPadding(),
+        contentWindowInsets = { WindowInsets.navigationBars }
+    ) {
+        GlossaryOcrPanelContent(
+            title = title,
+            defaultSavePersistent = defaultSavePersistent,
+            onRecognizeUri = onRecognizeUri,
+            onImageCaptured = onImageCaptured,
+            onSaveTermToWordbook = onSaveTermToWordbook,
+            onConfirmTerms = onConfirmTerms,
+            onDismiss = onDismiss,
+            showDismissButton = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .consumeUpwardSheetOverscroll()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 6.dp)
+                .navigationBarsPadding()
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun GlossaryOcrPanelContent(
+    title: String? = null,
+    defaultSavePersistent: Boolean = false,
+    onRecognizeUri: suspend (Uri) -> OfflineOcrExtraction,
+    onImageCaptured: (Uri) -> Unit = {},
+    onSaveTermToWordbook: ((danish: String, chinese: String) -> Unit)? = null,
+    onConfirmTerms: (entries: List<GlossaryEntry>, savePersistent: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    showDismissButton: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val s = DkTheme.strings
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
     var isProcessing by remember { mutableStateOf(false) }
@@ -89,6 +134,16 @@ fun GlossaryOcrSheet(
     var draftDanish by remember { mutableStateOf("") }
     var draftChinese by remember { mutableStateOf("") }
     var draftAliases by remember { mutableStateOf("") }
+    var danishFocused by remember { mutableStateOf(false) }
+    var chineseFocused by remember { mutableStateOf(false) }
+    var aliasesFocused by remember { mutableStateOf(false) }
+    val reportTextInputFocus = LocalTextInputFocusReporter.current
+    LaunchedEffect(danishFocused, chineseFocused, aliasesFocused) {
+        reportTextInputFocus(danishFocused || chineseFocused || aliasesFocused)
+    }
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
     var savePersistent by remember { mutableStateOf(defaultSavePersistent) }
     val savedWordbookTerms = remember { mutableStateListOf<String>() }
 
@@ -142,19 +197,8 @@ fun GlossaryOcrSheet(
         return true
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        modifier = Modifier.statusBarsPadding(),
-        contentWindowInsets = { WindowInsets.navigationBars }
-    ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .consumeUpwardSheetOverscroll()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 6.dp)
-                .navigationBarsPadding(),
+            modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
@@ -167,7 +211,9 @@ fun GlossaryOcrSheet(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                TextButton(onClick = onDismiss) { Text(s.cancel) }
+                if (showDismissButton) {
+                    TextButton(onClick = onDismiss) { Text(s.cancel) }
+                }
             }
 
             Row(
@@ -272,14 +318,18 @@ fun GlossaryOcrSheet(
                     onValueChange = { draftDanish = it },
                     label = { Text(s.ocrTermLabel, fontSize = 12.sp) },
                     singleLine = true,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { danishFocused = it.isFocused }
                 )
                 OutlinedTextField(
                     value = draftChinese,
                     onValueChange = { draftChinese = it },
                     label = { Text(s.ocrZhLabel, fontSize = 12.sp) },
                     singleLine = true,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { chineseFocused = it.isFocused }
                 )
             }
 
@@ -293,7 +343,9 @@ fun GlossaryOcrSheet(
                     onValueChange = { draftAliases = it },
                     label = { Text(s.ocrAliasLabel, fontSize = 12.sp) },
                     singleLine = true,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { aliasesFocused = it.isFocused }
                 )
                 OutlinedButton(
                     onClick = { addManualDraftIfValid() },
@@ -408,5 +460,4 @@ fun GlossaryOcrSheet(
             }
             Spacer(Modifier.height(8.dp))
         }
-    }
 }

@@ -18,12 +18,15 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -40,7 +43,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -53,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +72,8 @@ import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkThemeQuickSwitcher
 import com.dkapp.ui.DkThemeVariant
 import com.dkapp.ui.DkType
+import com.dkapp.ui.DkWindowWidthTier
+import com.dkapp.ui.LocalWindowWidthTier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
@@ -100,6 +108,9 @@ fun DictionaryScreen(
     val s = DkTheme.strings
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val widthTier = LocalWindowWidthTier.current
+    val isExpandedTier = widthTier == DkWindowWidthTier.EXPANDED
+    val isMediumTier = widthTier == DkWindowWidthTier.MEDIUM
 
     val dbInfo by lexiconEngine.dbInfo.collectAsState()
     val stats by wordbookRepository.observeStats().collectAsState(initial = WordbookStats())
@@ -275,85 +286,112 @@ fun DictionaryScreen(
         }
     }
 
+    val reportTextInputFocus = com.dkapp.ui.LocalTextInputFocusReporter.current
+    DisposableEffect(Unit) {
+        onDispose { reportTextInputFocus(false) }
+    }
     val topDetail = detailStack.lastOrNull()
-    BackHandler(enabled = detailStack.isNotEmpty()) {
+    var defaultPreviewDetail by remember { mutableStateOf<Pair<LexiconEntry, CompoundAnalysis?>?>(null) }
+
+    LaunchedEffect(isExpandedTier, searchQuery, detailStack.size, recentHistory, topicItems, dbInfo.isFullDbLoaded) {
+        if (!isExpandedTier || searchQuery.isNotBlank() || detailStack.isNotEmpty()) return@LaunchedEffect
+        val firstTopic = topicItems.firstOrNull()
+        val firstHistory = recentHistory.firstOrNull()
+        val entry: LexiconEntry? = when {
+            firstHistory != null -> lexiconEngine.search(firstHistory.lemma, DictLangFilter.ALL, limit = 1).results.firstOrNull()
+            firstTopic != null -> lexiconEngine.getEntryById(firstTopic.entryId)
+                ?: lexiconEngine.search(firstTopic.lemma, DictLangFilter.ALL, limit = 1).results.firstOrNull()
+            else -> null
+        }
+        defaultPreviewDetail = entry?.let { it to null }
+    }
+
+    BackHandler(enabled = !isExpandedTier && detailStack.isNotEmpty()) {
         detailStack.removeAt(detailStack.lastIndex)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(c.bg)
-    ) {
-        if (topDetail != null) {
-            // 词条完整百科详情视图
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(c.s1)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = s.back,
-                    style = DkType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
-                    color = c.accent,
+    val renderDetailPane: @Composable (Pair<LexiconEntry, CompoundAnalysis?>, Boolean, Modifier) -> Unit =
+        { detail, showHeaderBar, paneModifier ->
+            Column(modifier = paneModifier.background(c.bg)) {
+                if (showHeaderBar) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.s1)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = s.back,
+                            style = DkType.meta.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { detailStack.removeAt(detailStack.lastIndex) }
+                                .padding(horizontal = 6.dp, vertical = 6.dp)
+                        )
+                        Text(
+                            text = detail.first.lemma,
+                            fontFamily = FontFamily.Serif,
+                            fontSize = 14.sp,
+                            color = c.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
+                        )
+                        TextButton(
+                            onClick = { detailStack.clear() },
+                            modifier = Modifier.heightIn(min = 36.dp)
+                        ) {
+                            Text(s.close, fontSize = 12.sp, color = c.inkMuted)
+                        }
+                    }
+                    HorizontalDivider(thickness = 0.5.dp, color = c.divider)
+                }
+
+                var siblingEntries by remember(detail.first.id) { mutableStateOf<List<LexiconEntry>>(emptyList()) }
+                LaunchedEffect(detail.first.id) {
+                    siblingEntries = lexiconEngine.findHomographEntries(detail.first.lang, detail.first.lemma)
+                }
+
+                Column(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { detailStack.removeAt(detailStack.lastIndex) }
-                        .padding(horizontal = 6.dp, vertical = 6.dp)
-                )
-                Text(
-                    text = topDetail.first.lemma,
-                    fontFamily = FontFamily.Serif,
-                    fontSize = 14.sp,
-                    color = c.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
-                )
-                TextButton(
-                    onClick = { detailStack.clear() },
-                    modifier = Modifier.heightIn(min = 36.dp)
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
                 ) {
-                    Text(s.close, fontSize = 12.sp, color = c.inkMuted)
+                    DictionaryEntryDetailView(
+                        entry = detail.first,
+                        lookupContext = LookupContext(),
+                        compoundAnalysis = detail.second,
+                        wordbookRepository = wordbookRepository,
+                        audioController = audioController,
+                        aiHelper = aiHelper,
+                        sessionRepository = sessionRepository,
+                        siblingEntries = siblingEntries,
+                        onSelectSiblingEntry = { sib ->
+                            if (detailStack.isNotEmpty()) {
+                                detailStack[detailStack.lastIndex] = (sib to detail.second)
+                            } else {
+                                detailStack += (sib to detail.second)
+                            }
+                        },
+                        onJumpToWord = { target ->
+                            scope.launch { openEntryByQuery(target, pushDetail = true) }
+                        },
+                        onNotifyGlossaryUpdated = onNotifyGlossaryUpdated,
+                        compactHeader = false
+                    )
+                    Spacer(Modifier.height(24.dp))
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = c.divider)
+        }
 
-            var siblingEntries by remember(topDetail.first.id) { mutableStateOf<List<LexiconEntry>>(emptyList()) }
-            LaunchedEffect(topDetail.first.id) {
-                siblingEntries = lexiconEngine.findHomographEntries(topDetail.first.lang, topDetail.first.lemma)
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 14.dp)
-            ) {
-                DictionaryEntryDetailView(
-                    entry = topDetail.first,
-                    lookupContext = LookupContext(),
-                    compoundAnalysis = topDetail.second,
-                    wordbookRepository = wordbookRepository,
-                    audioController = audioController,
-                    aiHelper = aiHelper,
-                    sessionRepository = sessionRepository,
-                    siblingEntries = siblingEntries,
-                    onSelectSiblingEntry = { sib ->
-                        detailStack[detailStack.lastIndex] = (sib to topDetail.second)
-                    },
-                    onJumpToWord = { target ->
-                        scope.launch { openEntryByQuery(target, pushDetail = true) }
-                    },
-                    onNotifyGlossaryUpdated = onNotifyGlossaryUpdated,
-                    compactHeader = false
-                )
-                Spacer(Modifier.height(24.dp))
-            }
-        } else {
+    val renderBrowseListPane: @Composable (Modifier) -> Unit = { listModifier ->
+        Column(
+            modifier = listModifier.background(c.bg)
+        ) {
             // 搜索头 + 拍图入口 + 语种过滤
             Column(
                 modifier = Modifier
@@ -383,7 +421,9 @@ fun DictionaryScreen(
                             }
                         },
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { reportTextInputFocus(it.isFocused) }
                     )
 
                     OutlinedButton(
@@ -1061,6 +1101,73 @@ fun DictionaryScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    when {
+        isExpandedTier -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(c.bg)
+            ) {
+                renderBrowseListPane(
+                    Modifier
+                        .width(420.dp)
+                        .fillMaxHeight()
+                )
+                VerticalDivider(thickness = 0.5.dp, color = c.divider)
+                val activePaneDetail = topDetail ?: defaultPreviewDetail
+                if (activePaneDetail != null) {
+                    renderDetailPane(
+                        activePaneDetail,
+                        topDetail != null,
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = s.dictEmptyDetailHint,
+                            fontSize = 14.sp,
+                            color = c.inkMuted
+                        )
+                    }
+                }
+            }
+        }
+
+        isMediumTier -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(c.bg),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                val mediumMod = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+                if (topDetail != null) {
+                    renderDetailPane(topDetail, true, mediumMod)
+                } else {
+                    renderBrowseListPane(mediumMod)
+                }
+            }
+        }
+
+        else -> {
+            if (topDetail != null) {
+                renderDetailPane(topDetail, true, Modifier.fillMaxSize())
+            } else {
+                renderBrowseListPane(Modifier.fillMaxSize())
             }
         }
     }
