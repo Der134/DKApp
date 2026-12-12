@@ -1155,6 +1155,41 @@ class TestColabLaunchersAudit(unittest.TestCase):
             self.assertIn(c_path, pip_cmds[0])
             self.assertIn("datasets>=5.2.0", pip_cmds[0])
 
+    def test_p15_speech_parquet_sources_and_audio_decode(self) -> None:
+        import io as _io
+        import wave as _wave
+        import numpy as _np
+
+        # 1. Decode 1.0s 16 kHz PCM WAV bytes (`Audio(decode=False)` dict)
+        buf = _io.BytesIO()
+        with _wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x10\x00" * 16000)
+        decoded_wav = p15._decode_hf_audio_to_16k({"bytes": buf.getvalue(), "path": None})
+        self.assertIsNotNone(decoded_wav)
+        self.assertEqual(decoded_wav.shape, (16000,))
+
+        # 2. Resample 24 kHz stereo array down to 16 kHz mono float32
+        stereo_24k = _np.ones((24000, 2), dtype=_np.float32) * 0.25
+        decoded_rs = p15._decode_hf_audio_to_16k({"array": stereo_24k, "sampling_rate": 24000})
+        self.assertIsNotNone(decoded_rs)
+        self.assertEqual(decoded_rs.ndim, 1)
+        self.assertAlmostEqual(len(decoded_rs), 16000, delta=16)
+
+        # 3. Reject clips shorter than 0.2s (< 3200 samples at 16 kHz)
+        self.assertIsNone(p15._decode_hf_audio_to_16k({"array": _np.zeros(1600, dtype=_np.float32), "sampling_rate": 16000}))
+
+        # 4. Verify source-level Parquet FLEURS URL, decode=False, and open Danish ASR fallbacks
+        with open(os.path.join(SCRIPT_DIR, "p15_g4_a100_mt_distill.py"), encoding="utf-8") as pf:
+            p15_src = pf.read()
+        self.assertIn('load_dataset("parquet", data_files=src_url', p15_src)
+        self.assertIn("refs%2Fconvert%2Fparquet/da_dk/train/0000.parquet", p15_src)
+        self.assertIn("Audio(decode=False)", p15_src)
+        self.assertIn("overflowwwww/yt-danish-public-v2", p15_src)
+        self.assertIn("syvai/danish-asr-unified", p15_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

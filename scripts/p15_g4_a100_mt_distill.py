@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import io
 import json
 import os
 import random
@@ -50,6 +51,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import wave
 from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -503,6 +505,115 @@ def _cer(a: str, b: str) -> float:
     return dp[-1] / max(la, lb)
 
 
+def _decode_hf_audio_to_16k(audio_obj: Any) -> Optional[Any]:
+    """
+    Decodes HuggingFace Audio (`decode=False` bytes/path dict, `array` dict, or `AudioDecoder`)
+    into a 1D 16 kHz float32 numpy array, avoiding `torchcodec` ABI dependency issues.
+    Returns None if empty or shorter than 0.2s (< 3200 samples at 16 kHz).
+    """
+    import numpy as np
+
+    arr: Optional[Any] = None
+    sr: int = 16000
+
+    def _read_bytes(raw_bytes: bytes) -> Tuple[Optional[Any], int]:
+        try:
+            import soundfile as sf
+
+            data, rate = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            return np.asarray(data, dtype=np.float32), int(rate)
+        except Exception:
+            pass
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                nch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                rate = wf.getframerate()
+                frames = wf.readframes(wf.getnframes())
+            if sw == 2:
+                pcm = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            elif sw == 4:
+                pcm = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+            elif sw == 1:
+                pcm = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            else:
+                pcm = None
+            if pcm is not None:
+                if nch > 1:
+                    pcm = pcm.reshape(-1, nch)
+                return pcm, int(rate)
+        except Exception:
+            pass
+        try:
+            import librosa
+
+            data, rate = librosa.load(io.BytesIO(raw_bytes), sr=16000, mono=True)
+            return np.asarray(data, dtype=np.float32), int(rate)
+        except Exception:
+            return None, 16000
+
+    if audio_obj is None:
+        return None
+    if isinstance(audio_obj, dict):
+        raw = audio_obj.get("bytes")
+        if raw:
+            arr, sr = _read_bytes(bytes(raw))
+        elif audio_obj.get("array") is not None:
+            arr = np.asarray(audio_obj["array"], dtype=np.float32)
+            sr = int(audio_obj.get("sampling_rate") or 16000)
+        elif audio_obj.get("path"):
+            p = str(audio_obj["path"])
+            try:
+                import soundfile as sf
+
+                data, rate = sf.read(p, dtype="float32")
+                arr, sr = np.asarray(data, dtype=np.float32), int(rate)
+            except Exception:
+                try:
+                    import librosa
+
+                    data, rate = librosa.load(p, sr=16000, mono=True)
+                    arr, sr = np.asarray(data, dtype=np.float32), int(rate)
+                except Exception:
+                    return None
+    elif hasattr(audio_obj, "get_all_samples"):
+        try:
+            samples = audio_obj.get_all_samples()
+            data = getattr(samples, "data", samples)
+            if hasattr(data, "detach"):
+                data = data.detach().cpu().numpy()
+            arr = np.asarray(data, dtype=np.float32)
+            if arr.ndim == 2:
+                arr = arr.T
+            sr = int(getattr(samples, "sample_rate", 16000) or 16000)
+        except Exception:
+            return None
+
+    if arr is None or arr.size == 0:
+        return None
+    if arr.ndim == 2:
+        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            arr = arr.mean(axis=0)
+        else:
+            arr = arr.mean(axis=-1)
+    arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+
+    if sr != 16000 and arr.size > 0:
+        try:
+            import librosa
+
+            arr = librosa.resample(arr, orig_sr=sr, target_sr=16000).astype(np.float32)
+        except Exception:
+            new_len = max(1, int(round(arr.size * 16000.0 / float(sr))))
+            xp = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+            x = np.linspace(0.0, 1.0, new_len, endpoint=False)
+            arr = np.interp(x, xp, arr).astype(np.float32)
+
+    if arr.size < 3200:
+        return None
+    return arr
+
+
 def stage_prepare_corpora(
     args: argparse.Namespace,
     *,
@@ -690,7 +801,7 @@ def stage_prepare_corpora(
         write_sha256=True,
     )
 
-    # 3. Danish Speech Manifest (Pure Parquet CoRal + FLEURS `refs/convert/parquet` + optional dual-ASR)
+    # 3. Danish Speech Manifest (Gated CoRal + direct FLEURS Parquet + open Danish Parquet ASR; decode=False)
     speech_records: List[Dict[str, Any]] = []
     if speech_loader_fn is not None:
         speech_records = speech_loader_fn(audio_dir)
@@ -699,30 +810,76 @@ def stage_prepare_corpora(
         from datasets import Audio, load_dataset
 
         speech_sources = [
-            ("CoRal-project/coral", "read_aloud", "train", None, "text"),
-            ("alexandrainst/coral", "read_aloud", "train", None, "text"),
-            ("CoRal-project/coral", "conversation", "train", None, "text"),
-            ("google/fleurs", "da_dk", "train", "refs/convert/parquet", "transcription"),
-            ("google/fleurs", "da_dk", "validation", "refs/convert/parquet", "transcription"),
+            ("hf", "CoRal-project/coral-v2", "read_aloud", "train", None, ("text",), 5000),
+            ("hf", "CoRal-project/coral-v2", "conversation", "train", None, ("text",), 5000),
+            ("hf", "CoRal-project/coral", "read_aloud", "train", None, ("text",), 5000),
+            ("hf", "alexandrainst/coral", "read_aloud", "train", None, ("text",), 5000),
+            (
+                "parquet",
+                "google/fleurs",
+                "da_dk",
+                "train",
+                "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/da_dk/train/0000.parquet",
+                ("raw_transcription", "transcription"),
+                3000,
+            ),
+            (
+                "parquet",
+                "google/fleurs",
+                "da_dk",
+                "validation",
+                "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/da_dk/validation/0000.parquet",
+                ("raw_transcription", "transcription"),
+                500,
+            ),
+            (
+                "parquet",
+                "google/fleurs",
+                "da_dk",
+                "test",
+                "https://huggingface.co/datasets/google/fleurs/resolve/refs%2Fconvert%2Fparquet/da_dk/test/0000.parquet",
+                ("raw_transcription", "transcription"),
+                1000,
+            ),
+            ("hf", "overflowwwww/yt-danish-public-v2", "default", "train", None, ("text",), 6000),
+            ("hf", "syvai/danish-asr-unified", "default", "train", None, ("text",), args.max_speech_clips),
         ]
         seen_speech_refs: Set[str] = set()
-        for ds_name, ds_cfg, split_name, rev, text_col in speech_sources:
+        for loader_kind, ds_name, ds_cfg, split_name, src_url, text_cols, cap in speech_sources:
             if len(speech_records) >= args.max_speech_clips:
                 break
             try:
-                load_kwargs: Dict[str, Any] = {"split": split_name, "streaming": True}
-                if rev:
-                    load_kwargs["revision"] = rev
-                ds = load_dataset(ds_name, ds_cfg, **load_kwargs)
-                ds = ds.cast_column("audio", Audio(sampling_rate=16000))
+                if loader_kind == "parquet":
+                    ds = load_dataset("parquet", data_files=src_url, split="train", streaming=True)
+                elif ds_cfg and ds_cfg != "default":
+                    ds = load_dataset(ds_name, ds_cfg, split=split_name, streaming=True)
+                else:
+                    ds = load_dataset(ds_name, split=split_name, streaming=True)
+                try:
+                    ds = ds.cast_column("audio", Audio(decode=False))
+                except Exception:
+                    pass
                 added_here = 0
+                consec_errs = 0
                 for row in ds:
-                    if len(speech_records) >= args.max_speech_clips:
+                    if len(speech_records) >= args.max_speech_clips or added_here >= cap:
                         break
-                    ref = str(row.get(text_col) or "").strip()
-                    audio = row.get("audio") or {}
-                    arr = audio.get("array")
-                    if ref and arr is not None and ref not in seen_speech_refs:
+                    try:
+                        ref = ""
+                        for col in text_cols:
+                            val = str(row.get(col) or "").strip()
+                            if val:
+                                ref = val
+                                break
+                        if not (8 <= len(ref) <= 320 and " " in ref) or ref in seen_speech_refs:
+                            continue
+                        arr = _decode_hf_audio_to_16k(row.get("audio"))
+                        if arr is None:
+                            consec_errs += 1
+                            if consec_errs >= 50:
+                                break
+                            continue
+                        consec_errs = 0
                         seen_speech_refs.add(ref)
                         wav_idx = len(speech_records)
                         wav_path = os.path.join(audio_dir, f"{ds_name.split('/')[-1]}_{ds_cfg}_{wav_idx:06d}.wav")
@@ -736,6 +893,11 @@ def stage_prepare_corpora(
                             }
                         )
                         added_here += 1
+                    except Exception:
+                        consec_errs += 1
+                        if consec_errs >= 50:
+                            break
+                        continue
                 print(f"[P15 SPEECH] {ds_name}/{ds_cfg} ({split_name}): +{added_here} clips")
             except Exception as exc:
                 print(f"[P15 WARN] Speech dataset {ds_name}/{ds_cfg} ({split_name}) skipped: {exc}", file=sys.stderr)
