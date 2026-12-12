@@ -136,10 +136,34 @@ _RAPID_OCR_SINGLETON: Any = None
 _RAPID_OCR_PROBED = False
 
 
+def _extract_rapidocr_texts(raw_output: Any) -> Optional[List[str]]:
+    """
+    Normalizes RapidOCR output across API generations:
+      - rapidocr 3.x (`RapidOCROutput` object exposing `.txts` tuple/list or None)
+      - legacy rapidocr_onnxruntime 2-tuple `(res, elapse)` where `res` items have `(box, text, score)`.
+    Returns None only when `raw_output` has an unrecognized shape.
+    """
+    if hasattr(raw_output, "txts"):
+        txts = getattr(raw_output, "txts", None)
+        return [str(t).strip() for t in (txts or ()) if t is not None and str(t).strip()]
+    if isinstance(raw_output, tuple) and len(raw_output) == 2:
+        res, _ = raw_output
+        if not res:
+            return []
+        out: List[str] = []
+        for item in res:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1] is not None:
+                s = str(item[1]).strip()
+                if s:
+                    out.append(s)
+        return out
+    return None
+
+
 def has_readable_text_cpu(img_or_bytes: Any) -> Tuple[bool, str]:
     """
     Lightweight CPU text filter to discard blank/landscape Wikimedia photos.
-    Tries rapidocr_onnxruntime -> pytesseract -> NumPy ink stroke component density fallback.
+    Tries rapidocr (3.x) -> rapidocr_onnxruntime (legacy) -> pytesseract -> NumPy ink stroke density fallback.
     """
     global _RAPID_OCR_SINGLETON, _RAPID_OCR_PROBED
     img = (
@@ -158,17 +182,23 @@ def has_readable_text_cpu(img_or_bytes: Any) -> Tuple[bool, str]:
     if not _RAPID_OCR_PROBED:
         _RAPID_OCR_PROBED = True
         try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+            from rapidocr import RapidOCR  # type: ignore
 
             _RAPID_OCR_SINGLETON = RapidOCR()
         except Exception:
-            _RAPID_OCR_SINGLETON = None
+            try:
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+                _RAPID_OCR_SINGLETON = RapidOCR()
+            except Exception:
+                _RAPID_OCR_SINGLETON = None
 
     if _RAPID_OCR_SINGLETON is not None:
         try:
-            res, _ = _RAPID_OCR_SINGLETON(np.asarray(det_img))
-            if res and len(res) >= 1:
-                chars = sum(len(str(item[1]).strip()) for item in res if len(item) >= 2)
+            raw_out = _RAPID_OCR_SINGLETON(np.asarray(det_img))
+            texts = _extract_rapidocr_texts(raw_out)
+            if texts is not None:
+                chars = sum(len(t) for t in texts)
                 if chars >= 4:
                     return True, "rapidocr"
                 return False, "rapidocr_sparse"

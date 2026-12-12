@@ -36,7 +36,6 @@ P16_G4_PACKAGES: Dict[str, str] = {
     "albumentations": "albumentations",
     "augraphy": "augraphy",
     "cv2": "opencv-python-headless",
-    "rapidocr_onnxruntime": "rapidocr-onnxruntime",
     "gguf": "gguf",
     "huggingface_hub": "huggingface_hub",
     "PIL": "Pillow",
@@ -44,6 +43,29 @@ P16_G4_PACKAGES: Dict[str, str] = {
     "requests": "requests",
     "sentencepiece": "sentencepiece",
 }
+
+P16_OPTIONAL_OCR_PACKAGES: Dict[str, str] = {
+    "rapidocr": "rapidocr",
+    "onnxruntime": "onnxruntime",
+}
+
+
+def install_optional_p16_packages(
+    ds: Any,
+    packages: Optional[Dict[str, str]] = None,
+    min_transformers: str = "5.6.0",
+) -> bool:
+    """Best-effort installer for optional OCR pre-filter dependencies (never blocks launch)."""
+    pkg_map = dict(packages or P16_OPTIONAL_OCR_PACKAGES)
+    try:
+        ds.ensure_pip_packages(pkg_map, min_transformers=min_transformers)
+        return True
+    except Exception as exc:
+        print(
+            f"[P16 WARN] Optional OCR pre-filter install failed ({exc}); "
+            "Wikimedia CPU filter will fall back to pytesseract / NumPy stroke density."
+        )
+        return False
 
 
 def _ensure_p16_mods_importable(repo_dir: str = LOCAL_REPO_DIR) -> Any:
@@ -302,6 +324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p16 = importlib.reload(p16)
 
     ds.ensure_pip_packages(P16_G4_PACKAGES, min_transformers="5.6.0")
+    install_optional_p16_packages(ds, P16_OPTIONAL_OCR_PACKAGES, min_transformers="5.6.0")
     ds.print_disk_usage("P16 G4 INITIAL")
 
     scripts_dir = os.path.join(os.path.abspath(args.repo_dir), "scripts")

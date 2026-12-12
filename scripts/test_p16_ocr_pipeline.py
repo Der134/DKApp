@@ -6,6 +6,7 @@ Runs with zero GPUs, zero internet, and zero Google Drive required.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 from unittest import mock
@@ -829,6 +831,153 @@ class P16OcrPipelineTests(unittest.TestCase):
         self.assertNotIn("Category:Diagrams_of_parking_signs_in_Denmark", queried_titles)
         self.assertNotIn("Category:SVG_road_signs_in_Denmark", queried_titles)
         self.assertTrue(all(".svg" not in c["url"].lower() for c in cands))
+
+    def test_colab_launcher_py313_packages_and_optional_ocr_best_effort(self) -> None:
+        self.assertNotIn("rapidocr_onnxruntime", colab_launch_p16_g4.P16_G4_PACKAGES)
+        self.assertNotIn("rapidocr-onnxruntime", colab_launch_p16_g4.P16_G4_PACKAGES.values())
+        self.assertEqual(
+            colab_launch_p16_g4.P16_OPTIONAL_OCR_PACKAGES,
+            {"rapidocr": "rapidocr", "onnxruntime": "onnxruntime"},
+        )
+
+        fake_ds = types.SimpleNamespace(ensure_pip_packages=mock.MagicMock(return_value={}))
+        self.assertTrue(colab_launch_p16_g4.install_optional_p16_packages(fake_ds))
+        fake_ds.ensure_pip_packages.assert_called_once_with(
+            {"rapidocr": "rapidocr", "onnxruntime": "onnxruntime"},
+            min_transformers="5.6.0",
+        )
+
+        def _fail_pip(*_a: Any, **_kw: Any) -> Any:
+            raise subprocess.CalledProcessError(1, ["pip", "install"])
+
+        failing_ds = types.SimpleNamespace(ensure_pip_packages=_fail_pip)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok = colab_launch_p16_g4.install_optional_p16_packages(failing_ds)
+        self.assertFalse(ok)
+        self.assertIn("Optional OCR pre-filter install failed", buf.getvalue())
+
+    def test_has_readable_text_cpu_rapidocr_v3_and_legacy_compat(self) -> None:
+        orig_singleton = p16_prep._RAPID_OCR_SINGLETON
+        orig_probed = p16_prep._RAPID_OCR_PROBED
+        img = Image.new("RGB", (200, 100), (255, 255, 255))
+
+        try:
+            # 1) Prefer rapidocr 3.x (.txts attribute) when both modules exist
+            class _FakeV3RapidOCR:
+                def __init__(self) -> None:
+                    self.next_txts: Any = ("Aarhus", "Hovedbanegård")
+
+                def __call__(self, _arr: Any) -> Any:
+                    return types.SimpleNamespace(txts=self.next_txts)
+
+            class _FakeLegacyRapidOCR:
+                def __init__(self) -> None:
+                    self.next_out: Any = (
+                        [[[[0, 0], [10, 0], [10, 10], [0, 10]], "Parkering forbudt", 0.99]],
+                        [0.1],
+                    )
+
+                def __call__(self, _arr: Any) -> Any:
+                    return self.next_out
+
+            v3_mod = types.ModuleType("rapidocr")
+            v3_mod.RapidOCR = _FakeV3RapidOCR  # type: ignore[attr-defined]
+            legacy_mod = types.ModuleType("rapidocr_onnxruntime")
+            legacy_mod.RapidOCR = _FakeLegacyRapidOCR  # type: ignore[attr-defined]
+
+            with mock.patch.dict(sys.modules, {"rapidocr": v3_mod, "rapidocr_onnxruntime": legacy_mod}):
+                p16_prep._RAPID_OCR_PROBED = False
+                p16_prep._RAPID_OCR_SINGLETON = None
+                self.assertEqual(p16_prep.has_readable_text_cpu(img), (True, "rapidocr"))
+                self.assertIsInstance(p16_prep._RAPID_OCR_SINGLETON, _FakeV3RapidOCR)
+
+                p16_prep._RAPID_OCR_SINGLETON.next_txts = None
+                self.assertEqual(p16_prep.has_readable_text_cpu(img), (False, "rapidocr_sparse"))
+
+            # 2) Fallback to legacy rapidocr_onnxruntime 2-tuple when rapidocr is missing
+            with mock.patch.dict(sys.modules, {"rapidocr": None, "rapidocr_onnxruntime": legacy_mod}):
+                p16_prep._RAPID_OCR_PROBED = False
+                p16_prep._RAPID_OCR_SINGLETON = None
+                self.assertEqual(p16_prep.has_readable_text_cpu(img), (True, "rapidocr"))
+                self.assertIsInstance(p16_prep._RAPID_OCR_SINGLETON, _FakeLegacyRapidOCR)
+
+                p16_prep._RAPID_OCR_SINGLETON.next_out = (None, None)
+                self.assertEqual(p16_prep.has_readable_text_cpu(img), (False, "rapidocr_sparse"))
+        finally:
+            p16_prep._RAPID_OCR_SINGLETON = orig_singleton
+            p16_prep._RAPID_OCR_PROBED = orig_probed
+
+    def test_vllm_vision_first_frame_probe_pass_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Pass case: sends 56x56 white JPEG with max_tokens=4 and keeps backend='vllm'
+            captured: Dict[str, Any] = {}
+            srv_pass = mock.MagicMock()
+            srv_pass.start.return_value = True
+            srv_pass.last_log_tail = ""
+            srv_pass.log_prefix = "vllm_p16_vis"
+            srv_pass.proc = types.SimpleNamespace(poll=lambda: None, returncode=None)
+
+            def _ok_completion(
+                base_url: str,
+                model: str,
+                image_b64_jpeg: str,
+                system_prompt: str,
+                user_prompt: str,
+                **kwargs: Any,
+            ) -> str:
+                captured.update(
+                    {
+                        "base_url": base_url,
+                        "model": model,
+                        "image_b64_jpeg": image_b64_jpeg,
+                        "system_prompt": system_prompt,
+                        "user_prompt": user_prompt,
+                        **kwargs,
+                    }
+                )
+                return "OK"
+
+            with mock.patch.object(p16.ds, "VllmServerGuard", return_value=srv_pass) as guard_cls, mock.patch.object(
+                p16, "vllm_vision_chat_completion", side_effect=_ok_completion
+            ), mock.patch.object(p16, "TransformersVisionBatchRunner") as tf_cls:
+                sess = p16.VllmVisionOrTransformersSession("Qwen/Qwen3.8-27B", port=18001, log_dir=tmp).start()
+                self.assertEqual(guard_cls.call_count, 1)
+                self.assertEqual(sess.backend, "vllm")
+                self.assertIs(sess.srv, srv_pass)
+                tf_cls.assert_not_called()
+                self.assertEqual(captured["max_tokens"], 4)
+
+                decoded = Image.open(io.BytesIO(base64.b64decode(captured["image_b64_jpeg"])))
+                self.assertEqual(decoded.size, (56, 56))
+                for pt in ((0, 0), (28, 28), (55, 55)):
+                    px = decoded.getpixel(pt)
+                    self.assertGreaterEqual(min(px), 250)
+
+            # 2) Failure cases: HTTP 500 PTX mismatch & RemoteDisconnected immediately stop() and fallback
+            for exc in (
+                RuntimeError("vLLM vision HTTP 500: cudaErrorUnsupportedPtxVersion _vllm_fa2_C"),
+                ConnectionResetError("RemoteDisconnected"),
+            ):
+                srv_fail = mock.MagicMock()
+                srv_fail.start.return_value = True
+                srv_fail.last_log_tail = ""
+                srv_fail.log_prefix = "vllm_p16_vis"
+                srv_fail.proc = types.SimpleNamespace(poll=lambda: None, returncode=None)
+                fake_runner = mock.MagicMock()
+
+                with mock.patch.object(p16.ds, "VllmServerGuard", return_value=srv_fail) as guard_cls, mock.patch.object(
+                    p16, "vllm_vision_chat_completion", side_effect=exc
+                ), mock.patch.object(
+                    p16, "TransformersVisionBatchRunner", return_value=fake_runner
+                ) as tf_cls:
+                    sess = p16.VllmVisionOrTransformersSession("Qwen/Qwen3.8-27B", port=18002, log_dir=tmp).start()
+                    self.assertEqual(guard_cls.call_count, 1)
+                    srv_fail.stop.assert_called_once()
+                    self.assertIsNone(sess.srv)
+                    self.assertIs(sess.tf_runner, fake_runner)
+                    self.assertEqual(sess.backend, "transformers_sdpa")
+                    tf_cls.assert_called_once_with("Qwen/Qwen3.8-27B")
 
 
 if __name__ == "__main__":

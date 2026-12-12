@@ -1597,6 +1597,39 @@ class VllmVisionOrTransformersSession:
         self.tf_runner: Optional[TransformersVisionBatchRunner] = None
         self.backend: str = "uninitialized"
 
+    def _probe_vllm_vision_first_frame(self, srv: Any, *, timeout_sec: float = 120.0) -> Tuple[bool, str]:
+        """Sends a minimal 56x56 white JPEG probe to verify ViT + attention kernels actually execute."""
+        probe_img = Image.new("RGB", (56, 56), (255, 255, 255))
+        probe_b64 = image_to_base64_jpeg(probe_img, max_long_edge=56, quality=92)
+        try:
+            vllm_vision_chat_completion(
+                f"http://127.0.0.1:{self.port}/v1",
+                self.model_id,
+                probe_b64,
+                "You are a vision health check.",
+                "Reply OK.",
+                max_tokens=4,
+                temperature=0.0,
+                timeout_sec=timeout_sec,
+                enable_thinking=False,
+            )
+            proc = getattr(srv, "proc", None)
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(f"vLLM exited during first-frame vision probe (rc={proc.returncode})")
+            print(f"[P16 VISION] First-frame 56x56 vision probe PASSED for {self.model_id} on 127.0.0.1:{self.port}")
+            return True, ""
+        except Exception as exc:
+            tail_fn = getattr(srv, "_tail_log", None)
+            if callable(tail_fn):
+                log_prefix = getattr(srv, "log_prefix", "vllm_p16_vis")
+                log_path = os.path.join(self.log_dir, f"{log_prefix}_{self.port}.log")
+                try:
+                    tail_fn(log_path, lines=80)
+                except Exception:
+                    pass
+            print(f"[P16 VISION WARN] First-frame 56x56 vision probe FAILED for {self.model_id}: {exc}")
+            return False, str(exc)
+
     def start(self) -> "VllmVisionOrTransformersSession":
         limit_mm = json.dumps({"image": 1})
         base_args = [
@@ -1621,29 +1654,40 @@ class VllmVisionOrTransformersSession:
         )
         if srv.start(timeout_sec=600.0):
             self.srv = srv
-            self.backend = "vllm"
-            return self
-        tail = srv.last_log_tail or ""
-        srv.stop()
-        if "unrecognized arguments" in tail and "--mm-encoder-attn-backend" in tail:
-            args_no_mm = [a for a in base_args if a not in ("--mm-encoder-attn-backend", "TORCH_SDPA")]
-            srv2 = ds.VllmServerGuard(
-                self.model_id,
-                port=self.port,
-                log_prefix="vllm_p16_vis_nomm",
-                extra_args=args_no_mm,
-                gpu_memory_utilization=self.gpu_memory_utilization,
-                max_model_len=self.max_model_len,
-                max_num_seqs=64,
-                log_dir=self.log_dir,
-            )
-            if srv2.start(timeout_sec=600.0):
-                self.srv = srv2
+            probe_ok, _ = self._probe_vllm_vision_first_frame(srv)
+            if probe_ok:
                 self.backend = "vllm"
                 return self
-            srv2.stop()
+            self.stop()
+        else:
+            tail = srv.last_log_tail or ""
+            srv.stop()
+            if "unrecognized arguments" in tail and "--mm-encoder-attn-backend" in tail:
+                args_no_mm = [a for a in base_args if a not in ("--mm-encoder-attn-backend", "TORCH_SDPA")]
+                srv2 = ds.VllmServerGuard(
+                    self.model_id,
+                    port=self.port,
+                    log_prefix="vllm_p16_vis_nomm",
+                    extra_args=args_no_mm,
+                    gpu_memory_utilization=self.gpu_memory_utilization,
+                    max_model_len=self.max_model_len,
+                    max_num_seqs=64,
+                    log_dir=self.log_dir,
+                )
+                if srv2.start(timeout_sec=600.0):
+                    self.srv = srv2
+                    probe_ok2, _ = self._probe_vllm_vision_first_frame(srv2)
+                    if probe_ok2:
+                        self.backend = "vllm"
+                        return self
+                    self.stop()
+                else:
+                    srv2.stop()
 
-        print(f"[P16 VISION] vLLM vision server unavailable for {self.model_id}; falling back to Transformers BF16 SDPA ...")
+        print(
+            f"[P16 VISION] vLLM vision server unavailable or failed first-frame probe for {self.model_id}; "
+            "falling back to Transformers BF16 SDPA ..."
+        )
         self.tf_runner = TransformersVisionBatchRunner(self.model_id)
         self.backend = "transformers_sdpa"
         return self
