@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import email.message
 import io
 import json
 import os
@@ -19,6 +20,7 @@ import tarfile
 import tempfile
 import types
 import unittest
+import urllib.error
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 from unittest import mock
 
@@ -1211,7 +1213,11 @@ class P16OcrPipelineTests(unittest.TestCase):
             fake_p16 = types.SimpleNamespace(
                 assert_p16_isolated_sync_root=p16.assert_p16_isolated_sync_root
             )
-            with mock.patch.object(
+            fake_home_root = os.path.join(tmp, "home")
+            with mock.patch.dict(os.environ, {"HF_HOME": os.path.join(tmp, "hf_cache")}), mock.patch(
+                "os.path.expanduser",
+                side_effect=lambda p: os.path.join(fake_home_root, p[2:] if p.startswith("~/") else p),
+            ), mock.patch.object(
                 colab_launch_p16_g4, "_ensure_p16_mods_importable", return_value=(_FakeDs, fake_p16)
             ):
                 rc = colab_launch_p16_g4.main(
@@ -1236,6 +1242,169 @@ class P16OcrPipelineTests(unittest.TestCase):
             init_disk_idx = events.index(("print_disk_usage", "P16 G4 INITIAL"))
             self.assertLess(pip_idx, evict_idx)
             self.assertLess(evict_idx, init_disk_idx)
+
+    def test_http_get_bytes_retries_429_with_retry_after_and_wikimedia_fallback_urls(self) -> None:
+        orig_ts = p16_prep._WIKIMEDIA_NEXT_ALLOWED_TS
+        p16_prep._WIKIMEDIA_NEXT_ALLOWED_TS = 0.0
+        try:
+            seen_ua: List[str] = []
+            sleep_calls: List[float] = []
+            attempts = {"n": 0}
+
+            def _mock_urlopen(req: Any, timeout: float = 25.0) -> Any:
+                attempts["n"] += 1
+                seen_ua.append(str(req.get_header("User-agent") or ""))
+                if attempts["n"] < 3:
+                    hdrs = email.message.Message()
+                    hdrs["Retry-After"] = "3"
+                    raise urllib.error.HTTPError(req.full_url, 429, "Too many requests", hdrs, None)
+                return io.BytesIO(b"OK_IMG_BYTES")
+
+            data = p16_prep._http_get_bytes(
+                "https://upload.wikimedia.org/wikipedia/commons/d/d2/Test.jpg",
+                max_retries=4,
+                min_wikimedia_interval=0.0,
+                urlopen_fn=_mock_urlopen,
+                sleep_fn=lambda s: sleep_calls.append(float(s)),
+            )
+            self.assertEqual(data, b"OK_IMG_BYTES")
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(sleep_calls, [3.0, 3.0])
+            self.assertTrue(seen_ua[0].startswith("DKApp-P16-DatasetPrep/"))
+            self.assertIn("DKApp", seen_ua[0])
+
+            # Special:FilePath fallback URL derivation for both direct & thumb upload.wikimedia.org URLs
+            sc_direct = {
+                "sample_id": "wild_07_dsb_1944_timetable",
+                "urls": [
+                    "https://upload.wikimedia.org/wikipedia/commons/d/d2/K%C3%B8replan_Tommerup-Assens_og_omvendt%2C_for%C3%A5r_1944.jpg"
+                ],
+            }
+            expanded_direct = p16_prep._expand_scene_candidate_urls(sc_direct)
+            self.assertIn(
+                "https://commons.wikimedia.org/wiki/Special:FilePath/K%C3%B8replan_Tommerup-Assens_og_omvendt%2C_for%C3%A5r_1944.jpg?width=1600",
+                expanded_direct,
+            )
+            sc_thumb = {
+                "sample_id": "wild_03",
+                "urls": ["https://upload.wikimedia.org/wikipedia/commons/thumb/9/94/Foo.jpg/1280px-Foo.jpg"],
+            }
+            self.assertIn(
+                "https://commons.wikimedia.org/wiki/Special:FilePath/Foo.jpg?width=1280",
+                p16_prep._expand_scene_candidate_urls(sc_thumb),
+            )
+
+            # Eval fetch falls back to Special:FilePath when upload.wikimedia returns 429,
+            # caches valid JPEGs locally, and reuses cache on rerun with 0 HTTP calls.
+            img = Image.new("RGB", (320, 240), (240, 240, 230))
+            ImageDraw.Draw(img).rectangle([40, 40, 280, 180], fill=(25, 35, 55))
+            img_buf = io.BytesIO()
+            img.save(img_buf, format="JPEG", quality=90)
+            valid_jpeg = img_buf.getvalue()
+
+            scenes = [
+                {
+                    "sample_id": f"wild_{i + 1:02d}",
+                    "scene_group": "p12_orig_7",
+                    "ground_truth": f"GT {i + 1}",
+                    "is_full_transcription_gt": True,
+                    "urls": [f"https://upload.wikimedia.org/wikipedia/commons/d/d{i}/Scene_{i + 1}.jpg"],
+                    "url": f"https://upload.wikimedia.org/wikipedia/commons/d/d{i}/Scene_{i + 1}.jpg",
+                }
+                for i in range(7)
+            ]
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cache_dir = os.path.join(tmp, "p12_eval_cache")
+                requested: List[str] = []
+
+                def _mirror_fallback_get(u: str, _t: float = 30.0) -> bytes:
+                    requested.append(u)
+                    if "wild_07" in u or "Scene_7" in u:
+                        if "upload.wikimedia.org" in u:
+                            raise RuntimeError("HTTP Error 429: Too many requests")
+                    return valid_jpeg
+
+                tars1, _h1, recs1 = p16_prep._fetch_p12_wild_scenes_for_eval(
+                    scenes,
+                    http_get_fn=_mirror_fallback_get,
+                    require_min_count=7,
+                    cache_dir=cache_dir,
+                )
+                self.assertEqual(len(tars1), 7)
+                self.assertEqual(len(recs1), 7)
+                self.assertTrue(
+                    any("commons.wikimedia.org/wiki/Special:FilePath/Scene_7.jpg" in u for u in requested)
+                )
+                self.assertTrue(os.path.isfile(os.path.join(cache_dir, "wild_07.jpg")))
+
+                # Second run must hit local cache with zero HTTP calls
+                def _fail_if_called(u: str, _t: float = 30.0) -> bytes:
+                    raise AssertionError(f"Unexpected HTTP call when cache exists: {u}")
+
+                tars2, _h2, recs2 = p16_prep._fetch_p12_wild_scenes_for_eval(
+                    scenes,
+                    http_get_fn=_fail_if_called,
+                    require_min_count=7,
+                    cache_dir=cache_dir,
+                )
+                self.assertEqual(len(tars2), 7)
+                self.assertEqual(len(recs2), 7)
+
+            # Bounded sliding-window downloader exits promptly on early break
+            dl_calls: List[str] = []
+            cands = [{"url": f"https://example.org/{i}.jpg"} for i in range(100)]
+            seen = 0
+            for _cand, _raw in p16_prep._iter_bounded_downloads(
+                cands,
+                lambda u: dl_calls.append(u) or b"x",
+                max_workers=2,
+                window_size=4,
+            ):
+                seen += 1
+                if seen >= 2:
+                    break
+            self.assertLess(len(dl_calls), 20)
+        finally:
+            p16_prep._WIKIMEDIA_NEXT_ALLOWED_TS = orig_ts
+
+    def test_reclaim_non_p16_g4_disk_space_cleans_all_hf_roots_and_xet_preserves_qwen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hf_root_1 = os.path.join(tmp, "content_hf_cache")
+            hf_root_2 = os.path.join(tmp, "home_hf_cache")
+            pip_cache = os.path.join(tmp, "pip_cache")
+
+            legacy_30b = os.path.join(hf_root_1, "hub", "models--tencent--Hy-MT3-30B-A3B")
+            legacy_gemma_a100 = os.path.join(hf_root_2, "hub", "models--google--gemma-4-26B-A4B-it")
+            keep_qwen = os.path.join(hf_root_1, "hub", "models--Qwen--Qwen3.8-27B")
+            keep_xiaomi = os.path.join(hf_root_2, "hub", "models--xiaomi-research--Xiaomi-OCR-0")
+            xet_dir = os.path.join(hf_root_1, "xet", "chunk_cache")
+
+            for d in (legacy_30b, legacy_gemma_a100, keep_qwen, keep_xiaomi, xet_dir, pip_cache):
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "blob.bin"), "wb") as wf:
+                    wf.write(b"x" * 2048)
+
+            evicted_calls: List[str] = []
+            fake_ds = types.SimpleNamespace(
+                evict_hf_model_cache=lambda m: evicted_calls.append(m) or 0,
+                print_disk_usage=lambda _tag="DISK": None,
+            )
+            rep = colab_launch_p16_g4.reclaim_non_p16_g4_disk_space(
+                fake_ds,
+                extra_hf_roots=(hf_root_1, hf_root_2),
+                extra_cache_dirs=(pip_cache,),
+                content_dir=tmp,
+            )
+            self.assertIn("tencent/Hy-MT3-30B-A3B", evicted_calls)
+            self.assertNotIn("Qwen/Qwen3.8-27B", evicted_calls)
+            self.assertFalse(os.path.exists(legacy_30b))
+            self.assertFalse(os.path.exists(legacy_gemma_a100))
+            self.assertFalse(os.path.exists(os.path.join(hf_root_1, "xet")))
+            self.assertFalse(os.path.exists(pip_cache))
+            self.assertTrue(os.path.isfile(os.path.join(keep_qwen, "blob.bin")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_xiaomi, "blob.bin")))
+            self.assertGreater(rep["freed_bytes"], 0)
 
 
 if __name__ == "__main__":

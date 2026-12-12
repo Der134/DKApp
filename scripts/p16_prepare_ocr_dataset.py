@@ -13,6 +13,7 @@ Strictly isolated: writes ONLY to `--sync-root /content/drive/MyDrive/dkapp_p16_
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import dataclasses
 import hashlib
@@ -26,7 +27,9 @@ import re
 import sqlite3
 import sys
 import tarfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
@@ -105,13 +108,164 @@ _FALLBACK_DANISH_WORDS = [
 # Helpers: HTTP / Image Validation / CPU Text Presence Detection
 # ---------------------------------------------------------------------------
 
-def _http_get_bytes(url: str, timeout: float = 25.0, headers: Optional[Dict[str, str]] = None) -> bytes:
-    hdrs = {"User-Agent": "DKApp-P16-DatasetPrep/1.0 (offline research; non-commercial)"}
+_WIKIMEDIA_PACE_LOCK = threading.Lock()
+_WIKIMEDIA_NEXT_ALLOWED_TS = 0.0
+
+
+def _is_wikimedia_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower()
+    return (
+        host == "wikimedia.org"
+        or host.endswith(".wikimedia.org")
+        or host == "wikipedia.org"
+        or host.endswith(".wikipedia.org")
+    )
+
+
+def _http_get_bytes(
+    url: str,
+    timeout: float = 25.0,
+    headers: Optional[Dict[str, str]] = None,
+    *,
+    max_retries: int = 4,
+    backoff_base: float = 2.0,
+    min_wikimedia_interval: float = 0.65,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """
+    Fetches raw bytes with a Wikimedia-compliant User-Agent, shared thread-safe Wikimedia
+    request pacing, and exponential backoff honoring Retry-After on HTTP 429 / 5xx errors.
+    """
+    global _WIKIMEDIA_NEXT_ALLOWED_TS
+
+    hdrs = {"User-Agent": "DKApp-P16-DatasetPrep/1.1 (https://github.com/Der134/DKApp; offline-research)"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    is_wiki = _is_wikimedia_url(url)
+    open_fn = urlopen_fn or urllib.request.urlopen
+
+    for attempt in range(max(0, int(max_retries)) + 1):
+        if attempt == 0 and is_wiki and min_wikimedia_interval > 0.0:
+            with _WIKIMEDIA_PACE_LOCK:
+                now = time.monotonic()
+                wait_for_pace = max(0.0, _WIKIMEDIA_NEXT_ALLOWED_TS - now)
+                _WIKIMEDIA_NEXT_ALLOWED_TS = max(_WIKIMEDIA_NEXT_ALLOWED_TS, now) + float(min_wikimedia_interval)
+            if wait_for_pace > 0.0:
+                sleep_fn(min(wait_for_pace, 35.0))
+
+        req = urllib.request.Request(url, headers=hdrs)
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            is_retryable = exc.code in (429, 500, 502, 503, 504)
+            if (not is_retryable) or attempt >= max_retries:
+                raise
+            wait_s: Optional[float] = None
+            raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+            if raw_ra is not None:
+                try:
+                    wait_s = max(1.0, min(35.0, float(str(raw_ra).strip())))
+                except ValueError:
+                    wait_s = None
+            if wait_s is None:
+                wait_s = min(30.0, float(backoff_base) * (2**attempt) + random.uniform(0.25, 0.9))
+            if is_wiki:
+                with _WIKIMEDIA_PACE_LOCK:
+                    _WIKIMEDIA_NEXT_ALLOWED_TS = max(_WIKIMEDIA_NEXT_ALLOWED_TS, time.monotonic() + wait_s)
+            sleep_fn(wait_s)
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError):
+            if attempt >= max_retries:
+                raise
+            wait_s = min(30.0, float(backoff_base) * (2**attempt) + random.uniform(0.25, 0.9))
+            sleep_fn(wait_s)
+
+    raise RuntimeError(f"Unreachable retry exit fetching {url}")
+
+
+def _expand_scene_candidate_urls(sc: Mapping[str, Any]) -> List[str]:
+    """
+    Collects explicit candidate URLs (`urls`, fallback `url`) and appends alternate Wikimedia
+    Special:FilePath cache endpoints so HTTP 429 on upload.wikimedia.org has a live fallback.
+    """
+    urls: List[str] = []
+
+    def _add(u: Any) -> None:
+        s = str(u or "").strip()
+        if s and s not in urls:
+            urls.append(s)
+
+    raw_urls = sc.get("urls")
+    if isinstance(raw_urls, str):
+        _add(raw_urls)
+    elif isinstance(raw_urls, (list, tuple)):
+        for elem in raw_urls:
+            _add(elem)
+    _add(sc.get("url"))
+
+    derived: List[str] = []
+    for u in urls:
+        m_thumb = re.match(
+            r"^https?://upload\.wikimedia\.org/wikipedia/commons/thumb/[^/]+/[^/]+/([^/]+)/[^/?#]+",
+            u,
+        )
+        if m_thumb:
+            derived.append(f"https://commons.wikimedia.org/wiki/Special:FilePath/{m_thumb.group(1)}?width=1280")
+            continue
+        m_direct = re.match(
+            r"^https?://upload\.wikimedia\.org/wikipedia/commons/(?!thumb/)[^/]+/[^/]+/([^/?#]+)",
+            u,
+        )
+        if m_direct:
+            derived.append(f"https://commons.wikimedia.org/wiki/Special:FilePath/{m_direct.group(1)}?width=1600")
+    for du in derived:
+        _add(du)
+    return urls
+
+
+def _iter_bounded_downloads(
+    cands: Sequence[Dict[str, Any]],
+    download_fn: Callable[[str], Optional[bytes]],
+    *,
+    max_workers: int,
+    window_size: Optional[int] = None,
+) -> Iterator[Tuple[Dict[str, Any], Optional[bytes]]]:
+    """
+    Sliding-window ThreadPoolExecutor downloader that keeps at most `window_size` futures queued
+    and cancels remaining futures immediately when the consumer stops early (preventing pool hang).
+    """
+    if not cands:
+        return
+    workers = max(1, int(max_workers))
+    win = max(workers, int(window_size or workers * 2))
+    it = iter(cands)
+    pending: collections.deque[Tuple[Dict[str, Any], concurrent.futures.Future[Optional[bytes]]]] = collections.deque()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        while len(pending) < win:
+            try:
+                cand = next(it)
+            except StopIteration:
+                break
+            pending.append((cand, pool.submit(download_fn, cand["url"])))
+        while pending:
+            cand, fut = pending.popleft()
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            try:
+                nxt = next(it)
+            except StopIteration:
+                nxt = None
+            if nxt is not None:
+                pending.append((nxt, pool.submit(download_fn, nxt["url"])))
+            yield cand, res
+    finally:
+        for _cand, fut in pending:
+            fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _validate_and_encode_jpeg(raw_bytes: bytes, *, min_short_edge: int = 400, max_long_edge: int = 1600) -> Optional[Tuple[bytes, int, int, str]]:
@@ -536,28 +690,74 @@ def load_p12_wild_scenes(retest_script_path: Optional[str] = None) -> List[Dict[
     return out
 
 
+def _find_local_p12_scene_path(
+    sid: str,
+    sc: Mapping[str, Any],
+    *,
+    retest_script_path: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> Optional[str]:
+    cand_paths: List[str] = []
+    explicit = str(sc.get("local_path") or "").strip()
+    if explicit:
+        cand_paths.append(explicit)
+
+    search_dirs: List[str] = []
+    if cache_dir:
+        search_dirs.append(cache_dir)
+    if retest_script_path:
+        base_dir = os.path.dirname(os.path.abspath(retest_script_path))
+        search_dirs.extend(
+            [
+                base_dir,
+                os.path.join(base_dir, "wild_samples"),
+                os.path.join(base_dir, "images"),
+                os.path.join(base_dir, "cache"),
+            ]
+        )
+    search_dirs.append(os.path.abspath("dkapp_p12_ocr/wild_samples"))
+
+    for d in search_dirs:
+        if not d:
+            continue
+        for ext in (".jpg", ".jpeg", ".png"):
+            cand_paths.append(os.path.join(d, f"{sid}{ext}"))
+
+    for p in cand_paths:
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
 def _fetch_p12_wild_scenes_for_eval(
     p12_scenes: Sequence[Mapping[str, Any]],
     *,
-    http_get_fn: Callable[[str, float], bytes] = _http_get_bytes,
+    http_get_fn: Optional[Callable[[str, float], bytes]] = None,
     require_min_count: int = 7,
+    retest_script_path: Optional[str] = None,
+    cache_dir: Optional[str] = None,
 ) -> Tuple[List[Tuple[str, bytes]], Dict[str, str], List[Dict[str, Any]]]:
     """
-    Fetches and validates every P12 baseline wild scene, trying local_path first and then all
-    mirror URLs in `sc['urls']` (falling back to `sc['url']`). Raises RuntimeError if any
-    expected p12_orig_7 scene fails to download/validate.
+    Fetches and validates every P12 baseline wild scene, trying local/cached paths first and then all
+    mirror URLs (including Special:FilePath Wikimedia fallbacks) with retry backoff.
+    Raises RuntimeError if any expected p12_orig_7 scene fails to download/validate.
     """
     eval_tar_entries: List[Tuple[str, bytes]] = []
     eval_hashes: Dict[str, str] = {}
     eval_gt_records: List[Dict[str, Any]] = []
     failed_ids: List[str] = []
 
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+
     for sc in p12_scenes:
         sid = str(sc["sample_id"])
         val: Optional[Tuple[bytes, int, int, str]] = None
 
-        local_p = str(sc.get("local_path") or "").strip()
-        if local_p and os.path.isfile(local_p):
+        local_p = _find_local_p12_scene_path(
+            sid, sc, retest_script_path=retest_script_path, cache_dir=cache_dir
+        )
+        if local_p:
             try:
                 with open(local_p, "rb") as rf:
                     val = _validate_and_encode_jpeg(rf.read(), min_short_edge=200)
@@ -565,23 +765,18 @@ def _fetch_p12_wild_scenes_for_eval(
                 print(f"[P16 EVAL WARN] Failed reading local {sid} ({local_p}): {exc}")
 
         if val is None:
-            candidate_urls: List[str] = []
-            raw_urls = sc.get("urls")
-            if isinstance(raw_urls, (list, tuple)):
-                for u in raw_urls:
-                    us = str(u or "").strip()
-                    if us and us not in candidate_urls:
-                        candidate_urls.append(us)
-            single_u = str(sc.get("url") or "").strip()
-            if single_u and single_u not in candidate_urls:
-                candidate_urls.append(single_u)
-
+            candidate_urls = _expand_scene_candidate_urls(sc)
             for cand_url in candidate_urls:
                 try:
-                    raw_bytes = http_get_fn(cand_url, 30.0)
+                    if http_get_fn is not None:
+                        raw_bytes = http_get_fn(cand_url, 30.0)
+                    else:
+                        raw_bytes = _http_get_bytes(cand_url, timeout=30.0, max_retries=5, backoff_base=2.5)
                     cand_val = _validate_and_encode_jpeg(raw_bytes, min_short_edge=200)
                     if cand_val is not None:
                         val = cand_val
+                        if cache_dir:
+                            ds.atomic_write_bytes(os.path.join(cache_dir, f"{sid}.jpg"), cand_val[0], write_sha256=False)
                         break
                     print(f"[P16 EVAL WARN] Invalid/small image for {sid} from mirror ({cand_url})")
                 except Exception as exc:
@@ -1339,16 +1534,21 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
             )
     else:
         # Production Stage 0 collector
-        # 1) Load immutable P12 7 scenes (trying mirror URLs + asserting all 7 succeed)
+        # 1) Load immutable P12 7 scenes (local cache reuse + mirror URLs + Special:FilePath fallback + 429 retry)
         p12_scenes = load_p12_wild_scenes(args.p12_retest_script)
-        eval_tar_entries, eval_hashes, eval_gt_records = _fetch_p12_wild_scenes_for_eval(p12_scenes)
+        eval_tar_entries, eval_hashes, eval_gt_records = _fetch_p12_wild_scenes_for_eval(
+            p12_scenes,
+            retest_script_path=args.p12_retest_script,
+            cache_dir=os.path.join(args.work_dir, "p12_eval_cache"),
+        )
 
-        # 2) Stream OpenFoodFacts food.parquet column-pruned (reserve top 7 for ext eval, up to args.off_target for train)
+        # 2) Stream OpenFoodFacts food.parquet column-pruned (reserve top 6 for ext eval, up to args.off_target for train)
         off_target = min(args.off_target, args.limit) if args.limit > 0 else args.off_target
         wiki_target = min(args.wiki_target, max(10, args.limit // 4)) if args.limit > 0 else args.wiki_target
         synth_target = min(args.synth_target, max(10, args.limit // 2)) if args.limit > 0 else args.synth_target
         replay_target = min(args.replay_target, max(10, args.limit // 3)) if args.limit > 0 else args.replay_target
 
+        print("[P16 PREP] Streaming OpenFoodFacts Danish records & fetching Wikimedia photo candidates ...", flush=True)
         off_cands = list(
             iter_openfoodfacts_danish_records(
                 args.off_parquet or OFF_DATASET_PARQUET_URL,
@@ -1359,6 +1559,7 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
             categories=WIKIMEDIA_CATEGORIES_DA,
             max_per_source=max(120, wiki_target // len(WIKIMEDIA_CATEGORIES_DA) + 80),
         )
+        print(f"[P16 PREP] Discovered candidates: off={len(off_cands)} wikimedia={len(wiki_da_cands)}", flush=True)
 
         real_tar_entries = []
         synth_tar_entries = []
@@ -1377,138 +1578,152 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
             seen_train_phashes.add(ph_i)
             return True
 
-        def _dl_one(url: str) -> Optional[bytes]:
+        def _dl_off(url: str) -> Optional[bytes]:
             try:
-                return _http_get_bytes(url, timeout=20.0)
+                return _http_get_bytes(url, timeout=20.0, max_retries=2, min_wikimedia_interval=0.0)
             except Exception:
                 return None
 
-        # Reserve up to 7 OFF + 6 Wikimedia Danish wild images into eval_p16_wild.tar BEFORE building train sets
+        def _dl_wiki(url: str) -> Optional[bytes]:
+            try:
+                return _http_get_bytes(url, timeout=25.0, max_retries=3, backoff_base=2.5, min_wikimedia_interval=0.75)
+            except Exception:
+                return None
+
+        # Reserve up to 6 OFF + 6 Wikimedia Danish wild images into eval_p16_wild.tar BEFORE building train sets
         ext_eval_off_budget = 6
         ext_eval_wiki_budget = 6
         off_kept = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-            futs = [(cand, pool.submit(_dl_one, cand["url"])) for cand in off_cands]
-            for cand, fut in futs:
-                if off_kept >= off_target and ext_eval_off_budget <= 0:
-                    break
-                raw_b = fut.result()
-                if not raw_b:
+        for cand, raw_b in _iter_bounded_downloads(off_cands, _dl_off, max_workers=12, window_size=24):
+            if off_kept >= off_target and ext_eval_off_budget <= 0:
+                break
+            if not raw_b:
+                continue
+            val = _validate_and_encode_jpeg(raw_b, min_short_edge=400)
+            if not val:
+                continue
+            jb, w, h, ph = val
+            if ext_eval_off_budget > 0 and cand.get("ingredients_text_da"):
+                if any((int(ph, 16) ^ int(eph, 16)).bit_count() <= 10 for eph in eval_hashes.values()):
                     continue
-                val = _validate_and_encode_jpeg(raw_b, min_short_edge=400)
-                if not val:
-                    continue
-                jb, w, h, ph = val
-                if ext_eval_off_budget > 0 and cand.get("ingredients_text_da"):
-                    if any((int(ph, 16) ^ int(eph, 16)).bit_count() <= 10 for eph in eval_hashes.values()):
-                        continue
-                    sid = f"ext_off_{cand['code']}"
-                    rel_p = f"eval/{sid}.jpg"
-                    eval_tar_entries.append((rel_p, jb))
-                    eval_hashes[sid] = ph
-                    eval_gt_records.append(
-                        {
-                            "sample_id": sid,
-                            "rel_path": rel_p,
-                            "scene_group": "p16_ext_da",
-                            "gt_immutable": False,
-                            "gt_status": "pending_adjudication",
-                            "ground_truth": "",
-                            "is_full_transcription_gt": True,
-                            "off_ingredients_hint": cand.get("ingredients_text_da", ""),
-                            "hard_target_terms": [],
-                            "danish_aeoa_words": [],
-                            "phash": ph,
-                            "width": w,
-                            "height": h,
-                        }
-                    )
-                    ext_eval_off_budget -= 1
-                    continue
-                if off_kept >= off_target or not _is_unique_non_leak(ph):
-                    continue
-                sid = f"off_{cand['code']}_{off_kept:05d}"
-                rel_p = f"train_real/{sid}.jpg"
-                real_tar_entries.append((rel_p, jb))
-                train_hashes[sid] = ph
-                manifest_rows.append(
+                sid = f"ext_off_{cand['code']}"
+                rel_p = f"eval/{sid}.jpg"
+                eval_tar_entries.append((rel_p, jb))
+                eval_hashes[sid] = ph
+                eval_gt_records.append(
                     {
                         "sample_id": sid,
                         "rel_path": rel_p,
-                        "tar_file": "p16_train_real.tar",
-                        "source": "openfoodfacts_da",
-                        "image_key": cand["image_key"],
-                        "needs_teacher": True,
+                        "scene_group": "p16_ext_da",
+                        "gt_immutable": False,
+                        "gt_status": "pending_adjudication",
+                        "ground_truth": "",
+                        "is_full_transcription_gt": True,
+                        "off_ingredients_hint": cand.get("ingredients_text_da", ""),
+                        "hard_target_terms": [],
+                        "danish_aeoa_words": [],
                         "phash": ph,
                         "width": w,
                         "height": h,
-                        "off_ingredients_hint": cand.get("ingredients_text_da", ""),
-                        "product_name": cand.get("product_name", ""),
                     }
                 )
-                off_kept += 1
+                ext_eval_off_budget -= 1
+                continue
+            if off_kept >= off_target or not _is_unique_non_leak(ph):
+                continue
+            sid = f"off_{cand['code']}_{off_kept:05d}"
+            rel_p = f"train_real/{sid}.jpg"
+            real_tar_entries.append((rel_p, jb))
+            train_hashes[sid] = ph
+            manifest_rows.append(
+                {
+                    "sample_id": sid,
+                    "rel_path": rel_p,
+                    "tar_file": "p16_train_real.tar",
+                    "source": "openfoodfacts_da",
+                    "image_key": cand["image_key"],
+                    "needs_teacher": True,
+                    "phash": ph,
+                    "width": w,
+                    "height": h,
+                    "off_ingredients_hint": cand.get("ingredients_text_da", ""),
+                    "product_name": cand.get("product_name", ""),
+                }
+            )
+            off_kept += 1
+            if off_kept % 100 == 0 or off_kept == off_target:
+                print(f"[P16 PREP OFF] kept={off_kept}/{off_target}", flush=True)
 
         wiki_kept = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            futs = [(cand, pool.submit(_dl_one, cand["url"])) for cand in wiki_da_cands]
-            for cand, fut in futs:
-                if wiki_kept >= wiki_target and ext_eval_wiki_budget <= 0:
-                    break
-                raw_b = fut.result()
-                if not raw_b:
-                    continue
-                val = _validate_and_encode_jpeg(raw_b, min_short_edge=400)
-                if not val:
-                    continue
-                jb, w, h, ph = val
-                has_txt, _ = has_readable_text_cpu(jb)
-                if not has_txt:
-                    continue
-                if ext_eval_wiki_budget > 0:
-                    if any((int(ph, 16) ^ int(eph, 16)).bit_count() <= 10 for eph in eval_hashes.values()):
-                        continue
-                    sid = f"ext_wiki_{ext_eval_wiki_budget:02d}"
-                    rel_p = f"eval/{sid}.jpg"
-                    eval_tar_entries.append((rel_p, jb))
-                    eval_hashes[sid] = ph
-                    eval_gt_records.append(
-                        {
-                            "sample_id": sid,
-                            "rel_path": rel_p,
-                            "scene_group": "p16_ext_da",
-                            "gt_immutable": False,
-                            "gt_status": "pending_adjudication",
-                            "ground_truth": "",
-                            "is_full_transcription_gt": True,
-                            "hard_target_terms": [],
-                            "danish_aeoa_words": [],
-                            "phash": ph,
-                            "width": w,
-                            "height": h,
-                        }
+        wiki_consec_failures = 0
+        for cand, raw_b in _iter_bounded_downloads(wiki_da_cands, _dl_wiki, max_workers=2, window_size=4):
+            if wiki_kept >= wiki_target and ext_eval_wiki_budget <= 0:
+                break
+            if not raw_b:
+                wiki_consec_failures += 1
+                if wiki_consec_failures >= 10:
+                    print(
+                        f"[P16 PREP WARN] Stopping Wikimedia bulk download after {wiki_consec_failures} "
+                        f"consecutive HTTP failures (kept={wiki_kept}, ext_remaining={ext_eval_wiki_budget}).",
+                        flush=True,
                     )
-                    ext_eval_wiki_budget -= 1
+                    break
+                continue
+            wiki_consec_failures = 0
+            val = _validate_and_encode_jpeg(raw_b, min_short_edge=400)
+            if not val:
+                continue
+            jb, w, h, ph = val
+            has_txt, _ = has_readable_text_cpu(jb)
+            if not has_txt:
+                continue
+            if ext_eval_wiki_budget > 0:
+                if any((int(ph, 16) ^ int(eph, 16)).bit_count() <= 10 for eph in eval_hashes.values()):
                     continue
-                if wiki_kept >= wiki_target or not _is_unique_non_leak(ph):
-                    continue
-                sid = f"wiki_{wiki_kept:05d}"
-                rel_p = f"train_real/{sid}.jpg"
-                real_tar_entries.append((rel_p, jb))
-                train_hashes[sid] = ph
-                manifest_rows.append(
+                sid = f"ext_wiki_{ext_eval_wiki_budget:02d}"
+                rel_p = f"eval/{sid}.jpg"
+                eval_tar_entries.append((rel_p, jb))
+                eval_hashes[sid] = ph
+                eval_gt_records.append(
                     {
                         "sample_id": sid,
                         "rel_path": rel_p,
-                        "tar_file": "p16_train_real.tar",
-                        "source": "wikimedia_da",
-                        "source_tag": cand["source_tag"],
-                        "needs_teacher": True,
+                        "scene_group": "p16_ext_da",
+                        "gt_immutable": False,
+                        "gt_status": "pending_adjudication",
+                        "ground_truth": "",
+                        "is_full_transcription_gt": True,
+                        "hard_target_terms": [],
+                        "danish_aeoa_words": [],
                         "phash": ph,
                         "width": w,
                         "height": h,
                     }
                 )
-                wiki_kept += 1
+                ext_eval_wiki_budget -= 1
+                continue
+            if wiki_kept >= wiki_target or not _is_unique_non_leak(ph):
+                continue
+            sid = f"wiki_{wiki_kept:05d}"
+            rel_p = f"train_real/{sid}.jpg"
+            real_tar_entries.append((rel_p, jb))
+            train_hashes[sid] = ph
+            manifest_rows.append(
+                {
+                    "sample_id": sid,
+                    "rel_path": rel_p,
+                    "tar_file": "p16_train_real.tar",
+                    "source": "wikimedia_da",
+                    "source_tag": cand["source_tag"],
+                    "needs_teacher": True,
+                    "phash": ph,
+                    "width": w,
+                    "height": h,
+                }
+            )
+            wiki_kept += 1
+            if wiki_kept % 100 == 0 or wiki_kept == wiki_target:
+                print(f"[P16 PREP WIKI] kept={wiki_kept}/{wiki_target}", flush=True)
 
         # Add 2 EN/ZH anti-regression eval images (CORD receipt + clean ZH doc/menu)
         cord_iter = iter_cord_replay_images(limit=replay_target + 10)

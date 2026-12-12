@@ -17,9 +17,10 @@ import argparse
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 GITHUB_REPO_URL = "https://github.com/Der134/DKApp.git"
 LOCAL_REPO_DIR = "/content/DKApp"
@@ -49,9 +50,164 @@ P16_OPTIONAL_OCR_PACKAGES: Dict[str, str] = {
     "onnxruntime": "onnxruntime",
 }
 
-# Reused P15 G4 runtimes often retain tencent/Hy-MT3-30B-A3B (~60 GiB); evict it before Stage 0
-# while intentionally preserving Qwen/Qwen3.8-27B so Stage 1 can reuse its cached weights.
-NON_P16_LEGACY_MODELS_TO_EVICT: Tuple[str, ...] = ("tencent/Hy-MT3-30B-A3B",)
+# Reused P14/P15 G4/A100 runtimes often retain large non-P16 models and hf-xet chunks (~60+ GiB);
+# evict them across all HF roots before Stage 0 while intentionally preserving Qwen/Qwen3.8-27B,
+# xiaomi-research/Xiaomi-OCR-0, and google/gemma-4-31B-it so Stage 1 can reuse their cached weights.
+NON_P16_LEGACY_MODELS_TO_EVICT: Tuple[str, ...] = (
+    "tencent/Hy-MT3-30B-A3B",
+    "google/gemma-4-26B-A4B-it",
+    "microsoft/harrier-oss-v1-27b",
+    "google/metricx-24-hybrid-xxl-v2p6-bfloat16",
+    "Qwen/Qwen3-Reranker-8B",
+    "google/embeddinggemma-2",
+)
+
+
+def _dir_size_bytes(path: str, *, skip_dir_names: Sequence[str] = ()) -> int:
+    skip = {s.lower() for s in skip_dir_names}
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d.lower() not in skip]
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            if not os.path.islink(fp):
+                try:
+                    total += os.path.getsize(fp)
+                except OSError:
+                    pass
+    return total
+
+
+def _resolve_hf_roots(extra_hf_roots: Sequence[str] = (), content_dir: str = "/content") -> List[str]:
+    if extra_hf_roots:
+        raw_roots = list(extra_hf_roots)
+    else:
+        raw_roots = [
+            os.environ.get("HF_HOME") or "",
+            os.path.join(content_dir, "hf_cache"),
+            os.path.expanduser("~/.cache/huggingface"),
+        ]
+    roots: List[str] = []
+    seen = set()
+    for r in raw_roots:
+        rs = (r or "").strip()
+        if not rs:
+            continue
+        norm = os.path.normcase(os.path.abspath(rs))
+        if norm not in seen:
+            seen.add(norm)
+            roots.append(os.path.abspath(rs))
+    return roots
+
+
+def _evict_hf_xet_caches(extra_hf_roots: Sequence[str] = (), content_dir: str = "/content") -> int:
+    freed = 0
+    for root in _resolve_hf_roots(extra_hf_roots, content_dir=content_dir):
+        xet_dir = os.path.join(root, "xet")
+        if os.path.isdir(xet_dir):
+            sz = _dir_size_bytes(xet_dir)
+            shutil.rmtree(xet_dir, ignore_errors=True)
+            freed += sz
+            print(f"[P16 DISK EVICT] Removed HF xet cache {xet_dir} (~{sz / (1024**3):.2f} GiB)")
+    return freed
+
+
+def reclaim_non_p16_g4_disk_space(
+    ds: Any,
+    *,
+    extra_hf_roots: Sequence[str] = (),
+    extra_cache_dirs: Sequence[str] = (),
+    content_dir: str = "/content",
+) -> Dict[str, Any]:
+    """
+    Reclaims disk space on reused Colab instances by:
+      1. Calling `ds.evict_hf_model_cache` for known non-P16 models (`Hy-MT3-30B-A3B`, etc.),
+      2. Sweeping every HF root (`$HF_HOME`, `/content/hf_cache`, `~/.cache/huggingface`) case-insensitively
+         for legacy `models--*` dirs and `xet/` chunk caches (NEVER deleting `Qwen3.8-27B`,
+         `Xiaomi-OCR-0`, or `gemma-4-31B-it`),
+      3. Cleaning safe ephemeral pip/vLLM compile caches and auditing remaining heavy directories.
+    """
+    freed_bytes = 0
+    evicted_dirs: List[str] = []
+
+    for legacy_model in NON_P16_LEGACY_MODELS_TO_EVICT:
+        freed_bytes += int(ds.evict_hf_model_cache(legacy_model) or 0)
+
+    legacy_dir_names = {"models--" + m.replace("/", "--").lower() for m in NON_P16_LEGACY_MODELS_TO_EVICT}
+    hf_roots = _resolve_hf_roots(extra_hf_roots, content_dir=content_dir)
+
+    for root in hf_roots:
+        hub_dir = os.path.join(root, "hub")
+        if os.path.isdir(hub_dir):
+            for name in sorted(os.listdir(hub_dir)):
+                sub = os.path.join(hub_dir, name)
+                if os.path.isdir(sub) and name.lower() in legacy_dir_names:
+                    sz = _dir_size_bytes(sub)
+                    shutil.rmtree(sub, ignore_errors=True)
+                    freed_bytes += sz
+                    evicted_dirs.append(sub)
+                    print(f"[P16 DISK EVICT] Swept legacy HF model {sub} (~{sz / (1024**3):.2f} GiB)")
+        freed_bytes += _evict_hf_xet_caches([root], content_dir=content_dir)
+
+    cache_dirs = (
+        list(extra_cache_dirs)
+        if extra_cache_dirs
+        else [
+            os.path.expanduser("~/.cache/pip"),
+            os.path.expanduser("~/.cache/vllm/torch_compile_cache"),
+        ]
+    )
+    for cdir in cache_dirs:
+        if cdir and os.path.isdir(cdir):
+            sz = _dir_size_bytes(cdir)
+            shutil.rmtree(cdir, ignore_errors=True)
+            freed_bytes += sz
+            evicted_dirs.append(cdir)
+            print(f"[P16 DISK EVICT] Removed ephemeral cache {cdir} (~{sz / (1024**3):.2f} GiB)")
+
+    # Compact audit of remaining heavy caches/dirs (never walks Google Drive FUSE mount)
+    remaining_models: List[Dict[str, Any]] = []
+    for root in hf_roots:
+        hub_dir = os.path.join(root, "hub")
+        if os.path.isdir(hub_dir):
+            for name in sorted(os.listdir(hub_dir)):
+                if not name.startswith("models--"):
+                    continue
+                sub = os.path.join(hub_dir, name)
+                if os.path.isdir(sub):
+                    gib = _dir_size_bytes(sub) / float(1024**3)
+                    if gib >= 0.1:
+                        remaining_models.append({"path": sub, "gib": round(gib, 2)})
+
+    heavy_content_dirs: List[Dict[str, Any]] = []
+    if os.path.isdir(content_dir):
+        for name in sorted(os.listdir(content_dir)):
+            if name.lower() == "drive":
+                continue
+            sub = os.path.join(content_dir, name)
+            if os.path.isdir(sub) and not os.path.islink(sub):
+                gib = _dir_size_bytes(sub, skip_dir_names=(".git",)) / float(1024**3)
+                if gib >= 2.0:
+                    heavy_content_dirs.append({"path": sub, "gib": round(gib, 2)})
+
+    print(
+        "[P16 DISK AUDIT]",
+        json.dumps(
+            {
+                "freed_gib": round(freed_bytes / float(1024**3), 2),
+                "remaining_hf_models": remaining_models,
+                "heavy_content_dirs": heavy_content_dirs,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    ds.print_disk_usage("P16 G4 INITIAL")
+    return {
+        "freed_bytes": freed_bytes,
+        "evicted_dirs": evicted_dirs,
+        "remaining_hf_models": remaining_models,
+        "heavy_content_dirs": heavy_content_dirs,
+    }
 
 
 def install_optional_p16_packages(
@@ -329,9 +485,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ds.ensure_pip_packages(P16_G4_PACKAGES, min_transformers="5.6.0")
     install_optional_p16_packages(ds, P16_OPTIONAL_OCR_PACKAGES, min_transformers="5.6.0")
-    for legacy_model in NON_P16_LEGACY_MODELS_TO_EVICT:
-        ds.evict_hf_model_cache(legacy_model)
-    ds.print_disk_usage("P16 G4 INITIAL")
+    reclaim_non_p16_g4_disk_space(ds)
 
     scripts_dir = os.path.join(os.path.abspath(args.repo_dir), "scripts")
     stages = build_stage_commands(args, scripts_dir)
@@ -357,6 +511,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             p16.extract_tar_once(os.path.join(args.sync_root, "eval_p16_wild.tar"), args.img_root)
             p16.extract_tar_once(os.path.join(args.sync_root, "p16_train_real.tar"), args.img_root)
             p16.extract_tar_once(os.path.join(args.sync_root, "p16_train_synth.tar"), args.img_root)
+        elif name in ("stage1_teacher_qwen", "stage1_teacher_gemma"):
+            _evict_hf_xet_caches()
         ds.print_disk_usage(f"P16 {name.upper()}")
 
     eval_flag = os.path.join(args.sync_root, "g4_p16_eval_done.json")
