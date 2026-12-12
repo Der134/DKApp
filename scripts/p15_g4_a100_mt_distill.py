@@ -541,46 +541,144 @@ def stage_prepare_corpora(
         write_sha256=True,
     )
 
-    # 2. Clean Parallel Corpus (DA<->ZH, DA<->EN, ZH<->EN)
+    # 2. Clean Parallel Corpus (DA<->ZH, DA<->EN, ZH<->EN) - Pure Parquet & Gated FLORES+ ID Join
     clean_records: List[Dict[str, Any]] = []
     if clean_loader_fn is not None:
         clean_records = clean_loader_fn()
     else:
         from datasets import load_dataset
 
-        # Pull public OPUS / FLORES-200 / Tatoeba splits across DA<->ZH, DA<->EN, ZH<->EN
-        hf_specs = [
-            ("openlanguagedata/flores_plus", "dan_Latn-zho_Hans", "da", "中文"),
-            ("openlanguagedata/flores_plus", "dan_Latn-eng_Latn", "da", "英语"),
-            ("openlanguagedata/flores_plus", "eng_Latn-zho_Hans", "en", "中文"),
-        ]
-        for repo, cfg, src_l, tgt_l in hf_specs:
-            try:
-                ds = load_dataset(repo, cfg, split="devtest")
-                for idx, row in enumerate(ds):
-                    if 0 < args.max_clean_per_dir <= idx:
-                        break
-                    s_txt = str(row.get("source") or row.get("text_source") or "").strip()
-                    t_txt = str(row.get("target") or row.get("text_target") or "").strip()
-                    if s_txt and t_txt:
-                        clean_records.append(
-                            {
-                                "sample_id": make_sample_id(f"clean_{src_l}_{tgt_l}", idx, s_txt),
-                                "kind": "clean_parallel",
-                                "src_lang": src_l,
-                                "clean_src": s_txt,
-                                "target_lang": tgt_l,
-                                "gold_translation": t_txt,
-                            }
-                        )
-            except Exception as exc:
-                print(f"[P15 WARN] Skipping {repo}/{cfg}: {exc}", file=sys.stderr)
+        seen_clean_keys: Set[Tuple[str, str, str]] = set()
 
-    # Split clean eval zero-leak
+        def _add_clean_pair(src_l: str, tgt_l: str, s_txt: str, t_txt: str, tag: str, idx: int) -> None:
+            s_clean = (s_txt or "").strip()
+            t_clean = (t_txt or "").strip()
+            if not s_clean or not t_clean:
+                return
+            k = (src_l, tgt_l, s_clean)
+            if k in seen_clean_keys:
+                return
+            seen_clean_keys.add(k)
+            clean_records.append(
+                {
+                    "sample_id": make_sample_id(f"clean_{tag}_{src_l}_{tgt_l}", idx, s_clean),
+                    "kind": "clean_parallel",
+                    "src_lang": src_l,
+                    "clean_src": s_clean,
+                    "target_lang": tgt_l,
+                    "gold_translation": t_clean,
+                }
+            )
+
+        # 2a. Non-gated pure Parquet backbone: Helsinki-NLP/opus-100 (`da-en` & `en-zh`)
+        opus_specs = [
+            ("Helsinki-NLP/opus-100", "da-en", "da", "en", "da", "英语", "en", "丹麦语"),
+            ("Helsinki-NLP/opus-100", "en-zh", "en", "zh", "en", "中文", "zh", "英语"),
+        ]
+        for repo, cfg, k1, k2, src1, tgt1, src2, tgt2 in opus_specs:
+            try:
+                ds = load_dataset(repo, cfg, split="train", streaming=True)
+                cnt = 0
+                for row in ds:
+                    if 0 < args.max_clean_per_dir <= cnt:
+                        break
+                    tr = row.get("translation") or {}
+                    a_txt = str(tr.get(k1) or "").strip()
+                    b_txt = str(tr.get(k2) or "").strip()
+                    if a_txt and b_txt:
+                        _add_clean_pair(src1, tgt1, a_txt, b_txt, "opus", cnt)
+                        _add_clean_pair(src2, tgt2, b_txt, a_txt, "opus", cnt)
+                        cnt += 1
+                print(f"[P15 CLEAN OPUS] {repo}/{cfg}: +{cnt * 2} directional pairs")
+            except Exception as exc:
+                print(f"[P15 WARN] OPUS {repo}/{cfg} skipped: {exc}", file=sys.stderr)
+
+        # 2b. Optional Parquet Tatoeba `dan-zho`
+        try:
+            ds_tat = load_dataset(
+                "Helsinki-NLP/tatoeba_mt", "dan-zho", split="test", revision="refs/convert/parquet", streaming=True
+            )
+            cnt_tat = 0
+            for row in ds_tat:
+                if 0 < args.max_clean_per_dir <= cnt_tat:
+                    break
+                s_txt = str(row.get("sourceString") or (row.get("translation") or {}).get("da") or "").strip()
+                t_txt = str(row.get("targetString") or (row.get("translation") or {}).get("zh") or "").strip()
+                if s_txt and t_txt:
+                    _add_clean_pair("da", "中文", s_txt, t_txt, "tatoeba", cnt_tat)
+                    _add_clean_pair("zh", "丹麦语", t_txt, s_txt, "tatoeba", cnt_tat)
+                    cnt_tat += 1
+            print(f"[P15 CLEAN TATOEBA] dan-zho: +{cnt_tat * 2} directional pairs")
+        except Exception as exc:
+            print(f"[P15 WARN] tatoeba_mt/dan-zho skipped: {exc}", file=sys.stderr)
+
+        # 2c. Extract high-quality DA<->ZH example sentences directly from dk_lexicon_full_p14.db
+        if os.path.exists(args.db_path):
+            try:
+                con_ex = sqlite3.connect(f"file:{args.db_path}?mode=ro", uri=True)
+                db_cnt = 0
+                for (senses_raw,) in con_ex.execute("SELECT senses_json FROM entries WHERE lang='da'"):
+                    if not senses_raw:
+                        continue
+                    try:
+                        senses = json.loads(senses_raw)
+                    except Exception:
+                        continue
+                    for s_item in senses:
+                        for ex in s_item.get("examples") or []:
+                            da_ex = str(ex.get("src") or "").strip()
+                            zh_ex = str(ex.get("tr") or "").strip()
+                            if da_ex and zh_ex:
+                                _add_clean_pair("da", "中文", da_ex, zh_ex, "lexdb", db_cnt)
+                                _add_clean_pair("zh", "丹麦语", zh_ex, da_ex, "lexdb", db_cnt)
+                                db_cnt += 1
+                con_ex.close()
+                print(f"[P15 CLEAN LEXDB] +{db_cnt * 2} DA<->ZH lexicon example pairs")
+            except Exception as exc:
+                print(f"[P15 WARN] Lexicon examples extraction skipped: {exc}", file=sys.stderr)
+
+        # 2d. Gated FLORES+ 3-way `id`-aligned join across single-language configs (`dan_Latn`, `zho_Hans`, `eng_Latn`)
+        for fl_split in ("dev", "devtest"):
+            try:
+                aligned: Dict[Any, Dict[str, str]] = {}
+                for cfg in ("dan_Latn", "zho_Hans", "eng_Latn"):
+                    ds_fl = load_dataset("openlanguagedata/flores_plus", cfg, split=fl_split)
+                    for row in ds_fl:
+                        rid = row.get("id")
+                        txt = str(row.get("text") or "").strip()
+                        if rid is not None and txt:
+                            aligned.setdefault(rid, {})[cfg] = txt
+                fl_added = 0
+                for idx_fl, (_rid, lang_map) in enumerate(sorted(aligned.items(), key=lambda kv: str(kv[0]))):
+                    da_t = lang_map.get("dan_Latn")
+                    zh_t = lang_map.get("zho_Hans")
+                    en_t = lang_map.get("eng_Latn")
+                    if da_t and zh_t:
+                        _add_clean_pair("da", "中文", da_t, zh_t, f"fl_{fl_split}", idx_fl)
+                        _add_clean_pair("zh", "丹麦语", zh_t, da_t, f"fl_{fl_split}", idx_fl)
+                        fl_added += 2
+                    if da_t and en_t:
+                        _add_clean_pair("da", "英语", da_t, en_t, f"fl_{fl_split}", idx_fl)
+                        _add_clean_pair("en", "丹麦语", en_t, da_t, f"fl_{fl_split}", idx_fl)
+                        fl_added += 2
+                    if en_t and zh_t:
+                        _add_clean_pair("en", "中文", en_t, zh_t, f"fl_{fl_split}", idx_fl)
+                        _add_clean_pair("zh", "英语", zh_t, en_t, f"fl_{fl_split}", idx_fl)
+                        fl_added += 2
+                print(f"[P15 CLEAN FLORES+] split={fl_split}: +{fl_added} id-aligned 6-dir pairs")
+            except Exception as exc:
+                print(f"[P15 WARN] flores_plus ({fl_split}) skipped: {exc}", file=sys.stderr)
+
+    # Split clean eval zero-leak & enforce hard floor
     rng = random.Random(args.seed + 7)
     rng.shuffle(clean_records)
     eval_clean = clean_records[: min(args.eval_clean_size, max(1, len(clean_records) // 10))]
     train_clean = clean_records[len(eval_clean) :]
+    if len(train_clean) < args.min_clean_train:
+        raise RuntimeError(
+            f"prepare_corpora produced only {len(train_clean)} clean parallel pairs (< min_clean_train={args.min_clean_train}); "
+            "refusing to write under-populated corpus! Check HF_TOKEN / network access."
+        )
     atomic_write_bytes(
         args.clean_parallel_jsonl,
         ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in train_clean)).encode("utf-8"),
@@ -592,7 +690,7 @@ def stage_prepare_corpora(
         write_sha256=True,
     )
 
-    # 3. Danish Speech Manifest (CoRal + FLEURS-da + optional dual-ASR unlabeled dir)
+    # 3. Danish Speech Manifest (Pure Parquet CoRal + FLEURS `refs/convert/parquet` + optional dual-ASR)
     speech_records: List[Dict[str, Any]] = []
     if speech_loader_fn is not None:
         speech_records = speech_loader_fn(audio_dir)
@@ -600,34 +698,47 @@ def stage_prepare_corpora(
         import soundfile as sf
         from datasets import Audio, load_dataset
 
-        for ds_name, ds_cfg, split_name, text_col in (
-            ("alexandrainst/coral", "read_aloud", "train", "text"),
-            ("google/fleurs", "da_dk", "train", "transcription"),
-        ):
+        speech_sources = [
+            ("CoRal-project/coral", "read_aloud", "train", None, "text"),
+            ("alexandrainst/coral", "read_aloud", "train", None, "text"),
+            ("CoRal-project/coral", "conversation", "train", None, "text"),
+            ("google/fleurs", "da_dk", "train", "refs/convert/parquet", "transcription"),
+            ("google/fleurs", "da_dk", "validation", "refs/convert/parquet", "transcription"),
+        ]
+        seen_speech_refs: Set[str] = set()
+        for ds_name, ds_cfg, split_name, rev, text_col in speech_sources:
+            if len(speech_records) >= args.max_speech_clips:
+                break
             try:
-                ds = load_dataset(ds_name, ds_cfg, split=split_name, streaming=True)
+                load_kwargs: Dict[str, Any] = {"split": split_name, "streaming": True}
+                if rev:
+                    load_kwargs["revision"] = rev
+                ds = load_dataset(ds_name, ds_cfg, **load_kwargs)
                 ds = ds.cast_column("audio", Audio(sampling_rate=16000))
-                cnt = 0
+                added_here = 0
                 for row in ds:
-                    if cnt >= args.max_speech_clips:
+                    if len(speech_records) >= args.max_speech_clips:
                         break
                     ref = str(row.get(text_col) or "").strip()
                     audio = row.get("audio") or {}
                     arr = audio.get("array")
-                    if ref and arr is not None:
-                        wav_path = os.path.join(audio_dir, f"{ds_name.split('/')[-1]}_{cnt:06d}.wav")
+                    if ref and arr is not None and ref not in seen_speech_refs:
+                        seen_speech_refs.add(ref)
+                        wav_idx = len(speech_records)
+                        wav_path = os.path.join(audio_dir, f"{ds_name.split('/')[-1]}_{ds_cfg}_{wav_idx:06d}.wav")
                         sf.write(wav_path, arr, 16000)
                         speech_records.append(
                             {
-                                "sample_id": make_sample_id("speech", cnt, ref + wav_path),
+                                "sample_id": make_sample_id("speech", wav_idx, ref + wav_path),
                                 "audio_path": wav_path,
                                 "ref_text": ref,
-                                "source": ds_name,
+                                "source": f"{ds_name}/{ds_cfg}/{split_name}",
                             }
                         )
-                        cnt += 1
+                        added_here += 1
+                print(f"[P15 SPEECH] {ds_name}/{ds_cfg} ({split_name}): +{added_here} clips")
             except Exception as exc:
-                print(f"[P15 WARN] Speech dataset {ds_name} skipped: {exc}", file=sys.stderr)
+                print(f"[P15 WARN] Speech dataset {ds_name}/{ds_cfg} ({split_name}) skipped: {exc}", file=sys.stderr)
 
         # Optional unlabeled audio dual-check (`roest-whisper-1.5b-v2` + zero-hallucination CTC `roest-wav2vec2-315m-v3`)
         if args.unlabeled_audio_dir and os.path.isdir(args.unlabeled_audio_dir):
@@ -666,6 +777,11 @@ def stage_prepare_corpora(
     eval_p11_cap = max(1, len(speech_records) // 5) if len(speech_records) >= 4 else 0
     eval_p11 = speech_records[: min(args.eval_p11_size, eval_p11_cap)]
     train_speech = speech_records[len(eval_p11) :]
+    if len(train_speech) < args.min_speech_train:
+        raise RuntimeError(
+            f"prepare_corpora produced only {len(train_speech)} Danish speech clips (< min_speech_train={args.min_speech_train}); "
+            "refusing to write empty/under-populated speech manifest!"
+        )
 
     atomic_write_bytes(
         args.audio_manifest_jsonl,
@@ -785,8 +901,44 @@ def stage_a100_harvest_p11(
                 done_ids.add(sid)
                 written += 1
 
-    print(f"[P15 A100 harvest_p11] new_written={written} total={len(done_ids)} -> {noisy_out}")
-    return {"new_written": written, "total": len(done_ids), "output_jsonl": noisy_out}
+    # 3. Also run frozen P11 ASR on `eval_p11_jsonl` so `eval_ab_1p8b` tests REAL P11 noisy errors!
+    eval_p11_transcribed = 0
+    if args.eval_p11_jsonl and os.path.exists(args.eval_p11_jsonl):
+        eval_rows, _ = load_resumable_jsonl(args.eval_p11_jsonl, repair_primary=False)
+        changed = False
+        enriched_eval: List[Dict[str, Any]] = []
+        for idx, er in enumerate(eval_rows):
+            row = dict(er)
+            clean_ref = (row.get("clean_src") or row.get("ref_text") or "").strip()
+            wav_path = row.get("audio_path") or ""
+            if not row.get("noisy_src") and clean_ref and wav_path and os.path.exists(wav_path):
+                asr_text = asr_fn(wav_path).strip()
+                if asr_text:
+                    row["kind"] = "p11_asr_real"
+                    row["src_lang"] = "da"
+                    row["clean_src"] = clean_ref
+                    row["noisy_src"] = asr_text
+                    row["target_lang"] = row.get("target_lang") or "中文"
+                    changed = True
+                    eval_p11_transcribed += 1
+            enriched_eval.append(row)
+        if changed:
+            atomic_write_bytes(
+                args.eval_p11_jsonl,
+                ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in enriched_eval)).encode("utf-8"),
+                write_sha256=True,
+            )
+
+    print(
+        f"[P15 A100 harvest_p11] new_written={written} eval_p11_transcribed={eval_p11_transcribed} "
+        f"total={len(done_ids)} -> {noisy_out}"
+    )
+    return {
+        "new_written": written,
+        "eval_p11_transcribed": eval_p11_transcribed,
+        "total": len(done_ids),
+        "output_jsonl": noisy_out,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1618,6 +1770,32 @@ def export_p15_gguf_tiers_atomic(
 
 
 def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
+    tiers = ("Q8_0", "Q4_K_M", "IQ4_XS")
+    if (
+        not args.force
+        and args.gguf_out_dir
+        and all(verify_artifact_sha256(os.path.join(args.gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{t}.gguf")) for t in tiers)
+    ):
+        print(f"[P15 TRAIN SKIP] All P15 quantized GGUF tiers verified in {args.gguf_out_dir}")
+        return {
+            "skipped": True,
+            "exported_ggufs": {t: os.path.join(args.gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{t}.gguf") for t in tiers},
+        }
+
+    f16_gguf = os.path.join(args.gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
+    merged_dir = os.path.join(args.hf_out_dir, "merged")
+    if not args.force and args.llama_cpp_bin_dir and verify_artifact_sha256(f16_gguf):
+        print(f"[P15 TRAIN RESUME-GGUF] Verified F16 GGUF exists ({f16_gguf}); resuming remaining GGUF tiers only.")
+        exported = export_p15_gguf_tiers_atomic(
+            merged_dir,
+            args.gguf_out_dir,
+            args.llama_cpp_bin_dir,
+            args.imatrix_calib_txt,
+            tiers=tiers,
+            force=args.force,
+        )
+        return {"skipped_trainer": True, "exported_ggufs": exported}
+
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, TaskType, get_peft_model
@@ -1976,6 +2154,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Corpus prep & OCR
     parser.add_argument("--db-path", default="dkapp_p6_lexicon/dk_lexicon_full_p14.db")
     parser.add_argument("--min-ocr-pairs", type=int, default=2400)
+    parser.add_argument("--min-clean-train", type=int, default=500)
+    parser.add_argument("--min-speech-train", type=int, default=50)
     parser.add_argument("--max-clean-per-dir", type=int, default=12000)
     parser.add_argument("--max-speech-clips", type=int, default=15000)
     parser.add_argument("--unlabeled-audio-dir", default="")

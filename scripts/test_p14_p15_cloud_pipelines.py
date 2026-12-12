@@ -31,6 +31,8 @@ import p14_a100_embed_pipeline as p14_a100  # noqa: E402
 import p14_g4_expand_concepts as p14_g4  # noqa: E402
 import p14_p15_drive_sync as drive_sync  # noqa: E402
 import p15_g4_a100_mt_distill as p15  # noqa: E402
+import colab_launch_a100  # noqa: E402
+import colab_launch_g4  # noqa: E402
 
 
 def create_mini_lexicon_db(db_path: str, *, use_fts5: bool = False) -> None:
@@ -482,6 +484,13 @@ class TestP14PipelineEndToEnd(unittest.TestCase):
             self.assertEqual(os.path.basename(saw_resume_ckpt[0] or ""), "checkpoint-100")
             self.assertEqual(b2_rep["candidate_emb"]["count"], 53)
 
+            # Re-running train_lora_b2 when both GGUF and DKEM pass .sha256 MUST skip!
+            skip_rep = p14_a100.stage_train_lora_b2(
+                b2_args,
+                b2_trainer_fn=lambda *_a: self.fail("Should skip trainer when verified artifacts exist"),
+            )
+            self.assertTrue(skip_rep.get("skipped"))
+
             # eval_ab comparing B1 weak vs B2 improved encoder
             def dispatch_eval_encoder(texts: Sequence[str], model_ref: str) -> np.ndarray:
                 if "b2" in model_ref:
@@ -621,13 +630,25 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
                     "--eval-clean-jsonl", os.path.join(sync_dir, "p15_eval_clean.jsonl"),
                     "--eval-p11-jsonl", os.path.join(sync_dir, "p15_eval_p11.jsonl"),
                     "--eval-p12-jsonl", os.path.join(sync_dir, "p15_eval_p12.jsonl"),
-                    "--min-ocr-pairs", "2000", "--eval-clean-size", "10", "--eval-p11-size", "3", "--eval-p12-size", "30",
+                    "--min-ocr-pairs", "2000", "--min-clean-train", "50", "--min-speech-train", "5",
+                    "--eval-clean-size", "10", "--eval-p11-size", "3", "--eval-p12-size", "30",
                 ]
             )
             prep_rep = p15.stage_prepare_corpora(prep_args, clean_loader_fn=fake_clean, speech_loader_fn=fake_speech)
             self.assertGreaterEqual(prep_rep["ocr_train"], 2000)
             self.assertEqual(prep_rep["ocr_eval_p12"], 30)
             self.assertGreaterEqual(prep_rep["speech_eval_p11"], 3)
+
+            # Verify non-empty hard floor failure on empty corpus
+            empty_clean_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage", "prepare_corpora", "--db-path", db_path, "--sync-root", sync_dir,
+                    "--clean-parallel-jsonl", os.path.join(sync_dir, "empty_clean.jsonl"),
+                    "--min-ocr-pairs", "2000", "--min-clean-train", "500", "--eval-p12-size", "10",
+                ]
+            )
+            with self.assertRaises(RuntimeError):
+                p15.stage_prepare_corpora(empty_clean_args, clean_loader_fn=lambda: [], speech_loader_fn=fake_speech)
 
             # Verify zero overlap between OCR train & eval sets
             ocr_tr_rows, _ = drive_sync.load_resumable_jsonl(os.path.join(sync_dir, "a100_p15_ocr.jsonl"))
@@ -637,17 +658,21 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
 
             # 2. harvest_p11 + g4_teacher_hymt3_30b + g4_teacher_zh + a100_teacher_da_en + build_mix
             noisy_jsonl = os.path.join(sync_dir, "a100_p15_noisy.jsonl")
-            p15.stage_a100_harvest_p11(
+            harvest_rep = p15.stage_a100_harvest_p11(
                 p15.build_arg_parser().parse_args(
                     [
                         "--stage", "a100_harvest_p11", "--sync-root", sync_dir,
                         "--audio-manifest-jsonl", os.path.join(sync_dir, "p15_audio.jsonl"),
                         "--ocr-pairs-jsonl", os.path.join(sync_dir, "a100_p15_ocr.jsonl"),
+                        "--eval-p11-jsonl", os.path.join(sync_dir, "p15_eval_p11.jsonl"),
                         "--noisy-jsonl", noisy_jsonl,
                     ]
                 ),
                 asr_transcribe_fn=lambda _w: "Vi modes kl halv fire",
             )
+            self.assertGreaterEqual(harvest_rep["eval_p11_transcribed"], 3)
+            eval_p11_rows, _ = drive_sync.load_resumable_jsonl(os.path.join(sync_dir, "p15_eval_p11.jsonl"))
+            self.assertTrue(all(r.get("noisy_src") == "Vi modes kl halv fire" and r.get("clean_src") for r in eval_p11_rows))
 
             hymt_cand = os.path.join(sync_dir, "g4_hymt30b.jsonl")
             qwen_cand = os.path.join(sync_dir, "g4_qwen_zh.jsonl")
@@ -810,6 +835,63 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
 
             rule_fail_rep = p15.stage_eval_ab_1p8b(ev_args, translate_fn=bad_rule_translate, metricx_score_fn=mock_mx_promote)
             self.assertFalse(rule_fail_rep["PROMOTE"])
+
+
+class TestColabLaunchersAudit(unittest.TestCase):
+    def test_launcher_static_fixes_torch_guard_drive_check_and_dry_run(self) -> None:
+        with open(os.path.join(SCRIPT_DIR, "colab_launch_a100.py"), encoding="utf-8") as rf:
+            a100_src = rf.read()
+        self.assertNotIn("--patched-db-path", a100_src)
+        self.assertGreaterEqual(a100_src.count("--a100-concepts-jsonl"), 4)
+        self.assertIn("sentence-transformers", a100_src)
+        self.assertIn("--eval-p11-jsonl", a100_src)
+
+        cmake_args = drive_sync.build_llama_cpp_cmake_args("/src", "/bld", "sm80")
+        self.assertIn("-DBUILD_SHARED_LIBS=OFF", cmake_args)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=80", cmake_args)
+
+        self.assertEqual(colab_launch_a100.main(["--dry-run"]), 0)
+        self.assertEqual(colab_launch_g4.main(["--dry-run"]), 0)
+
+        with self.assertRaises(RuntimeError):
+            drive_sync.ensure_drive_mounted("/content/drive/MyDrive/dkapp_p14_p15_sync")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # --limit > 0 MUST NOT write completion flags
+            wrote_smoke = drive_sync.write_done_flag(tmp, "g4", "g4_p14_done.json", {"ok": True}, limit=10)
+            self.assertFalse(wrote_smoke)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "g4_p14_done.json")))
+
+            wrote_full = drive_sync.write_done_flag(tmp, "g4", "g4_p14_done.json", {"ok": True}, limit=0)
+            self.assertTrue(wrote_full)
+            self.assertTrue(os.path.exists(os.path.join(tmp, "g4_p14_done.json")))
+
+            # Torch Blackwell sm_120 constraint pinning
+            fake_env = {
+                "installed": True,
+                "torch_version": "2.7.0+cu128",
+                "cuda_version": "12.8",
+                "capability": "sm_120",
+                "supports_device_arch": True,
+                "pinned_packages": {"torch": "2.7.0+cu128", "torchaudio": "2.7.0+cu128"},
+            }
+            c_path = drive_sync.write_torch_constraints_file(
+                os.path.join(tmp, "constraints.txt"), env_info=fake_env
+            )
+            self.assertIsNotNone(c_path)
+            with open(c_path, encoding="utf-8") as cf:
+                c_txt = cf.read()
+            self.assertIn("torch==2.7.0+cu128", c_txt)
+            self.assertIn("torchaudio==2.7.0+cu128", c_txt)
+
+            # HF cache eviction
+            hub_model_dir = os.path.join(tmp, "hf_cache", "hub", "models--Qwen--Qwen3.8-27B")
+            os.makedirs(hub_model_dir, exist_ok=True)
+            with open(os.path.join(hub_model_dir, "weights.safetensors"), "wb") as wf:
+                wf.write(b"0" * 1024)
+            freed = drive_sync.evict_hf_model_cache("Qwen/Qwen3.8-27B", hf_home=os.path.join(tmp, "hf_cache"))
+            self.assertEqual(freed, 1024)
+            self.assertFalse(os.path.exists(hub_model_dir))
 
 
 if __name__ == "__main__":

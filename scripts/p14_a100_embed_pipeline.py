@@ -1411,6 +1411,13 @@ def encode_harrier_corpus_sharded(
     return np.concatenate(all_ids, axis=0), np.vstack(all_vecs)
 
 
+def _resolve_a100_concepts_read_path(args: argparse.Namespace) -> str:
+    if getattr(args, "a100_concepts_jsonl", None):
+        return args.a100_concepts_jsonl
+    candidate = os.path.join(args.sync_root or ".", "a100_p14_da_en_concepts.jsonl")
+    return candidate if os.path.exists(candidate) else ""
+
+
 def stage_build_pairs_and_blind(
     args: argparse.Namespace,
     *,
@@ -1422,7 +1429,7 @@ def stage_build_pairs_and_blind(
         raise ValueError(f"Trilingual replay_ratio must be >= 0.40, got {replay_ratio}")
 
     g4_map = load_jsonl_map(args.g4_concepts_jsonl)
-    a100_map = load_jsonl_map(args.a100_concepts_jsonl)
+    a100_map = load_jsonl_map(_resolve_a100_concepts_read_path(args))
 
     con = sqlite3.connect(f"file:{args.db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
@@ -1696,7 +1703,7 @@ def stage_build_baseline_b1(
         return {"skipped": True, "path": args.output_emb, "count": int(len(ids_check))}
 
     g4_map = load_jsonl_map(args.g4_concepts_jsonl)
-    a100_map = load_jsonl_map(args.a100_concepts_jsonl)
+    a100_map = load_jsonl_map(_resolve_a100_concepts_read_path(args))
 
     con = sqlite3.connect(f"file:{args.db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
@@ -1847,6 +1854,18 @@ def stage_train_lora_b2(
     assert_valid_embed_dtype(args.dtype)
     if float(args.replay_ratio) < 0.40:
         raise ValueError(f"General trilingual replay_ratio must be >= 0.40, got {args.replay_ratio}")
+
+    b2_gguf_path = args.candidate_gguf or os.path.join(
+        os.path.dirname(os.path.abspath(args.candidate_emb)), "embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf"
+    )
+    if not args.force and verify_artifact_sha256(args.candidate_emb) and verify_artifact_sha256(b2_gguf_path):
+        ids_check, _ = read_dkem_v1(args.candidate_emb, verify_crc32=True)
+        print(f"[P14 B2 SKIP] Verified existing B2 GGUF & DKEM ({len(ids_check)} rows) -> {args.candidate_emb}")
+        return {
+            "skipped": True,
+            "b2_gguf": b2_gguf_path,
+            "candidate_emb": {"path": args.candidate_emb, "count": int(len(ids_check))},
+        }
 
     train_pairs_path = resolve_sync_path(
         args.sync_root,
@@ -2033,9 +2052,6 @@ def stage_train_lora_b2(
         train_stats = {"final_step": step, "last_loss": last_loss, "frozen_proj_params": frozen_proj_params}
 
     # Post-training full closed loop: Export B2 GGUF Q8_0 -> Parity >= 0.999 -> Re-encode candidate `.emb`
-    b2_gguf_path = args.candidate_gguf or os.path.join(
-        os.path.dirname(os.path.abspath(args.candidate_emb)), "embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf"
-    )
     if gguf_exporter_fn is not None:
         gguf_exporter_fn(args.lora_out_dir, b2_gguf_path)
     elif args.llama_cpp_bin_dir:
@@ -2044,7 +2060,7 @@ def stage_train_lora_b2(
         )
 
     g4_map = load_jsonl_map(args.g4_concepts_jsonl)
-    a100_map = load_jsonl_map(args.a100_concepts_jsonl)
+    a100_map = load_jsonl_map(_resolve_a100_concepts_read_path(args))
     con = sqlite3.connect(f"file:{args.db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     rows = con.execute(

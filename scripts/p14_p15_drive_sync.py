@@ -17,15 +17,20 @@ Key guarantees:
 
 from __future__ import annotations
 
+import base64
 import datetime
+import gzip
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -583,6 +588,28 @@ def detect_gpu_arch_tag() -> str:
     return "cpu"
 
 
+def build_llama_cpp_cmake_args(
+    llama_src_dir: str,
+    build_dir: str,
+    arch_tag: str,
+) -> List[str]:
+    args = [
+        "cmake",
+        "-S",
+        llama_src_dir,
+        "-B",
+        build_dir,
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DBUILD_SHARED_LIBS=OFF",
+        "-DLLAMA_BUILD_TESTS=OFF",
+        "-DLLAMA_OPENSSL=OFF",
+        "-DLLAMA_BUILD_SERVER=ON",
+    ]
+    if arch_tag.startswith("sm"):
+        args.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={arch_tag[2:]}"])
+    return args
+
+
 def ensure_llama_cpp_bins(
     llama_src_dir: str,
     build_dir: str,
@@ -596,55 +623,500 @@ def ensure_llama_cpp_bins(
         "llama-imatrix",
         "llama-quantize",
     ),
+    runner_fn: Optional[Callable[[List[str]], Any]] = None,
 ) -> str:
     """
-    Returns path to directory containing compiled `llama.cpp` CLI binaries.
-    Checks `<cache_dir>/llama_bins_<arch>.tar.gz` + `.sha256` first; extracts in seconds on hit,
-    otherwise compiles requested CMake targets and caches the tarball atomically to Drive.
+    Returns path to directory containing compiled static `llama.cpp` CLI binaries.
+    Checks `<cache_dir>/llama_bins_<arch>.tar.gz` + `.sha256` first; extracts in seconds on hit
+    with `chmod +x`, otherwise compiles static targets and caches the tarball atomically to Drive.
     """
     tag = arch_tag or detect_gpu_arch_tag()
     bin_dir = os.path.join(build_dir, "bin")
     os.makedirs(bin_dir, exist_ok=True)
     os.makedirs(cache_dir, exist_ok=True)
 
+    def _chmod_execs() -> None:
+        if os.name != "nt":
+            for fname in os.listdir(bin_dir):
+                fpath = os.path.join(bin_dir, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        os.chmod(fpath, 0o755)
+                    except OSError:
+                        pass
+
     tar_path = os.path.join(cache_dir, f"llama_bins_{tag}.tar.gz")
     if verify_artifact_sha256(tar_path):
         with tarfile.open(tar_path, "r:gz") as tf:
             tf.extractall(bin_dir, filter="data")
+        _chmod_execs()
         return bin_dir
 
-    # Check if already built locally
+    exec_fn = runner_fn or (lambda cmd: subprocess.run(cmd, check=True))
     all_present = all(
         os.path.exists(os.path.join(bin_dir, t)) or os.path.exists(os.path.join(bin_dir, t + ".exe"))
         for t in targets
     )
     if not all_present:
-        cmake_args = [
-            "cmake",
-            "-S",
-            llama_src_dir,
-            "-B",
-            build_dir,
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DLLAMA_BUILD_SERVER=ON",
-        ]
-        if tag.startswith("sm"):
-            cmake_args.extend(["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={tag[2:]}"])
-        subprocess.run(cmake_args, check=True)
-        subprocess.run(
-            ["cmake", "--build", build_dir, "--config", "Release", "-j", str(os.cpu_count() or 8), "--target", *targets],
-            check=True,
+        cmake_args = build_llama_cpp_cmake_args(llama_src_dir, build_dir, tag)
+        exec_fn(cmake_args)
+        exec_fn(
+            ["cmake", "--build", build_dir, "--config", "Release", "-j", str(os.cpu_count() or 8), "--target", *targets]
         )
 
+    target_set = set(targets)
     part_tar = f"{tar_path}.part"
     with open(part_tar, "wb") as wf:
         with tarfile.open(fileobj=wf, mode="w:gz") as tf:
             for fname in sorted(os.listdir(bin_dir)):
                 fpath = os.path.join(bin_dir, fname)
-                if os.path.isfile(fpath):
+                if not os.path.isfile(fpath):
+                    continue
+                stem = fname[:-4] if fname.endswith(".exe") else fname
+                if stem in target_set or ".so" in fname or fname.endswith(".dll"):
                     tf.add(fpath, arcname=fname)
         wf.flush()
         os.fsync(wf.fileno())
     os.replace(part_tar, tar_path)
     write_sha256_sidecar(tar_path)
     return bin_dir
+
+
+def verify_exact_file(path: str, expected_bytes: int, expected_sha256: str) -> bool:
+    return (
+        os.path.isfile(path)
+        and os.path.getsize(path) == expected_bytes
+        and compute_sha256(path) == expected_sha256.lower()
+    )
+
+
+def print_disk_usage(tag: str = "DISK", path: str = "/content") -> None:
+    target = path if os.path.exists(path) else os.getcwd()
+    try:
+        du = shutil.disk_usage(target)
+        print(
+            f"[{tag}] {target}: free={du.free / (1024**3):.1f} GiB / total={du.total / (1024**3):.1f} GiB "
+            f"(used={du.used / (1024**3):.1f} GiB)"
+        )
+    except OSError:
+        pass
+
+
+def evict_hf_model_cache(model_id: str, hf_home: Optional[str] = None) -> int:
+    """
+    Deletes a HuggingFace model snapshot cache (`HF_HOME/hub/models--org--repo`) cleanly
+    after a stage finishes to keep Colab local SSD well below ENOSPC.
+    """
+    if not model_id or "/" not in model_id:
+        return 0
+    root = hf_home or os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    hub_dir = os.path.join(root, "hub")
+    target_dir = os.path.join(hub_dir, "models--" + model_id.replace("/", "--"))
+    freed = 0
+    if os.path.isdir(target_dir):
+        for dirpath, _dnames, fnames in os.walk(target_dir):
+            for fn in fnames:
+                fp = os.path.join(dirpath, fn)
+                if not os.path.islink(fp):
+                    try:
+                        freed += os.path.getsize(fp)
+                    except OSError:
+                        pass
+        shutil.rmtree(target_dir, ignore_errors=True)
+        print(f"[CACHE EVICT] Removed {target_dir} (~{freed / (1024**3):.2f} GiB)")
+    print_disk_usage("DISK AFTER EVICT")
+    return freed
+
+
+def evict_local_path(path: str, label: str = "TMP") -> None:
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+        print(f"[CLEANUP {label}] Removed directory {path}")
+    elif os.path.isfile(path):
+        try:
+            os.remove(path)
+            print(f"[CLEANUP {label}] Removed file {path}")
+        except OSError:
+            pass
+    print_disk_usage("DISK AFTER CLEANUP")
+
+
+def write_done_flag(
+    sync_root: str,
+    writer_id: str,
+    flag_name: str,
+    payload: Dict[str, Any],
+    *,
+    limit: int = 0,
+    err_count: int = 0,
+) -> bool:
+    """
+    Writes single-writer isolated `<writer_id>_*.json` completion marker ONLY on full clean runs
+    (`limit == 0` and `err_count == 0`) so `--limit` smoke tests never poison Drive state.
+    """
+    assert_single_writer_path(os.path.join(sync_root, flag_name), writer_id)
+    if limit > 0 or err_count > 0:
+        print(f"[FLAG SKIP] {flag_name} not written (limit={limit}, err_count={err_count})")
+        return False
+    data = dict(payload)
+    data.setdefault("updated_at", utc_now_iso())
+    atomic_write_json(os.path.join(sync_root, flag_name), data, write_sha256=False)
+    print(f"[FLAG WRITTEN] {flag_name}")
+    return True
+
+
+def wait_for_peer_file(path: str, desc: str, poll_sec: float = 20.0) -> None:
+    if os.path.exists(path):
+        return
+    print(f"[PEER WAIT] Waiting for peer artifact {desc}: {path} ...")
+    while not os.path.exists(path):
+        time.sleep(poll_sec)
+    print(f"[PEER WAIT] Detected {path}!")
+
+
+def stage_verified_db_from_sync(
+    sync_root: str,
+    local_db: str,
+    *,
+    expected_bytes: int,
+    expected_sha256: str,
+    expected_gz_sha256: str,
+) -> str:
+    if verify_exact_file(local_db, expected_bytes, expected_sha256):
+        return local_db
+    drive_db = os.path.join(sync_root, os.path.basename(local_db))
+    drive_gz = os.path.join(sync_root, os.path.basename(local_db) + ".gz")
+    if os.path.isfile(drive_db) and os.path.getsize(drive_db) == expected_bytes:
+        atomic_copy_file(drive_db, local_db, write_sha256=False)
+    elif os.path.isfile(drive_gz):
+        gz_sha = compute_sha256(drive_gz)
+        if gz_sha != expected_gz_sha256:
+            raise RuntimeError(
+                f"{os.path.basename(drive_gz)} SHA-256 mismatch: expected {expected_gz_sha256}, got {gz_sha}"
+            )
+        part_db = local_db + ".part"
+        print(f"[DB STAGE] Decompressing verified {drive_gz} -> {local_db} ...")
+        with gzip.open(drive_gz, "rb") as rf, open(part_db, "wb") as wf:
+            shutil.copyfileobj(rf, wf, length=4 * 1024 * 1024)
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(part_db, local_db)
+    else:
+        raise FileNotFoundError(
+            f"未在 {sync_root} 找到 {os.path.basename(local_db)}(.gz) (gz_sha256={expected_gz_sha256[:12]}...)！"
+        )
+    if not verify_exact_file(local_db, expected_bytes, expected_sha256):
+        raise RuntimeError(f"Staged DB failed SHA-256 check: expected {expected_sha256}")
+    print(f"[DB STAGE] Verified {local_db} ({expected_bytes:,} B, sha256={expected_sha256[:12]}...)")
+    return local_db
+
+
+class VllmServerGuard:
+    """Manages local vLLM OpenAI server process lifecycle with tail-log diagnostics on failure."""
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        port: int = 8000,
+        log_prefix: str = "vllm",
+        extra_args: Optional[List[str]] = None,
+        gpu_memory_utilization: float = 0.90,
+        max_model_len: int = 4096,
+    ) -> None:
+        self.model = model
+        self.port = port
+        self.log_prefix = log_prefix
+        self.extra_args = list(extra_args or [])
+        self.gpu_memory_utilization = gpu_memory_utilization
+        self.max_model_len = max_model_len
+        self.proc: Optional[subprocess.Popen] = None
+        self.log_fp = None
+
+    def _tail_log(self, log_path: str, lines: int = 30) -> None:
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as rf:
+                tail = "".join(rf.readlines()[-lines:])
+            if tail:
+                print(f"[vLLM LOG TAIL {log_path}]\n{tail}")
+        except OSError:
+            pass
+
+    def start(self, timeout_sec: float = 900.0) -> bool:
+        log_path = f"/content/{self.log_prefix}_{self.port}.log"
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        self.log_fp = open(log_path, "w", encoding="utf-8")
+        cmd = [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            self.model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--dtype",
+            "bfloat16",
+            "--max-model-len",
+            str(self.max_model_len),
+            "--gpu-memory-utilization",
+            str(self.gpu_memory_utilization),
+            "--trust-remote-code",
+            *self.extra_args,
+        ]
+        print(f"[vLLM] Launching {self.model} on 127.0.0.1:{self.port} (log={log_path}) ...")
+        self.proc = subprocess.Popen(cmd, stdout=self.log_fp, stderr=subprocess.STDOUT)
+        health = f"http://127.0.0.1:{self.port}/health"
+        t0 = time.time()
+        while time.time() - t0 < timeout_sec:
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                self.stop()
+                print(f"[vLLM WARN] {self.model} exited early (rc={rc}).")
+                self._tail_log(log_path)
+                return False
+            try:
+                with urllib.request.urlopen(health, timeout=3.0) as r:
+                    if r.status == 200:
+                        print(f"[vLLM] Ready: {self.model} on 127.0.0.1:{self.port}")
+                        return True
+            except Exception:
+                time.sleep(3.0)
+        print(f"[vLLM WARN] Timed out after {timeout_sec}s starting {self.model}")
+        self.stop()
+        self._tail_log(log_path)
+        return False
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            print(f"[vLLM] Stopping {self.model} ...")
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=20)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+        if self.log_fp is not None:
+            try:
+                self.log_fp.close()
+            except OSError:
+                pass
+            self.log_fp = None
+        time.sleep(1.5)
+
+
+def get_colab_secret_or_env(names: Sequence[str]) -> str:
+    for n in names:
+        val = (os.environ.get(n) or "").strip()
+        if val:
+            return val
+    try:
+        from google.colab import userdata  # type: ignore
+
+        for n in names:
+            try:
+                val = (userdata.get(n) or "").strip()
+                if val:
+                    return val
+            except Exception:
+                continue
+    except ImportError:
+        pass
+    return ""
+
+
+def ensure_drive_mounted(sync_root: str) -> None:
+    raw_norm = (sync_root or "").strip().replace("\\", "/")
+    norm = os.path.abspath(sync_root).replace("\\", "/")
+    is_drive_path = (
+        raw_norm == "/content/drive"
+        or raw_norm.startswith("/content/drive/")
+        or norm == "/content/drive"
+        or norm.startswith("/content/drive/")
+    )
+    if is_drive_path:
+        if not os.path.ismount("/content/drive"):
+            try:
+                from google.colab import drive  # type: ignore
+
+                drive.mount("/content/drive")
+            except ImportError:
+                pass
+        if not os.path.ismount("/content/drive"):
+            raise RuntimeError(
+                f"Google Drive is NOT mounted at /content/drive (sync_root={sync_root}). "
+                "Refusing to write checkpoints into ephemeral container storage!"
+            )
+
+
+def ensure_hf_token(allow_missing: bool = False) -> str:
+    tok = get_colab_secret_or_env(("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_API_TOKEN"))
+    if tok:
+        os.environ["HF_TOKEN"] = tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
+        return tok
+    if not allow_missing:
+        raise RuntimeError(
+            "Missing HF_TOKEN (required for gated google/embeddinggemma-2, google/gemma-4-*, "
+            "and openlanguagedata/flores_plus). Configure Colab Secret 'HF_TOKEN' or export HF_TOKEN."
+        )
+    return ""
+
+
+def git_auth_prefix_args(token: Optional[str] = None) -> List[str]:
+    tok = token if token is not None else get_colab_secret_or_env(("GITHUB_TOKEN", "GH_TOKEN"))
+    if not tok:
+        return ["git"]
+    b64 = base64.b64encode(f"x-access-token:{tok}".encode("ascii")).decode("ascii")
+    return ["git", "-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}"]
+
+
+def sync_github_repo(
+    repo_url: str,
+    repo_dir: str,
+    *,
+    with_submodules: bool = False,
+    token: Optional[str] = None,
+) -> str:
+    git_cmd = git_auth_prefix_args(token=token)
+    if not os.path.isdir(os.path.join(repo_dir, ".git")):
+        print(f"[GIT] Cloning {repo_url} (submodules={with_submodules}) -> {repo_dir}")
+        clone_args = [*git_cmd, "clone", "--depth", "1"]
+        if with_submodules:
+            try:
+                subprocess.run([*clone_args, "--recurse-submodules", "--shallow-submodules", repo_url, repo_dir], check=True)
+            except subprocess.CalledProcessError:
+                print("[GIT WARN] Shallow submodule clone failed; retrying standard clone + submodule init...")
+                if os.path.isdir(repo_dir):
+                    shutil.rmtree(repo_dir, ignore_errors=True)
+                subprocess.run([*clone_args, repo_url, repo_dir], check=True)
+                subprocess.run(["git", "-C", repo_dir, "submodule", "update", "--init", "--recursive"], check=True)
+        else:
+            subprocess.run([*clone_args, repo_url, repo_dir], check=True)
+    else:
+        print(f"[GIT] Fetching latest origin/main in {repo_dir}")
+        subprocess.run([*git_cmd, "-C", repo_dir, "fetch", "origin", "main", "--depth", "1"], check=True)
+        subprocess.run(["git", "-C", repo_dir, "checkout", "-f", "FETCH_HEAD"], check=True)
+        if with_submodules:
+            try:
+                subprocess.run(["git", "-C", repo_dir, "submodule", "update", "--init", "--recursive", "--depth", "1"], check=True)
+            except subprocess.CalledProcessError:
+                subprocess.run(["git", "-C", repo_dir, "submodule", "update", "--init", "--recursive"], check=True)
+
+    head = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"], text=True).strip()
+    print(f"[GIT] Active commit: {head}")
+    return head
+
+
+def inspect_torch_cuda_environment(torch_mod: Any = None) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "installed": False,
+        "torch_version": None,
+        "cuda_version": None,
+        "capability": None,
+        "arch_list": [],
+        "supports_device_arch": False,
+        "pinned_packages": {},
+    }
+    try:
+        if torch_mod is None:
+            import torch as torch_mod  # type: ignore
+
+        info["installed"] = True
+        info["torch_version"] = str(getattr(torch_mod, "__version__", ""))
+        ver_obj = getattr(torch_mod, "version", None)
+        info["cuda_version"] = getattr(ver_obj, "cuda", None) if ver_obj is not None else None
+        for pkg_name in ("torch", "torchvision", "torchaudio"):
+            try:
+                info["pinned_packages"][pkg_name] = importlib.metadata.version(pkg_name)
+            except importlib.metadata.PackageNotFoundError:
+                pass
+        if info["torch_version"] and "torch" not in info["pinned_packages"]:
+            info["pinned_packages"]["torch"] = info["torch_version"]
+
+        cuda_obj = getattr(torch_mod, "cuda", None)
+        if cuda_obj is not None and cuda_obj.is_available():
+            cap = cuda_obj.get_device_capability(0)
+            arch = f"sm_{cap[0]}{cap[1]}"
+            arch_list = list(cuda_obj.get_arch_list()) if hasattr(cuda_obj, "get_arch_list") else []
+            info["capability"] = arch
+            info["arch_list"] = arch_list
+            info["supports_device_arch"] = (not arch_list) or any(arch in a for a in arch_list)
+        elif info["cuda_version"]:
+            info["supports_device_arch"] = True
+    except ImportError:
+        pass
+    return info
+
+
+def write_torch_constraints_file(
+    out_path: Optional[str] = None,
+    *,
+    env_info: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    info = env_info if env_info is not None else inspect_torch_cuda_environment()
+    if not info.get("installed") or not info.get("supports_device_arch"):
+        return None
+    pins = info.get("pinned_packages") or {}
+    if not pins:
+        return None
+    target = out_path or os.path.join(tempfile.gettempdir(), "dkapp_torch_constraints.txt")
+    lines = [f"{k}=={v}" for k, v in sorted(pins.items()) if v]
+    if not lines:
+        return None
+    atomic_write_text(target, "\n".join(lines) + "\n", write_sha256=False)
+    print(
+        f"[TORCH GUARD] Pinned {', '.join(lines)} (cuda={info.get('cuda_version')}, "
+        f"cap={info.get('capability')}) -> {target}"
+    )
+    return target
+
+
+def ensure_pip_packages(
+    module_to_pkg: Dict[str, str],
+    *,
+    min_transformers: str = "5.6.0",
+) -> None:
+    os.environ.setdefault("HF_HOME", "/content/hf_cache")
+    os.makedirs(os.environ["HF_HOME"], exist_ok=True)
+
+    pre_info = inspect_torch_cuda_environment()
+    constraint_file = write_torch_constraints_file(env_info=pre_info)
+    pip_base = [sys.executable, "-m", "pip", "install", "-q", "--upgrade-strategy", "only-if-needed"]
+    if constraint_file:
+        pip_base.extend(["-c", constraint_file])
+
+    missing: List[str] = []
+    for mod, pkg in module_to_pkg.items():
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if missing:
+        print(f"[SETUP] Installing missing packages (torch-protected={bool(constraint_file)}): {missing}")
+        subprocess.run([*pip_base, *missing], check=True)
+
+    need_transformers_upgrade = False
+    try:
+        import transformers  # type: ignore
+
+        cur = tuple(int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
+        req = tuple(int(x) for x in re.findall(r"\d+", min_transformers)[:2])
+        if cur < req:
+            need_transformers_upgrade = True
+    except ImportError:
+        need_transformers_upgrade = True
+
+    if need_transformers_upgrade:
+        print(f"[SETUP] Upgrading transformers>={min_transformers} (torch-protected={bool(constraint_file)}) ...")
+        subprocess.run([*pip_base, "-U", f"transformers>={min_transformers}"], check=True)
+
+    if pre_info.get("installed") and pre_info.get("supports_device_arch"):
+        post_info = inspect_torch_cuda_environment()
+        if post_info.get("torch_version") != pre_info.get("torch_version") or (
+            pre_info.get("capability") and not post_info.get("supports_device_arch")
+        ):
+            raise RuntimeError(
+                f"CRITICAL: PyTorch wheel changed during pip install! before={pre_info}, after={post_info}"
+            )
