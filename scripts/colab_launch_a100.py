@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import shutil
 import subprocess
 import sys
 import time
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 GITHUB_REPO_URL = "https://github.com/Der134/DKApp.git"
 LOCAL_REPO_DIR = "/content/DKApp"
@@ -190,6 +191,46 @@ def is_prepare_corpora_ready(
         return any(fn.lower().endswith(".wav") for fn in os.listdir(audio_wav_dir))
     except OSError:
         return False
+
+
+def _is_mbr_gold_ready(
+    mbr_flag: str,
+    mbr_jsonl: str,
+    *,
+    min_asr_rows: int = 1000,
+    min_unique_ocr_ids: int = 2000,
+) -> bool:
+    if not (os.path.exists(mbr_flag) and os.path.exists(mbr_jsonl)):
+        return False
+    try:
+        if os.path.getsize(mbr_jsonl) <= 0:
+            return False
+    except OSError:
+        return False
+    asr_rows = 0
+    ocr_ids: Set[str] = set()
+    try:
+        with open(mbr_jsonl, "rb") as rf:
+            for raw_line in rf:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(obj, dict) or not obj.get("gold_translation"):
+                    continue
+                kind = obj.get("kind")
+                if kind == "p11_asr_real":
+                    asr_rows += 1
+                elif kind == "p12_ocr_noise":
+                    sid = str(obj.get("sample_id") or obj.get("noisy_src") or obj.get("clean_src") or "").strip()
+                    if sid:
+                        ocr_ids.add(sid)
+    except OSError:
+        return False
+    return asr_rows >= int(min_asr_rows) and len(ocr_ids) >= int(min_unique_ocr_ids)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -608,7 +649,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         mbr_flag = os.path.join(args.sync_root, "a100_p15_mbr_done.json")
         mbr_jsonl = os.path.join(args.sync_root, "a100_p15_mbr_gold.jsonl")
 
-        if args.limit > 0 or not (os.path.exists(mbr_flag) and os.path.exists(mbr_jsonl) and os.path.getsize(mbr_jsonl) > 0):
+        if args.limit > 0 or not _is_mbr_gold_ready(mbr_flag, mbr_jsonl):
+            if args.limit == 0 and os.path.exists(mbr_flag):
+                print(
+                    f"[A100 P15 MBR BACKFILL] {mbr_flag} exists but {mbr_jsonl} lacks sufficient "
+                    "ASR/OCR coverage; running incremental qe_mbr_filter OCR backfill.",
+                    flush=True,
+                )
             ds.run_logged_subprocess(
                 [
                     sys.executable,
@@ -621,6 +668,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "a100",
                     "--metricx-model",
                     args.metricx_model,
+                    "--max-ocr-metricx",
+                    "12.0",
+                    "--min-ocr-mbr-unique-ids",
+                    "2200",
                 ],
                 env=child_env,
             )

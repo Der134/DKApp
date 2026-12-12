@@ -1133,6 +1133,377 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
             eval_rows_after, _ = drive_sync.load_resumable_jsonl(eval_p11_path, repair_primary=False)
             self.assertTrue(all(r.get("noisy_src") == "Vi modes ved hovedbanegarden" and r.get("clean_src") for r in eval_rows_after))
 
+    def test_p15_qe_mbr_incremental_ocr_backfill_skips_asr_and_reaches_2200_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mbr_out = os.path.join(tmp, "a100_p15_mbr_gold.jsonl")
+            cand_hymt = os.path.join(tmp, "g4_p15_cand_hymt30b.jsonl")
+
+            # Pre-seed 6,500 p11_asr_real + 37 p12_ocr_noise rows in existing MBR gold output
+            with open(mbr_out, "w", encoding="utf-8") as wf:
+                for i in range(6500):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"asr_done_{i}",
+                                "kind": "p11_asr_real",
+                                "src_lang": "da",
+                                "noisy_src": f"Vi modes #{i}",
+                                "clean_src": f"Vi mødes #{i}",
+                                "target_lang": "中文",
+                                "gold_translation": f"我们见面 #{i}",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                for i in range(37):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"ocr_{i}",
+                                "kind": "p12_ocr_noise",
+                                "src_lang": "da",
+                                "noisy_src": f"Aarhus {i}",
+                                "clean_src": f"Vi har en aftale #{i}.",
+                                "target_lang": "中文",
+                                "gold_translation": f"我们今天有预约 #{i}。",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+            # Candidate JSONL has 500 un-kept ASR rows (MUST be skipped!) + 2,300 bilingual OCR IDs
+            with open(cand_hymt, "w", encoding="utf-8") as wf:
+                for i in range(500):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"asr_unkept_{i}",
+                                "kind": "p11_asr_real",
+                                "src_lang": "da",
+                                "noisy_src": f"ASR_NOISY_{i}",
+                                "clean_src": f"ASR_CLEAN_{i}",
+                                "target_lang": "中文",
+                                "candidate": f"未入选ASR译文 {i}",
+                                "teacher_model": "Hy-MT3-30B-A3B",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                for i in range(2300):
+                    for tlang, cand_txt in (
+                        ("中文", f"我们今天有预约 #{i}。"),
+                        ("英语", f"We have an appointment #{i}."),
+                    ):
+                        wf.write(
+                            json.dumps(
+                                {
+                                    "sample_id": f"ocr_{i}",
+                                    "kind": "p12_ocr_noise",
+                                    "src_lang": "da",
+                                    "noisy_src": f"Vi har en aftale #{i}.",
+                                    "clean_src": f"Vi har en aftale #{i}.",
+                                    "target_lang": tlang,
+                                    "candidate": cand_txt,
+                                    "teacher_model": "Hy-MT3-30B-A3B",
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+
+            asr_scored_count = 0
+
+            def spy_metricx(triples: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+                nonlocal asr_scored_count
+                scores: List[float] = []
+                for src, _cand, _ref in triples:
+                    if src.startswith("ASR_"):
+                        asr_scored_count += 1
+                        scores.append(1.0)
+                        continue
+                    idx = int(src.rsplit("#", 1)[-1].rstrip("."))
+                    if idx < 1500:
+                        scores.append(9.5)
+                    else:
+                        scores.append(13.5 + (idx - 1500) * 0.002)
+                return scores
+
+            args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "qe_mbr_filter",
+                    "--sync-root",
+                    tmp,
+                    "--hymt3-cand-jsonl",
+                    cand_hymt,
+                    "--mbr-gold-jsonl",
+                    mbr_out,
+                    "--max-metricx",
+                    "3.0",
+                    "--max-ocr-metricx",
+                    "12.0",
+                    "--min-ocr-mbr-unique-ids",
+                    "2200",
+                    "--max-ocr-backfill-metricx",
+                    "16.0",
+                    "--min-asr-mbr-rows",
+                    "6000",
+                ]
+            )
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rep = p15.stage_qe_mbr_filter(args, metricx_score_fn=spy_metricx)
+
+            self.assertIn("[P15 qe_mbr_filter INCREMENTAL OCR]", out_buf.getvalue())
+            self.assertEqual(asr_scored_count, 0)
+            self.assertTrue(rep["ocr_only_backfill"])
+            self.assertEqual(rep["ocr_backfilled"], 700)
+            self.assertGreaterEqual(rep["total_unique_ocr_ids"], 2200)
+            self.assertEqual(rep["total_unique_ocr_ids"], 2200)
+            self.assertEqual(rep["kept"] + rep["metricx_rejected"], 37 + 2263 * 2)
+
+            gold_rows, _ = drive_sync.load_resumable_jsonl(mbr_out, repair_primary=False)
+            asr_final = [r for r in gold_rows if r.get("kind") == "p11_asr_real"]
+            ocr_final = [r for r in gold_rows if r.get("kind") == "p12_ocr_noise"]
+            ocr_ids_final = {r["sample_id"] for r in ocr_final}
+            self.assertEqual(len(asr_final), 6500)
+            self.assertEqual(len(ocr_ids_final), 2200)
+            self.assertIn("ocr_2199", ocr_ids_final)
+            self.assertNotIn("ocr_2200", ocr_ids_final)
+
+    def test_p15_build_mix_bilingual_ocr_60k_and_gguf_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_p = os.path.join(tmp, "clean.jsonl")
+            mbr_p = os.path.join(tmp, "a100_p15_mbr_gold.jsonl")
+            mix_p = os.path.join(tmp, "a100_p15_train_mix.jsonl")
+            calib_p = os.path.join(tmp, "a100_p15_imatrix_calib.txt")
+
+            with open(clean_p, "w", encoding="utf-8") as wf:
+                for i in range(200):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"clean_{i}",
+                                "kind": "clean_parallel",
+                                "src_lang": "da",
+                                "clean_src": f"Godmorgen #{i}",
+                                "target_lang": "中文",
+                                "gold_translation": f"早上好 #{i}",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"clean_en_{i}",
+                                "kind": "clean_parallel",
+                                "src_lang": "da",
+                                "clean_src": f"God dag #{i}",
+                                "target_lang": "英语",
+                                "gold_translation": f"Good day #{i}",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+            def _write_mbr(num_ocr_ids: int) -> None:
+                with open(mbr_p, "w", encoding="utf-8") as wf:
+                    for i in range(200):
+                        wf.write(
+                            json.dumps(
+                                {
+                                    "sample_id": f"asr_{i}",
+                                    "kind": "p11_asr_real",
+                                    "src_lang": "da",
+                                    "noisy_src": f"Vi modes #{i}",
+                                    "clean_src": f"Vi mødes #{i}",
+                                    "target_lang": "中文",
+                                    "gold_translation": f"我们见面 #{i}",
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                    for i in range(num_ocr_ids):
+                        for tlang, gold in (("中文", f"中文OCR #{i}"), ("英语", f"English OCR #{i}")):
+                            wf.write(
+                                json.dumps(
+                                    {
+                                        "sample_id": f"ocr_{i}",
+                                        "kind": "p12_ocr_noise",
+                                        "src_lang": "da",
+                                        "noisy_src": f"Aarhus Krummune #{i}",
+                                        "clean_src": f"Aarhus Kommune #{i}",
+                                        "target_lang": tlang,
+                                        "gold_translation": gold,
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+
+            # 1. 2,200 unique bilingual OCR IDs (4,400 rows) -> 60,000 total mix (6,000 OCR) with repeat <= 3
+            _write_mbr(2200)
+            mix_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "a100_build_mix",
+                    "--sync-root",
+                    tmp,
+                    "--clean-parallel-jsonl",
+                    clean_p,
+                    "--mbr-gold-jsonl",
+                    mbr_p,
+                    "--mix-jsonl",
+                    mix_p,
+                    "--imatrix-calib-txt",
+                    calib_p,
+                    "--total-samples",
+                    "60000",
+                    "--max-ocr-repeat",
+                    "3",
+                ]
+            )
+            rep = p15.stage_a100_build_mix(mix_args)
+            self.assertEqual(rep["p12_ocr"], 6000)
+            self.assertEqual(rep["total"], 60000)
+            self.assertLessEqual(rep["max_ocr_item_repeat"], 3)
+            self.assertGreater(rep["target_lang_counts"].get("中文", 0), 0)
+            self.assertGreater(rep["target_lang_counts"].get("英语", 0), 0)
+
+            # 2. Insufficient unique OCR IDs (1,000 bilingual IDs = 2,000 rows, max_cap=3000 < 6000) MUST raise ValueError
+            _write_mbr(1000)
+            with self.assertRaises(ValueError) as ctx:
+                p15.stage_a100_build_mix(mix_args)
+            self.assertIn("len(by_id)=1000", str(ctx.exception))
+
+            # 3. export_p15_gguf_tiers_atomic handles p15_imatrix.part.gguf and runner-appended .gguf suffix
+            gguf_out = os.path.join(tmp, "gguf_out")
+            local_stage = os.path.join(tmp, "local_stage")
+            bin_dir = os.path.join(tmp, "llama_bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            seen_imatrix_out: List[str] = []
+
+            def gguf_suffix_runner(cmd: List[str]) -> None:
+                if "--outfile" in cmd:
+                    target = cmd[cmd.index("--outfile") + 1]
+                elif "-o" in cmd:
+                    target = cmd[cmd.index("-o") + 1]
+                    seen_imatrix_out.append(target)
+                    target = target + ".gguf"
+                else:
+                    target = cmd[-2]
+                with open(target, "wb") as bf:
+                    bf.write(b"GGUF_IMATRIX_MOCK")
+
+            p15.export_p15_gguf_tiers_atomic(
+                "merged",
+                gguf_out,
+                bin_dir,
+                calib_p,
+                tiers=("Q8_0",),
+                local_work_dir=local_stage,
+                runner_fn=gguf_suffix_runner,
+            )
+            self.assertEqual(len(seen_imatrix_out), 1)
+            self.assertTrue(seen_imatrix_out[0].endswith("p15_imatrix.part.gguf"))
+            self.assertTrue(drive_sync.verify_artifact_sha256(os.path.join(gguf_out, "p15_imatrix.dat")))
+
+            # 4. _default_gguf_translate_batch avoids subprocess.PIPE, exposes stderr on crash, and cleans temp log
+            fake_gguf = os.path.join(tmp, "eval.gguf")
+            with open(fake_gguf, "wb") as wf:
+                wf.write(b"GGUF")
+
+            captured_logs: List[str] = []
+            captured_popen_kwargs: List[Dict[str, Any]] = []
+
+            class _CrashServerProc:
+                returncode = 1
+
+                def poll(self) -> int:
+                    return 1
+
+                def terminate(self) -> None:
+                    return None
+
+                def wait(self, timeout: float = 10) -> int:
+                    return 1
+
+                def kill(self) -> None:
+                    return None
+
+            def fake_crash_popen(_cmd: List[str], **kwargs: Any) -> _CrashServerProc:
+                captured_popen_kwargs.append(dict(kwargs))
+                stderr_f = kwargs["stderr"]
+                captured_logs.append(stderr_f.name)
+                stderr_f.write(b"CUDA OOM error detail in llama-server")
+                stderr_f.flush()
+                return _CrashServerProc()
+
+            with mock.patch("subprocess.Popen", side_effect=fake_crash_popen):
+                with self.assertRaises(RuntimeError) as srv_ctx:
+                    p15._default_gguf_translate_batch(["hello"], fake_gguf, bin_dir)
+            self.assertIs(captured_popen_kwargs[0]["stdout"], subprocess.DEVNULL)
+            self.assertNotEqual(captured_popen_kwargs[0]["stderr"], subprocess.PIPE)
+            self.assertIn("p15_llama_srv_", os.path.basename(captured_logs[0]))
+            self.assertIn("CUDA OOM error detail", str(srv_ctx.exception))
+            self.assertFalse(os.path.exists(captured_logs[0]))
+
+            class _HealthyServerProc:
+                returncode = None
+
+                def poll(self) -> Optional[int]:
+                    return None
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def wait(self, timeout: float = 10) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    self.returncode = -9
+
+            healthy_logs: List[str] = []
+
+            def fake_ok_popen(_cmd: List[str], **kwargs: Any) -> _HealthyServerProc:
+                healthy_logs.append(kwargs["stderr"].name)
+                return _HealthyServerProc()
+
+            class _FakeHttpResp:
+                def __init__(self, status: int, payload: bytes) -> None:
+                    self.status = status
+                    self._payload = payload
+
+                def read(self) -> bytes:
+                    return self._payload
+
+                def __enter__(self) -> "_FakeHttpResp":
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+            def fake_urlopen(req_or_url: Any, timeout: float = 2.0) -> _FakeHttpResp:
+                url = req_or_url if isinstance(req_or_url, str) else req_or_url.full_url
+                if url.endswith("/health"):
+                    return _FakeHttpResp(200, b'{"status":"ok"}')
+                return _FakeHttpResp(200, json.dumps({"content": "你好"}).encode("utf-8"))
+
+            with (
+                mock.patch("subprocess.Popen", side_effect=fake_ok_popen),
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                outs = p15._default_gguf_translate_batch(["hi"], fake_gguf, bin_dir)
+            self.assertEqual(outs, ["你好"])
+            self.assertFalse(os.path.exists(healthy_logs[0]))
+
 
 class TestColabLaunchersAudit(unittest.TestCase):
     def test_launcher_static_fixes_torch_guard_drive_check_and_dry_run(self) -> None:
@@ -2518,6 +2889,76 @@ class TestColabLaunchersAudit(unittest.TestCase):
         step3_src = a100_src.split("# Step 3:", 1)[1]
         self.assertEqual(step3_src.count("ds.run_logged_subprocess("), 8)
         self.assertNotIn("subprocess.run(", step3_src)
+
+    def test_a100_launcher_is_mbr_gold_ready_and_backfill_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mbr_flag = os.path.join(tmp, "a100_p15_mbr_done.json")
+            mbr_jsonl = os.path.join(tmp, "a100_p15_mbr_gold.jsonl")
+
+            # Missing flag or JSONL -> False
+            self.assertFalse(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+            drive_sync.atomic_write_json(mbr_flag, {"ok": True})
+            self.assertFalse(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+
+            def _write_mbr_sample(n_asr: int, ocr_id_list: Sequence[str], *, corrupt_tail: bool = True) -> None:
+                with open(mbr_jsonl, "wb") as wf:
+                    for i in range(n_asr):
+                        wf.write(
+                            (
+                                json.dumps(
+                                    {
+                                        "sample_id": f"asr_{i}",
+                                        "kind": "p11_asr_real",
+                                        "gold_translation": f"译文 {i}",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                    for idx, sid in enumerate(ocr_id_list):
+                        wf.write(
+                            (
+                                json.dumps(
+                                    {
+                                        "sample_id": sid,
+                                        "kind": "p12_ocr_noise",
+                                        "target_lang": "中文" if idx % 2 == 0 else "英语",
+                                        "gold_translation": f"OCR {idx}",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                    if corrupt_tail:
+                        wf.write(b'{"sample_id": "broken_tail')
+
+            # 1,500 ASR + 37 OCR IDs (with corrupt tail line) -> False
+            _write_mbr_sample(1500, [f"ocr_{i}" for i in range(37)])
+            self.assertFalse(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+
+            # 1,500 ASR + 2,000 OCR rows from only 1,000 unique IDs -> False
+            _write_mbr_sample(1500, [f"ocr_{i}" for i in range(1000)] * 2)
+            self.assertFalse(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+
+            # 1,500 ASR + 2,000 unique OCR IDs (with corrupt tail) -> True only when flag exists
+            _write_mbr_sample(1500, [f"ocr_{i}" for i in range(2000)])
+            self.assertTrue(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+            os.remove(mbr_flag)
+            self.assertFalse(colab_launch_a100._is_mbr_gold_ready(mbr_flag, mbr_jsonl))
+
+        with open(os.path.join(SCRIPT_DIR, "colab_launch_a100.py"), encoding="utf-8") as af:
+            a100_src = af.read()
+        for expected in (
+            "_is_mbr_gold_ready",
+            "[A100 P15 MBR BACKFILL]",
+            '"--max-ocr-metricx"',
+            '"12.0"',
+            '"--min-ocr-mbr-unique-ids"',
+            '"2200"',
+        ):
+            self.assertIn(expected, a100_src)
 
 
 if __name__ == "__main__":

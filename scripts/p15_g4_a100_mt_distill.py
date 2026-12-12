@@ -50,6 +50,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import wave
@@ -2185,6 +2186,29 @@ def stage_qe_mbr_filter(
         repair_primary=True,
     )
 
+    existing_asr_rows = sum(
+        1 for r in _done_recs if r.get("kind") == "p11_asr_real" and r.get("gold_translation")
+    )
+    existing_ocr_ids: Set[str] = {
+        str(r.get("sample_id") or r.get("noisy_src") or r.get("clean_src"))
+        for r in _done_recs
+        if r.get("kind") == "p12_ocr_noise" and r.get("gold_translation")
+    }
+    min_asr_mbr_rows = int(getattr(args, "min_asr_mbr_rows", 6000))
+    min_ocr_mbr_unique_ids = int(getattr(args, "min_ocr_mbr_unique_ids", 2200))
+    ocr_only_backfill = (
+        (not args.force)
+        and existing_asr_rows >= min_asr_mbr_rows
+        and len(existing_ocr_ids) < min_ocr_mbr_unique_ids
+    )
+    if ocr_only_backfill:
+        print(
+            f"[P15 qe_mbr_filter INCREMENTAL OCR] Reusing {existing_asr_rows} existing ASR rows and "
+            f"{len(existing_ocr_ids)} unique OCR IDs; scoring only pending p12_ocr_noise candidates "
+            f"(target >= {min_ocr_mbr_unique_ids} unique OCR IDs).",
+            flush=True,
+        )
+
     cand_files = [
         p
         for p in (args.hymt3_cand_jsonl, args.zh_gold_jsonl, args.da_en_gold_jsonl)
@@ -2198,6 +2222,8 @@ def stage_qe_mbr_filter(
     for p in cand_files:
         rows, _ = load_resumable_jsonl(p, repair_primary=False)
         for r in rows:
+            if ocr_only_backfill and r.get("kind", "p11_asr_real") != "p12_ocr_noise":
+                continue
             sid = r.get("sample_id") or make_sample_id(r.get("kind", "item"), 0, r.get("clean_src", ""))
             tlang = normalize_target_lang(r.get("target_lang", "中文"))
             cand_txt = (r.get("candidate") or r.get("gold_translation") or "").strip()
@@ -2271,6 +2297,76 @@ def stage_qe_mbr_filter(
     kept_by_target: Counter = Counter()
     sample_previews: List[Dict[str, Any]] = []
 
+    max_asr_metricx = float(args.max_metricx)
+    raw_max_ocr = getattr(args, "max_ocr_metricx", None)
+    ocr_thresh = float(raw_max_ocr) if raw_max_ocr is not None else max_asr_metricx
+    max_ocr_backfill_metricx = float(getattr(args, "max_ocr_backfill_metricx", 16.0))
+
+    def _ocr_id(rec: Dict[str, Any]) -> str:
+        return str(rec.get("sample_id") or rec.get("noisy_src") or rec.get("clean_src"))
+
+    selected_items: List[Tuple[Tuple[str, str], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], float]] = []
+    deferred_ocr_items: List[Tuple[Tuple[str, str], Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], float]] = []
+    avail_ocr_ids: Set[str] = set(existing_ocr_ids)
+    kept_ocr_ids: Set[str] = set(existing_ocr_ids)
+
+    for key, valid_cands in rule_passing_by_key.items():
+        # CRITICAL: argmin (lower MetricX-24 MQM error score = higher quality)
+        best = min(valid_cands, key=lambda c: c.get("metricx_err", 25.0))
+        best_err = float(best.get("metricx_err", 25.0))
+        best_errs.append(best_err)
+        grp = grouped[key]
+        if len(sample_previews) < 3:
+            sample_previews.append(
+                {
+                    "sample_id": grp["sample_id"],
+                    "kind": grp["kind"],
+                    "target_lang": grp["target_lang"],
+                    "best_err": round(best_err, 4),
+                    "teacher": best["teacher_model"],
+                    "clean_src": grp["clean_src"][:120],
+                    "cand": best["text"][:120],
+                }
+            )
+        kind = str(grp.get("kind", "p11_asr_real"))
+        if kind == "p12_ocr_noise":
+            avail_ocr_ids.add(_ocr_id(grp))
+        thresh = ocr_thresh if kind == "p12_ocr_noise" else max_asr_metricx
+        if best_err <= thresh:
+            selected_items.append((key, grp, valid_cands, best, best_err))
+            if kind == "p12_ocr_noise":
+                kept_ocr_ids.add(_ocr_id(grp))
+        elif kind == "p12_ocr_noise" and best_err <= max_ocr_backfill_metricx:
+            deferred_ocr_items.append((key, grp, valid_cands, best, best_err))
+        else:
+            metricx_rejected += 1
+
+    ocr_backfilled = 0
+    if (
+        int(getattr(args, "limit", 0)) == 0
+        and len(avail_ocr_ids) >= min_ocr_mbr_unique_ids
+        and len(kept_ocr_ids) < min_ocr_mbr_unique_ids
+        and deferred_ocr_items
+    ):
+        deferred_ocr_items.sort(key=lambda item: (_ocr_id(item[1]) in kept_ocr_ids, item[4]))
+        for item in deferred_ocr_items:
+            if len(kept_ocr_ids) >= min_ocr_mbr_unique_ids:
+                break
+            sid = _ocr_id(item[1])
+            if sid in kept_ocr_ids:
+                continue
+            selected_items.append(item)
+            kept_ocr_ids.add(sid)
+            ocr_backfilled += 1
+        metricx_rejected += len(deferred_ocr_items) - ocr_backfilled
+        print(
+            f"[P15 qe_mbr_filter OCR BACKFILL] promoted={ocr_backfilled} "
+            f"total_unique_ocr_ids={len(kept_ocr_ids)}",
+            flush=True,
+        )
+    else:
+        metricx_rejected += len(deferred_ocr_items)
+
     with ResumableDriveJsonlWriter(
         out_jsonl,
         writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
@@ -2280,28 +2376,7 @@ def stage_qe_mbr_filter(
         stage_name="p15_qe_mbr_filter",
         initial_done_count=len(done_keys),
     ) as writer:
-        for key, valid_cands in rule_passing_by_key.items():
-            # CRITICAL: argmin (lower MetricX-24 MQM error score = higher quality)
-            best = min(valid_cands, key=lambda c: c.get("metricx_err", 25.0))
-            best_err = float(best.get("metricx_err", 25.0))
-            best_errs.append(best_err)
-            grp = grouped[key]
-            if len(sample_previews) < 3:
-                sample_previews.append(
-                    {
-                        "sample_id": grp["sample_id"],
-                        "kind": grp["kind"],
-                        "target_lang": grp["target_lang"],
-                        "best_err": round(best_err, 4),
-                        "teacher": best["teacher_model"],
-                        "clean_src": grp["clean_src"][:120],
-                        "cand": best["text"][:120],
-                    }
-                )
-            # CRITICAL: Reject ONLY if min(err) > max_metricx (best candidate still unacceptable)
-            if best_err > float(args.max_metricx):
-                metricx_rejected += 1
-                continue
+        for _key, grp, valid_cands, best, best_err in selected_items:
             writer.write_record(
                 {
                     "sample_id": grp["sample_id"],
@@ -2360,17 +2435,22 @@ def stage_qe_mbr_filter(
         "metricx_rejected": metricx_rejected,
         "kept_by_kind": dict(kept_by_kind),
         "kept_by_target": dict(kept_by_target),
+        "ocr_only_backfill": ocr_only_backfill,
+        "ocr_backfilled": ocr_backfilled,
+        "total_unique_ocr_ids": len(kept_ocr_ids),
         "output_jsonl": out_jsonl,
     }
     print("[P15 qe_mbr_filter DONE]", json.dumps(summary, ensure_ascii=False), flush=True)
 
     if len(rule_passing_by_key) > 0:
         min_keep_rate = float(getattr(args, "min_keep_rate", 0.05))
-        keep_rate = float(kept) / float(len(rule_passing_by_key))
-        if kept == 0 or (len(rule_passing_by_key) >= 100 and keep_rate < min_keep_rate):
+        total_kept = len(_done_recs) + kept
+        total_eval = len(_done_recs) + len(rule_passing_by_key)
+        keep_rate = float(total_kept) / float(total_eval)
+        if total_kept == 0 or (total_eval >= 100 and keep_rate < min_keep_rate):
             raise RuntimeError(
-                f"stage_qe_mbr_filter kept only {kept}/{len(rule_passing_by_key)} "
-                f"({keep_rate:.1%} < min_keep_rate={min_keep_rate:.1%}); "
+                f"stage_qe_mbr_filter kept only {total_kept}/{total_eval} "
+                f"(new={kept}/{len(rule_passing_by_key)}, {keep_rate:.1%} < min_keep_rate={min_keep_rate:.1%}); "
                 "refusing to emit empty/collapsed MBR output!"
             )
 
@@ -2430,10 +2510,36 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
                 "refusing clean-only P15 training!"
             )
 
-    def sample_capped(pool: List[dict], k: int, max_repeat: int = 0) -> List[dict]:
+    def sample_capped(
+        pool: List[dict],
+        k: int,
+        max_repeat: int = 0,
+        group_key_fn: Optional[Callable[[dict], str]] = None,
+    ) -> List[dict]:
         if not pool or k <= 0:
             return []
         if max_repeat > 0:
+            if group_key_fn is not None:
+                by_id: Dict[str, List[dict]] = {}
+                for rec in pool:
+                    gid = group_key_fn(rec)
+                    by_id.setdefault(gid, []).append(rec)
+                for recs in by_id.values():
+                    rng.shuffle(recs)
+                cap_total = len(by_id) * max_repeat
+                if k > cap_total:
+                    raise ValueError(
+                        f"Requested k={k} noisy OCR samples exceeds len(by_id)={len(by_id)} * max_ocr_repeat={max_repeat}={cap_total}. "
+                        "Increase --min-ocr-pairs in prepare_corpora!"
+                    )
+                expanded: List[dict] = []
+                id_list = list(by_id.keys())
+                for rep in range(max_repeat):
+                    rng.shuffle(id_list)
+                    for gid in id_list:
+                        recs = by_id[gid]
+                        expanded.append(recs[rep % len(recs)])
+                return expanded[:k]
             cap_total = len(pool) * max_repeat
             if k > cap_total:
                 raise ValueError(
@@ -2456,7 +2562,12 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
 
     clean_chosen = sample_capped(clean_pool, n_clean)
     asr_chosen = sample_capped(asr_pool, n_asr)
-    ocr_chosen = sample_capped(ocr_pool, n_ocr, max_repeat=args.max_ocr_repeat)
+    ocr_chosen = sample_capped(
+        ocr_pool,
+        n_ocr,
+        max_repeat=args.max_ocr_repeat,
+        group_key_fn=lambda r: str(r.get("sample_id") or (r.get("noisy_src") or r.get("clean_src") or "").strip()),
+    )
 
     mixed: List[Dict[str, Any]] = []
     target_counts: Counter = Counter()
@@ -2609,8 +2720,10 @@ def export_p15_gguf_tiers_atomic(
         if use_local_stage and not force and not verify_artifact_sha256(imatrix_dat) and verify_artifact_sha256(drive_imatrix):
             atomic_copy_file(drive_imatrix, imatrix_dat, write_sha256=True)
         if force or not verify_artifact_sha256(imatrix_dat):
-            part_im = imatrix_dat + ".part"
+            part_im = os.path.join(work_dir, "p15_imatrix.part.gguf")
             exec_fn([resolve_bin("llama-imatrix"), "-m", f16_gguf, "-f", imatrix_calib_txt, "-o", part_im, "-ngl", "99"])
+            if not os.path.exists(part_im) and os.path.exists(part_im + ".gguf"):
+                part_im = part_im + ".gguf"
             with open(part_im, "r+b") as rwf:
                 rwf.flush()
                 os.fsync(rwf.fileno())
@@ -2864,37 +2977,52 @@ def _default_gguf_translate_batch(
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
 
-    proc = subprocess.Popen(
-        [
-            server_bin,
-            "-m",
-            gguf_path,
-            "-c",
-            "2048",
-            "-ngl",
-            str(ngl),
-            "-t",
-            str(threads),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    tmp_log = tempfile.NamedTemporaryFile(prefix="p15_llama_srv_", suffix=".log", delete=False)
+    err_log_path = tmp_log.name
+    tmp_log.close()
+    err_writer = open(err_log_path, "wb")
+    proc: Optional[subprocess.Popen[Any]] = None
     try:
+        proc = subprocess.Popen(
+            [
+                server_bin,
+                "-m",
+                gguf_path,
+                "-c",
+                "2048",
+                "-ngl",
+                str(ngl),
+                "-t",
+                str(threads),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=err_writer,
+        )
         health_url = f"http://127.0.0.1:{port}/health"
         deadline = time.time() + 120.0
         while time.time() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError("llama-server exited early during eval_ab_1p8b")
+                err_writer.flush()
+                try:
+                    with open(err_log_path, "rb") as rf:
+                        err_txt = rf.read().decode("utf-8", errors="ignore")
+                except OSError:
+                    err_txt = ""
+                raise RuntimeError(
+                    f"llama-server exited early during eval_ab_1p8b ({proc.returncode}): {err_txt[:600]}"
+                )
             try:
                 with urllib.request.urlopen(health_url, timeout=2.0) as r:
                     if r.status == 200:
                         break
             except Exception:
                 time.sleep(0.5)
+        else:
+            raise TimeoutError("Timed out waiting for llama-server /health during eval_ab_1p8b")
         outs: List[str] = []
         comp_url = f"http://127.0.0.1:{port}/completion"
         for user_msg in prompts:
@@ -2917,11 +3045,24 @@ def _default_gguf_translate_batch(
             outs.append(txt.strip())
         return outs
     finally:
-        proc.terminate()
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         try:
-            proc.wait(timeout=10)
-        except Exception:
-            proc.kill()
+            err_writer.close()
+        except OSError:
+            pass
+        try:
+            os.remove(err_log_path)
+        except OSError:
+            pass
 
 
 def stage_eval_ab_1p8b(
@@ -3127,6 +3268,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metricx-tokenizer", default=METRICX_TOKENIZER_ID)
     parser.add_argument("--metricx-batch-size", type=int, default=16)
     parser.add_argument("--max-metricx", type=float, default=3.0)
+    parser.add_argument("--max-ocr-metricx", type=float, default=None)
+    parser.add_argument("--min-ocr-mbr-unique-ids", type=int, default=2200)
+    parser.add_argument("--max-ocr-backfill-metricx", type=float, default=16.0)
+    parser.add_argument("--min-asr-mbr-rows", type=int, default=6000)
     parser.add_argument("--min-keep-rate", type=float, default=0.05)
 
     # Training & Export
