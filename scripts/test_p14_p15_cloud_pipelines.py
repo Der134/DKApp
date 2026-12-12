@@ -275,6 +275,58 @@ class TestDriveSyncResilience(unittest.TestCase):
             self.assertEqual(done2, set(range(56)))
             self.assertTrue(os.path.exists(hb))
 
+    def test_drive_sync_id_field_fsync_alias_and_flat_hf_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = os.path.join(tmp, "g4_records.jsonl")
+            with open(jpath, "wb") as wf:
+                wf.write((json.dumps({"sample_id": "s1", "val": 1}) + "\n").encode("utf-8"))
+                wf.write((json.dumps({"sample_id": "s2", "val": 2}) + "\n").encode("utf-8"))
+                wf.write((json.dumps({"sample_id": "s1", "val": 3}) + "\n").encode("utf-8"))
+                wf.write(b'{"sample_id": "broken')
+
+            recs, done = drive_sync.load_resumable_jsonl(jpath, id_field="sample_id")
+            self.assertEqual(done, {"s1", "s2"})
+            self.assertEqual({r["sample_id"]: r["val"] for r in recs}, {"s1": 3, "s2": 2})
+
+            wpath = os.path.join(tmp, "g4_writer.jsonl")
+            with drive_sync.ResumableDriveJsonlWriter(wpath, writer_id="g4", fsync_every_lines=25) as w:
+                self.assertEqual(w.flush_every_rows, 25)
+                for idx in range(26):
+                    w.write_record({"sample_id": f"x_{idx}"})
+                self.assertGreaterEqual(w.sync_count, 1)
+
+            # Verify flat-layout HF_HUB_CACHE eviction (no hub/ subdir, case-insensitive)
+            flat_hub = os.path.join(tmp, "hf_cache")
+            empty_home = os.path.join(tmp, "empty_home")
+            fake_user_hf = os.path.join(tmp, "user_home", ".cache", "huggingface")
+            os.makedirs(empty_home, exist_ok=True)
+            os.makedirs(fake_user_hf, exist_ok=True)
+            legacy_flat = os.path.join(flat_hub, "models--tencent--Hy-MT3-30B-A3B")
+            keep_flat = os.path.join(flat_hub, "models--Qwen--Qwen3.8-27B")
+            os.makedirs(legacy_flat, exist_ok=True)
+            os.makedirs(keep_flat, exist_ok=True)
+            with open(os.path.join(legacy_flat, "weights.bin"), "wb") as bf:
+                bf.write(b"a" * 2048)
+            with open(os.path.join(keep_flat, "weights.bin"), "wb") as bf:
+                bf.write(b"b" * 4096)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HF_HUB_CACHE": flat_hub,
+                        "HUGGINGFACE_HUB_CACHE": "",
+                        "HF_HOME": empty_home,
+                    },
+                ),
+                mock.patch("os.path.expanduser", return_value=fake_user_hf),
+                mock.patch.object(drive_sync, "print_disk_usage"),
+            ):
+                freed = drive_sync.evict_hf_model_cache("tencent/Hy-MT3-30B-A3B")
+            self.assertEqual(freed, 2048)
+            self.assertFalse(os.path.exists(legacy_flat))
+            self.assertTrue(os.path.isfile(os.path.join(keep_flat, "weights.bin")))
+
     def test_atomic_sha256_npz_shards_and_checkpoint_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             shard = os.path.join(tmp, "shard_0000.npz")

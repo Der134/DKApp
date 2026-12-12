@@ -530,17 +530,19 @@ def stage_train_lora(args: argparse.Namespace) -> None:
 
     processor = AutoProcessor.from_pretrained(args.xiaomi_model, trust_remote_code=True)
     try:
-        base_model = AutoModelForImageTextToText.from_pretrained(
+        base_model = p16.from_pretrained_with_dtype(
+            AutoModelForImageTextToText,
             args.xiaomi_model,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
             attn_implementation="sdpa",
             trust_remote_code=True,
         )
     except Exception:
-        base_model = AutoModelForImageTextToText.from_pretrained(
+        base_model = p16.from_pretrained_with_dtype(
+            AutoModelForImageTextToText,
             args.xiaomi_model,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
             trust_remote_code=True,
         )
@@ -741,9 +743,10 @@ def verify_hf_vs_gguf_parity(
         raise RuntimeError("No images available for 3-sample HF vs GGUF parity verification")
 
     processor = AutoProcessor.from_pretrained(merged_hf_dir, trust_remote_code=True)
-    hf_model = AutoModelForImageTextToText.from_pretrained(
+    hf_model = p16.from_pretrained_with_dtype(
+        AutoModelForImageTextToText,
         merged_hf_dir,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         device_map="auto",
         trust_remote_code=True,
     ).eval()

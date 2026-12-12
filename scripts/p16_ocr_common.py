@@ -1504,6 +1504,20 @@ def vllm_vision_chat_completion(
     return ds.strip_thinking_tags(str(content or ""))
 
 
+def from_pretrained_with_dtype(
+    cls_obj: Any,
+    model_id: str,
+    *,
+    dtype: Any,
+    **kwargs: Any,
+) -> Any:
+    """Prefer `dtype=` for transformers>=5.x, falling back to `torch_dtype=` on older versions."""
+    try:
+        return cls_obj.from_pretrained(model_id, dtype=dtype, **kwargs)
+    except TypeError:
+        return cls_obj.from_pretrained(model_id, torch_dtype=dtype, **kwargs)
+
+
 class TransformersVisionBatchRunner:
     """Fallback HF BF16 SDPA vision runner when G4 vLLM ViT hits FA2/PTX driver mismatch."""
 
@@ -1515,17 +1529,19 @@ class TransformersVisionBatchRunner:
         self.max_new_tokens = max_new_tokens
         self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
         try:
-            self.model = AutoModelForImageTextToText.from_pretrained(
+            self.model = from_pretrained_with_dtype(
+                AutoModelForImageTextToText,
                 model_id,
-                torch_dtype=torch.bfloat16,
+                dtype=torch.bfloat16,
                 device_map="auto",
                 attn_implementation="sdpa",
                 trust_remote_code=True,
             ).eval()
         except Exception:
-            self.model = AutoModelForImageTextToText.from_pretrained(
+            self.model = from_pretrained_with_dtype(
+                AutoModelForImageTextToText,
                 model_id,
-                torch_dtype=torch.bfloat16,
+                dtype=torch.bfloat16,
                 device_map="auto",
                 trust_remote_code=True,
             ).eval()

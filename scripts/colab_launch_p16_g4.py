@@ -83,6 +83,8 @@ def _resolve_hf_roots(extra_hf_roots: Sequence[str] = (), content_dir: str = "/c
         raw_roots = list(extra_hf_roots)
     else:
         raw_roots = [
+            os.environ.get("HF_HUB_CACHE") or "",
+            os.environ.get("HUGGINGFACE_HUB_CACHE") or "",
             os.environ.get("HF_HOME") or "",
             os.path.join(content_dir, "hf_cache"),
             os.path.expanduser("~/.cache/huggingface"),
@@ -136,18 +138,78 @@ def reclaim_non_p16_g4_disk_space(
     legacy_dir_names = {"models--" + m.replace("/", "--").lower() for m in NON_P16_LEGACY_MODELS_TO_EVICT}
     hf_roots = _resolve_hf_roots(extra_hf_roots, content_dir=content_dir)
 
+    model_container_dirs: List[str] = []
+    seen_containers = set()
     for root in hf_roots:
-        hub_dir = os.path.join(root, "hub")
-        if os.path.isdir(hub_dir):
-            for name in sorted(os.listdir(hub_dir)):
-                sub = os.path.join(hub_dir, name)
-                if os.path.isdir(sub) and name.lower() in legacy_dir_names:
-                    sz = _dir_size_bytes(sub)
-                    shutil.rmtree(sub, ignore_errors=True)
-                    freed_bytes += sz
-                    evicted_dirs.append(sub)
-                    print(f"[P16 DISK EVICT] Swept legacy HF model {sub} (~{sz / (1024**3):.2f} GiB)")
+        for cand_c in (os.path.join(root, "hub"), root):
+            abs_c = os.path.abspath(cand_c)
+            norm_c = os.path.normcase(abs_c)
+            if norm_c not in seen_containers:
+                seen_containers.add(norm_c)
+                model_container_dirs.append(abs_c)
+
+    seen_swept = set()
+    for cdir in model_container_dirs:
+        if not os.path.isdir(cdir):
+            continue
+        try:
+            names = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for name in names:
+            sub = os.path.join(cdir, name)
+            abs_sub = os.path.abspath(sub)
+            norm_sub = os.path.normcase(abs_sub)
+            if norm_sub in seen_swept:
+                continue
+            if os.path.isdir(abs_sub) and name.lower() in legacy_dir_names:
+                seen_swept.add(norm_sub)
+                sz = _dir_size_bytes(abs_sub)
+                shutil.rmtree(abs_sub, ignore_errors=True)
+                freed_bytes += sz
+                evicted_dirs.append(abs_sub)
+                print(f"[P16 DISK EVICT] Swept legacy HF model {abs_sub} (~{sz / (1024**3):.2f} GiB)")
+
+    seen_sub_caches = set()
+    for root in hf_roots:
         freed_bytes += _evict_hf_xet_caches([root], content_dir=content_dir)
+        for rel_cache in ("datasets", "downloads", os.path.join("hub", "downloads")):
+            sub_cache = os.path.abspath(os.path.join(root, rel_cache))
+            norm_sc = os.path.normcase(sub_cache)
+            if norm_sc in seen_sub_caches:
+                continue
+            if os.path.isdir(sub_cache):
+                seen_sub_caches.add(norm_sc)
+                sz = _dir_size_bytes(sub_cache)
+                shutil.rmtree(sub_cache, ignore_errors=True)
+                freed_bytes += sz
+                evicted_dirs.append(sub_cache)
+                print(f"[P16 DISK EVICT] Removed HF cache dir {sub_cache} (~{sz / (1024**3):.2f} GiB)")
+
+        if os.path.isdir(root):
+            incomp_count = 0
+            incomp_bytes = 0
+            for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+                for fn in filenames:
+                    if not fn.lower().endswith(".incomplete"):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    if not os.path.islink(fp):
+                        try:
+                            incomp_bytes += os.path.getsize(fp)
+                        except OSError:
+                            pass
+                        try:
+                            os.remove(fp)
+                            incomp_count += 1
+                        except OSError:
+                            pass
+            if incomp_count > 0:
+                freed_bytes += incomp_bytes
+                print(
+                    f"[P16 DISK EVICT] Removed {incomp_count} incomplete HF shards under {root} "
+                    f"(~{incomp_bytes / (1024**3):.2f} GiB)"
+                )
 
     cache_dirs = (
         list(extra_cache_dirs)
@@ -167,17 +229,53 @@ def reclaim_non_p16_g4_disk_space(
 
     # Compact audit of remaining heavy caches/dirs (never walks Google Drive FUSE mount)
     remaining_models: List[Dict[str, Any]] = []
-    for root in hf_roots:
-        hub_dir = os.path.join(root, "hub")
-        if os.path.isdir(hub_dir):
-            for name in sorted(os.listdir(hub_dir)):
-                if not name.startswith("models--"):
-                    continue
-                sub = os.path.join(hub_dir, name)
-                if os.path.isdir(sub):
-                    gib = _dir_size_bytes(sub) / float(1024**3)
-                    if gib >= 0.1:
-                        remaining_models.append({"path": sub, "gib": round(gib, 2)})
+    seen_rem_models = set()
+    for cdir in model_container_dirs:
+        if not os.path.isdir(cdir):
+            continue
+        try:
+            names = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for name in names:
+            if not name.lower().startswith("models--"):
+                continue
+            sub = os.path.abspath(os.path.join(cdir, name))
+            norm_sub = os.path.normcase(sub)
+            if norm_sub in seen_rem_models:
+                continue
+            if os.path.isdir(sub):
+                seen_rem_models.add(norm_sub)
+                gib = _dir_size_bytes(sub) / float(1024**3)
+                if gib >= 0.1:
+                    remaining_models.append({"path": sub, "gib": round(gib, 2)})
+
+    hf_cache_dir: Optional[str] = os.path.join(content_dir, "hf_cache")
+    if not os.path.isdir(hf_cache_dir):
+        hf_cache_dir = next((r for r in hf_roots if os.path.isdir(r)), None) if extra_hf_roots else None
+    hf_cache_breakdown: List[Dict[str, Any]] = []
+    if hf_cache_dir and os.path.isdir(hf_cache_dir):
+        try:
+            child_names = sorted(os.listdir(hf_cache_dir))
+        except OSError:
+            child_names = []
+        for cname in child_names:
+            cpath = os.path.join(hf_cache_dir, cname)
+            if os.path.islink(cpath):
+                continue
+            if os.path.isdir(cpath):
+                csz = _dir_size_bytes(cpath)
+            elif os.path.isfile(cpath):
+                try:
+                    csz = os.path.getsize(cpath)
+                except OSError:
+                    csz = 0
+            else:
+                csz = 0
+            gib = csz / float(1024**3)
+            if gib >= 0.5:
+                hf_cache_breakdown.append({"path": cpath, "gib": round(gib, 2)})
+        hf_cache_breakdown.sort(key=lambda d: d["gib"], reverse=True)
 
     heavy_content_dirs: List[Dict[str, Any]] = []
     if os.path.isdir(content_dir):
@@ -196,6 +294,7 @@ def reclaim_non_p16_g4_disk_space(
             {
                 "freed_gib": round(freed_bytes / float(1024**3), 2),
                 "remaining_hf_models": remaining_models,
+                "hf_cache_breakdown": hf_cache_breakdown,
                 "heavy_content_dirs": heavy_content_dirs,
             },
             ensure_ascii=False,
@@ -206,6 +305,7 @@ def reclaim_non_p16_g4_disk_space(
         "freed_bytes": freed_bytes,
         "evicted_dirs": evicted_dirs,
         "remaining_hf_models": remaining_models,
+        "hf_cache_breakdown": hf_cache_breakdown,
         "heavy_content_dirs": heavy_content_dirs,
     }
 

@@ -91,17 +91,19 @@ def stage_baseline_xiaomi(args: argparse.Namespace) -> None:
 
     processor = AutoProcessor.from_pretrained(args.xiaomi_model, trust_remote_code=True)
     try:
-        model = AutoModelForImageTextToText.from_pretrained(
+        model = p16.from_pretrained_with_dtype(
+            AutoModelForImageTextToText,
             args.xiaomi_model,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
             attn_implementation="sdpa",
             trust_remote_code=True,
         ).eval()
     except Exception:
-        model = AutoModelForImageTextToText.from_pretrained(
+        model = p16.from_pretrained_with_dtype(
+            AutoModelForImageTextToText,
             args.xiaomi_model,
-            torch_dtype=torch.bfloat16,
+            dtype=torch.bfloat16,
             device_map="auto",
             trust_remote_code=True,
         ).eval()
@@ -110,7 +112,7 @@ def stage_baseline_xiaomi(args: argparse.Namespace) -> None:
     ok = 0
     err = 0
     try:
-        with ds.ResumableDriveJsonlWriter(out_path, writer_id="g4", fsync_every_lines=25) as writer:
+        with ds.ResumableDriveJsonlWriter(out_path, writer_id="g4", flush_every_rows=25) as writer:
             for idx, item in enumerate(pending, start=1):
                 img_path = os.path.join(args.img_root, item["rel_path"])
                 try:
@@ -191,7 +193,7 @@ def _run_teacher_stage(args: argparse.Namespace, *, teacher_tag: str, model_id: 
     ok = 0
     err = 0
     with p16.VllmVisionOrTransformersSession(model_id, port=int(args.vllm_port), log_dir="/content") as sess:
-        with ds.ResumableDriveJsonlWriter(out_path, writer_id="g4", fsync_every_lines=25) as writer:
+        with ds.ResumableDriveJsonlWriter(out_path, writer_id="g4", flush_every_rows=25) as writer:
             if sess.backend == "vllm" and int(args.workers) > 1:
                 def _job(it: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str], Optional[str]]:
                     ip = os.path.join(args.img_root, it["rel_path"])

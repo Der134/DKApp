@@ -276,12 +276,17 @@ def load_resumable_jsonl(
     paths: str | Sequence[str],
     *,
     key_fn: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    id_field: Optional[str] = None,
     repair_primary: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Set[Any]]:
     """
     Loads valid JSON objects across one or more JSONL paths, repairing a truncated tail on the
     primary path if `repair_primary=True` and never crashing on corrupt trailing fragments.
     """
+    if key_fn is None and id_field:
+        field_name = str(id_field)
+        key_fn = lambda obj: obj.get(field_name)
+
     path_list = [paths] if isinstance(paths, str) else [p for p in paths if p]
     if repair_primary and path_list:
         repair_truncated_tail(path_list[0])
@@ -333,6 +338,7 @@ class ResumableDriveJsonlWriter:
         *,
         writer_id: Optional[str] = None,
         flush_every_rows: int = 50,
+        fsync_every_lines: Optional[int] = None,
         flush_every_sec: float = 30.0,
         heartbeat_path: Optional[str] = None,
         stage_name: str = "",
@@ -340,6 +346,8 @@ class ResumableDriveJsonlWriter:
     ) -> None:
         if writer_id:
             assert_single_writer_path(path, writer_id)
+        if fsync_every_lines is not None:
+            flush_every_rows = fsync_every_lines
         self.path = path
         self.writer_id = writer_id or ""
         self.flush_every_rows = max(1, int(flush_every_rows))
@@ -710,26 +718,78 @@ def print_disk_usage(tag: str = "DISK", path: str = "/content") -> None:
 
 def evict_hf_model_cache(model_id: str, hf_home: Optional[str] = None) -> int:
     """
-    Deletes a HuggingFace model snapshot cache (`HF_HOME/hub/models--org--repo`) cleanly
-    after a stage finishes to keep Colab local SSD well below ENOSPC.
+    Deletes a HuggingFace model snapshot cache (`<root>/hub/models--org--repo` or flat
+    `<root>/models--org--repo`) across all common HF cache roots to keep Colab local SSD
+    well below ENOSPC.
     """
     if not model_id or "/" not in model_id:
         return 0
-    root = hf_home or os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
-    hub_dir = os.path.join(root, "hub")
-    target_dir = os.path.join(hub_dir, "models--" + model_id.replace("/", "--"))
+    raw_roots = [
+        hf_home,
+        os.environ.get("HF_HUB_CACHE"),
+        os.environ.get("HUGGINGFACE_HUB_CACHE"),
+        os.environ.get("HF_HOME"),
+        "/content/hf_cache",
+        os.path.expanduser("~/.cache/huggingface"),
+    ]
+    roots: List[str] = []
+    seen_roots: Set[str] = set()
+    for r in raw_roots:
+        rs = (r or "").strip()
+        if not rs:
+            continue
+        abs_r = os.path.abspath(rs)
+        norm_r = os.path.normcase(abs_r)
+        if norm_r not in seen_roots:
+            seen_roots.add(norm_r)
+            roots.append(abs_r)
+
+    container_dirs: List[str] = []
+    seen_containers: Set[str] = set()
+    for root in roots:
+        for cand_container in (os.path.join(root, "hub"), root):
+            abs_c = os.path.abspath(cand_container)
+            norm_c = os.path.normcase(abs_c)
+            if norm_c not in seen_containers:
+                seen_containers.add(norm_c)
+                container_dirs.append(abs_c)
+
+    target_lower = ("models--" + model_id.replace("/", "--")).lower()
+    matched_dirs: List[str] = []
+    seen_targets: Set[str] = set()
+    for cdir in container_dirs:
+        if not os.path.isdir(cdir):
+            continue
+        try:
+            entries = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for name in entries:
+            if name.lower() != target_lower:
+                continue
+            sub = os.path.join(cdir, name)
+            if not os.path.isdir(sub):
+                continue
+            abs_sub = os.path.abspath(sub)
+            norm_sub = os.path.normcase(abs_sub)
+            if norm_sub not in seen_targets:
+                seen_targets.add(norm_sub)
+                matched_dirs.append(abs_sub)
+
     freed = 0
-    if os.path.isdir(target_dir):
-        for dirpath, _dnames, fnames in os.walk(target_dir):
+    for target_dir in matched_dirs:
+        dir_freed = 0
+        for dirpath, _dnames, fnames in os.walk(target_dir, followlinks=False):
             for fn in fnames:
                 fp = os.path.join(dirpath, fn)
                 if not os.path.islink(fp):
                     try:
-                        freed += os.path.getsize(fp)
+                        dir_freed += os.path.getsize(fp)
                     except OSError:
                         pass
         shutil.rmtree(target_dir, ignore_errors=True)
-        print(f"[CACHE EVICT] Removed {target_dir} (~{freed / (1024**3):.2f} GiB)")
+        freed += dir_freed
+        print(f"[CACHE EVICT] Removed {target_dir} (~{dir_freed / (1024**3):.2f} GiB)")
     print_disk_usage("DISK AFTER EVICT")
     return freed
 

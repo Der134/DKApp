@@ -474,6 +474,36 @@ def _pick_off_image_urls(code: str, images_val: Any) -> List[Tuple[str, str]]:
     return [(k, u) for _, k, u in found]
 
 
+def _is_danish_country_tags(countries: Any) -> bool:
+    if not countries:
+        return False
+    if isinstance(countries, str):
+        countries = [countries]
+    elif not isinstance(countries, (list, tuple, set)):
+        return False
+    return any(str(c).lower() in ("en:denmark", "da:danmark", "denmark") for c in countries)
+
+
+def _format_off_row(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    if not _is_danish_country_tags(row.get("countries_tags")):
+        return None
+    code = str(row.get("code") or "").strip()
+    img_urls = _pick_off_image_urls(code, row.get("images"))
+    if not img_urls:
+        return None
+    key, url = img_urls[0]
+    ing_da = _extract_off_lang_text(row.get("ingredients_text"), ("da", "main", "en"))
+    prod_name = _extract_off_lang_text(row.get("product_name"), ("da", "main", "en"))
+    return {
+        "code": code,
+        "image_key": key,
+        "url": url,
+        "ingredients_text_da": ing_da,
+        "product_name": prod_name,
+        "lang": str(row.get("lang") or ""),
+    }
+
+
 def iter_openfoodfacts_danish_records(
     parquet_source: Any = None,
     *,
@@ -483,11 +513,19 @@ def iter_openfoodfacts_danish_records(
     parquet_file_factory: Optional[Callable[[Any], Any]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """
-    Streams ONLY pruned required columns row-group/batch-by-batch from OpenFoodFacts `food.parquet`
-    using PyArrow `ParquetFile.iter_batches(columns=selected_cols)`. NEVER loads full table columns!
+    Streams ONLY pruned required columns row-group/batch-by-batch from OpenFoodFacts `food.parquet`.
+    Uses two-stage row-group filtering when `num_row_groups` + `read_row_group` are available (reading
+    only `countries_tags` first and calling `.take(dk_indices)` on remaining pruned columns only for
+    row groups with Danish rows), falling back to `iter_batches(columns=selected_cols)`.
     """
     if parquet_file_factory is None:
         import pyarrow.parquet as pq  # type: ignore
+
+        def _open_pq_file(target: Any, **kw: Any) -> Any:
+            try:
+                return pq.ParquetFile(target, pre_buffer=True, buffer_size=16 * 1024 * 1024, **kw)
+            except TypeError:
+                return pq.ParquetFile(target, **kw)
 
         def _default_factory(src: Any) -> Any:
             if src is None or (isinstance(src, str) and src.startswith("hf://")):
@@ -496,16 +534,16 @@ def iter_openfoodfacts_danish_records(
                 fs = HfFileSystem()
                 if isinstance(src, str) and src.startswith("hf://"):
                     rel = src[len("hf://") :]
-                    return pq.ParquetFile(rel, filesystem=fs)
+                    return _open_pq_file(rel, filesystem=fs)
                 # Prefer direct parquet food/0000.parquet if food.parquet root missing
                 try:
-                    return pq.ParquetFile("datasets/openfoodfacts/product-database/food.parquet", filesystem=fs)
+                    return _open_pq_file("datasets/openfoodfacts/product-database/food.parquet", filesystem=fs)
                 except Exception:
-                    return pq.ParquetFile(
+                    return _open_pq_file(
                         "datasets/openfoodfacts/product-database/refs/convert/parquet/default/food/0000.parquet",
                         filesystem=fs,
                     )
-            return pq.ParquetFile(src)
+            return _open_pq_file(src)
 
         parquet_file_factory = _default_factory
 
@@ -517,30 +555,60 @@ def iter_openfoodfacts_danish_records(
             f"OpenFoodFacts Parquet schema missing essential columns; projected={selected_cols}, available={schema_names}"
         )
 
+    num_rgs_raw = getattr(pf, "num_row_groups", None)
+    read_rg_fn = getattr(pf, "read_row_group", None)
+    use_two_stage_rg = (
+        isinstance(num_rgs_raw, int) and not isinstance(num_rgs_raw, bool) and num_rgs_raw >= 0 and callable(read_rg_fn)
+    )
+
     emitted = 0
+    if use_two_stage_rg:
+        total_rgs = int(num_rgs_raw)
+        t0 = time.monotonic()
+        last_log = t0
+        scanned_rows = 0
+        for rg_idx in range(total_rgs):
+            tag_tbl = read_rg_fn(rg_idx, columns=["countries_tags"])
+            if hasattr(tag_tbl, "column"):
+                countries_list = tag_tbl.column("countries_tags").to_pylist()
+            else:
+                countries_list = [r.get("countries_tags") for r in tag_tbl.to_pylist()]
+            scanned_rows += len(countries_list)
+            dk_indices = [idx for idx, c_val in enumerate(countries_list) if _is_danish_country_tags(c_val)]
+            if dk_indices:
+                dk_tbl = read_rg_fn(rg_idx, columns=selected_cols)
+                dk_rows = dk_tbl.take(dk_indices).to_pylist()
+                for row in dk_rows:
+                    rec = _format_off_row(row)
+                    if rec is None:
+                        continue
+                    yield rec
+                    emitted += 1
+                    if max_candidates > 0 and emitted >= max_candidates:
+                        now = time.monotonic()
+                        print(
+                            f"[P16 PREP OFF SCAN] rg={rg_idx + 1}/{total_rgs} scanned={scanned_rows} "
+                            f"dk_cands={emitted} elapsed={now - t0:.1f}s",
+                            flush=True,
+                        )
+                        return
+            now = time.monotonic()
+            if (rg_idx + 1) % 15 == 0 or (now - last_log) >= 10.0 or (rg_idx + 1) == total_rgs:
+                print(
+                    f"[P16 PREP OFF SCAN] rg={rg_idx + 1}/{total_rgs} scanned={scanned_rows} "
+                    f"dk_cands={emitted} elapsed={now - t0:.1f}s",
+                    flush=True,
+                )
+                last_log = now
+        return
+
     for batch in pf.iter_batches(batch_size=int(batch_size), columns=selected_cols):
         rows = batch.to_pylist()
         for row in rows:
-            countries = row.get("countries_tags") or []
-            if isinstance(countries, str):
-                countries = [countries]
-            if not any(str(c).lower() in ("en:denmark", "da:danmark", "denmark") for c in countries):
+            rec = _format_off_row(row)
+            if rec is None:
                 continue
-            code = str(row.get("code") or "").strip()
-            img_urls = _pick_off_image_urls(code, row.get("images"))
-            if not img_urls:
-                continue
-            key, url = img_urls[0]
-            ing_da = _extract_off_lang_text(row.get("ingredients_text"), ("da", "main", "en"))
-            prod_name = _extract_off_lang_text(row.get("product_name"), ("da", "main", "en"))
-            yield {
-                "code": code,
-                "image_key": key,
-                "url": url,
-                "ingredients_text_da": ing_da,
-                "product_name": prod_name,
-                "lang": str(row.get("lang") or ""),
-            }
+            yield rec
             emitted += 1
             if max_candidates > 0 and emitted >= max_candidates:
                 return
@@ -856,7 +924,7 @@ def fetch_wikimedia_candidates(
     search_queries: Sequence[str] = (),
     max_per_source: int = 180,
     max_depth: int = 2,
-    max_subcats: int = 80,
+    max_subcats: int = 36,
     api_get_json_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
@@ -911,8 +979,12 @@ def fetch_wikimedia_candidates(
                 visited_cats.add(norm_k)
                 queue.append((clean_cat.strip(), 0))
 
+    cand_cap = max(int(max_per_source) * 6, 1400)
+    visited_count = 0
     while queue:
         cat, depth = queue.pop(0)
+        if depth > 0 and len(candidates) >= cand_cap:
+            break
         _query_images(
             {
                 "action": "query",
@@ -927,7 +999,13 @@ def fetch_wikimedia_candidates(
             },
             f"wikimedia:{cat}",
         )
-        if depth < max_depth and len(visited_cats) < max_subcats:
+        visited_count += 1
+        if visited_count % 5 == 0 or not queue:
+            print(
+                f"[P16 PREP WIKI API] visited={visited_count} queue={len(queue)} cands={len(candidates)}",
+                flush=True,
+            )
+        if depth < max_depth and len(visited_cats) < max_subcats and len(candidates) < cand_cap:
             sub_data = _call_api(
                 {
                     "action": "query",
@@ -1548,18 +1626,51 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
         synth_target = min(args.synth_target, max(10, args.limit // 2)) if args.limit > 0 else args.synth_target
         replay_target = min(args.replay_target, max(10, args.limit // 3)) if args.limit > 0 else args.replay_target
 
-        print("[P16 PREP] Streaming OpenFoodFacts Danish records & fetching Wikimedia photo candidates ...", flush=True)
-        off_cands = list(
-            iter_openfoodfacts_danish_records(
-                args.off_parquet or OFF_DATASET_PARQUET_URL,
-                max_candidates=max(off_target * 3, 600),
+        cands_cache_path = os.path.join(args.work_dir, "p16_stage0_candidates_cache.json")
+        off_cands: Optional[List[Dict[str, Any]]] = None
+        wiki_da_cands: Optional[List[Dict[str, Any]]] = None
+        if os.path.isfile(cands_cache_path):
+            try:
+                with open(cands_cache_path, "r", encoding="utf-8") as rf:
+                    cached_obj = json.load(rf)
+                if (
+                    isinstance(cached_obj, dict)
+                    and isinstance(cached_obj.get("off_cands"), list)
+                    and len(cached_obj["off_cands"]) > 0
+                    and isinstance(cached_obj.get("wiki_da_cands"), list)
+                ):
+                    off_cands = cached_obj["off_cands"]
+                    wiki_da_cands = cached_obj["wiki_da_cands"]
+                    print(
+                        f"[P16 PREP] Reused cached Stage 0 candidates from {cands_cache_path}: "
+                        f"off={len(off_cands)} wikimedia={len(wiki_da_cands)}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[P16 PREP WARN] Ignoring invalid candidate cache ({exc}); re-scanning.", flush=True)
+
+        if off_cands is None or wiki_da_cands is None:
+            print("[P16 PREP] Streaming OpenFoodFacts Danish records & fetching Wikimedia photo candidates ...", flush=True)
+            off_max_cands = min(max(int(off_target * 1.6), 600), 5600)
+            off_cands = list(
+                iter_openfoodfacts_danish_records(
+                    args.off_parquet or OFF_DATASET_PARQUET_URL,
+                    max_candidates=off_max_cands,
+                )
             )
-        )
-        wiki_da_cands = fetch_wikimedia_candidates(
-            categories=WIKIMEDIA_CATEGORIES_DA,
-            max_per_source=max(120, wiki_target // len(WIKIMEDIA_CATEGORIES_DA) + 80),
-        )
-        print(f"[P16 PREP] Discovered candidates: off={len(off_cands)} wikimedia={len(wiki_da_cands)}", flush=True)
+            wiki_da_cands = fetch_wikimedia_candidates(
+                categories=WIKIMEDIA_CATEGORIES_DA,
+                max_per_source=max(120, wiki_target // len(WIKIMEDIA_CATEGORIES_DA) + 80),
+            )
+            print(f"[P16 PREP] Discovered candidates: off={len(off_cands)} wikimedia={len(wiki_da_cands)}", flush=True)
+            if off_cands or wiki_da_cands:
+                os.makedirs(args.work_dir, exist_ok=True)
+                ds.atomic_write_json(
+                    cands_cache_path,
+                    {"off_cands": off_cands, "wiki_da_cands": wiki_da_cands},
+                    write_sha256=False,
+                    indent=2,
+                )
 
         real_tar_entries = []
         synth_tar_entries = []
@@ -1594,7 +1705,19 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
         ext_eval_off_budget = 6
         ext_eval_wiki_budget = 6
         off_kept = 0
+        off_tried = 0
+        off_dl_t0 = time.monotonic()
+        off_last_log = off_dl_t0
         for cand, raw_b in _iter_bounded_downloads(off_cands, _dl_off, max_workers=12, window_size=24):
+            off_tried += 1
+            now_dl = time.monotonic()
+            if (now_dl - off_last_log) >= 15.0:
+                print(
+                    f"[P16 PREP OFF] tried={off_tried}/{len(off_cands)} kept={off_kept}/{off_target} "
+                    f"elapsed={now_dl - off_dl_t0:.1f}s",
+                    flush=True,
+                )
+                off_last_log = now_dl
             if off_kept >= off_target and ext_eval_off_budget <= 0:
                 break
             if not raw_b:
@@ -1651,12 +1774,30 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                 }
             )
             off_kept += 1
-            if off_kept % 100 == 0 or off_kept == off_target:
-                print(f"[P16 PREP OFF] kept={off_kept}/{off_target}", flush=True)
+            now_dl = time.monotonic()
+            if off_kept % 50 == 0 or off_kept == off_target or (now_dl - off_last_log) >= 15.0:
+                print(
+                    f"[P16 PREP OFF] kept={off_kept}/{off_target} tried={off_tried}/{len(off_cands)} "
+                    f"elapsed={now_dl - off_dl_t0:.1f}s",
+                    flush=True,
+                )
+                off_last_log = now_dl
 
         wiki_kept = 0
+        wiki_tried = 0
         wiki_consec_failures = 0
+        wiki_dl_t0 = time.monotonic()
+        wiki_last_log = wiki_dl_t0
         for cand, raw_b in _iter_bounded_downloads(wiki_da_cands, _dl_wiki, max_workers=2, window_size=4):
+            wiki_tried += 1
+            now_w = time.monotonic()
+            if (now_w - wiki_last_log) >= 15.0:
+                print(
+                    f"[P16 PREP WIKI] tried={wiki_tried}/{len(wiki_da_cands)} kept={wiki_kept}/{wiki_target} "
+                    f"elapsed={now_w - wiki_dl_t0:.1f}s",
+                    flush=True,
+                )
+                wiki_last_log = now_w
             if wiki_kept >= wiki_target and ext_eval_wiki_budget <= 0:
                 break
             if not raw_b:
@@ -1722,8 +1863,14 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                 }
             )
             wiki_kept += 1
-            if wiki_kept % 100 == 0 or wiki_kept == wiki_target:
-                print(f"[P16 PREP WIKI] kept={wiki_kept}/{wiki_target}", flush=True)
+            now_w = time.monotonic()
+            if wiki_kept % 50 == 0 or wiki_kept == wiki_target or (now_w - wiki_last_log) >= 15.0:
+                print(
+                    f"[P16 PREP WIKI] kept={wiki_kept}/{wiki_target} tried={wiki_tried}/{len(wiki_da_cands)} "
+                    f"elapsed={now_w - wiki_dl_t0:.1f}s",
+                    flush=True,
+                )
+                wiki_last_log = now_w
 
         # Add 2 EN/ZH anti-regression eval images (CORD receipt + clean ZH doc/menu)
         cord_iter = iter_cord_replay_images(limit=replay_target + 10)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import email.message
+import inspect
 import io
 import json
 import os
@@ -1405,6 +1406,239 @@ class P16OcrPipelineTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(keep_qwen, "blob.bin")))
             self.assertTrue(os.path.isfile(os.path.join(keep_xiaomi, "blob.bin")))
             self.assertGreater(rep["freed_bytes"], 0)
+
+    def test_flat_hf_cache_eviction_breakdown_and_preserved_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hf_cache = os.path.join(tmp, "hf_cache")
+            hub_cache = os.path.join(tmp, "custom_hub_cache")
+            fake_home_hf = os.path.join(tmp, "home", ".cache", "huggingface")
+            os.makedirs(fake_home_hf, exist_ok=True)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HF_HUB_CACHE": hub_cache,
+                        "HUGGINGFACE_HUB_CACHE": "",
+                        "HF_HOME": hf_cache,
+                    },
+                ),
+                mock.patch("os.path.expanduser", return_value=fake_home_hf),
+            ):
+                roots = colab_launch_p16_g4._resolve_hf_roots(content_dir=tmp)
+            self.assertIn(os.path.abspath(hub_cache), roots)
+            self.assertIn(os.path.abspath(hf_cache), roots)
+
+            # Create flat-layout directories directly inside hf_cache (NO hub/ subdir)
+            legacy_30b = os.path.join(hf_cache, "models--tencent--Hy-MT3-30B-A3B")
+            legacy_ds = os.path.join(hf_cache, "datasets", "openfoodfacts")
+            legacy_dl = os.path.join(hf_cache, "downloads")
+            keep_qwen = os.path.join(hf_cache, "models--Qwen--Qwen3.8-27B")
+            keep_gemma = os.path.join(hf_cache, "models--google--gemma-4-31B-it")
+            keep_xiaomi = os.path.join(hf_cache, "models--xiaomi-research--Xiaomi-OCR-0")
+            for d in (legacy_30b, legacy_ds, legacy_dl, keep_qwen, keep_gemma, keep_xiaomi):
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "data.bin"), "wb") as bf:
+                    bf.write(b"z" * 4096)
+            incomp = os.path.join(keep_qwen, "blobs", "abc.incomplete")
+            os.makedirs(os.path.dirname(incomp), exist_ok=True)
+            with open(incomp, "wb") as bf:
+                bf.write(b"p" * 1024)
+
+            fake_ds = types.SimpleNamespace(
+                evict_hf_model_cache=lambda _m: 0,
+                print_disk_usage=lambda _tag="DISK": None,
+            )
+            rep = colab_launch_p16_g4.reclaim_non_p16_g4_disk_space(
+                fake_ds,
+                extra_hf_roots=(hf_cache,),
+                extra_cache_dirs=(os.path.join(tmp, "none"),),
+                content_dir=tmp,
+            )
+            self.assertFalse(os.path.exists(legacy_30b))
+            self.assertFalse(os.path.exists(os.path.join(hf_cache, "datasets")))
+            self.assertFalse(os.path.exists(legacy_dl))
+            self.assertFalse(os.path.exists(incomp))
+            self.assertTrue(os.path.isfile(os.path.join(keep_qwen, "data.bin")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_gemma, "data.bin")))
+            self.assertTrue(os.path.isfile(os.path.join(keep_xiaomi, "data.bin")))
+            self.assertGreaterEqual(rep["freed_bytes"], 3 * 4096 + 1024)
+
+            # Verify audit lists flat-layout remaining_hf_models and >=0.5 GiB hf_cache_breakdown
+            gib_bytes = 1024**3
+            size_map = {
+                os.path.normcase(os.path.abspath(keep_qwen)): int(1.2 * gib_bytes),
+                os.path.normcase(os.path.abspath(keep_gemma)): int(0.6 * gib_bytes),
+                os.path.normcase(os.path.abspath(keep_xiaomi)): int(0.2 * gib_bytes),
+            }
+            with mock.patch.object(
+                colab_launch_p16_g4,
+                "_dir_size_bytes",
+                side_effect=lambda p, **_kw: size_map.get(os.path.normcase(os.path.abspath(p)), 0),
+            ):
+                rep2 = colab_launch_p16_g4.reclaim_non_p16_g4_disk_space(
+                    fake_ds,
+                    extra_hf_roots=(hf_cache,),
+                    extra_cache_dirs=(os.path.join(tmp, "none"),),
+                    content_dir=tmp,
+                )
+            rem_paths = {os.path.basename(x["path"]) for x in rep2["remaining_hf_models"]}
+            self.assertEqual(
+                rem_paths,
+                {
+                    "models--Qwen--Qwen3.8-27B",
+                    "models--google--gemma-4-31B-it",
+                    "models--xiaomi-research--Xiaomi-OCR-0",
+                },
+            )
+            bd = rep2["hf_cache_breakdown"]
+            self.assertEqual([os.path.basename(x["path"]) for x in bd], ["models--Qwen--Qwen3.8-27B", "models--google--gemma-4-31B-it"])
+
+    def test_openfoodfacts_two_stage_row_group_take_skips_non_danish_images(self) -> None:
+        rg_reads: List[tuple] = []
+        take_calls: List[tuple] = []
+
+        class _FakeCol:
+            def __init__(self, vals: List[Any]) -> None:
+                self._vals = vals
+
+            def to_pylist(self) -> List[Any]:
+                return list(self._vals)
+
+        class _FakeTable:
+            def __init__(self, rg_idx: int, rows: List[Dict[str, Any]], cols: List[str]) -> None:
+                self._rg_idx = rg_idx
+                self._rows = [{c: r.get(c) for c in cols} for r in rows]
+
+            def column(self, name: str) -> _FakeCol:
+                return _FakeCol([r.get(name) for r in self._rows])
+
+            def take(self, indices: Sequence[int]) -> "_FakeTable":
+                take_calls.append((self._rg_idx, list(indices)))
+                picked = [self._rows[i] for i in indices]
+                tbl = _FakeTable(self._rg_idx, picked, list(self._rows[0].keys()) if self._rows else [])
+                tbl._rows = picked
+                return tbl
+
+            def to_pylist(self) -> List[Dict[str, Any]]:
+                return list(self._rows)
+
+        class _FakeSchema:
+            names = [*p16_prep.OFF_REQUIRED_COLUMNS, "nutriments"]
+
+        rg_data = [
+            [
+                {"code": "1001", "countries_tags": ["en:france"], "images": [{"key": "front", "rev": 1}], "ingredients_text": [], "product_name": [], "lang": "fr"},
+                {"code": "1002", "countries_tags": ["en:germany"], "images": [{"key": "front", "rev": 1}], "ingredients_text": [], "product_name": [], "lang": "de"},
+                {"code": "1003", "countries_tags": None, "images": None, "ingredients_text": [], "product_name": [], "lang": ""},
+            ],
+            [
+                {"code": "2001", "countries_tags": ["en:france"], "images": [{"key": "front", "rev": 1}], "ingredients_text": [], "product_name": [], "lang": "fr"},
+                {"code": "5700000000001", "countries_tags": ["en:denmark"], "images": [{"key": "ingredients_da", "rev": 3}], "ingredients_text": [{"lang": "da", "text": "Rugmel"}], "product_name": [{"lang": "da", "text": "Brød 1"}], "lang": "da"},
+                {"code": "2003", "countries_tags": ["en:spain"], "images": [{"key": "front", "rev": 1}], "ingredients_text": [], "product_name": [], "lang": "es"},
+                {"code": "5700000000002", "countries_tags": ["da:danmark"], "images": [{"key": "front_da", "rev": 4}], "ingredients_text": [{"lang": "da", "text": "Mælk"}], "product_name": [{"lang": "da", "text": "Mælk 2"}], "lang": "da"},
+            ],
+            [
+                {"code": "3001", "countries_tags": ["en:sweden"], "images": [{"key": "front", "rev": 1}], "ingredients_text": [], "product_name": [], "lang": "sv"},
+                {"code": "3002", "countries_tags": ["en:sweden"], "images": [{"key": "front", "rev": 2}], "ingredients_text": [], "product_name": [], "lang": "sv"},
+            ],
+        ]
+
+        class _FakeRgParquetFile:
+            schema_arrow = _FakeSchema()
+            num_row_groups = len(rg_data)
+
+            def read_row_group(self, rg_idx: int, columns: Optional[Sequence[str]] = None) -> _FakeTable:
+                cols = list(columns or [])
+                rg_reads.append((rg_idx, cols))
+                return _FakeTable(rg_idx, rg_data[rg_idx], cols)
+
+            def iter_batches(self, **_kw: Any) -> Any:
+                raise AssertionError("iter_batches should not be called when read_row_group two-stage filtering is active")
+
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf):
+            records = list(
+                p16_prep.iter_openfoodfacts_danish_records(
+                    "mock://food.parquet",
+                    parquet_file_factory=lambda _src: _FakeRgParquetFile(),
+                )
+            )
+        self.assertEqual([r["code"] for r in records], ["5700000000001", "5700000000002"])
+        # RG 0 and RG 2 MUST ONLY read ["countries_tags"] and NEVER touch "images"
+        self.assertEqual([cols for idx, cols in rg_reads if idx == 0], [["countries_tags"]])
+        self.assertEqual([cols for idx, cols in rg_reads if idx == 2], [["countries_tags"]])
+        # RG 1 reads countries_tags first, then pruned cols + .take([1, 3])
+        self.assertEqual(
+            [cols for idx, cols in rg_reads if idx == 1],
+            [["countries_tags"], list(p16_prep.OFF_REQUIRED_COLUMNS)],
+        )
+        self.assertEqual(take_calls, [(1, [1, 3])])
+        self.assertIn("[P16 PREP OFF SCAN] rg=3/3 scanned=9 dk_cands=2", out_buf.getvalue())
+
+    def test_p16_dtype_helper_wikimedia_cap_and_no_legacy_calls(self) -> None:
+        class _V5Model:
+            @classmethod
+            def from_pretrained(cls, mid: str, **kw: Any) -> Any:
+                if "torch_dtype" in kw:
+                    raise TypeError("torch_dtype unsupported")
+                return ("v5", mid, kw)
+
+        class _LegacyModel:
+            @classmethod
+            def from_pretrained(cls, mid: str, **kw: Any) -> Any:
+                if "dtype" in kw:
+                    raise TypeError("dtype unsupported")
+                return ("legacy", mid, kw)
+
+        r1 = p16.from_pretrained_with_dtype(_V5Model, "m1", dtype="bf16", trust_remote_code=True)
+        self.assertEqual(r1, ("v5", "m1", {"dtype": "bf16", "trust_remote_code": True}))
+        r2 = p16.from_pretrained_with_dtype(_LegacyModel, "m2", dtype="bf16", trust_remote_code=True)
+        self.assertEqual(r2, ("legacy", "m2", {"torch_dtype": "bf16", "trust_remote_code": True}))
+
+        # Verify Wikimedia default max_subcats == 36 & candidate cap halts subcat expansion early
+        sig = inspect.signature(p16_prep.fetch_wikimedia_candidates)
+        self.assertEqual(sig.parameters["max_subcats"].default, 36)
+
+        subcat_queried: List[str] = []
+
+        def _cap_api(params: Dict[str, Any]) -> Dict[str, Any]:
+            if params.get("list") == "categorymembers" and params.get("cmtype") == "subcat":
+                subcat_queried.append(str(params.get("cmtitle")))
+                return {"query": {"categorymembers": [{"title": "Category:Sub_should_not_crawl"}]}}
+            gcm = str(params.get("gcmtitle") or "")
+            if gcm == "Category:Movia":
+                # Emit 1400 unique candidates >= cand_cap (max(10*6, 1400)) on depth 0
+                pages = {
+                    str(i): {
+                        "title": f"File:Sign_{i:04d}.jpg",
+                        "imageinfo": [
+                            {"thumburl": f"https://upload.wikimedia.org/x/Sign_{i:04d}.jpg", "mime": "image/jpeg", "width": 800, "height": 600}
+                        ],
+                    }
+                    for i in range(1400)
+                }
+                return {"query": {"pages": pages}}
+            subcat_queried.append(gcm)
+            return {"query": {"pages": {}}}
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            capped = p16_prep.fetch_wikimedia_candidates(
+                categories=("Movia",),
+                max_per_source=10,
+                max_depth=2,
+                api_get_json_fn=_cap_api,
+            )
+        self.assertEqual(len(capped), 1400)
+        self.assertEqual(subcat_queried, [])
+        self.assertIn("[P16 PREP WIKI API]", buf.getvalue())
+
+        # Verify no bare AutoModelForImageTextToText.from_pretrained or fsync_every_lines= remains
+        for fname in ("p16_ocr_common.py", "p16_g4_label_and_curate.py", "p16_g4_train_export_eval.py"):
+            with open(os.path.join(SCRIPT_DIR, fname), "r", encoding="utf-8") as rf:
+                src = rf.read()
+            self.assertNotIn("AutoModelForImageTextToText.from_pretrained", src, msg=fname)
+            self.assertNotIn("fsync_every_lines", src, msg=fname)
 
 
 if __name__ == "__main__":
