@@ -33,6 +33,7 @@ import com.dkapp.audio.MicAudioCapturer
 import com.dkapp.audio.OutputRoute
 import com.dkapp.audio.PcmRingBuffer
 import com.dkapp.audio.PlaybackAudioCapturer
+import com.dkapp.audio.VoiceprintAudioTrimmer
 import com.dkapp.audio.WavAudioLoader
 import com.dkapp.data.db.AudioSources
 import com.dkapp.data.db.GlossaryTermEntity
@@ -287,7 +288,11 @@ class DailySessionCoordinator(
     private val playbackGeneration = AtomicLong(0L)
     private val vadEpochArchiveSample = AtomicLong(0L)
     private val lastKeywordAlertAtMs = AtomicLong(0L)
-    private val onlineSpeakerTracker = SpeakerClusteringEngine.OnlineTracker(similarityThreshold = 0.62f)
+    private val onlineSpeakerTracker = SpeakerClusteringEngine.OnlineTracker(
+        similarityThreshold = SpeakerClusteringEngine.DEFAULT_ONLINE_ATTACH_THRESHOLD,
+        probationAttachThreshold = SpeakerClusteringEngine.DEFAULT_PROBATION_ATTACH_THRESHOLD,
+        probationConfirmCount = SpeakerClusteringEngine.DEFAULT_PROBATION_CONFIRM_COUNT
+    )
 
     @Volatile
     private var sessionExtraGlossary: List<GlossaryEntry> = emptyList()
@@ -931,7 +936,8 @@ class DailySessionCoordinator(
                         utteranceId = it.id,
                         seqIndex = it.seqIndex,
                         currentClusterId = it.speakerClusterId,
-                        embedding = SpeakerClusteringEngine.bytesToFloatArray(it.embeddingBlob)
+                        embedding = SpeakerClusteringEngine.bytesToFloatArray(it.embeddingBlob),
+                        durationMs = (it.endMs - it.startMs).coerceAtLeast(0L)
                     )
                 }
             )
@@ -1898,14 +1904,23 @@ class DailySessionCoordinator(
                     val needCampp = stSnapshot.isMeetingUpgraded ||
                         (activeSrcSnapshot == AudioSources.CALL_SPEAKER && selfVec != null)
                     if (needCampp && camppReady.get()) {
-                        val spkRes = runCatching {
-                            deps.camppEngine.extractEmbedding(spkDir, audioForAsr, 16_000, numThreads = 2)
-                        }.getOrNull()
+                        // P13: 绕过 GTCRN 降噪直喂原始未降噪语音，并经 20ms 帧能量剥离首尾静音且过滤 <1.25s 短句
+                        val trimmed = VoiceprintAudioTrimmer.trimLeadingTrailingSilence(
+                            samples = seg.samples,
+                            sampleRate = 16_000
+                        )
+                        val spkRes = if (trimmed.eligibleForVoiceprint) {
+                            runCatching {
+                                deps.camppEngine.extractEmbedding(spkDir, trimmed.samples, 16_000, numThreads = 2)
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
                         val vec = spkRes?.embedding
                         val normVec = vec?.let { SpeakerClusteringEngine.l2Normalize(it) }
                         if (activeSrcSnapshot == AudioSources.CALL_SPEAKER && selfVec != null && normVec != null) {
                             val selfSim = SpeakerClusteringEngine.dotNormalized(normVec, selfVec)
-                            if (selfSim >= 0.72f) {
+                            if (selfSim >= 0.56f) {
                                 matchedSelfVoice = true
                                 clusterId = "SELF"
                                 embBlob = SpeakerClusteringEngine.floatArrayToBytes(vec)
@@ -1924,9 +1939,13 @@ class DailySessionCoordinator(
                             }
                         }
                         if (!matchedSelfVoice && stSnapshot.isMeetingUpgraded) {
-                            val assign = onlineSpeakerTracker.assign(vec)
+                            val assign = onlineSpeakerTracker.assign(vec, durationMs = trimmed.netSpeechMs)
                             clusterId = assign.clusterId
-                            embBlob = vec?.let { SpeakerClusteringEngine.floatArrayToBytes(it) }
+                            embBlob = if (trimmed.eligibleForVoiceprint && vec != null) {
+                                SpeakerClusteringEngine.floatArrayToBytes(vec)
+                            } else {
+                                null
+                            }
                             if (assign.isNewCluster || clusterId !in _uiState.value.speakers) {
                                 deps.repository.upsertSpeaker(
                                     SpeakerEntity(
@@ -2724,9 +2743,17 @@ class DailySessionCoordinator(
                     return@launch
                 }
 
+                val trimmedSelf = VoiceprintAudioTrimmer.trimLeadingTrailingSilence(pcm, sampleRate = 16_000)
+                if (!trimmedSelf.eligibleForVoiceprint) {
+                    _uiState.update {
+                        it.copy(isEnrollingSelfVoice = false, selfVoiceEnrollStatus = "净人声不足 1.25 秒，请连续自然朗读重试")
+                    }
+                    return@launch
+                }
+
                 val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
                 deps.camppEngine.load(spkDir, numThreads = 2)
-                val embRes = deps.camppEngine.extractEmbedding(spkDir, pcm, 16_000, numThreads = 2)
+                val embRes = deps.camppEngine.extractEmbedding(spkDir, trimmedSelf.samples, 16_000, numThreads = 2)
                 val rawVec = embRes.embedding
                 if (rawVec == null || rawVec.isEmpty()) {
                     _uiState.update {

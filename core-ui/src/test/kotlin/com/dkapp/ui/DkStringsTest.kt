@@ -58,6 +58,8 @@ class DkStringsTest {
         assertTrue(DkStringsEn.captureBlockMicSilenced.isNotBlank())
         assertTrue(DkStringsZh.captureBlockMediaProtected.isNotBlank())
         assertTrue(DkStringsEn.captureBlockMediaProtected.isNotBlank())
+        assertTrue(DkStringsZh.reviewReclusterDialogTitle.isNotBlank())
+        assertTrue(DkStringsEn.reviewReclusterDialogTitle.isNotBlank())
         assertTrue(DkStringsZh.settingsQuantIq4.isNotBlank())
         assertTrue(DkStringsEn.settingsQuantIq4.isNotBlank())
         assertTrue(DkStringsZh.benchRunSm8850AuditBtn.isNotBlank())

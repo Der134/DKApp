@@ -271,9 +271,24 @@ class SessionRepository(
     }
 
     /**
-     * 运行会后全局 HAC 平均链接层次声纹精修，并将最终簇归属与说话人表事务落盘。
+     * P13：批量事务覆写句级纯净声纹向量（< 1.25s 短句可传 null 洗掉旧脏向量）。
      */
-    suspend fun refineSessionSpeakersWithHac(sessionId: String): HacRefinementResult = withContext(Dispatchers.Default) {
+    suspend fun updateUtteranceEmbeddingsBatch(updates: Map<String, ByteArray?>) {
+        if (updates.isEmpty()) return
+        db.withTransaction {
+            for ((uttId, blob) in updates) {
+                utteranceDao.updateEmbeddingBlob(uttId, blob)
+            }
+        }
+    }
+
+    /**
+     * 运行会后全局 HAC 质心层次声纹精修，并将最终簇归属与说话人表事务落盘。
+     */
+    suspend fun refineSessionSpeakersWithHac(
+        sessionId: String,
+        targetSpeakerCount: Int? = null
+    ): HacRefinementResult = withContext(Dispatchers.Default) {
         val utterances = utteranceDao.listUtterances(sessionId)
         val existingSpeakers = speakerDao.listSpeakers(sessionId).map { spk ->
             SpeakerMeta(
@@ -289,10 +304,15 @@ class SessionRepository(
                 utteranceId = u.id,
                 seqIndex = u.seqIndex,
                 currentClusterId = u.speakerClusterId,
-                embedding = SpeakerClusteringEngine.bytesToFloatArray(u.embeddingBlob)
+                embedding = SpeakerClusteringEngine.bytesToFloatArray(u.embeddingBlob),
+                durationMs = (u.endMs - u.startMs).coerceAtLeast(0L)
             )
         }
-        val result = SpeakerClusteringEngine.refineSpeakersHac(inputs, existingSpeakers)
+        val result = SpeakerClusteringEngine.refineSpeakersHac(
+            utterances = inputs,
+            existingSpeakers = existingSpeakers,
+            targetSpeakerCount = targetSpeakerCount
+        )
         val entities = result.speakers.map { m ->
             SpeakerEntity(
                 sessionId = sessionId,

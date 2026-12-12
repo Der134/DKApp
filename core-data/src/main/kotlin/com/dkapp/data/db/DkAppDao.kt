@@ -88,6 +88,9 @@ interface UtteranceDao {
 
     @Query("UPDATE utterances SET refinedTranslation = :refinedTranslation WHERE id = :utteranceId")
     suspend fun updateRefinedTranslation(utteranceId: String, refinedTranslation: String)
+
+    @Query("UPDATE utterances SET embeddingBlob = :embeddingBlob WHERE id = :utteranceId")
+    suspend fun updateEmbeddingBlob(utteranceId: String, embeddingBlob: ByteArray?)
 }
 
 @Dao

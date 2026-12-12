@@ -18,10 +18,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,6 +36,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -90,6 +93,7 @@ import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.SpeakerClusteringEngine
 import com.dkapp.audio.AudioPlaybackState
 import com.dkapp.audio.SessionAudioPlayer
+import com.dkapp.audio.VoiceprintAudioTrimmer
 import com.dkapp.audio.WavAudioLoader
 import com.dkapp.data.db.PinnedEntityRecord
 import com.dkapp.data.db.SpeakerEntity
@@ -112,6 +116,8 @@ import com.dkapp.ui.DkTappableWordText
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
 import com.dkapp.ui.WordTapEvent
+import com.dkapp.ui.consumeUpwardSheetOverscroll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -167,6 +173,8 @@ fun SessionReviewScreen(
     var highlightedUtteranceId by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var isRefining by remember { mutableStateOf(false) }
+    var showReclusterSheet by remember { mutableStateOf(false) }
+    var reclusterProgressText by remember { mutableStateOf<String?>(null) }
 
     var showTitleEditDialog by remember { mutableStateOf(false) }
     var renamingSpeaker by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -252,39 +260,59 @@ fun SessionReviewScreen(
     var inspectedAttachment by remember { mutableStateOf<File?>(null) }
     val refinedCount = remember(utterances) { utterances.count { it.refinedTranslation.isNotBlank() } }
 
-    fun runGlobalHacRefinement() {
+    fun runGlobalHacRefinement(
+        targetSpeakerCount: Int? = null,
+        reextractFromM4a: Boolean = false
+    ) {
         if (isRefining) return
         scope.launch {
             isRefining = true
             statusBanner = null
-            runCatching {
-                val missingAllBlobs = utterances.isNotEmpty() && utterances.none { it.embeddingBlob != null }
-                if (missingAllBlobs && audioFile != null) {
-                    val spkDir = registry.resolveSlotDir(ModelSlot.SPEAKER)
+            var camppLoaded = false
+            val spkDir = registry.resolveSlotDir(ModelSlot.SPEAKER)
+            try {
+                if (reextractFromM4a && audioFile != null && utterances.isNotEmpty()) {
+                    val updatedBlobs = LinkedHashMap<String, ByteArray?>(utterances.size)
                     withContext(Dispatchers.Default) {
-                        for (u in utterances) {
+                        for ((idx, u) in utterances.withIndex()) {
+                            reclusterProgressText = s.reviewReclusterProgressFmt.format(idx + 1, utterances.size)
                             val samples = WavAudioLoader.decodeFileWindowTo16kMono(audioFile, u.startMs, u.endMs)
-                            if (samples.isNotEmpty()) {
+                            val trim = VoiceprintAudioTrimmer.trimLeadingTrailingSilence(samples, sampleRate = 16_000)
+                            if (trim.eligibleForVoiceprint) {
                                 val res = runCatching {
-                                    camppEngine.extractEmbedding(spkDir, samples, 16_000, numThreads = 2)
+                                    camppEngine.extractEmbedding(spkDir, trim.samples, 16_000, numThreads = 2)
                                 }.getOrNull()
                                 val emb = res?.embedding
                                 if (emb != null) {
-                                    repository.upsertUtterance(
-                                        u.copy(embeddingBlob = SpeakerClusteringEngine.floatArrayToBytes(emb))
-                                    )
+                                    camppLoaded = true
+                                    updatedBlobs[u.id] = SpeakerClusteringEngine.floatArrayToBytes(emb)
+                                } else {
+                                    updatedBlobs[u.id] = null
                                 }
+                            } else {
+                                updatedBlobs[u.id] = null
                             }
                         }
                     }
+                    repository.updateUtteranceEmbeddingsBatch(updatedBlobs)
                 }
-                val hacRes = repository.refineSessionSpeakersWithHac(sessionId)
+                val hacRes = repository.refineSessionSpeakersWithHac(
+                    sessionId = sessionId,
+                    targetSpeakerCount = targetSpeakerCount
+                )
                 selectedSpeakerFilter = null
                 statusBanner = s.reviewReclusterDoneFmt.format(hacRes.speakers.size, hacRes.elapsedMs)
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 statusBanner = "${s.reviewReclusterFailPrefix}${err.message}"
+            } finally {
+                if (camppLoaded) {
+                    runCatching { camppEngine.release() }
+                }
+                reclusterProgressText = null
+                isRefining = false
             }
-            isRefining = false
         }
     }
 
@@ -362,7 +390,7 @@ fun SessionReviewScreen(
                         }
                     }
                     OutlinedButton(
-                        onClick = { runGlobalHacRefinement() },
+                        onClick = { showReclusterSheet = true },
                         enabled = !isRefining && !refinementProgress.isRunning && utterances.isNotEmpty(),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         border = BorderStroke(1.dp, c.pillBorder),
@@ -457,7 +485,7 @@ fun SessionReviewScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
-                    Text(s.reviewReclusteringNotice, fontSize = 12.sp, color = c.inkSecondary)
+                    Text(reclusterProgressText ?: s.reviewReclusteringNotice, fontSize = 12.sp, color = c.inkSecondary)
                 }
             }
 
@@ -777,6 +805,127 @@ fun SessionReviewScreen(
                 TextButton(onClick = { showRefineConfirmDialog = false }) { Text(s.close) }
             }
         )
+    }
+
+    if (showReclusterSheet) {
+        val reclusterSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var selectedCount by remember(showReclusterSheet) { mutableStateOf<Int?>(null) }
+        val hasMissingBlobs = remember(utterances) { utterances.any { it.embeddingBlob == null } }
+        var reextractM4a by remember(showReclusterSheet, audioFile) {
+            mutableStateOf(audioFile != null && hasMissingBlobs)
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showReclusterSheet = false },
+            sheetState = reclusterSheetState,
+            modifier = Modifier.statusBarsPadding(),
+            containerColor = c.s1,
+            contentColor = c.ink,
+            contentWindowInsets = { WindowInsets.navigationBars }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .consumeUpwardSheetOverscroll()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = s.reviewReclusterDialogTitle,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.ink
+                    )
+                    TextButton(onClick = { showReclusterSheet = false }) {
+                        Text(s.cancel, color = c.inkMuted)
+                    }
+                }
+
+                Text(
+                    text = s.reviewReclusterCountLabel,
+                    fontSize = 12.5.sp,
+                    color = c.inkSecondary
+                )
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val countOptions: List<Int?> = listOf(null, 2, 3, 4, 5)
+                    countOptions.forEach { k ->
+                        val isSel = selectedCount == k
+                        FilterChip(
+                            selected = isSel,
+                            onClick = { selectedCount = k },
+                            label = {
+                                Text(
+                                    text = if (k == null) s.reviewReclusterAuto else s.reviewReclusterCountFmt.format(k),
+                                    fontSize = 13.sp
+                                )
+                            }
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = c.s2,
+                    border = BorderStroke(0.5.dp, c.divider),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = s.reviewReclusterFromM4aToggle,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (audioFile != null) c.ink else c.inkMuted
+                            )
+                            Text(
+                                text = if (audioFile != null) s.reviewReclusterFromM4aHint else s.reviewNoAudioToast,
+                                fontSize = 11.5.sp,
+                                color = c.inkMuted
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Switch(
+                            checked = reextractM4a && audioFile != null,
+                            enabled = audioFile != null,
+                            onCheckedChange = { reextractM4a = it }
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val k = selectedCount
+                        val doReextract = reextractM4a && audioFile != null
+                        showReclusterSheet = false
+                        runGlobalHacRefinement(targetSpeakerCount = k, reextractFromM4a = doReextract)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 46.dp)
+                ) {
+                    Text(s.reviewReclusterStartBtn, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
     }
 
     if (showExportSheet && session != null) {

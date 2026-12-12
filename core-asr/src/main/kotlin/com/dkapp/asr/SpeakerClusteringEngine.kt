@@ -9,7 +9,8 @@ data class SpeakerClusterInput(
     val utteranceId: String,
     val seqIndex: Int,
     val currentClusterId: String,
-    val embedding: FloatArray?
+    val embedding: FloatArray?,
+    val durationMs: Long = 2_000L
 )
 
 data class SpeakerMeta(
@@ -33,12 +34,22 @@ data class HacRefinementResult(
 )
 
 /**
- * 说话人声纹在线聚类 + 会后全局 HAC（平均链接层次聚类）精修引擎：
- * - 支持会中实时分配 `说话人 A/B/C...` 与 `< 0.8s` 短句继承上一说话人；
- * - 会后对全量缓存向量在 < 0.5 秒内执行全局精修，合并因离麦远近分裂的同一人；
- * - 严格锁定并保留所有 `isUserLocked == true`（用户手动改过真名）的簇与段落归属。
+ * 说话人声纹在线聚类 + 会后全局 HAC（质心层次聚类）精修引擎（P13 校准版）：
+ * - 适配真机 CAM++ (wespeaker 512d LM / 192d 通用 L2 余弦空间)；
+ * - 在线防裂变：0.40f 吸附 + 灰区两句抱团试用期转正池 (0.42f, 2次命中方建新簇) + 时长加权质心；
+ * - 会后防裂变：长句主干 (>=1.25s) 质心 HAC (0.41f) + <2句孤立微簇 0.25f 重吸收 + A/B/C 紧凑重编号 + 支持指定人数 K；
+ * - 严格锁定并保留所有 `isUserLocked == true`（本人声纹 `SELF` 与用户改名）的簇与段落归属。
  */
 object SpeakerClusteringEngine {
+
+    const val DEFAULT_ONLINE_ATTACH_THRESHOLD = 0.40f
+    const val DEFAULT_PROBATION_ATTACH_THRESHOLD = 0.42f
+    const val DEFAULT_PROBATION_CONFIRM_COUNT = 2
+    const val DEFAULT_HAC_MERGE_THRESHOLD = 0.41f
+    const val DEFAULT_LOCKED_ATTACH_THRESHOLD = 0.44f
+    const val DEFAULT_MICRO_REATTACH_THRESHOLD = 0.25f
+    const val DEFAULT_ANCHOR_MIN_DURATION_MS = 1_250L
+    const val DEFAULT_MIN_CLUSTER_UTTERANCES = 2
 
     val SPEAKER_PALETTE = listOf(
         "#0284C7", // 蓝
@@ -96,24 +107,37 @@ object SpeakerClusteringEngine {
         return dot.toFloat()
     }
 
+    private fun durationWeight(durationMs: Long): Float =
+        (durationMs.toFloat() / 1_000f).coerceIn(0.8f, 6.0f)
+
     /**
      * 会中在线声纹聚类器（线程不安全，由调用方单协程/单并发序列化访问）。
      */
     class OnlineTracker(
-        private val similarityThreshold: Float = 0.62f
+        private val similarityThreshold: Float = DEFAULT_ONLINE_ATTACH_THRESHOLD,
+        private val probationAttachThreshold: Float = DEFAULT_PROBATION_ATTACH_THRESHOLD,
+        private val probationConfirmCount: Int = DEFAULT_PROBATION_CONFIRM_COUNT
     ) {
         private data class ClusterState(
             val id: String,
+            val weightedSum: FloatArray,
+            var centroid: FloatArray
+        )
+
+        private data class ProbationState(
+            val weightedSum: FloatArray,
             var centroid: FloatArray,
-            var sampleCount: Int
+            var hits: Int
         )
 
         private val clusters = linkedMapOf<String, ClusterState>()
+        private val probationPool = ArrayList<ProbationState>()
         private var lastClusterId: String = "A"
         private var nextIndex: Int = 0
 
         fun seedFromUtterances(items: List<SpeakerClusterInput>) {
             clusters.clear()
+            probationPool.clear()
             nextIndex = 0
             lastClusterId = "A"
             for (item in items.sortedBy { it.seqIndex }) {
@@ -125,20 +149,21 @@ object SpeakerClusteringEngine {
                 val emb = item.embedding ?: continue
                 if (emb.isEmpty()) continue
                 val norm = l2Normalize(emb)
+                val w = durationWeight(item.durationMs)
                 val existing = clusters[item.currentClusterId]
                 if (existing == null) {
-                    clusters[item.currentClusterId] = ClusterState(item.currentClusterId, norm, 1)
+                    val ws = FloatArray(norm.size) { i -> norm[i] * w }
+                    clusters[item.currentClusterId] = ClusterState(item.currentClusterId, ws, norm)
                 } else {
-                    val sum = FloatArray(norm.size) { i ->
-                        existing.centroid[i] * existing.sampleCount + norm[i]
+                    for (i in existing.weightedSum.indices) {
+                        if (i < norm.size) existing.weightedSum[i] += norm[i] * w
                     }
-                    existing.centroid = l2Normalize(sum)
-                    existing.sampleCount += 1
+                    existing.centroid = l2Normalize(existing.weightedSum)
                 }
             }
         }
 
-        fun assign(embedding: FloatArray?): SpeakerAssignResult {
+        fun assign(embedding: FloatArray?, durationMs: Long = 2_000L): SpeakerAssignResult {
             if (embedding == null || embedding.isEmpty()) {
                 return SpeakerAssignResult(
                     clusterId = lastClusterId,
@@ -147,6 +172,16 @@ object SpeakerClusteringEngine {
                 )
             }
             val norm = l2Normalize(embedding)
+            val w = durationWeight(durationMs)
+
+            if (clusters.isEmpty()) {
+                val firstId = clusterIdForIndex(nextIndex++)
+                val ws = FloatArray(norm.size) { i -> norm[i] * w }
+                clusters[firstId] = ClusterState(firstId, ws, norm)
+                lastClusterId = firstId
+                return SpeakerAssignResult(firstId, isNewCluster = true, similarity = 1f)
+            }
+
             var bestId: String? = null
             var bestSim = -1f
             for ((id, st) in clusters) {
@@ -156,38 +191,112 @@ object SpeakerClusteringEngine {
                     bestId = id
                 }
             }
-            return if (bestId != null && bestSim >= similarityThreshold) {
+            if (bestId != null && bestSim >= similarityThreshold) {
                 val st = clusters.getValue(bestId)
-                val updated = FloatArray(norm.size) { i ->
-                    st.centroid[i] * st.sampleCount + norm[i]
+                for (i in st.weightedSum.indices) {
+                    if (i < norm.size) st.weightedSum[i] += norm[i] * w
                 }
-                st.centroid = l2Normalize(updated)
-                st.sampleCount += 1
+                st.centroid = l2Normalize(st.weightedSum)
                 lastClusterId = bestId
-                SpeakerAssignResult(bestId, isNewCluster = false, similarity = bestSim)
-            } else {
-                var newId: String
-                do {
-                    newId = clusterIdForIndex(nextIndex++)
-                } while (clusters.containsKey(newId))
-                clusters[newId] = ClusterState(newId, norm, 1)
-                lastClusterId = newId
-                SpeakerAssignResult(newId, isNewCluster = true, similarity = bestSim.coerceAtLeast(0f))
+                return SpeakerAssignResult(bestId, isNewCluster = false, similarity = bestSim)
             }
+
+            // Direct promotion if probation is disabled (confirmCount <= 1)
+            if (probationConfirmCount <= 1) {
+                val newId = nextAvailableClusterId()
+                val ws = FloatArray(norm.size) { i -> norm[i] * w }
+                clusters[newId] = ClusterState(newId, ws, norm)
+                lastClusterId = newId
+                return SpeakerAssignResult(newId, isNewCluster = true, similarity = bestSim.coerceAtLeast(0f))
+            }
+
+            // Probation pool: single outlier frame won't fragment speakers until a second consistent hit arrives
+            var bestProbIdx = -1
+            var bestProbSim = -1f
+            for (idx in probationPool.indices) {
+                val sim = dotNormalized(norm, probationPool[idx].centroid)
+                if (sim > bestProbSim) {
+                    bestProbSim = sim
+                    bestProbIdx = idx
+                }
+            }
+
+            if (bestProbIdx >= 0 && bestProbSim >= probationAttachThreshold) {
+                val cand = probationPool.removeAt(bestProbIdx)
+                for (i in cand.weightedSum.indices) {
+                    if (i < norm.size) cand.weightedSum[i] += norm[i] * w
+                }
+                cand.centroid = l2Normalize(cand.weightedSum)
+                cand.hits += 1
+                if (cand.hits >= probationConfirmCount) {
+                    val newId = nextAvailableClusterId()
+                    clusters[newId] = ClusterState(newId, cand.weightedSum, cand.centroid)
+                    lastClusterId = newId
+                    return SpeakerAssignResult(newId, isNewCluster = true, similarity = bestProbSim)
+                } else {
+                    probationPool.add(cand)
+                    return SpeakerAssignResult(lastClusterId, isNewCluster = false, similarity = bestProbSim)
+                }
+            }
+
+            val ws = FloatArray(norm.size) { i -> norm[i] * w }
+            probationPool.add(ProbationState(ws, norm, hits = 1))
+            while (probationPool.size > MAX_PROBATION_POOL_SIZE) {
+                probationPool.removeAt(0)
+            }
+            return SpeakerAssignResult(
+                clusterId = lastClusterId,
+                isNewCluster = false,
+                similarity = bestSim.coerceAtLeast(0f)
+            )
+        }
+
+        private fun nextAvailableClusterId(): String {
+            var newId: String
+            do {
+                newId = clusterIdForIndex(nextIndex++)
+            } while (clusters.containsKey(newId))
+            return newId
+        }
+
+        private companion object {
+            const val MAX_PROBATION_POOL_SIZE = 6
+        }
+    }
+
+    private class WorkingCluster(
+        val anchorMembers: MutableList<SpeakerClusterInput>,
+        val attachedMembers: MutableList<SpeakerClusterInput>,
+        val weightedSum: FloatArray,
+        var totalWeight: Float,
+        var centroid: FloatArray
+    ) {
+        val allMembersCount: Int get() = anchorMembers.size + attachedMembers.size
+        fun earliestSeq(): Int {
+            var m = Int.MAX_VALUE
+            for (u in anchorMembers) if (u.seqIndex < m) m = u.seqIndex
+            for (u in attachedMembers) if (u.seqIndex < m) m = u.seqIndex
+            return m
         }
     }
 
     /**
-     * 会后全局层次聚类（HAC）精修：
-     * 1. 严格锁定用户手动改名（`isUserLocked == true`）的说话人及其现有段落；
-     * 2. 未锁定说话人簇优先并入高度匹配的锁定说话人（>= 0.66），再在未锁定簇间按平均链接（>= 0.64）合并分裂簇；
-     * 3. 最后做一次边界片段向最近质心微调与 `< 0.8s` 无向量短句沿用前句归属。
+     * 会后全局层次聚类（质心 HAC）精修：
+     * 1. 严格锁定并保留用户手动改名 / 本人声纹 (`isUserLocked == true`) 的说话人及其现有段落；
+     * 2. Phase A：未锁定长有效句与锁定说话人质心比对 (`>= lockedAttachThreshold`) 直接归并；
+     * 3. Phase B：以 `>= anchorMinDurationMs` 长句为主干执行时长加权质心 HAC（支持自动阈值 `0.41f` 或指定人数 `targetSpeakerCount`）；短句有效向量按 `>= microReattachThreshold (0.25f)` 就近挂靠；
+     * 4. Phase C（自动模式）：将 `< minClusterUtterances (2)` 孤立微簇与各大簇/锁定簇质心比对，`>= microReattachThreshold` 时重吸收消除假分裂；
+     * 5. Phase D：未锁定簇按首次出现顺序紧凑重编号 (`A, B, C...`)，无向量短句沿用前句归属。
      */
     fun refineSpeakersHac(
         utterances: List<SpeakerClusterInput>,
         existingSpeakers: List<SpeakerMeta>,
-        mergeThreshold: Float = 0.64f,
-        lockedAttachThreshold: Float = 0.66f
+        mergeThreshold: Float = DEFAULT_HAC_MERGE_THRESHOLD,
+        lockedAttachThreshold: Float = DEFAULT_LOCKED_ATTACH_THRESHOLD,
+        microReattachThreshold: Float = DEFAULT_MICRO_REATTACH_THRESHOLD,
+        anchorMinDurationMs: Long = DEFAULT_ANCHOR_MIN_DURATION_MS,
+        minClusterUtterances: Int = DEFAULT_MIN_CLUSTER_UTTERANCES,
+        targetSpeakerCount: Int? = null
     ): HacRefinementResult {
         val t0 = System.nanoTime()
         if (utterances.isEmpty()) {
@@ -199,168 +308,270 @@ object SpeakerClusteringEngine {
         }
 
         val sorted = utterances.sortedBy { it.seqIndex }
-        val metaById = existingSpeakers.associateBy { it.clusterId }.toMutableMap()
+        val metaById = existingSpeakers.associateBy { it.clusterId }
         val lockedIds = existingSpeakers.filter { it.isUserLocked }.map { it.clusterId }.toSet()
 
-        // 计算每条有向量句子的归一化向量
         val normById = HashMap<String, FloatArray>(sorted.size)
+        val weightById = HashMap<String, Float>(sorted.size)
         for (u in sorted) {
+            weightById[u.utteranceId] = durationWeight(u.durationMs)
             val emb = u.embedding
             if (emb != null && emb.isNotEmpty()) {
                 normById[u.utteranceId] = l2Normalize(emb)
             }
         }
 
-        // 构建锁定簇特征向量列表
-        val lockedVecs = mutableMapOf<String, MutableList<FloatArray>>()
-        for (lid in lockedIds) lockedVecs[lid] = mutableListOf()
-        for (u in sorted) {
-            if (u.currentClusterId in lockedIds) {
-                normById[u.utteranceId]?.let { v -> lockedVecs.getValue(u.currentClusterId).add(v) }
-            }
-        }
-
+        // Compute duration-weighted centroid per locked speaker
+        val lockedCentroids = mutableMapOf<String, FloatArray>()
+        val lockedCounts = mutableMapOf<String, Int>()
+        for (lid in lockedIds) lockedCounts[lid] = 0
+        val lockedWeightedSums = mutableMapOf<String, FloatArray>()
         val assignment = HashMap<String, String>(sorted.size)
         for (u in sorted) {
             if (u.currentClusterId in lockedIds) {
                 assignment[u.utteranceId] = u.currentClusterId
+                lockedCounts[u.currentClusterId] = (lockedCounts[u.currentClusterId] ?: 0) + 1
+                val v = normById[u.utteranceId] ?: continue
+                val w = weightById.getValue(u.utteranceId)
+                val sum = lockedWeightedSums.getOrPut(u.currentClusterId) { FloatArray(v.size) }
+                for (i in v.indices) sum[i] += v[i] * w
             }
         }
+        for ((lid, sum) in lockedWeightedSums) {
+            lockedCentroids[lid] = l2Normalize(sum)
+        }
 
-        // Phase A: 将未锁定有向量句先与锁定说话人逐句比对，极高度相似者并入锁定说话人
-        val freeUtts = mutableListOf<SpeakerClusterInput>()
+        // Phase A: attach unlocked valid utterances that strongly match a locked speaker centroid
+        val freeWithEmb = ArrayList<SpeakerClusterInput>()
         for (u in sorted) {
             if (u.currentClusterId in lockedIds) continue
             val vec = normById[u.utteranceId] ?: continue
             var bestLock: String? = null
             var bestSim = -1f
-            val vecSingleton = listOf(vec)
-            for ((lid, lVecs) in lockedVecs) {
-                if (lVecs.isEmpty()) continue
-                val avgSim = averagePairwiseSim(vecSingleton, lVecs)
-                if (avgSim > bestSim) {
-                    bestSim = avgSim
+            for ((lid, cent) in lockedCentroids) {
+                val sim = dotNormalized(vec, cent)
+                if (sim > bestSim) {
+                    bestSim = sim
                     bestLock = lid
                 }
             }
             if (bestLock != null && bestSim >= lockedAttachThreshold) {
                 assignment[u.utteranceId] = bestLock
+                lockedCounts[bestLock] = (lockedCounts[bestLock] ?: 0) + 1
             } else {
-                freeUtts += u
+                freeWithEmb.add(u)
             }
         }
 
-        // Phase B: 对其余未锁定有向量句从单例出发执行精确 UPGMA 平均链接层次聚类（O(N^2) 扁平矩阵）
-        val n = freeUtts.size
-        if (n > 0) {
-            val vecs = Array(n) { i -> normById.getValue(freeUtts[i].utteranceId) }
-            val sim = FloatArray(n * n)
+        // Phase B: Duration-weighted centroid HAC on anchor utterances (>= anchorMinDurationMs)
+        val workingClusters = mutableListOf<WorkingCluster>()
+        if (freeWithEmb.isNotEmpty()) {
+            val anchorCandidates = freeWithEmb.filter { it.durationMs >= anchorMinDurationMs }
+            val anchors = if (anchorCandidates.size >= 2) anchorCandidates else freeWithEmb
+            val anchorIds = anchors.mapTo(HashSet(anchors.size)) { it.utteranceId }
+            val shortWithEmb = freeWithEmb.filter { it.utteranceId !in anchorIds }
+
+            for (u in anchors) {
+                val v = normById.getValue(u.utteranceId)
+                val w = weightById.getValue(u.utteranceId)
+                workingClusters.add(
+                    WorkingCluster(
+                        anchorMembers = mutableListOf(u),
+                        attachedMembers = mutableListOf(),
+                        weightedSum = FloatArray(v.size) { i -> v[i] * w },
+                        totalWeight = w,
+                        centroid = v
+                    )
+                )
+            }
+
+            val activeLockedSpeakers = lockedIds.count { (lockedCounts[it] ?: 0) > 0 }
+            val targetFreeK = targetSpeakerCount?.let { k -> (k - activeLockedSpeakers).coerceAtLeast(1) }
+
+            val n = workingClusters.size
+            val simMatrix = FloatArray(n * n)
             for (i in 0 until n) {
                 for (j in i + 1 until n) {
-                    val s = dotNormalized(vecs[i], vecs[j])
-                    sim[i * n + j] = s
-                    sim[j * n + i] = s
+                    val s = dotNormalized(workingClusters[i].centroid, workingClusters[j].centroid)
+                    simMatrix[i * n + j] = s
+                    simMatrix[j * n + i] = s
                 }
             }
-            val sizes = IntArray(n) { 1 }
-            val members = Array(n) { i -> mutableListOf(freeUtts[i]) }
-            val aliveList = IntArray(n) { it }
+            val aliveIdx = IntArray(n) { it }
             var aliveCount = n
 
             while (aliveCount > 1) {
-                var bestPosA = -1
-                var bestPosB = -1
+                if (targetFreeK != null && aliveCount <= targetFreeK) break
+                var bestPa = -1
+                var bestPb = -1
                 var bestSim = -1f
                 for (pa in 0 until aliveCount) {
-                    val ci = aliveList[pa]
+                    val ci = aliveIdx[pa]
                     val rowOff = ci * n
                     for (pb in pa + 1 until aliveCount) {
-                        val cj = aliveList[pb]
-                        val s = sim[rowOff + cj]
+                        val cj = aliveIdx[pb]
+                        val s = simMatrix[rowOff + cj]
                         if (s > bestSim) {
                             bestSim = s
-                            bestPosA = pa
-                            bestPosB = pb
+                            bestPa = pa
+                            bestPb = pb
                         }
                     }
                 }
-                if (bestPosA < 0 || bestSim < mergeThreshold) break
+                if (bestPa < 0) break
+                if (targetFreeK == null && bestSim < mergeThreshold) break
 
-                val keep = aliveList[bestPosA]
-                val drop = aliveList[bestPosB]
-                val szKeep = sizes[keep].toFloat()
-                val szDrop = sizes[drop].toFloat()
-                val invSum = 1.0f / (szKeep + szDrop)
-                val keepOff = keep * n
-                val dropOff = drop * n
-                for (pk in 0 until aliveCount) {
-                    val ck = aliveList[pk]
-                    if (ck == keep || ck == drop) continue
-                    val mergedSim = (szKeep * sim[keepOff + ck] + szDrop * sim[dropOff + ck]) * invSum
-                    sim[keepOff + ck] = mergedSim
-                    sim[ck * n + keep] = mergedSim
+                val keep = aliveIdx[bestPa]
+                val drop = aliveIdx[bestPb]
+                val cKeep = workingClusters[keep]
+                val cDrop = workingClusters[drop]
+
+                for (i in cKeep.weightedSum.indices) {
+                    if (i < cDrop.weightedSum.size) cKeep.weightedSum[i] += cDrop.weightedSum[i]
                 }
-                sizes[keep] += sizes[drop]
-                members[keep].addAll(members[drop])
-                members[drop].clear()
-                aliveList[bestPosB] = aliveList[aliveCount - 1]
+                cKeep.totalWeight += cDrop.totalWeight
+                cKeep.centroid = l2Normalize(cKeep.weightedSum)
+                cKeep.anchorMembers.addAll(cDrop.anchorMembers)
+                cDrop.anchorMembers.clear()
+
+                val keepOff = keep * n
+                for (pk in 0 until aliveCount) {
+                    val ck = aliveIdx[pk]
+                    if (ck == keep || ck == drop) continue
+                    val newSim = dotNormalized(cKeep.centroid, workingClusters[ck].centroid)
+                    simMatrix[keepOff + ck] = newSim
+                    simMatrix[ck * n + keep] = newSim
+                }
+                aliveIdx[bestPb] = aliveIdx[aliveCount - 1]
                 aliveCount--
             }
 
-            val resultingClusters = (0 until aliveCount)
-                .map { p -> members[aliveList[p]] }
-                .sortedBy { grp -> grp.minOf { it.seqIndex } }
+            val mergedClusters = (0 until aliveCount).map { workingClusters[aliveIdx[it]] }.toMutableList()
 
+            // Attach non-anchor valid-embedding utterances without letting them distort anchor centroids
+            for (u in shortWithEmb) {
+                val vec = normById.getValue(u.utteranceId)
+                var bestCluster: WorkingCluster? = null
+                var bestClusterSim = -1f
+                for (wc in mergedClusters) {
+                    val s = dotNormalized(vec, wc.centroid)
+                    if (s > bestClusterSim) {
+                        bestClusterSim = s
+                        bestCluster = wc
+                    }
+                }
+                var bestLockId: String? = null
+                var bestLockSim = -1f
+                for ((lid, lCent) in lockedCentroids) {
+                    val s = dotNormalized(vec, lCent)
+                    if (s > bestLockSim) {
+                        bestLockSim = s
+                        bestLockId = lid
+                    }
+                }
+                if (bestLockId != null && bestLockSim >= bestClusterSim && bestLockSim >= microReattachThreshold) {
+                    assignment[u.utteranceId] = bestLockId
+                } else if (bestCluster != null && bestClusterSim >= microReattachThreshold) {
+                    bestCluster.attachedMembers.add(u)
+                }
+            }
+
+            // Phase C: In Auto mode, dissolve micro-clusters (< minClusterUtterances) into nearest major/locked cluster >= 0.25f
+            if (targetFreeK == null) {
+                val majors = mergedClusters.filter { it.allMembersCount >= minClusterUtterances }
+                if (majors.isNotEmpty() || lockedCentroids.isNotEmpty()) {
+                    val kept = mutableListOf<WorkingCluster>()
+                    for (wc in mergedClusters) {
+                        if (wc.allMembersCount >= minClusterUtterances) {
+                            kept.add(wc)
+                            continue
+                        }
+                        var bestMajor: WorkingCluster? = null
+                        var bestMajorSim = -1f
+                        for (m in majors) {
+                            val s = dotNormalized(wc.centroid, m.centroid)
+                            if (s > bestMajorSim) {
+                                bestMajorSim = s
+                                bestMajor = m
+                            }
+                        }
+                        var bestLock: String? = null
+                        var bestLockSim = -1f
+                        for ((lid, cent) in lockedCentroids) {
+                            val s = dotNormalized(wc.centroid, cent)
+                            if (s > bestLockSim) {
+                                bestLockSim = s
+                                bestLock = lid
+                            }
+                        }
+                        if (bestLock != null && bestLockSim >= bestMajorSim && bestLockSim >= microReattachThreshold) {
+                            for (m in wc.anchorMembers) assignment[m.utteranceId] = bestLock
+                            for (m in wc.attachedMembers) assignment[m.utteranceId] = bestLock
+                        } else if (bestMajor != null && bestMajorSim >= microReattachThreshold) {
+                            bestMajor.attachedMembers.addAll(wc.anchorMembers)
+                            bestMajor.attachedMembers.addAll(wc.attachedMembers)
+                        } else {
+                            kept.add(wc)
+                        }
+                    }
+                    mergedClusters.clear()
+                    mergedClusters.addAll(kept)
+                }
+            }
+
+            // Phase D.1: Compact A/B/C renumbering chronologically, skipping locked IDs
+            mergedClusters.sortBy { it.earliestSeq() }
             val usedIds = lockedIds.toMutableSet()
-            var nextClusterIdx = 0
-            for (grp in resultingClusters) {
-                val earliestOrigId = grp.minBy { it.seqIndex }.currentClusterId
-                val assignedCid = if (earliestOrigId.isNotBlank() && earliestOrigId !in usedIds) {
-                    earliestOrigId
-                } else {
-                    var candidate: String
-                    do {
-                        candidate = clusterIdForIndex(nextClusterIdx++)
-                    } while (candidate in usedIds)
-                    candidate
-                }
-                usedIds += assignedCid
-                for (u in grp) {
-                    assignment[u.utteranceId] = assignedCid
-                }
+            var nextIdx = 0
+            for (wc in mergedClusters) {
+                var cid: String
+                do {
+                    cid = clusterIdForIndex(nextIdx++)
+                } while (cid in usedIds)
+                usedIds += cid
+                for (m in wc.anchorMembers) assignment[m.utteranceId] = cid
+                for (m in wc.attachedMembers) assignment[m.utteranceId] = cid
             }
         }
 
-        // Phase C: 无向量的短句 (< 0.8s) 沿用同会话上一句的最新说话人（跳过锁定句本身的改动）
-        var prevCluster = sorted.firstOrNull { assignment.containsKey(it.utteranceId) }
+        // Phase D.2: Short/skipped utterances inherit nearest preceding assigned cluster temporally
+        val firstValidCluster = sorted.firstOrNull { assignment.containsKey(it.utteranceId) }
             ?.let { assignment.getValue(it.utteranceId) }
-            ?: sorted.first().currentClusterId
+            ?: sorted.first().currentClusterId.ifBlank { "A" }
+        var prevCluster = firstValidCluster
         for (u in sorted) {
-            val cid = assignment[u.utteranceId] ?: u.currentClusterId
             if (u.currentClusterId in lockedIds) {
                 assignment[u.utteranceId] = u.currentClusterId
                 prevCluster = u.currentClusterId
-            } else if (!normById.containsKey(u.utteranceId)) {
-                assignment[u.utteranceId] = prevCluster
             } else {
-                prevCluster = cid
+                val existingCid = assignment[u.utteranceId]
+                if (existingCid != null) {
+                    prevCluster = existingCid
+                } else {
+                    assignment[u.utteranceId] = prevCluster
+                }
             }
         }
 
-        // 汇总最终有效的 SpeakerMeta（按出现顺序保留，同时保留所有用户锁定的说话人）
-        val usedIds = linkedSetOf<String>()
+        val usedFinalIds = linkedSetOf<String>()
         for (u in sorted) {
-            usedIds += assignment[u.utteranceId] ?: u.currentClusterId
+            usedFinalIds += assignment[u.utteranceId] ?: u.currentClusterId
         }
-        usedIds += lockedIds
+        usedFinalIds += lockedIds
 
-        val finalSpeakers = usedIds.map { cid ->
-            metaById[cid] ?: SpeakerMeta(
-                clusterId = cid,
-                displayName = defaultDisplayName(cid),
-                colorHex = colorForClusterId(cid),
-                isUserLocked = false
-            )
+        val finalSpeakers = usedFinalIds.map { cid ->
+            val old = metaById[cid]
+            if (old != null && old.isUserLocked) {
+                old
+            } else {
+                SpeakerMeta(
+                    clusterId = cid,
+                    displayName = defaultDisplayName(cid),
+                    colorHex = colorForClusterId(cid),
+                    isUserLocked = false,
+                    isSelfVoice = false
+                )
+            }
         }
 
         val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
@@ -369,18 +580,5 @@ object SpeakerClusteringEngine {
             speakers = finalSpeakers,
             elapsedMs = elapsedMs
         )
-    }
-
-    private fun averagePairwiseSim(vecsA: List<FloatArray>, vecsB: List<FloatArray>): Float {
-        if (vecsA.isEmpty() || vecsB.isEmpty()) return 0f
-        var sum = 0.0
-        var count = 0
-        for (a in vecsA) {
-            for (b in vecsB) {
-                sum += dotNormalized(a, b)
-                count++
-            }
-        }
-        return if (count > 0) (sum / count).toFloat() else 0f
     }
 }

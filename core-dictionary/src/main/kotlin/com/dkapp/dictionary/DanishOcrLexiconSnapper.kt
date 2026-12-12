@@ -72,27 +72,54 @@ class DanishOcrLexiconSnapper(
         )
 
         val tokenOccs = ArrayList<TokenOcc>()
+        val protectedTokenIndices = HashSet<Int>()
         val exactQueryWords = HashSet<String>()
 
         for (lineIdx in workingLines.indices) {
             if (foreignLineFlags[lineIdx]) continue
             val line = workingLines[lineIdx]
+            val lineTokens = ArrayList<TokenOcc>()
             WORD_REGEX.findAll(line).forEach { m ->
                 val s = m.range.first
                 val e = m.range.last + 1
                 if (isUrlOrEmailProtected(line, s, e)) return@forEach
                 val surf = m.value
                 val low = surf.lowercase()
-                tokenOccs.add(TokenOcc(lineIdx, s, e, surf, low))
-                if (low.length >= 3 && low !in LOANWORD_WHITELIST) {
-                    exactQueryWords.add(low)
-                    // Also gather candidate compound split pieces (pref >= 4 + [s] + suff >= 3)
-                    if (low.length >= 8) {
-                        for (split in 4..(low.length - 3)) {
-                            exactQueryWords.add(low.substring(0, split))
-                            exactQueryWords.add(low.substring(split))
-                            if (low[split] == 's' && low.length - split - 1 >= 3) {
-                                exactQueryWords.add(low.substring(split + 1))
+                val occ = TokenOcc(lineIdx, s, e, surf, low)
+                lineTokens.add(occ)
+            }
+            // P13 local English sliding-window protection on mixed DA/EN lines (prevents e.g. 'are' -> 'åre')
+            for (k in lineTokens.indices) {
+                val occ = lineTokens[k]
+                val wStart = (k - 3).coerceAtLeast(0)
+                val wEnd = (k + 3).coerceAtMost(lineTokens.lastIndex)
+                val tightStart = (k - 2).coerceAtLeast(0)
+                val tightEnd = (k + 2).coerceAtMost(lineTokens.lastIndex)
+                val isLocalEnglishPhrase = if (
+                    occ.lower in ENGLISH_WINDOW_WORDS &&
+                    !occ.lower.any { it in "æøå" } &&
+                    (tightStart..tightEnd).none { idx -> lineTokens[idx].lower.any { it in "æøå" } }
+                ) {
+                    val otherEnglishHits = (wStart..wEnd).count { idx ->
+                        idx != k && lineTokens[idx].lower in ENGLISH_WINDOW_WORDS
+                    }
+                    otherEnglishHits >= 2
+                } else {
+                    false
+                }
+
+                val globalIdx = tokenOccs.size
+                tokenOccs.add(occ)
+                if (isLocalEnglishPhrase) {
+                    protectedTokenIndices.add(globalIdx)
+                } else if (occ.lower.length >= 3 && occ.lower !in LOANWORD_WHITELIST) {
+                    exactQueryWords.add(occ.lower)
+                    if (occ.lower.length >= 8) {
+                        for (split in 4..(occ.lower.length - 3)) {
+                            exactQueryWords.add(occ.lower.substring(0, split))
+                            exactQueryWords.add(occ.lower.substring(split))
+                            if (occ.lower[split] == 's' && occ.lower.length - split - 1 >= 3) {
+                                exactQueryWords.add(occ.lower.substring(split + 1))
                             }
                         }
                     }
@@ -108,7 +135,9 @@ class DanishOcrLexiconSnapper(
 
         // Identify OOV words needing candidate generation
         val oovWords = LinkedHashSet<String>()
-        for (occ in tokenOccs) {
+        for (occIdx in tokenOccs.indices) {
+            if (occIdx in protectedTokenIndices) continue
+            val occ = tokenOccs[occIdx]
             val low = occ.lower
             if (low.length < 3 || low in LOANWORD_WHITELIST) continue
             if (low in exactRanks) continue
@@ -139,7 +168,7 @@ class DanishOcrLexiconSnapper(
                     }
                 }
             }
-            if (oov.length >= 6) {
+            if (oov.length >= 4) {
                 val opts = generateOpticalSingleSubCandidates(oov)
                 if (opts.isNotEmpty()) {
                     opticalVariantsByWord[oov] = opts
@@ -174,16 +203,16 @@ class DanishOcrLexiconSnapper(
                 outLines.add(line)
                 continue
             }
-            val lineOccs = tokenOccs.filter { it.lineIdx == lineIdx }
+            val lineOccs = tokenOccs.withIndex().filter { it.value.lineIdx == lineIdx }
             if (lineOccs.isEmpty()) {
                 outLines.add(line)
                 continue
             }
             val sb = StringBuilder(line.length + 16)
             var cursor = 0
-            for (occ in lineOccs) {
+            for ((globalIdx, occ) in lineOccs) {
                 sb.append(line, cursor, occ.start)
-                val replLower = replacementCache[occ.lower]
+                val replLower = if (globalIdx in protectedTokenIndices) null else replacementCache[occ.lower]
                 if (replLower != null && replLower != occ.lower) {
                     val styled = applyCaseStyle(occ.surface, replLower)
                     sb.append(styled)
@@ -238,11 +267,14 @@ class DanishOcrLexiconSnapper(
             if (bestCompound != null) return bestCompound!!.first
         }
 
-        // Tier 3: single optical confusion substitution (len >= 6), sorted by freq_rank ascending, rank1*4 < rank2
-        if (oov.length >= 6 && !opticalVariants.isNullOrEmpty()) {
+        // Tier 3: optical single-char confusion (len >= 6; plus w<->v at len >= 4 with strict rank <= 40,000) & 2-char ligatures (len >= 6)
+        if (!opticalVariants.isNullOrEmpty() &&
+            (oov.length >= 6 || (oov.length >= 4 && ('w' in oov || 'v' in oov)))
+        ) {
             val optCands = ArrayList<Pair<Int, String>>()
             for (v in opticalVariants) {
                 val rk = opticalRanks[v] ?: continue
+                if (oov.length < 6 && rk > 40_000) continue
                 optCands.add(rk to v)
             }
             if (optCands.isNotEmpty()) {
@@ -327,10 +359,28 @@ class DanishOcrLexiconSnapper(
     }
 
     private fun collectAsciiKeys(word: String, out: MutableSet<String>) {
-        // Direct ASCII folding (æ->ae, ø->o, å->aa/a) + e->o / e->a expansions (at most 2 positions)
+        // Direct ASCII folding (æ->ae/a, ø->o, å->aa/a) + e->o / e->a & ae/aa->a collapsing (matching dk_lexicon_full search_ascii)
         val base = foldDanishToAscii(word, aForAa = false)
         out.add(base)
         out.add(foldDanishToAscii(word, aForAa = true))
+
+        // Collapse up to 2 occurrences of 'ae'->'a' or 'aa'->'a' (e.g. vaere -> vare matching være.search_ascii)
+        val collapsedQueue = ArrayDeque<String>()
+        collapsedQueue.add(base)
+        var emittedCollapsed = 0
+        while (collapsedQueue.isNotEmpty() && emittedCollapsed < 16) {
+            val cur = collapsedQueue.removeFirst()
+            for (i in 0 until cur.length - 1) {
+                val pair = cur.substring(i, i + 2)
+                if (pair == "ae" || pair == "aa") {
+                    val next = cur.substring(0, i) + "a" + cur.substring(i + 2)
+                    if (out.add(next)) {
+                        collapsedQueue.add(next)
+                        emittedCollapsed++
+                    }
+                }
+            }
+        }
 
         // Identify positions where 'e' or 'o' or 'a' may originate from æ/ø/å in degraded OCR
         val eOrOPos = ArrayList<Int>()
@@ -387,22 +437,37 @@ class DanishOcrLexiconSnapper(
         for (i in word.indices) {
             val ch = word[i]
             val replacements = when (ch) {
-                'u' -> charArrayOf('y')
-                'y' -> charArrayOf('u')
-                'g' -> charArrayOf('c')
-                'c' -> charArrayOf('g')
-                'n' -> charArrayOf('h', 'm')
-                'h' -> charArrayOf('n')
-                'm' -> charArrayOf('n')
-                'z' -> charArrayOf('t')
-                't' -> charArrayOf('z')
-                'l' -> charArrayOf('f', 'i')
-                'f' -> charArrayOf('l')
-                'i' -> charArrayOf('l')
+                'w' -> charArrayOf('v')
+                'v' -> charArrayOf('w')
+                'u' -> if (word.length >= 6) charArrayOf('y') else continue
+                'y' -> if (word.length >= 6) charArrayOf('u') else continue
+                'g' -> if (word.length >= 6) charArrayOf('c') else continue
+                'c' -> if (word.length >= 6) charArrayOf('g') else continue
+                'n' -> if (word.length >= 6) charArrayOf('h', 'm') else continue
+                'h' -> if (word.length >= 6) charArrayOf('n') else continue
+                'm' -> if (word.length >= 6) charArrayOf('n') else continue
+                'z' -> if (word.length >= 6) charArrayOf('t') else continue
+                't' -> if (word.length >= 6) charArrayOf('z') else continue
+                'l' -> if (word.length >= 6) charArrayOf('f', 'i') else continue
+                'f' -> if (word.length >= 6) charArrayOf('l') else continue
+                'i' -> if (word.length >= 6) charArrayOf('l') else continue
                 else -> continue
             }
             for (rep in replacements) {
                 out.add(word.substring(0, i) + rep + word.substring(i + 1))
+            }
+        }
+        // Safe 2-char optical ligature substitutions (len >= 6, validated against exact ranks)
+        if (word.length >= 6) {
+            for (i in 0 until word.length - 1) {
+                val rep = when (word.substring(i, i + 2)) {
+                    "ru" -> "o"   // Krummune -> Kommune
+                    "rn" -> "m"
+                    "vv" -> "w"
+                    "cl" -> "d"
+                    else -> continue
+                }
+                out.add(word.substring(0, i) + rep + word.substring(i + 2))
             }
         }
         return out
@@ -491,6 +556,12 @@ class DanishOcrLexiconSnapper(
         private val ENGLISH_WARNING_WORDS = setOf(
             "careful", "stags", "rutting", "aggressive", "distance",
             "keep", "the", "and", "are", "you", "during", "animals"
+        )
+
+        private val ENGLISH_WINDOW_WORDS = setOf(
+            "be", "the", "and", "are", "is", "can", "you", "your", "this", "that",
+            "with", "from", "keep", "careful", "stags", "rutting", "aggressive",
+            "distance", "alert", "warning", "please", "not", "will", "animals"
         )
     }
 }

@@ -28,11 +28,16 @@ class DanishOcrLexiconSnapperTest {
             "bedst" to 160,
             "opbevaring" to 1900,
             "uåbnet" to 3100,
+            "være" to 250,
+            "hvor" to 26036,
+            "kommune" to 29780,
+            "åre" to 7253,
             "med" to 15,
             "og" to 10
         )
 
         private fun asciiForms(word: String): List<String> = listOf(
+            word.replace("æ", "a").replace("ø", "o").replace("å", "a"),
             word.replace("æ", "ae").replace("ø", "o").replace("å", "aa"),
             word.replace("æ", "ae").replace("ø", "o").replace("å", "a")
         )
@@ -94,5 +99,19 @@ class DanishOcrLexiconSnapperTest {
         val result = snapper.snapDocument(protectedDoc)
         assertEquals(protectedDoc, result.snappedText)
         assertTrue("Expected 0 changes on protected doc, got ${result.changes}", result.changes.isEmpty())
+    }
+
+    @Test
+    fun `fixes vaere Krummune hwor and protects mixed-line English words via sliding window`() {
+        val snapper = DanishOcrLexiconSnapper(StubDanishLexicon())
+        val doc = """
+            Aarhus Krummune · hwor farlige hjortene kan vaere.
+            Pas godt på børnene. BE CAREFUL The stags are rutting and can be aggressive.
+        """.trimIndent()
+
+        val result = snapper.snapDocument(doc)
+        val lines = result.snappedText.lines()
+        assertEquals("Aarhus Kommune · hvor farlige hjortene kan være.", lines[0])
+        assertEquals("Pas godt på børnene. BE CAREFUL The stags are rutting and can be aggressive.", lines[1])
     }
 }

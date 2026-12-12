@@ -298,6 +298,14 @@ interface DkStrings {
     val reviewReclusterDoneFmt: String
     val reviewReclusterFailPrefix: String
     val reviewReclusteringNotice: String
+    val reviewReclusterDialogTitle: String
+    val reviewReclusterCountLabel: String
+    val reviewReclusterAuto: String
+    val reviewReclusterCountFmt: String
+    val reviewReclusterFromM4aToggle: String
+    val reviewReclusterFromM4aHint: String
+    val reviewReclusterStartBtn: String
+    val reviewReclusterProgressFmt: String
     val reviewRefineRunningDefault: String
     val reviewRefineCancelled: String
     val reviewNoAudioToast: String
@@ -809,6 +817,14 @@ object DkStringsZh : DkStrings {
     override val reviewReclusterDoneFmt = "全局声纹聚类完成：%d 位说话人（耗时 %d ms）"
     override val reviewReclusterFailPrefix = "声纹重聚失败: "
     override val reviewReclusteringNotice = "正在执行全局声纹层次聚类..."
+    override val reviewReclusterDialogTitle = "重新聚类说话人"
+    override val reviewReclusterCountLabel = "参与说话人人数（保留本人 SELF 与手动锁定标签）"
+    override val reviewReclusterAuto = "自动判断"
+    override val reviewReclusterCountFmt = "%d 人"
+    override val reviewReclusterFromM4aToggle = "从原始 M4A 重提纯净声纹"
+    override val reviewReclusterFromM4aHint = "剥离 0.70s 首尾静音并清洗 <1.25s 短句脏向量"
+    override val reviewReclusterStartBtn = "开始重聚"
+    override val reviewReclusterProgressFmt = "正在提取纯净声纹 %d/%d..."
     override val reviewRefineRunningDefault = "Hy-MT3-7B 上下文精校执行中..."
     override val reviewRefineCancelled = "已取消 7B 离线精校，已完成句已保留并释放内存"
     override val reviewNoAudioToast = "原声 M4A 文件不存在，仅支持文稿查阅与导出"
@@ -1251,6 +1267,14 @@ object DkStringsEn : DkStrings {
     override val reviewReclusterDoneFmt = "HAC speaker clustering done: %d speakers (%d ms)"
     override val reviewReclusterFailPrefix = "Clustering failed: "
     override val reviewReclusteringNotice = "Running global HAC speaker clustering..."
+    override val reviewReclusterDialogTitle = "Re-cluster Speakers"
+    override val reviewReclusterCountLabel = "Speaker Count (keeps SELF & manually locked names)"
+    override val reviewReclusterAuto = "Auto"
+    override val reviewReclusterCountFmt = "%d"
+    override val reviewReclusterFromM4aToggle = "Re-extract clean voiceprints from M4A"
+    override val reviewReclusterFromM4aHint = "Trims 0.70s silence & clears short <1.25s polluted vectors"
+    override val reviewReclusterStartBtn = "Re-cluster Now"
+    override val reviewReclusterProgressFmt = "Re-extracting clean voiceprints %d/%d..."
     override val reviewRefineRunningDefault = "Running Hy-MT3-7B context refinement..."
     override val reviewRefineCancelled = "Cancelled 7B refinement; completed lines kept & memory released"
     override val reviewNoAudioToast = "M4A audio unavailable; transcript review & export only"
