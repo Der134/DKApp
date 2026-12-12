@@ -1,274 +1,1637 @@
 #!/usr/bin/env python3
 """
-DKApp P15 (Track A) - G4 (Qwen4-35B-A3B / Qwen3.8-27B) + A100 (Gemma-4-26B-A4B-it + Frozen P11 ASR)
-Noise-Adaptive Distillation Pipeline for Hy-MT3-1.8B.
+DKApp P15 (Track A) - Homologous 30B Teacher (`Hy-MT3-30B-A3B`) + Heterogeneous Teachers +
+Apache 2.0 `MetricX-24` MBR Noise-Adaptive Distillation Pipeline for `Hy-MT3-1.8B`.
 
-Stages:
-  1. a100_harvest_p11   : Run frozen P11 pianissimo-da INT8 (`sherpa_onnx`) on real Danish speech clips +
-                          generate P12 realistic OCR menu/sign/ingredient noise & Danish trap samples
-                          (`uge toogfyrre`, `halv fire`, `JERES BØRN`) -> `p15_noisy_sources_a100.jsonl`.
-  2. g4_teacher_zh      : Run G4 Qwen4-35B-A3B (`thinking="off"`) / Qwen3.8-27B to generate high-accuracy Chinese
-                          gold translations over clean references -> `p15_zh_gold_g4.jsonl`.
-  3. a100_teacher_da_en : Run A100 `google/gemma-4-26B-A4B-it` (stripping `<|channel>thought...<channel|>`) for
-                          Danish<->English gold translations & cross-check `uge`/`halv` clock-week rules.
-  4. a100_build_mix     : Strictly combine 60% clean parallel (DA<->ZH/EN + ZH<->EN anti-forgetting) + 30% frozen P11
-                          real ASR error + 10% P12 OCR/layout noise formatted cleanly to exact `HyMt3PromptBuilder`
-                          instructions (compatible with Hy-MT3-1.8B `<｜hy_User｜>` chat template).
-  5. a100_train_1p8b    : Fine-tune `tencent/Hy-MT3-1.8B` LoRA on A100 sm_80, merge FP16/BF16 weights, convert to GGUF,
-                          run `llama-imatrix`, and quantize `Q8_0` / `Q4_K_M` / `IQ4_XS`.
+Stages (all resumable, Drive FUSE single-writer isolated, preemption-safe):
+  1. prepare_corpora      : Pull public CoRal/FLEURS/OPUS clean parallel & Danish speech clips
+                            (optional `roest-whisper-1.5b-v2` + CTC `roest-wav2vec2-315m-v3` dual
+                            check on unlabeled audio) + procedurally synthesize >= 2,000 unique P12
+                            OCR/diacritic/layout noise pairs from `dk_lexicon_full_p14.db` with
+                            zero-leak blind eval splits.
+  2. a100_harvest_p11     : Run frozen P11 `pianissimo-da INT8` (`sherpa_onnx`) over Danish audio
+                            manifest + merge procedural OCR pairs -> `a100_p15_noisy_sources.jsonl`.
+  3. g4_teacher_hymt3_30b : Run homologous `tencent/Hy-MT3-30B-A3B` (BF16 MoE, same vocab &
+                            `<｜hy_User｜>` prompt) over `clean_src` -> `g4_p15_cand_hymt30b.jsonl`.
+  4. g4_teacher_zh        : Run heterogeneous `Qwen/Qwen3.8-27B` (`thinking="off"`, concurrent vLLM)
+                            for `中文` candidate translations -> `g4_p15_cand_qwen_zh.jsonl`.
+  5. a100_teacher_da_en   : Run `google/gemma-4-31B-it` / `26B-A4B-it` (concurrent vLLM, stripping
+                            `<|channel>thought...<channel|>`) for `英语`/`丹麦语` ->
+                            `a100_p15_cand_gemma_da_en.jsonl`.
+  6. qe_mbr_filter        : Google Apache 2.0 `google/metricx-24-hybrid-xxl-v2p6-bfloat16` (exact
+                            mT5 `<extra_id_10>` `[0, 25]` error scalar, ALWAYS fed `clean_src`,
+                            argmin selection, reject ONLY if `min_err > 3.0`) + TransRubric &
+                            Danish number/clock/`BØRN` rules -> `a100_p15_mbr_gold.jsonl`.
+  7. a100_build_mix       : Combine clean parallel (60%, DA<->ZH/EN + ZH<->EN anti-forgetting) +
+                            P11 real ASR (`noisy_src -> gold_translation`, 30%) + P12 procedural OCR
+                            (`noisy_src -> gold_translation`, 10%, max repeat <= 3) across BOTH
+                            ZH and EN/DA targets -> `a100_p15_train_mix.jsonl` + imatrix calib.
+  8. a100_train_1p8b      : Fine-tune `tencent/Hy-MT3-1.8B` BF16 LoRA with 100-step Drive
+                            checkpoints (`save_total_limit=2`) + auto-resume; merge, F16 GGUF,
+                            `llama-imatrix`, and atomic per-tier `.part`+`.sha256` `Q8_0/Q4_K_M/IQ4_XS`.
+  9. eval_ab_1p8b         : Blind A/B gate comparing baseline P8 vs P15 `Q8_0` & `Q4_K_M` on Clean,
+                            P11 CoRal, and P12 Wild sets (MetricX-24, chrF++, Danish rules) ->
+                            `PROMOTE=True/False`.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import glob
+import hashlib
 import json
 import os
 import random
 import re
+import shutil
+import socket
+import sqlite3
 import subprocess
 import sys
+import time
 import urllib.request
-from typing import Any, Dict, List
+from collections import Counter
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+try:
+    from scripts.p14_p15_drive_sync import (
+        DEFAULT_SYNC_ROOT,
+        ResumableDriveJsonlWriter,
+        atomic_write_bytes,
+        atomic_write_json,
+        find_latest_hf_checkpoint,
+        load_resumable_jsonl,
+        resolve_sync_path,
+        strip_thinking_tags,
+        verify_artifact_sha256,
+        vllm_chat_completion,
+        write_sha256_sidecar,
+    )
+except ImportError:
+    from p14_p15_drive_sync import (
+        DEFAULT_SYNC_ROOT,
+        ResumableDriveJsonlWriter,
+        atomic_write_bytes,
+        atomic_write_json,
+        find_latest_hf_checkpoint,
+        load_resumable_jsonl,
+        resolve_sync_path,
+        strip_thinking_tags,
+        verify_artifact_sha256,
+        vllm_chat_completion,
+        write_sha256_sidecar,
+    )
 
 PROMPT_STATIC_PREFIX_ZH = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 PROMPT_STATIC_PREFIX_EN = "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 PROMPT_STATIC_PREFIX_DA = "将以下文本翻译为丹麦语，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 
-P12_OCR_TRAP_SAMPLES = [
-    {"noisy": "Aarhus Krummune · NATUR OG MILJO PAS PÅ! Hjortene er i brunst. PAS GODT PÅ JERES BØRN.", "clean_ref": "Aarhus Kommune · NATUR OG MILJØ PAS PÅ! Hjortene er i brunst. PAS GODT PÅ JERES BØRN."},
-    {"noisy": "Gulerodsrugbrodet er bagt med horfrø og terret hvede. Bedst for (uåbnet). Opbevaring: Tort.", "clean_ref": "Gulerodsrugbrødet er bagt med hørfrø og tørret hvede. Bedst før (uåbnet). Opbevaring: Tørt."},
-    {"noisy": "Vi mødes klokken halv fire i uge toogfyrre ved Øresundsbroen, og prisen er 94 kr.", "clean_ref": "Vi mødes klokken halv fire i uge toogfyrre ved Øresundsbroen, og prisen er 94 kr."},
-]
+METRICX_MODEL_ID = "google/metricx-24-hybrid-xxl-v2p6-bfloat16"
+METRICX_SENTINEL_ID = 250089  # mT5 <extra_id_10> regression head logit index
+
+DANISH_ONES = {
+    0: "nul",
+    1: "en",
+    2: "to",
+    3: "tre",
+    4: "fire",
+    5: "fem",
+    6: "seks",
+    7: "syv",
+    8: "otte",
+    9: "ni",
+}
+DANISH_TEENS = {
+    10: "ti",
+    11: "elleve",
+    12: "tolv",
+    13: "tretten",
+    14: "fjorten",
+    15: "femten",
+    16: "seksten",
+    17: "sytten",
+    18: "atten",
+    19: "nitten",
+}
+DANISH_TENS = {
+    20: "tyve",
+    30: "tredive",
+    40: "fyrre",
+    50: "halvtreds",
+    60: "tres",
+    70: "halvfjerds",
+    80: "firs",
+    90: "halvfems",
+}
+HALF_HOUR_WORDS = {
+    "et": (12, "0:30", "12:30", "十二点半"),
+    "to": (1, "1:30", "13:30", "一点半"),
+    "tre": (2, "2:30", "14:30", "两点半"),
+    "fire": (3, "3:30", "15:30", "三点半"),
+    "fem": (4, "4:30", "16:30", "四点半"),
+    "seks": (5, "5:30", "17:30", "五点半"),
+    "syv": (6, "6:30", "18:30", "六点半"),
+    "otte": (7, "7:30", "19:30", "七点半"),
+    "ni": (8, "8:30", "20:30", "八点半"),
+    "ti": (9, "9:30", "21:30", "九点半"),
+    "elleve": (10, "10:30", "22:30", "十点半"),
+    "tolv": (11, "11:30", "23:30", "十一点半"),
+}
+
+
+def danish_number_word(n: int) -> str:
+    if n in DANISH_ONES:
+        return DANISH_ONES[n]
+    if n in DANISH_TEENS:
+        return DANISH_TEENS[n]
+    if n in DANISH_TENS:
+        return DANISH_TENS[n]
+    if 20 < n < 100:
+        tens = (n // 10) * 10
+        ones = n % 10
+        return f"{DANISH_ONES[ones]}og{DANISH_TENS[tens]}"
+    return str(n)
+
+
+DANISH_WORD_TO_NUM: Dict[str, int] = {danish_number_word(n): n for n in range(1, 100)}
+DANISH_WORD_TO_NUM["et"] = 1
+
+ZH_DIGITS = {0: "零", 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九"}
+
+
+def int_to_zh(n: int) -> str:
+    if n < 10:
+        return ZH_DIGITS[n]
+    if n < 20:
+        return "十" if n == 10 else f"十{ZH_DIGITS[n % 10]}"
+    tens, ones = divmod(n, 10)
+    return f"{ZH_DIGITS[tens]}十{ZH_DIGITS[ones] if ones else ''}"
 
 
 def strip_thoughts(text: str) -> str:
-    s = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    s = re.sub(r"<\|channel>thought.*?<channel\|>", "", s, flags=re.S)
-    return s.strip()
+    return strip_thinking_tags(text)
 
 
-def validate_danish_rules(src_da: str, zh_out: str) -> bool:
-    low_src = src_da.lower()
-    if "uge toogfyrre" in low_src and ("42" not in zh_out and "四十二" not in zh_out):
-        return False
-    if "halv fire" in low_src and ("3:30" not in zh_out and "03:30" not in zh_out and "15:30" not in zh_out and "三点半" not in zh_out):
-        return False
-    if "jeres børn" in low_src and "羊" in zh_out:
-        return False
-    return bool(zh_out.strip())
+def target_lang_prefix(target_lang: str) -> str:
+    if target_lang in ("中文", "zh", "ZH"):
+        return PROMPT_STATIC_PREFIX_ZH
+    if target_lang in ("英语", "en", "EN"):
+        return PROMPT_STATIC_PREFIX_EN
+    return PROMPT_STATIC_PREFIX_DA
 
 
-def stage_a100_harvest_p11(args: argparse.Namespace) -> None:
-    """
-    Runs frozen P11 `pianissimo-da INT8` via Python `sherpa_onnx` over manifest-paired Danish WAV files
-    so `Hy-MT3-1.8B` learns real acoustic substitution/omission distributions instead of artificial typos.
-    """
-    import sherpa_onnx
-    import soundfile as sf
-
-    rec = sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=os.path.join(args.p11_dir, "encoder.int8.onnx"),
-        decoder=os.path.join(args.p11_dir, "decoder.int8.onnx"),
-        joiner=os.path.join(args.p11_dir, "joiner.int8.onnx"),
-        tokens=os.path.join(args.p11_dir, "tokens.txt"),
-        num_threads=8,
-        sample_rate=16000,
-        feature_dim=80,
-        decoding_method="greedy_search",
-        model_type="nemo_transducer",
-    )
-
-    os.makedirs(os.path.dirname(os.path.abspath(args.noisy_jsonl)), exist_ok=True)
-    written = 0
-    with open(args.audio_manifest_jsonl, "r", encoding="utf-8") as rf, open(args.noisy_jsonl, "w", encoding="utf-8") as wf:
-        for line in rf:
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            wav_path = item["audio_path"]
-            if not os.path.exists(wav_path):
-                continue
-            samples, sr = sf.read(wav_path, dtype="float32")
-            if samples.ndim > 1:
-                samples = samples.mean(axis=1)
-            stream = rec.create_stream()
-            stream.accept_waveform(sr, samples.tolist())
-            rec.decode_stream(stream)
-            asr_text = stream.result.text.strip()
-            clean_ref = item["ref_text"].strip()
-            if asr_text and clean_ref:
-                wf.write(json.dumps({
-                    "kind": "p11_asr_real",
-                    "noisy_src": asr_text,
-                    "clean_src": clean_ref,
-                    "src_lang": "da",
-                }, ensure_ascii=False) + "\n")
-                written += 1
-
-        for sample in P12_OCR_TRAP_SAMPLES:
-            wf.write(json.dumps({
-                "kind": "p12_ocr_noise",
-                "noisy_src": sample["noisy"],
-                "clean_src": sample["clean_ref"],
-                "src_lang": "da",
-            }, ensure_ascii=False) + "\n")
-            written += 1
-
-    print(f"[P15 A100 harvest_p11] Wrote {written} records to {args.noisy_jsonl}")
-
-
-def g4_translate_one(endpoint: str, model_name: str, clean_src: str, target_label: str) -> str:
-    prompt = (
-        f"请将以下丹麦语或英丹双语参考文本精准翻译为{target_label}。"
-        "严格遵循丹麦语数字与时间规则（如 halv fire = 03:30，uge toogfyrre = 第42周，Pas godt på jeres børn = 照看好你们的孩子），"
-        f"仅输出最终译文，不加任何解释：\n\n{clean_src}"
-    )
-    payload = {
-        "model": model_name,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": 384,
-        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
-    }
-    req = urllib.request.Request(
-        endpoint.rstrip("/") + "/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60.0) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    return strip_thoughts(body["choices"][0]["message"]["content"])
-
-
-def stage_g4_teacher_zh(args: argparse.Namespace) -> None:
-    items = [json.loads(ln) for ln in open(args.noisy_jsonl, encoding="utf-8") if ln.strip()]
-    os.makedirs(os.path.dirname(os.path.abspath(args.zh_gold_jsonl)), exist_ok=True)
-    ok = 0
-    rejected = 0
-    with open(args.zh_gold_jsonl, "w", encoding="utf-8") as wf:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-            futs = {ex.submit(g4_translate_one, args.endpoint, args.g4_model, it["clean_src"], "中文"): it for it in items}
-            for fut in concurrent.futures.as_completed(futs):
-                it = futs[fut]
-                try:
-                    zh_gold = fut.result()
-                    if not validate_danish_rules(it["clean_src"], zh_gold):
-                        rejected += 1
-                        continue
-                    rec = dict(it)
-                    rec["target_lang"] = "中文"
-                    rec["gold_translation"] = zh_gold
-                    wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    ok += 1
-                except Exception:
-                    rejected += 1
-    print(f"[P15 G4 teacher_zh] ok={ok} rejected={rejected}")
-
-
-def stage_a100_teacher_da_en(args: argparse.Namespace) -> None:
-    """
-    Runs A100 `google/gemma-4-26B-A4B-it` BF16 (stripping `<|channel>thought...<channel|>`)
-    to generate clean Danish<->English gold references for the 60%/30%/10% distillation mix.
-    """
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    items = [json.loads(ln) for ln in open(args.noisy_jsonl, encoding="utf-8") if ln.strip()]
-    os.makedirs(os.path.dirname(os.path.abspath(args.da_en_gold_jsonl)), exist_ok=True)
-    tok = AutoTokenizer.from_pretrained(args.a100_teacher_model)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.a100_teacher_model, torch_dtype=torch.bfloat16, device_map="auto"
-    )
-    ok = 0
-    with open(args.da_en_gold_jsonl, "w", encoding="utf-8") as wf:
-        for it in items:
-            clean_src = it["clean_src"]
-            prompt = (
-                "Translate the following Danish or bilingual text accurately into idiomatic English. "
-                "Output ONLY the translation without extra explanation:\n\n" + clean_src
-            )
-            inp = tok.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                tokenize=True,
-                add_generation_prompt=True,
-                return_tensors="pt",
-            ).to(model.device)
-            with torch.inference_mode():
-                out = model.generate(inp, max_new_tokens=320, do_sample=False)
-            raw = tok.decode(out[0][inp.shape[1] :], skip_special_tokens=True)
-            en_gold = strip_thoughts(raw)
-            if en_gold:
-                rec = dict(it)
-                rec["target_lang"] = "英语"
-                rec["gold_translation"] = en_gold
-                wf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                ok += 1
-    print(f"[P15 A100 teacher_da_en] ok={ok} -> {args.da_en_gold_jsonl}")
+def normalize_target_lang(label: str) -> str:
+    s = (label or "").strip().lower()
+    if s in ("zh", "中文", "chinese"):
+        return "中文"
+    if s in ("en", "英语", "english"):
+        return "英语"
+    if s in ("da", "丹麦语", "danish"):
+        return "丹麦语"
+    return label
 
 
 def format_hymt_chat_sample(source_text: str, target_lang: str, target_text: str) -> Dict[str, Any]:
-    if target_lang == "中文":
-        prefix = PROMPT_STATIC_PREFIX_ZH
-    elif target_lang == "英语":
-        prefix = PROMPT_STATIC_PREFIX_EN
-    else:
-        prefix = PROMPT_STATIC_PREFIX_DA
-    user_prompt = prefix + source_text.strip()
+    prefix = target_lang_prefix(target_lang)
     return {
         "messages": [
-            {"role": "user", "content": user_prompt},
+            {"role": "user", "content": prefix + source_text.strip()},
             {"role": "assistant", "content": target_text.strip()},
         ]
     }
 
 
-def stage_a100_build_mix(args: argparse.Namespace) -> None:
-    """
-    Combines exactly 60% clean parallel (DA<->ZH/EN + ZH<->EN anti-forgetting) +
-    30% frozen P11 real ASR error + 10% P12 OCR/layout noise.
-    """
-    rng = random.Random(42)
-    clean_pool = [json.loads(ln) for ln in open(args.clean_parallel_jsonl, encoding="utf-8") if ln.strip()]
-    gold_noisy = [json.loads(ln) for ln in open(args.zh_gold_jsonl, encoding="utf-8") if ln.strip()]
-    asr_pool = [x for x in gold_noisy if x.get("kind") == "p11_asr_real"]
-    ocr_pool = [x for x in gold_noisy if x.get("kind") == "p12_ocr_noise"]
+def make_sample_id(kind: str, idx: int, text: str) -> str:
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+    return f"{kind}_{idx:06d}_{digest}"
 
-    total = args.total_samples
-    n_clean = int(total * 0.60)
-    n_asr = int(total * 0.30)
-    n_ocr = total - n_clean - n_asr
 
-    def sample_k(pool: List[dict], k: int) -> List[dict]:
+# ---------------------------------------------------------------------------
+# Hy-MT3 TransRubric & Extended Danish Deterministic Rule Checker
+# ---------------------------------------------------------------------------
+def validate_danish_rules(src_da: str, out_text: str, target_lang: str = "中文") -> bool:
+    cand = (out_text or "").strip()
+    if not cand:
+        return False
+    low_src = (src_da or "").lower()
+    low_out = cand.lower()
+
+    # Forbidden thinking/prompt leakage (Hy-MT3 TransRubric clean check)
+    for bad_tok in ("<think>", "</think>", "<|channel>", "<channel|>", "<｜hy_", "注意只需要输出翻译后的结果"):
+        if bad_tok.lower() in low_out:
+            return False
+
+    # Guard abnormal repetition / runaway length hallucination
+    if len(cand) > max(140, len(src_da) * 4):
+        return False
+
+    # Critical trap: "jeres børn" = your children, NEVER "your sheep" (羊)
+    if "jeres børn" in low_src and ("羊" in cand or "sheep" in low_out):
+        return False
+
+    # Danish spelled week numbers ("uge toogfyrre" -> 42 / 四十二)
+    for m in re.finditer(r"\buge\s+([a-zæøå]+)\b", low_src):
+        w = m.group(1)
+        if w in DANISH_WORD_TO_NUM:
+            num = DANISH_WORD_TO_NUM[w]
+            if str(num) not in cand and int_to_zh(num) not in cand:
+                return False
+
+    # Danish half-hours ("halv fire" -> 3:30 / 03:30 / 15:30 / 三点半 / half past three)
+    for m in re.finditer(r"\bhalv\s+(et|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv)\b", low_src):
+        word = m.group(1)
+        hr12, fmt1, fmt2, zh_fmt = HALF_HOUR_WORDS[word]
+        accepted = {fmt1, fmt2, f"0{fmt1}", zh_fmt, f"half past {hr12}"}
+        if hr12 == 3:
+            accepted.add("half past three")
+        elif hr12 == 12:
+            accepted.add("half past twelve")
+        if not any(tok in low_out for tok in accepted):
+            return False
+
+    # Target-language script sanity check
+    t_norm = normalize_target_lang(target_lang)
+    if t_norm == "中文" and not re.search(r"[\u4e00-\u9fff0-9]", cand):
+        return False
+    if t_norm == "英语" and not re.search(r"[a-zA-Z]", cand):
+        return False
+
+    return True
+
+
+def validate_trans_rubric_and_danish_rules(src_clean: str, cand: str, target_lang: str) -> bool:
+    return validate_danish_rules(src_clean, cand, target_lang=target_lang)
+
+
+# ---------------------------------------------------------------------------
+# Procedural Diverse P12 OCR Synthesizer (>= 2,000 Unique Pairs from Real DB)
+# ---------------------------------------------------------------------------
+def _apply_ocr_noise(clean: str, rng: random.Random) -> str:
+    """Applies realistic Danish camera-OCR diacritic, ligature, casing, and line-wrap perturbations."""
+    out = clean
+    mode = rng.randrange(5)
+
+    # Ligature / glyph confusions seen in real wild images (Kommune->Krummune, hørfrø->horfro, etc.)
+    glyph_subs = [
+        ("Kommune", "Krummune"),
+        ("kommune", "krummune"),
+        ("MILJØ", "MILJO"),
+        ("BØRN", rng.choice(["BØRN", "BORN"])),
+        ("tørret", "terret"),
+        ("Tørt", "Tort"),
+        ("tørt", "tort"),
+        ("før", "for"),
+        ("hørfrø", rng.choice(["horfrø", "horfro"])),
+        ("rugbrød", rng.choice(["rugbrod", "rugbr0d"])),
+        ("m", "rn" if rng.random() < 0.3 else "m"),
+        ("d", "cl" if rng.random() < 0.25 else "d"),
+        ("v", "w" if rng.random() < 0.25 else "v"),
+    ]
+    for src_tok, dst_tok in glyph_subs:
+        if src_tok in out and rng.random() < 0.65:
+            out = out.replace(src_tok, dst_tok, 1)
+
+    # Diacritic loss (common on low-contrast camera crops & ALL-CAPS headlines)
+    if mode in (0, 2, 4):
+        out = out.replace("æ", rng.choice(["a", "ae", "æ"]))
+        out = out.replace("ø", rng.choice(["o", "oe", "ø"]))
+        out = out.replace("å", rng.choice(["a", "aa", "å"]))
+        out = out.replace("Æ", rng.choice(["AE", "A", "Æ"]))
+        out = out.replace("Ø", rng.choice(["O", "OE", "Ø"]))
+        out = out.replace("Å", rng.choice(["A", "AA", "Å"]))
+
+    # Multi-line word break or spacing jitter
+    if mode in (1, 3):
+        words = out.split(" ")
+        if len(words) >= 5:
+            cut = rng.randint(1, len(words) - 2)
+            if len(words[cut]) >= 8:
+                mid = len(words[cut]) // 2
+                words[cut] = words[cut][:mid] + "-\n" + words[cut][mid:]
+            out = " ".join(words)
+
+    if out == clean:
+        # Guarantee noisy_src diverges from clean_src for diacritic/punctuation drills
+        replaced = (
+            out.replace("ø", "o")
+            .replace("æ", "ae")
+            .replace("å", "a")
+            .replace("Ø", "O")
+            .replace("Æ", "AE")
+            .replace("Å", "A")
+        )
+        if replaced != clean:
+            out = replaced
+        elif " " in out:
+            out = out.replace(" ", "  ", 1)
+    return out
+
+
+def synthesize_diverse_p12_ocr_pairs(
+    db_path: str,
+    total_pairs: int = 2400,
+    eval_split: int = 150,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Procedurally synthesizes >= 2,000 diverse P12 Danish OCR & trap noise pairs grounded in
+    real lexicon entries from `dk_lexicon_full_p14.db`. Zero hardcoded 3-sentence oversampling!
+    Returns `(train_ocr_items, blind_eval_p12_items)` with strict disjointness on `clean_src`.
+    """
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    rows = [
+        dict(r)
+        for r in con.execute(
+            """
+            SELECT id, lemma, pos, gender, zh_summary, en_summary, freq_rank
+            FROM entries
+            WHERE lang='da'
+            ORDER BY CASE WHEN lemma LIKE '%æ%' OR lemma LIKE '%ø%' OR lemma LIKE '%å%' THEN 0 ELSE 1 END,
+                     COALESCE(freq_rank, 999999) ASC,
+                     id ASC
+            LIMIT 4000
+            """
+        ).fetchall()
+    ]
+    con.close()
+    if not rows:
+        raise RuntimeError(f"No Danish entries in {db_path} for OCR synthesis")
+
+    nouns = [r["lemma"] for r in rows if (r["pos"] or "") == "noun" and 2 <= len(r["lemma"]) <= 24]
+    adjs = [r["lemma"] for r in rows if (r["pos"] or "") == "adj" and 2 <= len(r["lemma"]) <= 18]
+    all_lemmas = [r["lemma"] for r in rows if 2 <= len(r["lemma"]) <= 26]
+    if not nouns:
+        nouns = all_lemmas
+    if not adjs:
+        adjs = ["frisk", "lækker", "varm", "økologisk", "grøn", "billig"]
+
+    rng = random.Random(seed)
+    cities = [
+        "Aarhus", "København", "Odense", "Aalborg", "Roskilde", "Esbjerg",
+        "Vejle", "Kolding", "Randers", "Horsens", "Helsingør", "Øresundsbroen",
+    ]
+    locations = [
+        "Banegården", "Rådhuset", "Biblioteket", "Universitetet", "Havnen",
+        "Sundhedshuset", "Borgerservice", "Føtex", "Netto", "Apoteket",
+    ]
+    half_words = list(HALF_HOUR_WORDS.keys())
+    week_nums = list(range(1, 53))
+
+    templates_fns: List[Callable[[int], str]] = [
+        # 1. Municipal warning & children trap variants
+        lambda i: (
+            f"{rng.choice(cities)} Kommune · NATUR OG MILJØ: "
+            f"Vis hensyn nær {rng.choice(nouns)} fra kl. halv {rng.choice(half_words)} i uge {danish_number_word(rng.choice(week_nums))}. "
+            f"PAS GODT PÅ JERES BØRN!"
+        ),
+        # 2. Food & supermarket label (Crumpled bag / rye bread / allergen)
+        lambda i: (
+            f"Ingredienser: {rng.choice(adjs)} {rng.choice(nouns)}, hørfrø, {rng.choice(nouns)} og tørret hvede. "
+            f"Bedst før (uåbnet): uge {danish_number_word(rng.choice(week_nums))}. Opbevaring: Tørt ({rng.randint(150, 950)} g)."
+        ),
+        # 3. Transit & Rejsekort & clock-week schedule
+        lambda i: (
+            f"Afgang til {rng.choice(cities)} {rng.choice(locations)} kl. halv {rng.choice(half_words)} "
+            f"i uge {danish_number_word(rng.choice(week_nums))}. Check ind med rejsekort; billetpris {rng.randint(24, 249)} kr."
+        ),
+        # 4. Healthcare & Sundhedskort / Borgerservice notices
+        lambda i: (
+            f"Husk sundhedskort, MitID og {rng.choice(nouns)} ved besøg hos egen læge "
+            f"kl. halv {rng.choice(half_words)} ({rng.choice(cities)} Kommune, tlf. {rng.randint(7011, 8940)} {rng.randint(1000, 9999)})."
+        ),
+        # 5. Cafe / bakery menu & opening hours
+        lambda i: (
+            f"DAGENS TILBUD · {rng.choice(adjs).capitalize()} {rng.choice(nouns)} med {rng.choice(nouns)}: "
+            f"{rng.randint(35, 195)} kr. ÅBNINGSTIDER: man-fre kl. halv {rng.choice(half_words)} - {rng.randint(17, 22)}:00."
+        ),
+        # 6. Lexicon entry contextual OCR snippet (uses actual DB lemma + gloss context)
+        lambda i: (
+            f"Opslag: {rows[i % len(rows)]['lemma']} — bruges i forbindelse med {rng.choice(nouns)} "
+            f"og {rng.choice(nouns)} i {rng.choice(cities)} (pris ca. {rng.randint(20, 499)} kr. i uge {danish_number_word(rng.choice(week_nums))})."
+        ),
+    ]
+
+    unique_records: List[Dict[str, Any]] = []
+    seen_clean: Set[str] = set()
+    attempts = 0
+    max_attempts = total_pairs * 8
+
+    # Ensure key Aarhus/Schulstad trap structures appear in distinct unique forms first
+    anchor_traps = [
+        "Aarhus Kommune · NATUR OG MILJØ PAS PÅ! Hjortene er i brunst. PAS GODT PÅ JERES BØRN.",
+        "Gulerodsrugbrødet er bagt med hørfrø og tørret hvede. Bedst før (uåbnet). Opbevaring: Tørt.",
+        "Vi mødes klokken halv fire i uge toogfyrre ved Øresundsbroen, og prisen er 94 kr.",
+    ]
+    for clean_src in anchor_traps:
+        seen_clean.add(clean_src)
+        noisy_src = _apply_ocr_noise(clean_src, rng)
+        sid = make_sample_id("p12_ocr", len(unique_records), clean_src)
+        unique_records.append(
+            {
+                "sample_id": sid,
+                "kind": "p12_ocr_noise",
+                "noisy_src": noisy_src,
+                "clean_src": clean_src,
+                "src_lang": "da",
+            }
+        )
+
+    while len(unique_records) < total_pairs and attempts < max_attempts:
+        fn = templates_fns[attempts % len(templates_fns)]
+        clean_src = fn(attempts)
+        attempts += 1
+        if clean_src in seen_clean:
+            continue
+        seen_clean.add(clean_src)
+        noisy_src = _apply_ocr_noise(clean_src, rng)
+        sid = make_sample_id("p12_ocr", len(unique_records), clean_src)
+        unique_records.append(
+            {
+                "sample_id": sid,
+                "kind": "p12_ocr_noise",
+                "noisy_src": noisy_src,
+                "clean_src": clean_src,
+                "src_lang": "da",
+            }
+        )
+
+    if len(unique_records) < total_pairs:
+        raise RuntimeError(
+            f"Only generated {len(unique_records)} unique P12 OCR pairs (< required {total_pairs})"
+        )
+
+    # Hold out exactly `eval_split` items deterministically, pinning anchor traps 0 & 2 first
+    eval_split = min(eval_split, max(2, len(unique_records) // 10))
+    rng_split = random.Random(seed + 101)
+    indices = list(range(len(unique_records)))
+    rng_split.shuffle(indices)
+    eval_idx_set = {0, 2}
+    for idx in indices:
+        if len(eval_idx_set) >= eval_split:
+            break
+        eval_idx_set.add(idx)
+
+    train_ocr: List[Dict[str, Any]] = []
+    eval_ocr: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(unique_records):
+        if idx in eval_idx_set:
+            eval_ocr.append(rec)
+        else:
+            train_ocr.append(rec)
+
+    train_clean_set = {x["clean_src"] for x in train_ocr}
+    eval_clean_set = {x["clean_src"] for x in eval_ocr}
+    assert not (train_clean_set & eval_clean_set), "Data leakage between OCR train and eval!"
+    return train_ocr, eval_ocr
+
+
+def _cer(a: str, b: str) -> float:
+    sa, sb = a.lower().strip(), b.lower().strip()
+    if not sa and not sb:
+        return 0.0
+    if not sa or not sb:
+        return 1.0
+    la, lb = len(sa), len(sb)
+    dp = list(range(lb + 1))
+    for i, ca in enumerate(sa, 1):
+        new_dp = [i]
+        for j, cb in enumerate(sb, 1):
+            cost = 0 if ca == cb else 1
+            new_dp.append(min(new_dp[-1] + 1, dp[j] + 1, dp[j - 1] + cost))
+        dp = new_dp
+    return dp[-1] / max(la, lb)
+
+
+def stage_prepare_corpora(
+    args: argparse.Namespace,
+    *,
+    clean_loader_fn: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+    speech_loader_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Stage 1: Prepares zero-leak clean parallel corpora (DA<->ZH, DA<->EN, ZH<->EN anti-forgetting),
+    Danish speech manifest (CoRal / FLEURS + optional dual Whisper/CTC unlabeled checks), and
+    >= 2,000 procedural diverse P12 OCR noise pairs grounded in `dk_lexicon_full_p14.db`.
+    """
+    if args.min_ocr_pairs < 2000:
+        raise ValueError(f"--min-ocr-pairs must be >= 2000 to prevent overfitting, got {args.min_ocr_pairs}")
+
+    out_dir = os.path.dirname(os.path.abspath(args.clean_parallel_jsonl))
+    os.makedirs(out_dir, exist_ok=True)
+    audio_dir = args.audio_out_dir or os.path.join(out_dir, "p15_audio_wavs")
+    os.makedirs(audio_dir, exist_ok=True)
+
+    # 1. Procedural diverse P12 OCR synthesis + zero-leak eval split
+    total_to_synth = args.min_ocr_pairs + args.eval_p12_size
+    ocr_train, ocr_eval = synthesize_diverse_p12_ocr_pairs(
+        args.db_path, total_pairs=total_to_synth, eval_split=args.eval_p12_size, seed=args.seed
+    )
+    ocr_train_path = resolve_sync_path(
+        args.sync_root, args.ocr_pairs_jsonl, args.writer_id, "p15_ocr_pairs.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    atomic_write_bytes(
+        ocr_train_path,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in ocr_train)).encode("utf-8"),
+        write_sha256=True,
+    )
+    atomic_write_bytes(
+        args.eval_p12_jsonl,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in ocr_eval)).encode("utf-8"),
+        write_sha256=True,
+    )
+
+    # 2. Clean Parallel Corpus (DA<->ZH, DA<->EN, ZH<->EN)
+    clean_records: List[Dict[str, Any]] = []
+    if clean_loader_fn is not None:
+        clean_records = clean_loader_fn()
+    else:
+        from datasets import load_dataset
+
+        # Pull public OPUS / FLORES-200 / Tatoeba splits across DA<->ZH, DA<->EN, ZH<->EN
+        hf_specs = [
+            ("openlanguagedata/flores_plus", "dan_Latn-zho_Hans", "da", "中文"),
+            ("openlanguagedata/flores_plus", "dan_Latn-eng_Latn", "da", "英语"),
+            ("openlanguagedata/flores_plus", "eng_Latn-zho_Hans", "en", "中文"),
+        ]
+        for repo, cfg, src_l, tgt_l in hf_specs:
+            try:
+                ds = load_dataset(repo, cfg, split="devtest")
+                for idx, row in enumerate(ds):
+                    if 0 < args.max_clean_per_dir <= idx:
+                        break
+                    s_txt = str(row.get("source") or row.get("text_source") or "").strip()
+                    t_txt = str(row.get("target") or row.get("text_target") or "").strip()
+                    if s_txt and t_txt:
+                        clean_records.append(
+                            {
+                                "sample_id": make_sample_id(f"clean_{src_l}_{tgt_l}", idx, s_txt),
+                                "kind": "clean_parallel",
+                                "src_lang": src_l,
+                                "clean_src": s_txt,
+                                "target_lang": tgt_l,
+                                "gold_translation": t_txt,
+                            }
+                        )
+            except Exception as exc:
+                print(f"[P15 WARN] Skipping {repo}/{cfg}: {exc}", file=sys.stderr)
+
+    # Split clean eval zero-leak
+    rng = random.Random(args.seed + 7)
+    rng.shuffle(clean_records)
+    eval_clean = clean_records[: min(args.eval_clean_size, max(1, len(clean_records) // 10))]
+    train_clean = clean_records[len(eval_clean) :]
+    atomic_write_bytes(
+        args.clean_parallel_jsonl,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in train_clean)).encode("utf-8"),
+        write_sha256=True,
+    )
+    atomic_write_bytes(
+        args.eval_clean_jsonl,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in eval_clean)).encode("utf-8"),
+        write_sha256=True,
+    )
+
+    # 3. Danish Speech Manifest (CoRal + FLEURS-da + optional dual-ASR unlabeled dir)
+    speech_records: List[Dict[str, Any]] = []
+    if speech_loader_fn is not None:
+        speech_records = speech_loader_fn(audio_dir)
+    else:
+        import soundfile as sf
+        from datasets import Audio, load_dataset
+
+        for ds_name, ds_cfg, split_name, text_col in (
+            ("alexandrainst/coral", "read_aloud", "train", "text"),
+            ("google/fleurs", "da_dk", "train", "transcription"),
+        ):
+            try:
+                ds = load_dataset(ds_name, ds_cfg, split=split_name, streaming=True)
+                ds = ds.cast_column("audio", Audio(sampling_rate=16000))
+                cnt = 0
+                for row in ds:
+                    if cnt >= args.max_speech_clips:
+                        break
+                    ref = str(row.get(text_col) or "").strip()
+                    audio = row.get("audio") or {}
+                    arr = audio.get("array")
+                    if ref and arr is not None:
+                        wav_path = os.path.join(audio_dir, f"{ds_name.split('/')[-1]}_{cnt:06d}.wav")
+                        sf.write(wav_path, arr, 16000)
+                        speech_records.append(
+                            {
+                                "sample_id": make_sample_id("speech", cnt, ref + wav_path),
+                                "audio_path": wav_path,
+                                "ref_text": ref,
+                                "source": ds_name,
+                            }
+                        )
+                        cnt += 1
+            except Exception as exc:
+                print(f"[P15 WARN] Speech dataset {ds_name} skipped: {exc}", file=sys.stderr)
+
+        # Optional unlabeled audio dual-check (`roest-whisper-1.5b-v2` + zero-hallucination CTC `roest-wav2vec2-315m-v3`)
+        if args.unlabeled_audio_dir and os.path.isdir(args.unlabeled_audio_dir):
+            import torch
+            from transformers import pipeline
+
+            p_whisper = pipeline(
+                "automatic-speech-recognition",
+                model="CoRal-project/roest-whisper-1.5b-v2",
+                torch_dtype=torch.bfloat16,
+                device=0 if torch.cuda.is_available() else -1,
+            )
+            p_ctc = pipeline(
+                "automatic-speech-recognition",
+                model="CoRal-project/roest-wav2vec2-315m-v3",
+                torch_dtype=torch.bfloat16,
+                device=0 if torch.cuda.is_available() else -1,
+            )
+            for fname in sorted(os.listdir(args.unlabeled_audio_dir)):
+                if not fname.lower().endswith(".wav"):
+                    continue
+                fpath = os.path.join(args.unlabeled_audio_dir, fname)
+                t1 = (p_whisper(fpath).get("text") or "").strip()
+                t2 = (p_ctc(fpath).get("text") or "").strip()
+                if t1 and t2 and _cer(t1, t2) <= 0.12:
+                    speech_records.append(
+                        {
+                            "sample_id": make_sample_id("speech_dual", len(speech_records), fpath),
+                            "audio_path": fpath,
+                            "ref_text": t1,
+                            "source": "roest_dual_checked",
+                        }
+                    )
+
+    rng.shuffle(speech_records)
+    eval_p11_cap = max(1, len(speech_records) // 5) if len(speech_records) >= 4 else 0
+    eval_p11 = speech_records[: min(args.eval_p11_size, eval_p11_cap)]
+    train_speech = speech_records[len(eval_p11) :]
+
+    atomic_write_bytes(
+        args.audio_manifest_jsonl,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in train_speech)).encode("utf-8"),
+        write_sha256=True,
+    )
+    atomic_write_bytes(
+        args.eval_p11_jsonl,
+        ("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in eval_p11)).encode("utf-8"),
+        write_sha256=True,
+    )
+
+    summary = {
+        "ocr_train": len(ocr_train),
+        "ocr_eval_p12": len(ocr_eval),
+        "clean_train": len(train_clean),
+        "clean_eval": len(eval_clean),
+        "speech_train": len(train_speech),
+        "speech_eval_p11": len(eval_p11),
+    }
+    print("[P15 prepare_corpora]", json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: a100_harvest_p11 (Append-Only Resumable P11 ASR + Procedural OCR Merge)
+# ---------------------------------------------------------------------------
+def stage_a100_harvest_p11(
+    args: argparse.Namespace,
+    *,
+    asr_transcribe_fn: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    noisy_out = resolve_sync_path(
+        args.sync_root, args.noisy_jsonl, args.writer_id, "p15_noisy_sources.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    hb_path = os.path.join(os.path.dirname(os.path.abspath(noisy_out)), f"{args.writer_id}_heartbeat.json")
+    _done_recs, done_ids = load_resumable_jsonl(
+        [noisy_out] + list(args.extra_done_jsonl or []),
+        key_fn=lambda o: o.get("sample_id"),
+        repair_primary=True,
+    )
+
+    rec_engine = None
+    if asr_transcribe_fn is None:
+        import sherpa_onnx
+        import soundfile as sf
+
+        rec_engine = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=os.path.join(args.p11_dir, "encoder.int8.onnx"),
+            decoder=os.path.join(args.p11_dir, "decoder.int8.onnx"),
+            joiner=os.path.join(args.p11_dir, "joiner.int8.onnx"),
+            tokens=os.path.join(args.p11_dir, "tokens.txt"),
+            num_threads=8,
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            model_type="nemo_transducer",
+        )
+
+        def default_transcribe(wav_path: str) -> str:
+            samples, sr = sf.read(wav_path, dtype="float32")
+            if samples.ndim > 1:
+                samples = samples.mean(axis=1)
+            stream = rec_engine.create_stream()
+            stream.accept_waveform(sr, samples.tolist())
+            rec_engine.decode_stream(stream)
+            return stream.result.text.strip()
+
+        asr_fn = default_transcribe
+    else:
+        asr_fn = asr_transcribe_fn
+
+    written = 0
+    with ResumableDriveJsonlWriter(
+        noisy_out,
+        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+        flush_every_rows=args.flush_every_rows,
+        flush_every_sec=args.flush_every_sec,
+        heartbeat_path=hb_path,
+        stage_name="p15_a100_harvest_p11",
+        initial_done_count=len(done_ids),
+    ) as writer:
+        # 1. Harvest frozen P11 ASR transcriptions over real audio manifest
+        if os.path.exists(args.audio_manifest_jsonl):
+            manifest_rows, _ = load_resumable_jsonl(args.audio_manifest_jsonl, repair_primary=False)
+            for idx, item in enumerate(manifest_rows):
+                wav_path = item["audio_path"]
+                clean_ref = (item.get("ref_text") or "").strip()
+                sid = item.get("sample_id") or make_sample_id("p11_asr", idx, clean_ref + wav_path)
+                if sid in done_ids or not clean_ref or not os.path.exists(wav_path):
+                    continue
+                asr_text = asr_fn(wav_path).strip()
+                if asr_text:
+                    writer.write_record(
+                        {
+                            "sample_id": sid,
+                            "kind": "p11_asr_real",
+                            "noisy_src": asr_text,
+                            "clean_src": clean_ref,
+                            "src_lang": "da",
+                        }
+                    )
+                    done_ids.add(sid)
+                    written += 1
+
+        # 2. Merge procedural diverse P12 OCR pairs
+        ocr_path = resolve_sync_path(
+            args.sync_root, args.ocr_pairs_jsonl, args.writer_id, "p15_ocr_pairs.jsonl", enforce_isolation=False
+        )
+        if os.path.exists(ocr_path):
+            ocr_rows, _ = load_resumable_jsonl(ocr_path, repair_primary=False)
+            for item in ocr_rows:
+                sid = item.get("sample_id")
+                if not sid or sid in done_ids:
+                    continue
+                writer.write_record(item)
+                done_ids.add(sid)
+                written += 1
+
+    print(f"[P15 A100 harvest_p11] new_written={written} total={len(done_ids)} -> {noisy_out}")
+    return {"new_written": written, "total": len(done_ids), "output_jsonl": noisy_out}
+
+
+# ---------------------------------------------------------------------------
+# Stage 3-5: Multi-Teacher Resumable Candidate Generation ("a" Append Only)
+# ---------------------------------------------------------------------------
+def _teacher_record_key(obj: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    sid = obj.get("sample_id")
+    tlang = obj.get("target_lang")
+    if sid and tlang:
+        return (str(sid), normalize_target_lang(str(tlang)))
+    return None
+
+
+def _load_source_items_for_teacher(noisy_jsonl: str, clean_jsonl: str = "") -> List[Dict[str, Any]]:
+    items, _ = load_resumable_jsonl(noisy_jsonl, repair_primary=False)
+    if clean_jsonl and os.path.exists(clean_jsonl):
+        clean_rows, _ = load_resumable_jsonl(clean_jsonl, repair_primary=False)
+        items.extend(clean_rows)
+    return items
+
+
+def stage_g4_teacher_hymt3_30b(args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Homologous teacher `tencent/Hy-MT3-30B-A3B` (BF16 ~60GB, same vocab & `<｜hy_User｜>` chat template).
+    Translates `clean_src` into both `中文` and `英语` (and `丹麦语` if source != `da`),
+    strictly append-only with `(sample_id, target_lang)` resume.
+    """
+    _populate_default_paths(args)
+    out_jsonl = resolve_sync_path(
+        args.sync_root, args.hymt3_cand_jsonl, args.writer_id, "p15_cand_hymt30b.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    hb_path = os.path.join(os.path.dirname(os.path.abspath(out_jsonl)), f"{args.writer_id}_heartbeat.json")
+    _recs, done_keys = load_resumable_jsonl(
+        [out_jsonl] + list(args.extra_done_jsonl or []),
+        key_fn=_teacher_record_key,
+        repair_primary=True,
+    )
+    src_items = _load_source_items_for_teacher(args.noisy_jsonl)
+    tasks: List[Tuple[Dict[str, Any], str]] = []
+    for it in src_items:
+        sid = it.get("sample_id") or make_sample_id(it.get("kind", "item"), 0, it["clean_src"])
+        it["sample_id"] = sid
+        s_lang = (it.get("src_lang") or "da").lower()
+        targets = ("中文", "英语") if s_lang == "da" else ("丹麦语",)
+        for tlang in targets:
+            if (sid, tlang) not in done_keys:
+                tasks.append((it, tlang))
+    if args.limit > 0:
+        tasks = tasks[: args.limit]
+
+    print(
+        f"[P15 Hy-MT3-30B-A3B] backend={args.hymt3_backend} model={args.g4_hymt_model} "
+        f"done={len(done_keys)} pending={len(tasks)} out={out_jsonl}"
+    )
+    if not tasks:
+        return {"already_done": len(done_keys), "ok": 0, "output_jsonl": out_jsonl}
+
+    ok = 0
+    err = 0
+    with ResumableDriveJsonlWriter(
+        out_jsonl,
+        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+        flush_every_rows=args.flush_every_rows,
+        flush_every_sec=args.flush_every_sec,
+        heartbeat_path=hb_path,
+        stage_name="p15_g4_teacher_hymt3_30b",
+        initial_done_count=len(done_keys),
+    ) as writer:
+        if args.hymt3_backend == "vllm":
+            def run_one(pair: Tuple[Dict[str, Any], str]) -> Tuple[Dict[str, Any], str, str]:
+                it, tlang = pair
+                user_prompt = target_lang_prefix(tlang) + it["clean_src"].strip()
+                out = vllm_chat_completion(
+                    args.endpoint,
+                    args.g4_hymt_model,
+                    [{"role": "user", "content": user_prompt}],
+                    temperature=0.1,
+                    max_tokens=384,
+                    enable_thinking=None,
+                    timeout_sec=60.0,
+                    retries=3,
+                )
+                return it, tlang, out.strip()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+                futs = [ex.submit(run_one, pair) for pair in tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        it, tlang, cand = fut.result()
+                        if cand:
+                            rec = dict(it)
+                            rec["target_lang"] = tlang
+                            rec["candidate"] = cand
+                            rec["teacher_model"] = args.g4_hymt_model
+                            writer.write_record(rec)
+                            ok += 1
+                    except Exception:
+                        err += 1
+        else:
+            import torch
+            import transformers
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            ver_parts = [int(x) for x in re.findall(r"\d+", transformers.__version__)[:2]]
+            if len(ver_parts) >= 2 and tuple(ver_parts) < (5, 6):
+                raise RuntimeError(
+                    f"tencent/Hy-MT3-30B-A3B requires transformers>=5.6.0, found {transformers.__version__}"
+                )
+
+            tok = AutoTokenizer.from_pretrained(args.g4_hymt_model, trust_remote_code=True)
+            if tok.pad_token_id is None:
+                tok.pad_token = tok.eos_token
+            tok.padding_side = "left"
+            model = AutoModelForCausalLM.from_pretrained(
+                args.g4_hymt_model, torch_dtype=torch.bfloat16, device_map="auto", trust_remote_code=True
+            )
+            model.eval()
+            bs = max(1, min(args.workers, 16))
+            for i in range(0, len(tasks), bs):
+                chunk = tasks[i : i + bs]
+                prompts = [
+                    f"<｜hy_User｜>{target_lang_prefix(tlang)}{it['clean_src'].strip()}<｜hy_Assistant｜>"
+                    for it, tlang in chunk
+                ]
+                enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=768).to(
+                    model.device
+                )
+                with torch.inference_mode():
+                    outs = model.generate(**enc, max_new_tokens=320, do_sample=False)
+                in_len = enc["input_ids"].shape[1]
+                for (it, tlang), out_ids in zip(chunk, outs):
+                    cand = strip_thoughts(tok.decode(out_ids[in_len:], skip_special_tokens=True))
+                    for sp in ("<｜hy_End｜>", "<｜hy_place▁holder▁no▁2｜>"):
+                        cand = cand.replace(sp, "")
+                    cand = cand.strip()
+                    if cand:
+                        rec = dict(it)
+                        rec["target_lang"] = tlang
+                        rec["candidate"] = cand
+                        rec["teacher_model"] = args.g4_hymt_model
+                        writer.write_record(rec)
+                        ok += 1
+
+    return {"already_done": len(done_keys), "ok": ok, "err": err, "output_jsonl": out_jsonl}
+
+
+def stage_g4_teacher_zh(args: argparse.Namespace) -> Dict[str, Any]:
+    _populate_default_paths(args)
+    out_jsonl = resolve_sync_path(
+        args.sync_root, args.zh_gold_jsonl, args.writer_id, "p15_cand_qwen_zh.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    hb_path = os.path.join(os.path.dirname(os.path.abspath(out_jsonl)), f"{args.writer_id}_heartbeat.json")
+    _recs, done_keys = load_resumable_jsonl(
+        [out_jsonl] + list(args.extra_done_jsonl or []),
+        key_fn=_teacher_record_key,
+        repair_primary=True,
+    )
+    items = _load_source_items_for_teacher(args.noisy_jsonl)
+    pending: List[Dict[str, Any]] = []
+    for it in items:
+        sid = it.get("sample_id") or make_sample_id(it.get("kind", "item"), 0, it["clean_src"])
+        it["sample_id"] = sid
+        if (sid, "中文") not in done_keys:
+            pending.append(it)
+    if args.limit > 0:
+        pending = pending[: args.limit]
+
+    print(f"[P15 G4 teacher_zh] model={args.g4_zh_model} done={len(done_keys)} pending={len(pending)} out={out_jsonl}")
+    if not pending:
+        return {"already_done": len(done_keys), "ok": 0, "rejected": 0, "output_jsonl": out_jsonl}
+
+    def run_zh(it: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+        prompt = (
+            "请将以下丹麦语或双语参考文本精准翻译为中文。"
+            "严格遵循丹麦语数字与时间规则（halv fire = 03:30，uge toogfyrre = 第42周，Pas godt på jeres børn = 照看好你们的孩子），"
+            f"仅输出最终译文，不加任何解释：\n\n{it['clean_src'].strip()}"
+        )
+        out = vllm_chat_completion(
+            args.endpoint,
+            args.g4_zh_model,
+            [{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=384,
+            enable_thinking=False,
+            timeout_sec=60.0,
+            retries=3,
+        )
+        return it, strip_thoughts(out)
+
+    ok = 0
+    rejected = 0
+    with ResumableDriveJsonlWriter(
+        out_jsonl,
+        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+        flush_every_rows=args.flush_every_rows,
+        flush_every_sec=args.flush_every_sec,
+        heartbeat_path=hb_path,
+        stage_name="p15_g4_teacher_zh",
+        initial_done_count=len(done_keys),
+    ) as writer:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+            futs = [ex.submit(run_zh, it) for it in pending]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    it, zh_cand = fut.result()
+                    if not validate_trans_rubric_and_danish_rules(it["clean_src"], zh_cand, "中文"):
+                        rejected += 1
+                        continue
+                    rec = dict(it)
+                    rec["target_lang"] = "中文"
+                    rec["candidate"] = zh_cand
+                    rec["gold_translation"] = zh_cand
+                    rec["teacher_model"] = args.g4_zh_model
+                    writer.write_record(rec)
+                    ok += 1
+                except Exception:
+                    rejected += 1
+
+    print(f"[P15 G4 teacher_zh DONE] ok={ok} rejected={rejected}")
+    return {"already_done": len(done_keys), "ok": ok, "rejected": rejected, "output_jsonl": out_jsonl}
+
+
+def stage_a100_teacher_da_en(args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Runs concurrent vLLM `google/gemma-4-31B-it` / `26B-A4B-it` (or batched HF fallback),
+    stripping `<|channel>thought...<channel|>`, strictly append-only (`"a"`) keyed by `(sample_id, "英语")`.
+    """
+    _populate_default_paths(args)
+    out_jsonl = resolve_sync_path(
+        args.sync_root, args.da_en_gold_jsonl, args.writer_id, "p15_cand_gemma_da_en.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    hb_path = os.path.join(os.path.dirname(os.path.abspath(out_jsonl)), f"{args.writer_id}_heartbeat.json")
+    _recs, done_keys = load_resumable_jsonl(
+        [out_jsonl] + list(args.extra_done_jsonl or []),
+        key_fn=_teacher_record_key,
+        repair_primary=True,
+    )
+    items = _load_source_items_for_teacher(args.noisy_jsonl)
+    pending: List[Dict[str, Any]] = []
+    for it in items:
+        sid = it.get("sample_id") or make_sample_id(it.get("kind", "item"), 0, it["clean_src"])
+        it["sample_id"] = sid
+        if (sid, "英语") not in done_keys:
+            pending.append(it)
+    if args.limit > 0:
+        pending = pending[: args.limit]
+
+    print(
+        f"[P15 A100 teacher_da_en] backend={args.teacher_backend} model={args.a100_teacher_model} "
+        f"done={len(done_keys)} pending={len(pending)} out={out_jsonl}"
+    )
+    if not pending:
+        return {"already_done": len(done_keys), "ok": 0, "rejected": 0, "output_jsonl": out_jsonl}
+
+    def make_prompt(clean_src: str) -> str:
+        return (
+            "Translate the following Danish text accurately into idiomatic English. "
+            "Respect Danish half-hours (halv fire = 3:30 / 15:30), week numbers (uge toogfyrre = Week 42), "
+            "and 'jeres børn' = your children. Output ONLY the translation without explanation:\n\n"
+            + clean_src.strip()
+        )
+
+    ok = 0
+    rejected = 0
+    with ResumableDriveJsonlWriter(
+        out_jsonl,
+        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+        flush_every_rows=args.flush_every_rows,
+        flush_every_sec=args.flush_every_sec,
+        heartbeat_path=hb_path,
+        stage_name="p15_a100_teacher_da_en",
+        initial_done_count=len(done_keys),
+    ) as writer:
+        if args.teacher_backend == "vllm":
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+                futs = {
+                    ex.submit(
+                        vllm_chat_completion,
+                        args.a100_endpoint,
+                        args.a100_teacher_model,
+                        [{"role": "user", "content": make_prompt(it["clean_src"])}],
+                        temperature=0.1,
+                        max_tokens=320,
+                        enable_thinking=None,
+                        timeout_sec=60.0,
+                        retries=3,
+                    ): it
+                    for it in pending
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    it = futs[fut]
+                    try:
+                        en_cand = strip_thoughts(fut.result())
+                        if validate_trans_rubric_and_danish_rules(it["clean_src"], en_cand, "英语"):
+                            rec = dict(it)
+                            rec["target_lang"] = "英语"
+                            rec["candidate"] = en_cand
+                            rec["gold_translation"] = en_cand
+                            rec["teacher_model"] = args.a100_teacher_model
+                            writer.write_record(rec)
+                            ok += 1
+                        else:
+                            rejected += 1
+                    except Exception:
+                        rejected += 1
+        else:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(args.a100_teacher_model)
+            if tok.pad_token_id is None:
+                tok.pad_token = tok.eos_token
+            tok.padding_side = "left"
+            model = AutoModelForCausalLM.from_pretrained(
+                args.a100_teacher_model, torch_dtype=torch.bfloat16, device_map="auto"
+            )
+            model.eval()
+            bs = max(1, min(args.workers, 16))
+            for i in range(0, len(pending), bs):
+                chunk = pending[i : i + bs]
+                prompts = [
+                    tok.apply_chat_template(
+                        [{"role": "user", "content": make_prompt(it["clean_src"])}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                    for it in chunk
+                ]
+                enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=512).to(
+                    model.device
+                )
+                with torch.inference_mode():
+                    outs = model.generate(**enc, max_new_tokens=320, do_sample=False)
+                in_len = enc["input_ids"].shape[1]
+                for it, out_ids in zip(chunk, outs):
+                    en_cand = strip_thoughts(tok.decode(out_ids[in_len:], skip_special_tokens=True))
+                    if validate_trans_rubric_and_danish_rules(it["clean_src"], en_cand, "英语"):
+                        rec = dict(it)
+                        rec["target_lang"] = "英语"
+                        rec["candidate"] = en_cand
+                        rec["gold_translation"] = en_cand
+                        rec["teacher_model"] = args.a100_teacher_model
+                        writer.write_record(rec)
+                        ok += 1
+                    else:
+                        rejected += 1
+
+    print(f"[P15 A100 teacher_da_en DONE] ok={ok} rejected={rejected} -> {out_jsonl}")
+    return {"already_done": len(done_keys), "ok": ok, "rejected": rejected, "output_jsonl": out_jsonl}
+
+
+# ---------------------------------------------------------------------------
+# Stage 6: Google Apache 2.0 MetricX-24 Hybrid/QE MBR Scorer (Official mT5 <extra_id_10> Head)
+# ---------------------------------------------------------------------------
+def build_metricx_input(clean_src: str, candidate: str, reference: Optional[str] = None) -> str:
+    """
+    Formats exact MetricX-24 regression input (`source: ... candidate: ... [reference: ...]`).
+    Explicitly accepts ONLY `clean_src` (NEVER `noisy_src`) so QE never rewards translating typos.
+    """
+    src_s = (clean_src or "").strip()
+    cand_s = (candidate or "").strip()
+    ref_s = (reference or "").strip()
+    if ref_s:
+        return f"source: {src_s} candidate: {cand_s} reference: {ref_s}"
+    return f"source: {src_s} candidate: {cand_s}"
+
+
+class MetricX24Scorer:
+    """
+    Official Google Apache 2.0 `google/metricx-24-hybrid-xxl-v2p6-bfloat16` scorer:
+      - mT5 backbone loaded via `MT5ForConditionalGeneration` in `bfloat16`
+      - Exact `"source: ... candidate: ..."` (+ optional `" reference: ..."`) input format
+      - Trailing EOS stripped before padding, `decoder_input_ids = [[0]]`
+      - Reads logit index `250089` (`<extra_id_10>`) clamped to `[0.0, 25.0]` (MQM error, LOWER IS BETTER)
+    """
+
+    def __init__(self, model_name: str = METRICX_MODEL_ID, max_input_length: int = 1536, batch_size: int = 16) -> None:
+        self.model_name = model_name
+        self.max_input_length = max_input_length
+        self.batch_size = batch_size
+        self._tok = None
+        self._model = None
+
+    def _lazy_load(self) -> None:
+        if self._model is not None:
+            return
+        import torch
+        from transformers import AutoTokenizer, MT5ForConditionalGeneration
+
+        try:
+            self._tok = AutoTokenizer.from_pretrained(self.model_name, legacy=False)
+        except Exception:
+            self._tok = AutoTokenizer.from_pretrained("google/mt5-xl", legacy=False)
+        self._model = MT5ForConditionalGeneration.from_pretrained(
+            self.model_name, torch_dtype=torch.bfloat16, device_map="auto"
+        )
+        self._model.eval()
+
+    @staticmethod
+    def prepare_mt5_input_ids(tokenizer: Any, prompts: Sequence[str], max_input_length: int) -> Tuple[List[List[int]], List[List[int]]]:
+        """Tokenizes each prompt, strips trailing EOS (`[:-1]`) per official MetricX predict.py, and pads."""
+        eos_id = getattr(tokenizer, "eos_token_id", 1)
+        pad_id = getattr(tokenizer, "pad_token_id", 0)
+        seqs: List[List[int]] = []
+        for p in prompts:
+            ids = tokenizer.encode(p, truncation=True, max_length=max_input_length)
+            if len(ids) > 1 and eos_id is not None and ids[-1] == eos_id:
+                ids = ids[:-1]
+            seqs.append(ids)
+        max_len = max((len(s) for s in seqs), default=1)
+        padded = [s + [pad_id] * (max_len - len(s)) for s in seqs]
+        masks = [[1] * len(s) + [0] * (max_len - len(s)) for s in seqs]
+        return padded, masks
+
+    def score_batch(self, items: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+        """Returns MQM error scores in [0.0, 25.0] (lower is better). Each tuple is `(clean_src, cand, ref)`."""
+        if not items:
+            return []
+        self._lazy_load()
+        import torch
+
+        prompts = [build_metricx_input(clean_s, cand_s, ref_s) for clean_s, cand_s, ref_s in items]
+        all_scores: List[float] = []
+        device = next(self._model.parameters()).device
+        for i in range(0, len(prompts), max(1, self.batch_size)):
+            chunk = prompts[i : i + max(1, self.batch_size)]
+            padded, masks = self.prepare_mt5_input_ids(self._tok, chunk, self.max_input_length)
+            enc_ids = torch.tensor(padded, dtype=torch.long, device=device)
+            att_mask = torch.tensor(masks, dtype=torch.long, device=device)
+            dec_inp = torch.zeros((len(chunk), 1), dtype=torch.long, device=device)
+            with torch.inference_mode():
+                out = self._model(
+                    input_ids=enc_ids,
+                    attention_mask=att_mask,
+                    decoder_input_ids=dec_inp,
+                    use_cache=False,
+                )
+                preds = out.logits[:, 0, METRICX_SENTINEL_ID].float().clamp(0.0, 25.0)
+                all_scores.extend(preds.cpu().tolist())
+        return all_scores
+
+
+def _populate_default_paths(args: argparse.Namespace) -> argparse.Namespace:
+    if not getattr(args, "noisy_jsonl", None):
+        args.noisy_jsonl = os.path.join(args.sync_root, "a100_p15_noisy_sources.jsonl")
+    if not getattr(args, "hymt3_cand_jsonl", None):
+        args.hymt3_cand_jsonl = os.path.join(args.sync_root, "g4_p15_cand_hymt30b.jsonl")
+    if not getattr(args, "zh_gold_jsonl", None):
+        args.zh_gold_jsonl = os.path.join(args.sync_root, "g4_p15_cand_qwen_zh.jsonl")
+    if not getattr(args, "da_en_gold_jsonl", None):
+        args.da_en_gold_jsonl = os.path.join(args.sync_root, "a100_p15_cand_gemma_da_en.jsonl")
+    if not getattr(args, "mbr_gold_jsonl", None):
+        args.mbr_gold_jsonl = os.path.join(args.sync_root, "a100_p15_mbr_gold.jsonl")
+    return args
+
+
+def stage_qe_mbr_filter(
+    args: argparse.Namespace,
+    *,
+    metricx_score_fn: Optional[Callable[[Sequence[Tuple[str, str, Optional[str]]]], List[float]]] = None,
+) -> Dict[str, Any]:
+    _populate_default_paths(args)
+    """
+    Combines multi-teacher candidate files (homologous Hy-MT3-30B-A3B + heterogeneous Qwen3.8-27B / Gemma-4),
+    validates Hy-MT3 TransRubric & Danish rules, scores via MetricX-24 ALWAYS using `clean_src` as source,
+    picks argmin(metricx_err) (lowest MQM error wins), and rejects ONLY if min_err > args.max_metricx (3.0).
+    """
+    out_jsonl = resolve_sync_path(
+        args.sync_root, args.mbr_gold_jsonl, args.writer_id, "p15_mbr_gold.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    hb_path = os.path.join(os.path.dirname(os.path.abspath(out_jsonl)), f"{args.writer_id}_heartbeat.json")
+    _done_recs, done_keys = load_resumable_jsonl(
+        [out_jsonl] + list(args.extra_done_jsonl or []),
+        key_fn=_teacher_record_key,
+        repair_primary=True,
+    )
+
+    cand_files = [
+        p
+        for p in (args.hymt3_cand_jsonl, args.zh_gold_jsonl, args.da_en_gold_jsonl)
+        if p and os.path.exists(p)
+    ]
+    if not cand_files:
+        raise FileNotFoundError("No teacher candidate JSONL files exist for qe_mbr_filter")
+
+    # Group candidates by (sample_id, target_lang)
+    grouped: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for p in cand_files:
+        rows, _ = load_resumable_jsonl(p, repair_primary=False)
+        for r in rows:
+            sid = r.get("sample_id") or make_sample_id(r.get("kind", "item"), 0, r.get("clean_src", ""))
+            tlang = normalize_target_lang(r.get("target_lang", "中文"))
+            cand_txt = (r.get("candidate") or r.get("gold_translation") or "").strip()
+            if not sid or not cand_txt:
+                continue
+            key = (sid, tlang)
+            if key in done_keys:
+                continue
+            bucket = grouped.setdefault(
+                key,
+                {
+                    "sample_id": sid,
+                    "kind": r.get("kind", "p11_asr_real"),
+                    "src_lang": r.get("src_lang", "da"),
+                    "noisy_src": r.get("noisy_src", r.get("clean_src", "")),
+                    "clean_src": r.get("clean_src", ""),
+                    "reference": r.get("reference") or "",
+                    "target_lang": tlang,
+                    "candidates": [],
+                },
+            )
+            bucket["candidates"].append(
+                {"text": cand_txt, "teacher_model": r.get("teacher_model", os.path.basename(p))}
+            )
+
+    if metricx_score_fn is None:
+        scorer = MetricX24Scorer(model_name=args.metricx_model, batch_size=args.metricx_batch_size)
+        score_fn = scorer.score_batch
+    else:
+        score_fn = metricx_score_fn
+
+    # Collect rule-passing candidates and batch score with clean_src as source!
+    valid_eval_triples: List[Tuple[str, str, Optional[str]]] = []
+    triple_owner_keys: List[Tuple[Tuple[str, str], int]] = []
+    rule_passing_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    rule_rejected = 0
+
+    for key, grp in grouped.items():
+        clean_src = grp["clean_src"]
+        tlang = grp["target_lang"]
+        ref = grp["reference"] or None
+        valid_cands = []
+        seen_txt: Set[str] = set()
+        for c in grp["candidates"]:
+            if c["text"] in seen_txt:
+                continue
+            seen_txt.add(c["text"])
+            if validate_trans_rubric_and_danish_rules(clean_src, c["text"], tlang):
+                valid_cands.append(dict(c))
+        if not valid_cands:
+            rule_rejected += 1
+            continue
+        rule_passing_by_key[key] = valid_cands
+        for c_idx, c in enumerate(valid_cands):
+            # CRITICAL: Feed ONLY clean_src into MetricX-24, NEVER noisy_src!
+            valid_eval_triples.append((clean_src, c["text"], ref))
+            triple_owner_keys.append((key, c_idx))
+
+    all_scores = score_fn(valid_eval_triples) if valid_eval_triples else []
+    for (key, c_idx), err_val in zip(triple_owner_keys, all_scores):
+        rule_passing_by_key[key][c_idx]["metricx_err"] = float(err_val)
+
+    kept = 0
+    metricx_rejected = 0
+    with ResumableDriveJsonlWriter(
+        out_jsonl,
+        writer_id=args.writer_id if not args.allow_cross_writer_takeover else None,
+        flush_every_rows=args.flush_every_rows,
+        flush_every_sec=args.flush_every_sec,
+        heartbeat_path=hb_path,
+        stage_name="p15_qe_mbr_filter",
+        initial_done_count=len(done_keys),
+    ) as writer:
+        for key, valid_cands in rule_passing_by_key.items():
+            # CRITICAL: argmin (lower MetricX-24 MQM error score = higher quality)
+            best = min(valid_cands, key=lambda c: c.get("metricx_err", 25.0))
+            best_err = float(best.get("metricx_err", 25.0))
+            # CRITICAL: Reject ONLY if min(err) > max_metricx (best candidate still unacceptable)
+            if best_err > float(args.max_metricx):
+                metricx_rejected += 1
+                continue
+            grp = grouped[key]
+            writer.write_record(
+                {
+                    "sample_id": grp["sample_id"],
+                    "kind": grp["kind"],
+                    "src_lang": grp["src_lang"],
+                    "noisy_src": grp["noisy_src"],
+                    "clean_src": grp["clean_src"],
+                    "target_lang": grp["target_lang"],
+                    "gold_translation": best["text"],
+                    "selected_teacher": best["teacher_model"],
+                    "metricx_err": round(best_err, 4),
+                    "candidate_scores": [
+                        {
+                            "teacher": c["teacher_model"],
+                            "metricx_err": round(float(c.get("metricx_err", 25.0)), 4),
+                        }
+                        for c in valid_cands
+                    ],
+                }
+            )
+            kept += 1
+
+    summary = {
+        "already_done": len(done_keys),
+        "kept": kept,
+        "rule_rejected": rule_rejected,
+        "metricx_rejected": metricx_rejected,
+        "output_jsonl": out_jsonl,
+    }
+    print("[P15 qe_mbr_filter DONE]", json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Stage 7: a100_build_mix (60% Clean + 30% P11 ASR + 10% Diverse P12 OCR, OCR Repeat <= 3)
+# ---------------------------------------------------------------------------
+def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
+    _populate_default_paths(args)
+    """
+    Combines 60% clean parallel (DA<->ZH, DA<->EN, ZH<->EN anti-forgetting) + 30% P11 real ASR
+    (`noisy_src -> gold_translation`) + 10% P12 diverse OCR (`noisy_src -> gold_translation`)
+    across BOTH ZH and EN/DA targets, capping every unique OCR item at `max_ocr_repeat <= 3`.
+    """
+    rng = random.Random(args.seed)
+    clean_pool, _ = load_resumable_jsonl(args.clean_parallel_jsonl, repair_primary=False)
+
+    # Prefer MBR-selected gold JSONL; if absent, combine BOTH zh_gold_jsonl and da_en_gold_jsonl!
+    gold_noisy: List[Dict[str, Any]] = []
+    if args.mbr_gold_jsonl and os.path.exists(args.mbr_gold_jsonl):
+        gold_noisy, _ = load_resumable_jsonl(args.mbr_gold_jsonl, repair_primary=False)
+    else:
+        for p in (args.zh_gold_jsonl, args.da_en_gold_jsonl):
+            if p and os.path.exists(p):
+                rows, _ = load_resumable_jsonl(p, repair_primary=False)
+                for r in rows:
+                    if "gold_translation" not in r and r.get("candidate"):
+                        r["gold_translation"] = r["candidate"]
+                gold_noisy.extend(rows)
+
+    asr_pool = [x for x in gold_noisy if x.get("kind") == "p11_asr_real" and x.get("gold_translation")]
+    ocr_pool = [x for x in gold_noisy if x.get("kind") == "p12_ocr_noise" and x.get("gold_translation")]
+
+    total = int(args.total_samples)
+    n_clean = int(round(total * 0.60))
+    n_asr = int(round(total * 0.30))
+    n_ocr = max(0, total - n_clean - n_asr)
+
+    def sample_capped(pool: List[dict], k: int, max_repeat: int = 0) -> List[dict]:
         if not pool or k <= 0:
             return []
-        return [rng.choice(pool) for _ in range(k)]
+        if max_repeat > 0:
+            cap_total = len(pool) * max_repeat
+            if k > cap_total:
+                raise ValueError(
+                    f"Requested k={k} noisy OCR samples exceeds len(pool)={len(pool)} * max_ocr_repeat={max_repeat}={cap_total}. "
+                    "Increase --min-ocr-pairs in prepare_corpora!"
+                )
+            expanded = []
+            for _rep in range(max_repeat):
+                shuffled = list(pool)
+                rng.shuffle(shuffled)
+                expanded.extend(shuffled)
+            return expanded[:k]
+        # Cyclic balanced sampling without heavy variance
+        out = []
+        while len(out) < k:
+            shuffled = list(pool)
+            rng.shuffle(shuffled)
+            out.extend(shuffled[: k - len(out)])
+        return out
+
+    clean_chosen = sample_capped(clean_pool, n_clean)
+    asr_chosen = sample_capped(asr_pool, n_asr)
+    ocr_chosen = sample_capped(ocr_pool, n_ocr, max_repeat=args.max_ocr_repeat)
 
     mixed: List[Dict[str, Any]] = []
-    for x in sample_k(clean_pool, n_clean):
-        mixed.append(format_hymt_chat_sample(x["clean_src"], x.get("target_lang", "中文"), x["gold_translation"]))
-    for x in sample_k(asr_pool, n_asr):
-        mixed.append(format_hymt_chat_sample(x["noisy_src"], x.get("target_lang", "中文"), x["gold_translation"]))
-    for x in sample_k(ocr_pool, n_ocr):
-        mixed.append(format_hymt_chat_sample(x["noisy_src"], x.get("target_lang", "中文"), x["gold_translation"]))
+    target_counts: Counter = Counter()
+    bucket_counts: Counter = Counter()
+
+    for x in clean_chosen:
+        tlang = normalize_target_lang(x.get("target_lang", "中文"))
+        mixed.append(format_hymt_chat_sample(x["clean_src"], tlang, x["gold_translation"]))
+        target_counts[tlang] += 1
+        bucket_counts[f"clean_{x.get('src_lang', '?')}->{tlang}"] += 1
+
+    # CRITICAL: Train student 1.8B on `noisy_src -> gold_translation` (selected via clean_src QE)
+    for x in asr_chosen:
+        tlang = normalize_target_lang(x.get("target_lang", "中文"))
+        src = (x.get("noisy_src") or x["clean_src"]).strip()
+        mixed.append(format_hymt_chat_sample(src, tlang, x["gold_translation"]))
+        target_counts[tlang] += 1
+        bucket_counts["p11_asr_real"] += 1
+
+    ocr_item_use_counts: Counter = Counter()
+    for x in ocr_chosen:
+        tlang = normalize_target_lang(x.get("target_lang", "中文"))
+        src = (x.get("noisy_src") or x["clean_src"]).strip()
+        mixed.append(format_hymt_chat_sample(src, tlang, x["gold_translation"]))
+        target_counts[tlang] += 1
+        bucket_counts["p12_ocr_noise"] += 1
+        ocr_item_use_counts[x.get("sample_id") or src] += 1
+
+    if ocr_item_use_counts and max(ocr_item_use_counts.values()) > args.max_ocr_repeat:
+        raise AssertionError("OCR repeat cap exceeded")
 
     rng.shuffle(mixed)
-    os.makedirs(os.path.dirname(os.path.abspath(args.mix_jsonl)), exist_ok=True)
-    with open(args.mix_jsonl, "w", encoding="utf-8") as wf:
-        for row in mixed:
-            wf.write(json.dumps(row, ensure_ascii=False) + "\n")
-    print(f"[P15 A100 build_mix] clean={n_clean} p11_asr={n_asr} p12_ocr={n_ocr} total={len(mixed)} -> {args.mix_jsonl}")
+    out_mix = resolve_sync_path(
+        args.sync_root, args.mix_jsonl, args.writer_id, "p15_train_mix.jsonl", enforce_isolation=not args.allow_cross_writer_takeover
+    )
+    atomic_write_bytes(
+        out_mix,
+        ("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in mixed)).encode("utf-8"),
+        write_sha256=True,
+    )
+
+    # Also write imatrix calibration corpus from real mixed prompts
+    calib_path = args.imatrix_calib_txt or os.path.join(
+        os.path.dirname(os.path.abspath(out_mix)), "a100_p15_imatrix_calib.txt"
+    )
+    calib_lines = [m["messages"][0]["content"] + "\n" + m["messages"][1]["content"] for m in mixed[:512]]
+    atomic_write_bytes(calib_path, ("\n\n".join(calib_lines)).encode("utf-8"), write_sha256=False)
+
+    summary = {
+        "clean": len(clean_chosen),
+        "p11_asr": len(asr_chosen),
+        "p12_ocr": len(ocr_chosen),
+        "total": len(mixed),
+        "max_ocr_item_repeat": max(ocr_item_use_counts.values()) if ocr_item_use_counts else 0,
+        "target_lang_counts": dict(target_counts),
+        "buckets": dict(bucket_counts),
+        "mix_jsonl": out_mix,
+        "imatrix_calib_txt": calib_path,
+    }
+    print("[P15 A100 build_mix]", json.dumps(summary, ensure_ascii=False))
+    return summary
 
 
-def stage_a100_train_and_export(args: argparse.Namespace) -> None:
+# ---------------------------------------------------------------------------
+# Stage 8: a100_train_1p8b (100-Step Drive Checkpoint Auto-Resume + Atomic Per-Tier GGUF)
+# ---------------------------------------------------------------------------
+def build_1p8b_training_arguments(
+    output_dir: str,
+    *,
+    epochs: int = 2,
+    lr: float = 1.5e-4,
+    save_steps: int = 100,
+    save_total_limit: int = 2,
+) -> Dict[str, Any]:
+    return {
+        "output_dir": output_dir,
+        "per_device_train_batch_size": 8,
+        "gradient_accumulation_steps": 4,
+        "num_train_epochs": epochs,
+        "learning_rate": lr,
+        "bf16": True,
+        "logging_steps": 25,
+        "save_strategy": "steps",
+        "save_steps": save_steps,
+        "save_total_limit": save_total_limit,
+        "report_to": [],
+    }
+
+
+def export_p15_gguf_tiers_atomic(
+    merged_dir: str,
+    gguf_out_dir: str,
+    llama_cpp_bin_dir: str,
+    imatrix_calib_txt: str,
+    *,
+    tiers: Sequence[str] = ("Q8_0", "Q4_K_M", "IQ4_XS"),
+    force: bool = False,
+    runner_fn: Optional[Callable[[List[str]], None]] = None,
+) -> Dict[str, str]:
+    """
+    Exports FP16 GGUF -> computes `p15_imatrix.dat` -> quantizes `Q8_0`, `Q4_K_M`, `IQ4_XS` one by one.
+    Every single completed file uses `.part -> fsync -> os.replace` + `.sha256` sidecar, skipping
+    any file already verified on Drive!
+    """
+    os.makedirs(gguf_out_dir, exist_ok=True)
+    exec_fn = runner_fn or (lambda cmd: subprocess.run(cmd, check=True))
+
+    convert_script = os.path.join(llama_cpp_bin_dir, "convert_hf_to_gguf.py")
+    if not os.path.exists(convert_script):
+        convert_script = os.path.join(os.path.dirname(os.path.dirname(llama_cpp_bin_dir)), "convert_hf_to_gguf.py")
+
+    def resolve_bin(name: str) -> str:
+        p = os.path.join(llama_cpp_bin_dir, name)
+        return p + ".exe" if (not os.path.exists(p) and os.path.exists(p + ".exe")) else p
+
+    f16_gguf = os.path.join(gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
+    if force or not verify_artifact_sha256(f16_gguf):
+        part_f16 = f16_gguf + ".part"
+        exec_fn([sys.executable, convert_script, merged_dir, "--outfile", part_f16, "--outtype", "f16"])
+        with open(part_f16, "r+b") as rwf:
+            rwf.flush()
+            os.fsync(rwf.fileno())
+        os.replace(part_f16, f16_gguf)
+        write_sha256_sidecar(f16_gguf)
+    else:
+        print(f"[P15 GGUF SKIP] Verified F16 base: {f16_gguf}")
+
+    imatrix_dat = os.path.join(gguf_out_dir, "p15_imatrix.dat")
+    if imatrix_calib_txt and os.path.exists(imatrix_calib_txt):
+        if force or not verify_artifact_sha256(imatrix_dat):
+            part_im = imatrix_dat + ".part"
+            exec_fn([resolve_bin("llama-imatrix"), "-m", f16_gguf, "-f", imatrix_calib_txt, "-o", part_im, "-ngl", "99"])
+            with open(part_im, "r+b") as rwf:
+                rwf.flush()
+                os.fsync(rwf.fileno())
+            os.replace(part_im, imatrix_dat)
+            write_sha256_sidecar(imatrix_dat)
+        else:
+            print(f"[P15 IMATRIX SKIP] Verified {imatrix_dat}")
+
+    exported: Dict[str, str] = {}
+    for qtype in tiers:
+        out_gguf = os.path.join(gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf")
+        if not force and verify_artifact_sha256(out_gguf):
+            print(f"[P15 GGUF SKIP] Verified tier {qtype}: {out_gguf}")
+            exported[qtype] = out_gguf
+            continue
+        part_q = out_gguf + ".part"
+        cmd = [resolve_bin("llama-quantize")]
+        if os.path.exists(imatrix_dat):
+            cmd.extend(["--imatrix", imatrix_dat])
+        cmd.extend([f16_gguf, part_q, qtype])
+        exec_fn(cmd)
+        with open(part_q, "r+b") as rwf:
+            rwf.flush()
+            os.fsync(rwf.fileno())
+        os.replace(part_q, out_gguf)
+        sha = write_sha256_sidecar(out_gguf)
+        exported[qtype] = out_gguf
+        print(f"[P15 GGUF ATOMIC] Exported {qtype}: {out_gguf} sha256={sha}")
+
+    return exported
+
+
+def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, TaskType, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, Trainer, DataCollatorForSeq2Seq
+    from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorForSeq2Seq, Trainer, TrainingArguments
 
-    tok = AutoTokenizer.from_pretrained(args.base_model)
+    mix_path = resolve_sync_path(
+        args.sync_root, args.mix_jsonl, args.writer_id, "p15_train_mix.jsonl", enforce_isolation=False
+    )
+    os.makedirs(args.hf_out_dir, exist_ok=True)
+    ckpt_dir = args.checkpoint_dir or os.path.join(args.hf_out_dir, "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    resume_ckpt = find_latest_hf_checkpoint(ckpt_dir)
+
+    tok = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     model = AutoModelForCausalLM.from_pretrained(args.base_model, torch_dtype=torch.bfloat16, device_map="cuda")
@@ -281,7 +1644,7 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> None:
     )
     model = get_peft_model(model, lora)
 
-    ds = load_dataset("json", data_files=args.mix_jsonl, split="train")
+    ds = load_dataset("json", data_files=mix_path, split="train")
 
     def tok_fn(ex: Dict[str, Any]) -> Dict[str, Any]:
         user_msg = ex["messages"][0]["content"]
@@ -294,23 +1657,23 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> None:
         return {"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels}
 
     tok_ds = ds.map(tok_fn, remove_columns=ds.column_names)
-    targs = TrainingArguments(
-        output_dir=args.hf_out_dir,
-        per_device_train_batch_size=8,
-        gradient_accumulation_steps=4,
-        num_train_epochs=args.epochs,
-        learning_rate=args.lr,
-        bf16=True,
-        logging_steps=25,
-        save_strategy="no",
-        report_to=[],
+    targs_dict = build_1p8b_training_arguments(
+        ckpt_dir,
+        epochs=args.epochs,
+        lr=args.lr,
+        save_steps=args.save_steps,
+        save_total_limit=args.save_total_limit,
     )
-    Trainer(
+    targs = TrainingArguments(**targs_dict)
+    trainer = Trainer(
         model=model,
         args=targs,
         train_dataset=tok_ds,
         data_collator=DataCollatorForSeq2Seq(tok, pad_to_multiple_of=8),
-    ).train()
+    )
+    if resume_ckpt:
+        print(f"[P15 TRAIN RESUME] Resuming Trainer from {resume_ckpt}")
+    trainer.train(resume_from_checkpoint=resume_ckpt)
 
     merged_dir = os.path.join(args.hf_out_dir, "merged")
     os.makedirs(merged_dir, exist_ok=True)
@@ -319,53 +1682,378 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> None:
     tok.save_pretrained(merged_dir)
     print(f"[P15 TRAIN] Merged HF saved to {merged_dir}")
 
+    exported: Dict[str, str] = {}
     if args.llama_cpp_bin_dir:
-        f16_gguf = os.path.join(args.gguf_out_dir, "Hy-MT3-1.8B-DKApp-P15-F16.gguf")
-        os.makedirs(args.gguf_out_dir, exist_ok=True)
-        subprocess.run([sys.executable, os.path.join(args.llama_cpp_bin_dir, "convert_hf_to_gguf.py"), merged_dir, "--outfile", f16_gguf, "--outtype", "f16"], check=True)
-        imatrix_dat = os.path.join(args.gguf_out_dir, "p15_imatrix.dat")
-        if args.imatrix_calib_txt and os.path.exists(args.imatrix_calib_txt):
-            subprocess.run([os.path.join(args.llama_cpp_bin_dir, "llama-imatrix"), "-m", f16_gguf, "-f", args.imatrix_calib_txt, "-o", imatrix_dat, "-ngl", "99"], check=True)
-        for qtype in ("Q8_0", "Q4_K_M", "IQ4_XS"):
-            out_gguf = os.path.join(args.gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{qtype}.gguf")
-            cmd = [os.path.join(args.llama_cpp_bin_dir, "llama-quantize")]
-            if os.path.exists(imatrix_dat):
-                cmd.extend(["--imatrix", imatrix_dat])
-            cmd.extend([f16_gguf, out_gguf, qtype])
-            subprocess.run(cmd, check=True)
-            print(f"[P15 GGUF] Exported {out_gguf}")
+        exported = export_p15_gguf_tiers_atomic(
+            merged_dir,
+            args.gguf_out_dir,
+            args.llama_cpp_bin_dir,
+            args.imatrix_calib_txt,
+            tiers=("Q8_0", "Q4_K_M", "IQ4_XS"),
+            force=args.force,
+        )
+    return {"merged_dir": merged_dir, "resume_ckpt": resume_ckpt, "exported_ggufs": exported}
 
 
-def main() -> int:
+# ---------------------------------------------------------------------------
+# Stage 9: eval_ab_1p8b (MetricX-24 + chrF++ + Danish Rule Promotion Gate)
+# ---------------------------------------------------------------------------
+def _char_ngrams(text: str, n: int) -> Counter:
+    s = text.strip()
+    if len(s) < n:
+        return Counter()
+    return Counter(s[i : i + n] for i in range(len(s) - n + 1))
+
+
+def _word_ngrams(text: str, n: int) -> Counter:
+    tokens = re.findall(r"\w+|[^\w\s]", text.strip(), flags=re.UNICODE)
+    if len(tokens) < n:
+        return Counter()
+    return Counter(tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1))
+
+
+def compute_chrf_pp(hypotheses: Sequence[str], references: Sequence[str], beta: float = 2.0) -> float:
+    """Pure-Python corpus chrF++ (char 1-6 + word 1-2 n-gram F-beta=2 on [0, 100])."""
+    if not hypotheses or len(hypotheses) != len(references):
+        return 0.0
+    beta_sq = beta * beta
+    f_scores: List[float] = []
+    # Character orders 1..6 + word orders 1..2
+    orders: List[Tuple[str, int]] = [("char", n) for n in range(1, 7)] + [("word", n) for n in range(1, 3)]
+    for kind, n in orders:
+        tp = 0
+        hyp_tot = 0
+        ref_tot = 0
+        for h, r in zip(hypotheses, references):
+            h_ng = _char_ngrams(h, n) if kind == "char" else _word_ngrams(h, n)
+            r_ng = _char_ngrams(r, n) if kind == "char" else _word_ngrams(r, n)
+            hyp_tot += sum(h_ng.values())
+            ref_tot += sum(r_ng.values())
+            for k, v in h_ng.items():
+                if k in r_ng:
+                    tp += min(v, r_ng[k])
+        if hyp_tot == 0 and ref_tot == 0:
+            continue
+        if tp == 0 or hyp_tot == 0 or ref_tot == 0:
+            f_scores.append(0.0)
+            continue
+        prec = tp / hyp_tot
+        rec = tp / ref_tot
+        denom = beta_sq * prec + rec
+        f_scores.append(((1.0 + beta_sq) * prec * rec / denom) if denom > 0 else 0.0)
+    return round(100.0 * sum(f_scores) / len(f_scores), 4) if f_scores else 0.0
+
+
+def _default_gguf_translate_batch(
+    prompts: Sequence[str],
+    gguf_path: str,
+    llama_cpp_bin_dir: str,
+    *,
+    threads: int = 8,
+    ngl: int = 99,
+) -> List[str]:
+    if not prompts:
+        return []
+    if not os.path.isfile(gguf_path):
+        raise FileNotFoundError(f"GGUF file not found: {gguf_path}")
+
+    server_bin = os.path.join(llama_cpp_bin_dir, "llama-server")
+    if not os.path.exists(server_bin) and os.path.exists(server_bin + ".exe"):
+        server_bin += ".exe"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    proc = subprocess.Popen(
+        [
+            server_bin,
+            "-m",
+            gguf_path,
+            "-c",
+            "2048",
+            "-ngl",
+            str(ngl),
+            "-t",
+            str(threads),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        health_url = f"http://127.0.0.1:{port}/health"
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError("llama-server exited early during eval_ab_1p8b")
+            try:
+                with urllib.request.urlopen(health_url, timeout=2.0) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.5)
+        outs: List[str] = []
+        comp_url = f"http://127.0.0.1:{port}/completion"
+        for user_msg in prompts:
+            full_p = f"<｜hy_User｜>{user_msg}<｜hy_Assistant｜>"
+            req = urllib.request.Request(
+                comp_url,
+                data=json.dumps(
+                    {
+                        "prompt": full_p,
+                        "n_predict": 256,
+                        "temperature": 0.0,
+                        "stop": ["<｜hy_End｜>", "<｜hy_place▁holder▁no▁2｜>"],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=60.0) as resp:
+                txt = json.loads(resp.read().decode("utf-8")).get("content", "")
+            outs.append(txt.strip())
+        return outs
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+
+def stage_eval_ab_1p8b(
+    args: argparse.Namespace,
+    *,
+    translate_fn: Optional[Callable[[Sequence[str], str], List[str]]] = None,
+    metricx_score_fn: Optional[Callable[[Sequence[Tuple[str, str, Optional[str]]]], List[float]]] = None,
+) -> Dict[str, Any]:
+    clean_eval, _ = load_resumable_jsonl(args.eval_clean_jsonl, repair_primary=False)
+    p11_eval, _ = load_resumable_jsonl(args.eval_p11_jsonl, repair_primary=False)
+    p12_eval, _ = load_resumable_jsonl(args.eval_p12_jsonl, repair_primary=False)
+
+    if metricx_score_fn is None:
+        scorer = MetricX24Scorer(model_name=args.metricx_model, batch_size=args.metricx_batch_size)
+        mx_fn = scorer.score_batch
+    else:
+        mx_fn = metricx_score_fn
+
+    t_fn = translate_fn or (
+        lambda ps, gpath: _default_gguf_translate_batch(ps, gpath, args.llama_cpp_bin_dir)
+    )
+
+    tiers = [t.strip() for t in args.eval_tiers.split(",") if t.strip()]
+
+    def eval_single_gguf(gguf_path: str) -> Dict[str, Any]:
+        suite_metrics: Dict[str, Dict[str, Any]] = {}
+        suites = [
+            ("clean", clean_eval, False),
+            ("p11_coral", p11_eval, True),
+            ("p12_wild", p12_eval, True),
+        ]
+        all_rule_pass: List[bool] = []
+
+        for s_name, rows, use_noisy in suites:
+            if not rows:
+                suite_metrics[s_name] = {"n": 0, "metricx_err": 0.0, "chrf_pp": 100.0, "rule_pass_rate": 1.0}
+                continue
+            prompts: List[str] = []
+            clean_srcs: List[str] = []
+            refs: List[Optional[str]] = []
+            tlangs: List[str] = []
+            for r in rows:
+                tlang = normalize_target_lang(r.get("target_lang", "中文"))
+                clean_s = (r.get("clean_src") or r.get("ref_text") or "").strip()
+                input_s = (r.get("noisy_src") or clean_s).strip() if use_noisy else clean_s
+                prompts.append(target_lang_prefix(tlang) + input_s)
+                clean_srcs.append(clean_s)
+                refs.append((r.get("gold_translation") or r.get("reference") or "").strip() or None)
+                tlangs.append(tlang)
+
+            hyps = t_fn(prompts, gguf_path)
+            # CRITICAL: Feed ONLY clean_src (never noisy_src!) as source to MetricX-24
+            mx_triples = [(cs, hyp, rf) for cs, hyp, rf in zip(clean_srcs, hyps, refs)]
+            mx_scores = mx_fn(mx_triples)
+            mean_mx = round(sum(mx_scores) / max(1, len(mx_scores)), 4)
+
+            ref_pairs = [(hyp, rf) for hyp, rf in zip(hyps, refs) if rf]
+            chrf = compute_chrf_pp([h for h, _ in ref_pairs], [rf for _, rf in ref_pairs]) if ref_pairs else None
+
+            rule_flags = [
+                validate_trans_rubric_and_danish_rules(cs, hyp, tl)
+                for cs, hyp, tl in zip(clean_srcs, hyps, tlangs)
+            ]
+            if s_name in ("p11_coral", "p12_wild"):
+                all_rule_pass.extend(rule_flags)
+            rule_rate = round(sum(1 for f in rule_flags if f) / max(1, len(rule_flags)), 4)
+            suite_metrics[s_name] = {
+                "n": len(rows),
+                "metricx_err": mean_mx,
+                "chrf_pp": chrf,
+                "rule_pass_rate": rule_rate,
+            }
+
+        overall_rule_rate = round(
+            sum(1 for f in all_rule_pass if f) / max(1, len(all_rule_pass)), 4
+        ) if all_rule_pass else 1.0
+        return {"suites": suite_metrics, "overall_noisy_rule_pass_rate": overall_rule_rate}
+
+    tier_results: Dict[str, Any] = {}
+    all_tiers_promote = bool(tiers)
+
+    for tier in tiers:
+        base_gguf = os.path.join(args.baseline_gguf_dir, f"Hy-MT3-1.8B-DKApp-{tier}.gguf")
+        cand_gguf = os.path.join(args.gguf_out_dir, f"Hy-MT3-1.8B-DKApp-{tier}.gguf")
+        b_res = eval_single_gguf(base_gguf)
+        c_res = eval_single_gguf(cand_gguf)
+
+        d_clean_mx = round(c_res["suites"]["clean"]["metricx_err"] - b_res["suites"]["clean"]["metricx_err"], 4)
+        d_p11_mx = round(c_res["suites"]["p11_coral"]["metricx_err"] - b_res["suites"]["p11_coral"]["metricx_err"], 4)
+        d_p12_mx = round(c_res["suites"]["p12_wild"]["metricx_err"] - b_res["suites"]["p12_wild"]["metricx_err"], 4)
+
+        b_chrf = b_res["suites"]["clean"]["chrf_pp"]
+        c_chrf = c_res["suites"]["clean"]["chrf_pp"]
+        d_clean_chrf = round(c_chrf - b_chrf, 4) if (b_chrf is not None and c_chrf is not None) else 0.0
+
+        p11_ok = (c_res["suites"]["p11_coral"]["n"] == 0) or (d_p11_mx <= -args.min_noisy_improve)
+        p12_ok = (c_res["suites"]["p12_wild"]["n"] == 0) or (d_p12_mx <= -args.min_noisy_improve)
+        clean_ok = (d_clean_mx <= args.max_clean_mx_regress) and (d_clean_chrf >= -args.max_clean_chrf_drop)
+        rules_ok = c_res["overall_noisy_rule_pass_rate"] >= 1.0 - 1e-6
+
+        tier_pass = p11_ok and p12_ok and clean_ok and rules_ok
+        if not tier_pass:
+            all_tiers_promote = False
+        tier_results[tier] = {
+            "baseline": b_res,
+            "candidate": c_res,
+            "deltas": {
+                "clean_metricx_delta": d_clean_mx,
+                "clean_chrf_delta": d_clean_chrf,
+                "p11_metricx_delta": d_p11_mx,
+                "p12_metricx_delta": d_p12_mx,
+            },
+            "checks": {"p11_ok": p11_ok, "p12_ok": p12_ok, "clean_ok": clean_ok, "rules_ok": rules_ok},
+            "tier_promote": tier_pass,
+        }
+
+    report = {"tiers": tier_results, "PROMOTE": all_tiers_promote}
+    report_path = args.eval_report_json or os.path.join(args.gguf_out_dir, "a100_p15_eval_ab_report.json")
+    atomic_write_json(report_path, report, write_sha256=True)
+    print(f"[P15 eval_ab_1p8b GATE] PROMOTE={all_tiers_promote} -> {report_path}")
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="DKApp P15 G4+A100 Hy-MT3-1.8B distillation pipeline.")
-    parser.add_argument("--stage", required=True, choices=["a100_harvest_p11", "g4_teacher_zh", "a100_teacher_da_en", "a100_build_mix", "a100_train_1p8b"])
+    parser.add_argument(
+        "--stage",
+        required=True,
+        choices=[
+            "prepare_corpora",
+            "a100_harvest_p11",
+            "g4_teacher_hymt3_30b",
+            "g4_teacher_zh",
+            "a100_teacher_da_en",
+            "qe_mbr_filter",
+            "a100_build_mix",
+            "a100_train_1p8b",
+            "eval_ab_1p8b",
+        ],
+    )
+    parser.add_argument("--sync-root", default=DEFAULT_SYNC_ROOT)
+    parser.add_argument("--writer-id", default="a100")
+    parser.add_argument("--allow-cross-writer-takeover", action="store_true")
+    parser.add_argument("--extra-done-jsonl", action="append", default=[])
+    parser.add_argument("--flush-every-rows", type=int, default=50)
+    parser.add_argument("--flush-every-sec", type=float, default=30.0)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--limit", type=int, default=0)
+
+    # Corpus prep & OCR
+    parser.add_argument("--db-path", default="dkapp_p6_lexicon/dk_lexicon_full_p14.db")
+    parser.add_argument("--min-ocr-pairs", type=int, default=2400)
+    parser.add_argument("--max-clean-per-dir", type=int, default=12000)
+    parser.add_argument("--max-speech-clips", type=int, default=15000)
+    parser.add_argument("--unlabeled-audio-dir", default="")
+    parser.add_argument("--audio-out-dir", default="")
+    parser.add_argument("--ocr-pairs-jsonl", default=None)
+    parser.add_argument("--eval-clean-jsonl", default="p15_eval_clean.jsonl")
+    parser.add_argument("--eval-p11-jsonl", default="p15_eval_p11_coral.jsonl")
+    parser.add_argument("--eval-p12-jsonl", default="p15_eval_p12_wild.jsonl")
+    parser.add_argument("--eval-clean-size", type=int, default=200)
+    parser.add_argument("--eval-p11-size", type=int, default=150)
+    parser.add_argument("--eval-p12-size", type=int, default=150)
+
+    # Harvest P11
     parser.add_argument("--p11-dir", default="asr_pianissimo_da_int8")
     parser.add_argument("--audio-manifest-jsonl", default="p15_audio_manifest.jsonl")
-    parser.add_argument("--noisy-jsonl", default="p15_noisy_sources_a100.jsonl")
+    parser.add_argument("--noisy-jsonl", default=None)
+
+    # Teachers
     parser.add_argument("--endpoint", default="http://127.0.0.1:8000")
-    parser.add_argument("--g4-model", default="Qwen/Qwen4-35B-A3B")
+    parser.add_argument("--a100-endpoint", default="http://127.0.0.1:8001")
+    parser.add_argument("--g4-hymt-model", default="tencent/Hy-MT3-30B-A3B")
+    parser.add_argument("--hymt3-backend", choices=["vllm", "transformers"], default="vllm")
+    parser.add_argument("--g4-zh-model", default="Qwen/Qwen3.8-27B")
     parser.add_argument("--a100-teacher-model", default="google/gemma-4-26B-A4B-it")
+    parser.add_argument("--teacher-backend", choices=["vllm", "transformers"], default="vllm")
     parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument("--zh-gold-jsonl", default="p15_zh_gold_g4.jsonl")
-    parser.add_argument("--da-en-gold-jsonl", default="p15_da_en_gold_a100.jsonl")
+
+    # Candidate / Gold / Mix paths
+    parser.add_argument("--hymt3-cand-jsonl", default=None)
+    parser.add_argument("--zh-gold-jsonl", default=None)
+    parser.add_argument("--da-en-gold-jsonl", default=None)
+    parser.add_argument("--mbr-gold-jsonl", default=None)
     parser.add_argument("--clean-parallel-jsonl", default="p15_clean_parallel.jsonl")
-    parser.add_argument("--mix-jsonl", default="p15_train_mix.jsonl")
-    parser.add_argument("--total-samples", type=int, default=30000)
+    parser.add_argument("--mix-jsonl", default=None)
+    parser.add_argument("--total-samples", type=int, default=60000)
+    parser.add_argument("--max-ocr-repeat", type=int, default=3)
+
+    # MetricX-24 Apache 2.0 Judge
+    parser.add_argument("--metricx-model", default=METRICX_MODEL_ID)
+    parser.add_argument("--metricx-batch-size", type=int, default=16)
+    parser.add_argument("--max-metricx", type=float, default=3.0)
+
+    # Training & Export
     parser.add_argument("--base-model", default="tencent/Hy-MT3-1.8B")
     parser.add_argument("--hf-out-dir", default="p15_1p8b_out")
+    parser.add_argument("--checkpoint-dir", default="")
     parser.add_argument("--gguf-out-dir", default="p15_gguf_out")
     parser.add_argument("--llama-cpp-bin-dir", default="")
     parser.add_argument("--imatrix-calib-txt", default="")
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1.5e-4)
-    args = parser.parse_args()
+    parser.add_argument("--save-steps", type=int, default=100)
+    parser.add_argument("--save-total-limit", type=int, default=2)
+
+    # Eval gate
+    parser.add_argument("--baseline-gguf-dir", default="p8_baseline_gguf")
+    parser.add_argument("--eval-tiers", default="Q8_0,Q4_K_M")
+    parser.add_argument("--min-noisy-improve", type=float, default=0.30)
+    parser.add_argument("--max-clean-mx-regress", type=float, default=0.10)
+    parser.add_argument("--max-clean-chrf-drop", type=float, default=0.30)
+    parser.add_argument("--eval-report-json", default="")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = _populate_default_paths(parser.parse_args(argv))
 
     dispatch = {
+        "prepare_corpora": stage_prepare_corpora,
         "a100_harvest_p11": stage_a100_harvest_p11,
+        "g4_teacher_hymt3_30b": stage_g4_teacher_hymt3_30b,
         "g4_teacher_zh": stage_g4_teacher_zh,
         "a100_teacher_da_en": stage_a100_teacher_da_en,
+        "qe_mbr_filter": stage_qe_mbr_filter,
         "a100_build_mix": stage_a100_build_mix,
         "a100_train_1p8b": stage_a100_train_and_export,
+        "eval_ab_1p8b": stage_eval_ab_1p8b,
     }
     dispatch[args.stage](args)
     return 0

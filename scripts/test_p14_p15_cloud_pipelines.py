@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""
+Offline mock/CPU end-to-end verification suite for DKApp P14 & P15 Colab pipelines.
+Runs completely without GPUs, HuggingFace weights, or network access using:
+  - Temporary mini SQLite databases (both FTS4 and legacy FTS5 schemas)
+  - Real local loopback HTTP Mock vLLM OpenAI server
+  - Deterministic NumPy/CPU mocks verifying parity, CRC32, MetricX-24 `<extra_id_10>` polarity,
+    procedural >= 2,000 OCR diversity, 60/30/10 mix, 100-step checkpoints, and promotion gates.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import p14_a100_embed_pipeline as p14_a100  # noqa: E402
+import p14_g4_expand_concepts as p14_g4  # noqa: E402
+import p14_p15_drive_sync as drive_sync  # noqa: E402
+import p15_g4_a100_mt_distill as p15  # noqa: E402
+
+
+def create_mini_lexicon_db(db_path: str, *, use_fts5: bool = False) -> None:
+    """Creates a realistic miniature SQLite lexicon DB matching real `dk_lexicon_full.db` schema."""
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+    cur.executescript(
+        """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE entries (
+            id INTEGER PRIMARY KEY,
+            lang TEXT NOT NULL,
+            lemma TEXT NOT NULL,
+            lemma_lower TEXT NOT NULL,
+            search_ascii TEXT NOT NULL,
+            pos TEXT NOT NULL,
+            gender TEXT,
+            ipa TEXT,
+            freq_rank INTEGER DEFAULT 999999,
+            tags TEXT,
+            zh_summary TEXT,
+            en_summary TEXT,
+            senses_json TEXT NOT NULL,
+            inflections_json TEXT,
+            etymology TEXT,
+            related_json TEXT
+        );
+        CREATE TABLE topic_items (
+            topic_key TEXT NOT NULL,
+            sort_order INTEGER NOT NULL,
+            entry_id INTEGER NOT NULL,
+            scene_note_zh TEXT,
+            scene_note_en TEXT,
+            PRIMARY KEY (topic_key, sort_order)
+        );
+        CREATE TABLE inflections (
+            form_lower TEXT NOT NULL,
+            form_ascii TEXT NOT NULL,
+            lang TEXT NOT NULL,
+            entry_id INTEGER NOT NULL,
+            gram_tag TEXT,
+            PRIMARY KEY (form_lower, lang, entry_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX idx_entries_lang_lemma ON entries(lang, lemma_lower);
+        CREATE INDEX idx_entries_ascii ON entries(search_ascii, freq_rank);
+        CREATE INDEX idx_inflections_ascii ON inflections(form_ascii);
+        """
+    )
+    if use_fts5:
+        cur.execute(
+            "CREATE VIRTUAL TABLE entries_fts USING fts5(lemma, search_ascii, zh_tokens, en_summary, tokenize='unicode61')"
+        )
+        cur.execute("INSERT INTO meta VALUES ('fts_engine', 'fts5')")
+    else:
+        cur.execute(
+            "CREATE VIRTUAL TABLE entries_fts USING fts4(lemma, search_ascii, zh_tokens, en_summary, tokenize=unicode61)"
+        )
+        cur.execute("INSERT INTO meta VALUES ('fts_engine', 'fts4_unicode61')")
+    cur.execute("INSERT INTO meta VALUES ('schema_version', '2')")
+
+    seed_da = [
+        (10, "pant", "noun", "en/et", "抵押品；空瓶押金", "pawn; bottle deposit", 58),
+        (11, "spare", "verb", None, "节俭；节省；储蓄", "to save; spare; economize", 65),
+        (12, "gusten", "adj", None, "面色苍白；灰暗无光", "pale; sallow; dull", 2500),
+        (13, "skattekort", "noun", "et", "税务卡；电子税率卡", "tax card; withholding card", 70),
+        (14, "rejsekort", "noun", "et", "丹麦全国交通卡", "Danish transit smartcard", 55),
+        (15, "lægevagten", "noun", "en", "丹麦夜间急诊医疗热线", "out-of-hours medical service", 55),
+        (16, "dagpenge", "noun", None, "失业保险救济金", "unemployment benefit", 80),
+        (17, "a-kasse", "noun", "en", "失业保险机构", "unemployment insurance fund", 85),
+        (18, "opholdstilladelse", "noun", "en", "居留许可证", "residence permit", 90),
+        (19, "recept", "noun", "en", "医生处方；药方", "prescription; recipe", 64),
+        (20, "apotek", "noun", "et", "药店；药房", "pharmacy", 75),
+        (21, "hygge", "noun", "en", "温馨舒适的氛围", "cosiness; warm conviviality", 120),
+        (22, "udsalg", "noun", "et", "季末大减价；清仓特卖", "clearance sale", 55),
+        (23, "skattefri", "adj", None, "免税的；可办退税的", "tax-free; duty-free", 55),
+        (24, "forsinket", "adj", None, "晚点的；延误的", "delayed; late", 55),
+        (25, "aflyst", "adj", None, "已取消的班次", "cancelled departure", 55),
+        (26, "rabat", "noun", "en", "打折；折扣优惠", "discount; rebate", 55),
+        (27, "aftale", "noun", "en", "约定；预约", "appointment; agreement", 55),
+        (28, "rugbrød", "noun", "et", "黑麦面包", "rye bread", 67),
+        (29, "wienerbrød", "noun", "et", "丹麦酥皮点心", "Danish pastry", 67),
+        (30, "hørfrø", "noun", "et", "亚麻籽", "flaxseed; linseed", 300),
+        (31, "gulerod", "noun", "en", "胡萝卜", "carrot", 320),
+        (32, "tog", "noun", "et", "火车；列车", "train", 64),
+        (33, "bus", "noun", "en", "公共汽车；公交", "bus", 67),
+        (34, "kommune", "noun", "en", "市政厅；市政府", "municipality", 110),
+    ]
+    for eid, lm, pos, gen, zs, es, fr in seed_da:
+        senses = json.dumps([{"pos": pos, "zh": zs, "en": es, "examples": []}], ensure_ascii=False)
+        cur.execute(
+            "INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, "da", lm, lm.lower(), p14_a100.fold_ascii_btree(lm), pos, gen, None, fr, None, zs, es, senses, "[]", None, None),
+        )
+        col = "rowid" if use_fts5 else "docid"
+        cur.execute(
+            f"INSERT INTO entries_fts({col}, lemma, search_ascii, zh_tokens, en_summary) VALUES (?,?,?,?,?)",
+            (eid, lm, p14_a100.fold_ascii_fts(lm), p14_a100.cjk_index_tokens(zs), es),
+        )
+    # Include an English row to confirm `WHERE lang='da'` filtering works accurately
+    cur.execute(
+        "INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (999, "en", "deposit", "deposit", "deposit", "noun", None, None, 100, None, "押金；存款", "deposit", "[]", "[]", None, None),
+    )
+    con.commit()
+    con.close()
+
+
+class _MockVllmServer:
+    """Thread-safe local HTTP server mocking OpenAI `/v1/chat/completions` for G4 & A100 tests."""
+
+    def __init__(self) -> None:
+        self.requests: List[Dict[str, Any]] = []
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                parent.requests.append(body)
+                msg = body["messages"][-1]["content"]
+                model = body.get("model", "")
+
+                if "entry_id=" in msg:
+                    # P14 G4 concept expansion mock with <think> noise
+                    eid_line = [ln for ln in msg.splitlines() if ln.startswith("entry_id=")][0]
+                    eid = int(eid_line.split("=", 1)[1])
+                    lemma_line = [ln for ln in msg.splitlines() if ln.startswith("lemma=")][0]
+                    lemma = lemma_line.split("=", 1)[1].split(" ")[0]
+                    content = (
+                        "<think>internal reasoning</think>"
+                        + json.dumps(
+                            {
+                                "entry_id": eid,
+                                "zh_colloquial": [f"{lemma}口语搜词", f"{lemma}生活服务"],
+                                "scenarios": [f"在丹麦使用{lemma}"],
+                                "en_aliases": [f"{lemma} alias"],
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                elif "Nordic cultural" in msg or "da_cultural" in msg:
+                    # P14 Gemma 4 mock with <|channel>thought...<channel|>
+                    content = (
+                        "<|channel>thought thinking carefully <channel|>"
+                        + json.dumps(
+                            {
+                                "entry_id": 1,
+                                "da_cultural": ["hverdag i Danmark"],
+                                "en_colloquial": ["everyday Danish term"],
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                elif "翻译为英语" in msg or "Translate the following Danish text" in msg:
+                    extra = " Week 42 at half past three (3:30) for your children." if "halv" in msg.lower() or "børn" in msg.lower() else ""
+                    content = f"<|channel>thought check <channel|>Natural English translation ({model}).{extra}"
+                else:
+                    extra = " 第42周 03:30 照看好你们的孩子" if ("halv fire" in msg.lower() or "uge toogfyrre" in msg.lower() or "børn" in msg.lower()) else ""
+                    content = f"<think>draft</think>地道中文译文（{model}）{extra}"
+
+                resp = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.endpoint = f"http://127.0.0.1:{self._srv.server_port}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockVllmServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def _deterministic_text_embedder(texts: Sequence[str], dim: int = 256) -> np.ndarray:
+    """Pure CPU deterministic trigram hashed embedder capturing cultural/lemma similarity cleanly."""
+    mat = np.zeros((len(texts), dim), dtype=np.float64)
+    for row_i, txt in enumerate(texts):
+        s = (txt or "").lower()
+        for tok in s.replace("|", " ").replace("：", " ").split():
+            h = int(hash(tok) if False else int.from_bytes(__import__("hashlib").md5(tok.encode("utf-8")).digest()[:4], "little"))
+            mat[row_i, h % dim] += 2.0
+        for i in range(max(1, len(s) - 1)):
+            sub = s[i : i + 2]
+            h = int.from_bytes(__import__("hashlib").md5(sub.encode("utf-8")).digest()[:4], "little")
+            mat[row_i, h % dim] += 1.0
+    return p14_a100.l2_normalize_fp64(mat)
+
+
+class TestDriveSyncResilience(unittest.TestCase):
+    def test_single_writer_isolation_and_tail_repair_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                drive_sync.assert_single_writer_path(os.path.join(tmp, "a100_out.jsonl"), "g4")
+            with self.assertRaises(ValueError):
+                drive_sync.assert_single_writer_path(os.path.join(tmp, "g4_out.jsonl"), "a100")
+
+            path = os.path.join(tmp, "g4_p14_zh_concepts.jsonl")
+            hb = os.path.join(tmp, "g4_heartbeat.json")
+            with drive_sync.ResumableDriveJsonlWriter(
+                path, writer_id="g4", flush_every_rows=50, flush_every_sec=30.0, heartbeat_path=hb, stage_name="test"
+            ) as w:
+                for i in range(55):
+                    w.write_record({"entry_id": i, "val": f"item_{i}"})
+                # Check micro-batch 50-row sync happened mid-run
+                self.assertGreaterEqual(w.sync_count, 1)
+
+            # Simulate unexpected VM preemption leaving partial UTF-8 & truncated JSON line at EOF
+            with open(path, "ab") as af:
+                af.write('{"entry_id": 999, "val": "中'.encode("utf-8"))
+
+            recs, done = drive_sync.load_resumable_jsonl(
+                path, key_fn=lambda o: int(o["entry_id"]), repair_primary=True
+            )
+            self.assertEqual(len(recs), 55)
+            self.assertEqual(done, set(range(55)))
+
+            # Resume in append mode; ensure record #55 preserves #0..54 intact
+            with drive_sync.ResumableDriveJsonlWriter(
+                path, writer_id="g4", flush_every_rows=50, flush_every_sec=30.0, heartbeat_path=hb, initial_done_count=len(done)
+            ) as w2:
+                w2.write_record({"entry_id": 55, "val": "item_55"})
+
+            recs2, done2 = drive_sync.load_resumable_jsonl(path, key_fn=lambda o: int(o["entry_id"]))
+            self.assertEqual(len(recs2), 56)
+            self.assertEqual(done2, set(range(56)))
+            self.assertTrue(os.path.exists(hb))
+
+    def test_atomic_sha256_npz_shards_and_checkpoint_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = os.path.join(tmp, "shard_0000.npz")
+            drive_sync.save_npz_shard_atomic(shard, entry_ids=np.array([1, 2]), embeddings=np.ones((2, 4), dtype=np.float32))
+            self.assertTrue(drive_sync.verify_artifact_sha256(shard))
+            with open(shard, "ab") as af:
+                af.write(b"\x00")
+            self.assertFalse(drive_sync.verify_artifact_sha256(shard))
+
+            ckpt_root = os.path.join(tmp, "ckpts")
+            os.makedirs(os.path.join(ckpt_root, "checkpoint-100"), exist_ok=True)
+            os.makedirs(os.path.join(ckpt_root, "checkpoint-200"), exist_ok=True)
+            os.makedirs(os.path.join(ckpt_root, "checkpoint-300"), exist_ok=True)  # Empty broken folder -> ignored
+            drive_sync.atomic_write_json(os.path.join(ckpt_root, "checkpoint-100", "trainer_state.json"), {"global_step": 100})
+            drive_sync.atomic_write_json(os.path.join(ckpt_root, "checkpoint-200", "adapter_config.json"), {"r": 16})
+            self.assertEqual(
+                os.path.basename(drive_sync.find_latest_hf_checkpoint(ckpt_root) or ""),
+                "checkpoint-200",
+            )
+
+
+class TestP14PipelineEndToEnd(unittest.TestCase):
+    def test_patch_cultural_db_fts4_and_legacy_fts5_upgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for legacy_fts5 in (False, True):
+                tag = "fts5" if legacy_fts5 else "fts4"
+                src_db = os.path.join(tmp, f"src_{tag}.db")
+                dst_db = os.path.join(tmp, f"patched_{tag}.db")
+                create_mini_lexicon_db(src_db, use_fts5=legacy_fts5)
+                src_sha_before = drive_sync.compute_sha256(src_db)
+
+                args = p14_a100.build_arg_parser().parse_args(
+                    ["--stage", "patch_cultural_db", "--db-path", src_db, "--patched-db-path", dst_db, "--write-gz"]
+                )
+                rep = p14_a100.stage_patch_cultural_db(args)
+                # Source DB strictly untouched
+                self.assertEqual(drive_sync.compute_sha256(src_db), src_sha_before)
+                self.assertEqual(rep["entries_added"], 28)
+                self.assertEqual(rep["da_count"], 25 + 28)
+                self.assertEqual(rep["fts_engine"], "fts4_unicode61")
+                self.assertEqual(rep["rebuilt_fts_from_legacy"], legacy_fts5)
+                self.assertTrue(drive_sync.verify_artifact_sha256(dst_db))
+                self.assertTrue(drive_sync.verify_artifact_sha256(dst_db + ".gz"))
+
+                con = sqlite3.connect(dst_db)
+                fts_sql = con.execute("SELECT sql FROM sqlite_master WHERE name='entries_fts'").fetchone()[0]
+                self.assertIn("fts4", fts_sql.lower())
+                self.assertNotIn("fts5", fts_sql.lower())
+                hits = con.execute(
+                    "SELECT e.lemma FROM entries_fts f JOIN entries e ON e.id=f.docid WHERE f.entries_fts MATCH 'zh_tokens:黄'"
+                ).fetchall()
+                self.assertTrue(any(r[0] == "sundhedskort" for r in hits))
+                infl = con.execute(
+                    "SELECT entry_id FROM inflections WHERE form_lower='ungdomskortet' AND lang='da'"
+                ).fetchone()
+                self.assertIsNotNone(infl)
+                con.close()
+
+    def test_p14_full_stages_vllm_harrier_parity_b2_eval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _MockVllmServer() as srv:
+            src_db = os.path.join(tmp, "src.db")
+            patched_db = os.path.join(tmp, "dk_lexicon_full_p14.db")
+            create_mini_lexicon_db(src_db, use_fts5=False)
+            p14_a100.stage_patch_cultural_db(
+                p14_a100.build_arg_parser().parse_args(
+                    ["--stage", "patch_cultural_db", "--db-path", src_db, "--patched-db-path", patched_db, "--no-write-gz"]
+                )
+            )
+
+            sync_dir = os.path.join(tmp, "drive_sync")
+            os.makedirs(sync_dir, exist_ok=True)
+            g4_jsonl = os.path.join(sync_dir, "g4_p14_zh_concepts.jsonl")
+            # Seed partial pre-existing JSONL with truncated tail to verify resume
+            with open(g4_jsonl, "w", encoding="utf-8") as wf:
+                wf.write(json.dumps({"entry_id": 10, "lemma": "pant", "zh_colloquial": ["退瓶押金"], "scenarios": [], "en_aliases": []}) + "\n")
+                wf.write('{"entry_id": 9999, "broken": ')
+
+            g4_args = p14_g4.build_arg_parser().parse_args(
+                ["--db-path", patched_db, "--sync-root", sync_dir, "--endpoint", srv.endpoint, "--workers", "4"]
+            )
+            g4_rep = p14_g4.run_g4_expand_concepts(g4_args)
+            self.assertEqual(g4_rep["already_done"], 1)
+            self.assertEqual(g4_rep["ok"], 52)  # 53 total da - 1 pre-done
+
+            # A100 gemma4_concepts
+            a100_jsonl = os.path.join(sync_dir, "a100_p14_da_en_concepts.jsonl")
+            g4c_args = p14_a100.build_arg_parser().parse_args(
+                [
+                    "--stage", "gemma4_concepts", "--db-path", patched_db, "--sync-root", sync_dir,
+                    "--a100-concepts-jsonl", a100_jsonl, "--vllm-endpoint", srv.endpoint, "--workers", "4",
+                ]
+            )
+            g4c_rep = p14_a100.stage_gemma4_concepts(g4c_args)
+            self.assertEqual(g4c_rep["ok"], 53)
+
+            # build_pairs_and_blind with mocked Harrier & Reranker
+            blind_jsonl = os.path.join(sync_dir, "p14_blind_100.jsonl")
+            pairs_jsonl = os.path.join(sync_dir, "a100_p14_train_pairs.jsonl")
+            shard_dir = os.path.join(sync_dir, "harrier_shards")
+
+            harrier_doc_calls = 0
+
+            def mock_harrier(texts: Sequence[str], _model: str) -> np.ndarray:
+                nonlocal harrier_doc_calls
+                if texts and not str(texts[0]).startswith("Instruct:"):
+                    harrier_doc_calls += 1
+                return _deterministic_text_embedder(texts, 256)
+
+            def mock_rerank(pairs: Sequence[Tuple[str, str]], _model: str) -> List[float]:
+                out = []
+                for q, d in pairs:
+                    qv = _deterministic_text_embedder([q], 256)[0]
+                    dv = _deterministic_text_embedder([d], 256)[0]
+                    out.append(float(np.clip(0.5 + 0.5 * (qv @ dv), 0.0, 1.0)))
+                return out
+
+            bp_args = p14_a100.build_arg_parser().parse_args(
+                [
+                    "--stage", "build_pairs_and_blind", "--db-path", patched_db, "--sync-root", sync_dir,
+                    "--g4-concepts-jsonl", g4_jsonl, "--a100-concepts-jsonl", a100_jsonl,
+                    "--blind-eval-jsonl", blind_jsonl, "--train-pairs-jsonl", pairs_jsonl,
+                    "--harrier-shard-dir", shard_dir, "--harrier-shard-size", "20", "--blind-size", "35",
+                ]
+            )
+            bp_rep = p14_a100.stage_build_pairs_and_blind(bp_args, harrier_encoder_fn=mock_harrier, reranker_fn=mock_rerank)
+            self.assertEqual(bp_rep["blind_count"], 35)
+            self.assertGreaterEqual(bp_rep["actual_replay_ratio"], 0.40)
+            self.assertTrue(os.path.exists(os.path.join(shard_dir, "shard_0000.npz")))
+            self.assertEqual(harrier_doc_calls, 3)  # 53 rows with shard_size=20 -> 3 shards
+            # Verify Harrier shards are skipped on re-run without calling encoder on docs
+            harrier_doc_calls_before = harrier_doc_calls
+            p14_a100.stage_build_pairs_and_blind(bp_args, harrier_encoder_fn=mock_harrier, reranker_fn=mock_rerank)
+            self.assertEqual(harrier_doc_calls, harrier_doc_calls_before)
+            # Verify blind query 看病黄卡 is NOT in train_pairs
+            blind_qs = {x["query"].lower() for x in drive_sync.load_resumable_jsonl(blind_jsonl)[0]}
+            train_qs = {x["query"].lower() for x in drive_sync.load_resumable_jsonl(pairs_jsonl)[0]}
+            self.assertFalse(blind_qs & train_qs)
+
+            # build_baseline_b1: float16 MUST fail, mismatch parity MUST fail, valid parity MUST pass
+            b1_emb = os.path.join(sync_dir, "dk_lexicon_da_256d_v2_baseline.emb")
+            with self.assertRaises(ValueError):
+                p14_a100.assert_valid_embed_dtype("float16")
+
+            bad_parity_args = p14_a100.build_arg_parser().parse_args(
+                ["--stage", "build_baseline_b1", "--db-path", patched_db, "--output-emb", b1_emb, "--gguf-path", "mock_b1.gguf"]
+            )
+            with self.assertRaises(RuntimeError):
+                p14_a100.stage_build_baseline_b1(
+                    bad_parity_args,
+                    py_encoder_fn=lambda ts, _: _deterministic_text_embedder(ts, 256),
+                    gguf_encoder_fn=lambda ts, _: np.ones((len(ts), 256), dtype=np.float32) / np.sqrt(256),
+                )
+
+            b1_meta = p14_a100.stage_build_baseline_b1(
+                bad_parity_args,
+                py_encoder_fn=lambda ts, _: _deterministic_text_embedder(ts, 256),
+                gguf_encoder_fn=lambda ts, _: _deterministic_text_embedder(ts, 256),
+            )
+            self.assertEqual(b1_meta["count"], 53)
+            self.assertGreaterEqual(b1_meta["parity"]["min_cosine"], 0.999)
+            ids_r, _ = p14_a100.read_dkem_v1(b1_emb, verify_crc32=True)
+            self.assertEqual(len(ids_r), 53)
+
+            # Pure-NumPy MarginMSE + InfoNCE loss sanity
+            loss_dict = p14_a100.compute_mrl_infonce_and_margin_mse_numpy(
+                np.eye(4, 256), np.eye(4, 256), np.roll(np.eye(4, 256), 1, axis=0), np.array([0.5, 0.5, 0.5, 0.5])
+            )
+            self.assertTrue(np.isfinite(loss_dict["total_loss"]))
+
+            # train_lora_b2 closed loop + checkpoint resume check + eval_ab
+            ckpt_dir = os.path.join(sync_dir, "b2_ckpts")
+            os.makedirs(os.path.join(ckpt_dir, "checkpoint-100"), exist_ok=True)
+            drive_sync.atomic_write_json(os.path.join(ckpt_dir, "checkpoint-100", "trainer_state.json"), {"global_step": 100})
+            b2_emb = os.path.join(sync_dir, "dk_lexicon_da_256d_v2_b2.emb")
+            b2_gguf = os.path.join(sync_dir, "b2_q8.gguf")
+            lora_out = os.path.join(sync_dir, "b2_merged")
+
+            saw_resume_ckpt: List[Optional[str]] = []
+
+            def mock_b2_trainer(t_args: Any, t_pairs: List[Dict[str, Any]], res_ckpt: Optional[str]) -> Dict[str, Any]:
+                saw_resume_ckpt.append(res_ckpt)
+                os.makedirs(t_args.lora_out_dir, exist_ok=True)
+                return {"final_step": 120, "frozen_proj_params": 512 * 768}
+
+            def mock_b2_exporter(_hf_dir: str, out_gguf: str) -> str:
+                drive_sync.atomic_write_bytes(out_gguf, b"GGUF_MOCK_B2")
+                return out_gguf
+
+            # Give B2 sharper cultural alignment on "看病黄卡" -> "sundhedskort"
+            def b2_encoder(texts: Sequence[str], _ref: str) -> np.ndarray:
+                augmented = [
+                    (t + " 看病黄卡 sundhedskort 丹麦医保卡") if ("看病黄卡" in t or "sundhedskort" in t.lower()) else t
+                    for t in texts
+                ]
+                return _deterministic_text_embedder(augmented, 256)
+
+            b2_args = p14_a100.build_arg_parser().parse_args(
+                [
+                    "--stage", "train_lora_b2", "--db-path", patched_db, "--sync-root", sync_dir,
+                    "--g4-concepts-jsonl", g4_jsonl, "--a100-concepts-jsonl", a100_jsonl,
+                    "--train-pairs-jsonl", pairs_jsonl, "--checkpoint-dir", ckpt_dir,
+                    "--lora-out-dir", lora_out, "--candidate-gguf", b2_gguf, "--candidate-emb", b2_emb,
+                ]
+            )
+            b2_rep = p14_a100.stage_train_lora_b2(
+                b2_args,
+                b2_trainer_fn=mock_b2_trainer,
+                gguf_exporter_fn=mock_b2_exporter,
+                py_encoder_fn=b2_encoder,
+                gguf_encoder_fn=b2_encoder,
+            )
+            self.assertEqual(os.path.basename(saw_resume_ckpt[0] or ""), "checkpoint-100")
+            self.assertEqual(b2_rep["candidate_emb"]["count"], 53)
+
+            # eval_ab comparing B1 weak vs B2 improved encoder
+            def dispatch_eval_encoder(texts: Sequence[str], model_ref: str) -> np.ndarray:
+                if "b2" in model_ref:
+                    return b2_encoder(texts, model_ref)
+                # Slightly degrade B1 on 看病黄卡 vs B2 so B2 wins cultural MRR cleanly
+                tweaked = [t.replace("看病黄卡", "yellow medical query") for t in texts]
+                return _deterministic_text_embedder(tweaked, 256)
+
+            eval_args = p14_a100.build_arg_parser().parse_args(
+                [
+                    "--stage", "eval_ab", "--blind-eval-jsonl", blind_jsonl,
+                    "--baseline-emb", b1_emb, "--candidate-emb", b2_emb,
+                    "--baseline-gguf", "b1.gguf", "--candidate-gguf", b2_gguf,
+                ]
+            )
+            eval_rep = p14_a100.stage_eval_ab(eval_args, gguf_encoder_fn=dispatch_eval_encoder)
+            self.assertTrue(eval_rep["PROMOTE_B2"])
+
+
+class TestP15PipelineEndToEnd(unittest.TestCase):
+    def test_metricx_polarity_clean_src_anti_pollution_and_danish_rules(self) -> None:
+        # Verify MetricX prompt helper + tokenizer EOS stripping
+        class FakeTok:
+            eos_token_id = 1
+            pad_token_id = 0
+
+            def encode(self, txt: str, **_kw: Any) -> List[int]:
+                return [10, 11, 12, 1]  # ends with eos=1
+
+        padded, masks = p15.MetricX24Scorer.prepare_mt5_input_ids(FakeTok(), ["source: a candidate: b"], 128)
+        self.assertEqual(padded, [[10, 11, 12]])
+        self.assertEqual(masks, [[1, 1, 1]])
+
+        # Verify Danish rules
+        self.assertFalse(p15.validate_trans_rubric_and_danish_rules("Pas godt på jeres børn", "照顾好你的羊", "中文"))
+        self.assertTrue(p15.validate_trans_rubric_and_danish_rules("Pas godt på jeres børn", "照看好你们的孩子", "中文"))
+        self.assertFalse(p15.validate_trans_rubric_and_danish_rules("kl. halv fire i uge toogfyrre", "第42周 04:30", "中文"))
+        self.assertTrue(p15.validate_trans_rubric_and_danish_rules("kl. halv fire i uge toogfyrre", "第42周 03:30 见面", "中文"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand_hymt = os.path.join(tmp, "g4_hymt.jsonl")
+            cand_qwen = os.path.join(tmp, "g4_qwen.jsonl")
+            mbr_out = os.path.join(tmp, "a100_mbr.jsonl")
+
+            # Case 1: One strong candidate (err=1.1) and one weak candidate (err=6.9) -> MUST KEEP via min(err)<=3.0 & pick argmin!
+            # Case 2: Both poor (err=4.2 and 5.1) -> MUST REJECT via min(err)>3.0!
+            # Case 3: Noisy_src != Clean_src -> MetricX MUST receive clean_src, NEVER noisy_src!
+            clean_1 = "Vi mødes klokken halv fire i uge toogfyrre ved Øresundsbroen."
+            noisy_1 = "Vi modes klokken halv fire i uge toogfyrre ved Oresundsbroen."
+            clean_2 = "Aarhus Kommune pas godt på jeres børn."
+            noisy_2 = "Aarhus Krummune pas godt pa jeres born."
+
+            with open(cand_hymt, "w", encoding="utf-8") as f1, open(cand_qwen, "w", encoding="utf-8") as f2:
+                f1.write(json.dumps({
+                    "sample_id": "s1", "kind": "p12_ocr_noise", "clean_src": clean_1, "noisy_src": noisy_1,
+                    "target_lang": "中文", "candidate": "好的，我们在厄勒海峡大桥于第42周03:30见面。", "teacher_model": "Hy-MT3-30B-A3B",
+                }, ensure_ascii=False) + "\n")
+                f2.write(json.dumps({
+                    "sample_id": "s1", "kind": "p12_ocr_noise", "clean_src": clean_1, "noisy_src": noisy_1,
+                    "target_lang": "中文", "candidate": "粗劣翻译第42周3:30。", "teacher_model": "Qwen3.8-27B",
+                }, ensure_ascii=False) + "\n")
+
+                f1.write(json.dumps({
+                    "sample_id": "s2", "kind": "p12_ocr_noise", "clean_src": clean_2, "noisy_src": noisy_2,
+                    "target_lang": "中文", "candidate": "糟糕的奥胡斯市政孩子的翻译。", "teacher_model": "Hy-MT3-30B-A3B",
+                }, ensure_ascii=False) + "\n")
+                f2.write(json.dumps({
+                    "sample_id": "s2", "kind": "p12_ocr_noise", "clean_src": clean_2, "noisy_src": noisy_2,
+                    "target_lang": "中文", "candidate": "另一条勉强不达标的翻译。", "teacher_model": "Qwen3.8-27B",
+                }, ensure_ascii=False) + "\n")
+
+            observed_sources: List[str] = []
+
+            def spy_metricx(triples: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+                scores = []
+                for src, cand, _ref in triples:
+                    observed_sources.append(src)
+                    if "好" in cand:
+                        scores.append(1.1)
+                    elif "粗劣" in cand:
+                        scores.append(6.9)
+                    else:
+                        scores.append(4.5)
+                return scores
+
+            args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage", "qe_mbr_filter", "--sync-root", tmp,
+                    "--hymt3-cand-jsonl", cand_hymt, "--zh-gold-jsonl", cand_qwen,
+                    "--mbr-gold-jsonl", mbr_out, "--max-metricx", "3.0",
+                ]
+            )
+            rep = p15.stage_qe_mbr_filter(args, metricx_score_fn=spy_metricx)
+            self.assertEqual(rep["kept"], 1)
+            self.assertEqual(rep["metricx_rejected"], 1)
+            # CRITICAL: clean_src fed to MetricX-24, NEVER noisy_src!
+            self.assertIn(clean_1, observed_sources)
+            self.assertNotIn(noisy_1, observed_sources)
+            self.assertNotIn(noisy_2, observed_sources)
+
+            gold_rows, _ = drive_sync.load_resumable_jsonl(mbr_out)
+            self.assertEqual(gold_rows[0]["sample_id"], "s1")
+            self.assertEqual(gold_rows[0]["metricx_err"], 1.1)
+            self.assertEqual(gold_rows[0]["selected_teacher"], "Hy-MT3-30B-A3B")
+
+    def test_p15_prepare_corpora_mix_checkpoint_and_eval_ab_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _MockVllmServer() as srv:
+            db_path = os.path.join(tmp, "p14.db")
+            create_mini_lexicon_db(db_path, use_fts5=False)
+            sync_dir = os.path.join(tmp, "drive_sync")
+            os.makedirs(sync_dir, exist_ok=True)
+
+            # 1. prepare_corpora: >= 2,000 unique OCR pairs + clean + speech mock
+            def fake_clean() -> List[Dict[str, Any]]:
+                rows = []
+                for i in range(40):
+                    rows.append({"sample_id": f"c_da_zh_{i}", "kind": "clean_parallel", "src_lang": "da", "clean_src": f"Vi har en aftale i dag #{i}", "target_lang": "中文", "gold_translation": f"我们今天有预约 #{i}"})
+                    rows.append({"sample_id": f"c_zh_en_{i}", "kind": "clean_parallel", "src_lang": "zh", "clean_src": f"请帮我开一张免税退税单 #{i}", "target_lang": "英语", "gold_translation": f"Please issue a tax-free refund form #{i}"})
+                    rows.append({"sample_id": f"c_en_zh_{i}", "kind": "clean_parallel", "src_lang": "en", "clean_src": f"Check out with Rejsekort #{i}", "target_lang": "中文", "gold_translation": f"用交通卡刷卡出站 #{i}"})
+                return rows
+
+            def fake_speech(audio_dir: str) -> List[Dict[str, Any]]:
+                out = []
+                for i in range(15):
+                    wp = os.path.join(audio_dir, f"clip_{i}.wav")
+                    with open(wp, "wb") as wpf:
+                        wpf.write(b"RIFFMOCK")
+                    out.append({"sample_id": f"sp_{i}", "audio_path": wp, "ref_text": f"Vi mødes klokken halv fire #{i}"})
+                return out
+
+            prep_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage", "prepare_corpora", "--db-path", db_path, "--sync-root", sync_dir,
+                    "--clean-parallel-jsonl", os.path.join(sync_dir, "p15_clean.jsonl"),
+                    "--audio-manifest-jsonl", os.path.join(sync_dir, "p15_audio.jsonl"),
+                    "--ocr-pairs-jsonl", os.path.join(sync_dir, "a100_p15_ocr.jsonl"),
+                    "--eval-clean-jsonl", os.path.join(sync_dir, "p15_eval_clean.jsonl"),
+                    "--eval-p11-jsonl", os.path.join(sync_dir, "p15_eval_p11.jsonl"),
+                    "--eval-p12-jsonl", os.path.join(sync_dir, "p15_eval_p12.jsonl"),
+                    "--min-ocr-pairs", "2000", "--eval-clean-size", "10", "--eval-p11-size", "3", "--eval-p12-size", "30",
+                ]
+            )
+            prep_rep = p15.stage_prepare_corpora(prep_args, clean_loader_fn=fake_clean, speech_loader_fn=fake_speech)
+            self.assertGreaterEqual(prep_rep["ocr_train"], 2000)
+            self.assertEqual(prep_rep["ocr_eval_p12"], 30)
+            self.assertGreaterEqual(prep_rep["speech_eval_p11"], 3)
+
+            # Verify zero overlap between OCR train & eval sets
+            ocr_tr_rows, _ = drive_sync.load_resumable_jsonl(os.path.join(sync_dir, "a100_p15_ocr.jsonl"))
+            ocr_ev_rows, _ = drive_sync.load_resumable_jsonl(os.path.join(sync_dir, "p15_eval_p12.jsonl"))
+            self.assertEqual(len({r["clean_src"] for r in ocr_tr_rows}), len(ocr_tr_rows))
+            self.assertFalse({r["clean_src"] for r in ocr_tr_rows} & {r["clean_src"] for r in ocr_ev_rows})
+
+            # 2. harvest_p11 + g4_teacher_hymt3_30b + g4_teacher_zh + a100_teacher_da_en + build_mix
+            noisy_jsonl = os.path.join(sync_dir, "a100_p15_noisy.jsonl")
+            p15.stage_a100_harvest_p11(
+                p15.build_arg_parser().parse_args(
+                    [
+                        "--stage", "a100_harvest_p11", "--sync-root", sync_dir,
+                        "--audio-manifest-jsonl", os.path.join(sync_dir, "p15_audio.jsonl"),
+                        "--ocr-pairs-jsonl", os.path.join(sync_dir, "a100_p15_ocr.jsonl"),
+                        "--noisy-jsonl", noisy_jsonl,
+                    ]
+                ),
+                asr_transcribe_fn=lambda _w: "Vi modes kl halv fire",
+            )
+
+            hymt_cand = os.path.join(sync_dir, "g4_hymt30b.jsonl")
+            qwen_cand = os.path.join(sync_dir, "g4_qwen_zh.jsonl")
+            gemma_cand = os.path.join(sync_dir, "a100_gemma_en.jsonl")
+            # Pre-run with limit=10 across teachers to keep test sub-second while validating resume
+            p15.stage_g4_teacher_hymt3_30b(
+                p15.build_arg_parser().parse_args(
+                    ["--stage", "g4_teacher_hymt3_30b", "--sync-root", sync_dir, "--writer-id", "g4", "--noisy-jsonl", noisy_jsonl, "--hymt3-cand-jsonl", hymt_cand, "--endpoint", srv.endpoint, "--limit", "10"]
+                )
+            )
+            p15.stage_g4_teacher_zh(
+                p15.build_arg_parser().parse_args(
+                    ["--stage", "g4_teacher_zh", "--sync-root", sync_dir, "--writer-id", "g4", "--noisy-jsonl", noisy_jsonl, "--zh-gold-jsonl", qwen_cand, "--endpoint", srv.endpoint, "--limit", "10"]
+                )
+            )
+            p15.stage_a100_teacher_da_en(
+                p15.build_arg_parser().parse_args(
+                    ["--stage", "a100_teacher_da_en", "--sync-root", sync_dir, "--writer-id", "a100", "--noisy-jsonl", noisy_jsonl, "--da-en-gold-jsonl", gemma_cand, "--a100-endpoint", srv.endpoint, "--limit", "10"]
+                )
+            )
+
+            # Append-resume directly merges OCR + ASR across ZH and EN targets without MBR or with MBR
+            # Test build_mix merging BOTH qwen_cand (ZH) AND gemma_cand (EN) without MBR file
+            mix_jsonl = os.path.join(sync_dir, "a100_p15_train_mix.jsonl")
+            mix_rep = p15.stage_a100_build_mix(
+                p15.build_arg_parser().parse_args(
+                    [
+                        "--stage", "a100_build_mix", "--sync-root", sync_dir,
+                        "--clean-parallel-jsonl", os.path.join(sync_dir, "p15_clean.jsonl"),
+                        "--zh-gold-jsonl", qwen_cand, "--da-en-gold-jsonl", gemma_cand,
+                        "--mbr-gold-jsonl", os.path.join(sync_dir, "nonexistent_mbr.jsonl"),
+                        "--mix-jsonl", mix_jsonl, "--total-samples", "50", "--max-ocr-repeat", "3",
+                    ]
+                )
+            )
+            # Force ensure both ASR and OCR items exist in qwen+gemma even in limit=10 by inserting 2 OCR rows
+            with open(qwen_cand, "a", encoding="utf-8") as wf:
+                for k in range(3):
+                    wf.write(json.dumps({"sample_id": f"ocr_m_{k}", "kind": "p12_ocr_noise", "noisy_src": f"Noisy OCR {k}", "clean_src": f"Clean OCR {k}", "target_lang": "中文", "gold_translation": f"中文OCR译文{k}"}) + "\n")
+            mix_rep2 = p15.stage_a100_build_mix(
+                p15.build_arg_parser().parse_args(
+                    [
+                        "--stage", "a100_build_mix", "--sync-root", sync_dir,
+                        "--clean-parallel-jsonl", os.path.join(sync_dir, "p15_clean.jsonl"),
+                        "--zh-gold-jsonl", qwen_cand, "--da-en-gold-jsonl", gemma_cand,
+                        "--mbr-gold-jsonl", os.path.join(sync_dir, "nonexistent_mbr.jsonl"),
+                        "--mix-jsonl", mix_jsonl, "--total-samples", "60", "--max-ocr-repeat", "3",
+                    ]
+                )
+            )
+            self.assertEqual(mix_rep2["clean"], 36)
+            self.assertEqual(mix_rep2["p11_asr"], 18)
+            self.assertEqual(mix_rep2["p12_ocr"], 6)
+            self.assertIn("中文", mix_rep2["target_lang_counts"])
+            self.assertIn("英语", mix_rep2["target_lang_counts"])
+            self.assertLessEqual(mix_rep2["max_ocr_item_repeat"], 3)
+
+            # 3. Verify 100-step checkpoint config & per-tier atomic GGUF export skip-on-verify
+            targs = p15.build_1p8b_training_arguments(os.path.join(sync_dir, "p15_ckpts"))
+            self.assertEqual(targs["save_strategy"], "steps")
+            self.assertEqual(targs["save_steps"], 100)
+            self.assertTrue(targs["bf16"])
+
+            gguf_dir = os.path.join(sync_dir, "gguf_out")
+            bin_dir = os.path.join(tmp, "llama_bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            cmds_seen: List[List[str]] = []
+
+            def fake_runner(cmd: List[str]) -> None:
+                cmds_seen.append(cmd)
+                # Last or -o arg is output .part file
+                out_target = cmd[-2] if cmd[0].endswith("llama-quantize") or "llama-quantize" in cmd[0] else (cmd[cmd.index("--outfile") + 1] if "--outfile" in cmd else cmd[cmd.index("-o") + 1])
+                if not cmd[-1].startswith("-") and cmd[-1] in ("Q8_0", "Q4_K_M", "IQ4_XS"):
+                    out_target = cmd[-2]
+                with open(out_target, "wb") as bf:
+                    bf.write(b"MOCK_BIN_" + os.path.basename(out_target).encode("utf-8"))
+
+            p15.export_p15_gguf_tiers_atomic(
+                "merged", gguf_dir, bin_dir, mix_rep2["imatrix_calib_txt"], tiers=("Q8_0", "Q4_K_M", "IQ4_XS"), runner_fn=fake_runner
+            )
+            self.assertEqual(len(cmds_seen), 5)  # F16 + imatrix + 3 tiers
+            self.assertTrue(drive_sync.verify_artifact_sha256(os.path.join(gguf_dir, "Hy-MT3-1.8B-DKApp-Q8_0.gguf")))
+            # Second run MUST skip all 5 verified files!
+            cmds_seen.clear()
+            p15.export_p15_gguf_tiers_atomic(
+                "merged", gguf_dir, bin_dir, mix_rep2["imatrix_calib_txt"], tiers=("Q8_0", "Q4_K_M", "IQ4_XS"), runner_fn=fake_runner
+            )
+            self.assertEqual(len(cmds_seen), 0)
+
+            # 4. Verify eval_ab_1p8b PROMOTE=True and PROMOTE=False branches
+            self.assertEqual(p15.compute_chrf_pp(["你好世界"], ["你好世界"]), 100.0)
+            base_dir = os.path.join(sync_dir, "p8_base")
+            os.makedirs(base_dir, exist_ok=True)
+
+            eval_p12_map = {r["noisy_src"]: r["clean_src"] for r in ocr_ev_rows}
+            eval_clean_rows, _ = drive_sync.load_resumable_jsonl(os.path.join(sync_dir, "p15_eval_clean.jsonl"))
+            eval_clean_srcs = {r["clean_src"] for r in eval_clean_rows}
+
+            def good_cand_translate(prompts: Sequence[str], gguf_path: str) -> List[str]:
+                is_cand = gguf_dir in gguf_path
+                outs = []
+                for p_txt in prompts:
+                    body = p_txt.split("\n\n", 1)[-1]
+                    tag = "[GOOD]" if is_cand else "[BASE]"
+                    if body in eval_clean_srcs:
+                        if "免税退税" in body:
+                            outs.append(f"{tag} Please issue a tax-free refund form")
+                        elif "Rejsekort" in body:
+                            outs.append(f"{tag} 用交通卡刷卡出站")
+                        else:
+                            outs.append(f"{tag} 我们今天有预约")
+                    else:
+                        clean_ref_src = eval_p12_map.get(body, body).lower()
+                        extra_nums: List[str] = []
+                        import re as _re
+                        for um in _re.finditer(r"\buge\s+([a-zæøå]+)\b", clean_ref_src):
+                            if um.group(1) in p15.DANISH_WORD_TO_NUM:
+                                extra_nums.append(f"第{p15.DANISH_WORD_TO_NUM[um.group(1)]}周")
+                        for hm in _re.finditer(r"\bhalv\s+(et|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv)\b", clean_ref_src):
+                            extra_nums.append(p15.HALF_HOUR_WORDS[hm.group(1)][1])
+                        detail = " ".join(extra_nums)
+                        outs.append(f"{tag} {detail} 照看好你们的孩子。" if "中文" in p_txt[:15] else f"{tag} {detail} take care of your children.")
+                return outs
+
+            def mock_mx_promote(triples: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+                out = []
+                for _cs, hyp, ref in triples:
+                    if "[GOOD]" in hyp:
+                        out.append(1.0)
+                    else:
+                        # Clean baseline ~1.0 (no regression), noisy baseline ~2.4 (candidate improves by 1.4 >= 0.30)
+                        out.append(1.05 if ref else 2.4)
+                return out
+
+            ev_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage", "eval_ab_1p8b", "--sync-root", sync_dir,
+                    "--eval-clean-jsonl", os.path.join(sync_dir, "p15_eval_clean.jsonl"),
+                    "--eval-p11-jsonl", os.path.join(sync_dir, "p15_eval_p11.jsonl"),
+                    "--eval-p12-jsonl", os.path.join(sync_dir, "p15_eval_p12.jsonl"),
+                    "--baseline-gguf-dir", base_dir, "--gguf-out-dir", gguf_dir,
+                    "--eval-tiers", "Q8_0,Q4_K_M",
+                ]
+            )
+            pass_rep = p15.stage_eval_ab_1p8b(ev_args, translate_fn=good_cand_translate, metricx_score_fn=mock_mx_promote)
+            self.assertTrue(pass_rep["PROMOTE"], msg=json.dumps(pass_rep, ensure_ascii=False))
+
+            # Now simulate clean regression (+0.25 > +0.10) -> MUST block promotion!
+            def mock_mx_clean_regress(triples: Sequence[Tuple[str, str, Optional[str]]]) -> List[float]:
+                return [1.35 if "[GOOD]" in hyp and ref else 1.0 for _cs, hyp, ref in triples]
+
+            fail_rep = p15.stage_eval_ab_1p8b(ev_args, translate_fn=good_cand_translate, metricx_score_fn=mock_mx_clean_regress)
+            self.assertFalse(fail_rep["PROMOTE"])
+
+            # Now simulate Danish trap rule failure ("羊") even with strong MetricX scores -> MUST block!
+            def bad_rule_translate(prompts: Sequence[str], gguf_path: str) -> List[str]:
+                if gguf_dir in gguf_path:
+                    return ["[GOOD] 请照看好你们的羊。" if "børn" in p.lower() else out for p, out in zip(prompts, good_cand_translate(prompts, gguf_path))]
+                return good_cand_translate(prompts, gguf_path)
+
+            rule_fail_rep = p15.stage_eval_ab_1p8b(ev_args, translate_fn=bad_rule_translate, metricx_score_fn=mock_mx_promote)
+            self.assertFalse(rule_fail_rep["PROMOTE"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
