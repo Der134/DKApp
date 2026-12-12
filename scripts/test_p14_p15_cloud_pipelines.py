@@ -893,6 +893,153 @@ class TestColabLaunchersAudit(unittest.TestCase):
             self.assertEqual(freed, 1024)
             self.assertFalse(os.path.exists(hub_model_dir))
 
+    def test_ensure_pip_packages_vllm_two_phase_and_transformers_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Missing vllm + sherpa-onnx + gguf on Colab torch==2.14.1+cu130 -> vllm aligns torch to 2.14.0
+            c_path = os.path.join(tmp, "constraints1.txt")
+            cmds: List[List[str]] = []
+            inspect_seq = iter([
+                {
+                    "installed": True,
+                    "torch_version": "2.14.1+cu130",
+                    "cuda_version": "13.0",
+                    "capability": "sm_120",
+                    "supports_device_arch": True,
+                    "pinned_packages": {"torch": "2.14.1+cu130", "torchaudio": "2.11.0+cu130"},
+                },
+                {
+                    "installed": True,
+                    "torch_version": "2.14.0",
+                    "cuda_version": "13.0",
+                    "capability": "sm_120",
+                    "supports_device_arch": True,
+                    "pinned_packages": {"torch": "2.14.0", "torchaudio": "2.11.1"},
+                },
+                {
+                    "installed": True,
+                    "torch_version": "2.14.0",
+                    "cuda_version": "13.0",
+                    "capability": "sm_120",
+                    "supports_device_arch": True,
+                    "pinned_packages": {"torch": "2.14.0", "torchaudio": "2.11.1"},
+                },
+            ])
+            drive_sync.ensure_pip_packages(
+                {"vllm": "vllm", "sherpa_onnx": "sherpa-onnx", "gguf": "gguf", "json": "json"},
+                min_transformers="5.6.0",
+                runner_fn=lambda cmd: cmds.append(list(cmd)),
+                inspect_fn=lambda: next(inspect_seq),
+                find_spec_fn=lambda mod: object() if mod == "json" else None,
+                dist_version_fn=lambda pkg: "5.20.0" if pkg == "transformers" else None,
+                constraint_path=c_path,
+            )
+            self.assertEqual(len(cmds), 2, msg=str(cmds))
+            self.assertIn("--prefer-binary", cmds[0])
+            self.assertIn("--only-binary=vllm,numba,llvmlite", cmds[0])
+            self.assertNotIn("-c", cmds[0])
+            self.assertIn("vllm", cmds[0])
+            self.assertIn("-c", cmds[1])
+            self.assertIn(c_path, cmds[1])
+            self.assertIn("sherpa-onnx", cmds[1])
+            self.assertIn("gguf", cmds[1])
+            with open(c_path, encoding="utf-8") as cf:
+                c_txt = cf.read()
+            self.assertIn("torch==2.14.0", c_txt)
+            self.assertIn("torchaudio==2.11.1", c_txt)
+
+            # 2. Missing only gguf (vllm already present): single call WITH -c torch==2.14.1+cu130
+            c_path2 = os.path.join(tmp, "constraints2.txt")
+            cmds2: List[List[str]] = []
+            colab_env = {
+                "installed": True,
+                "torch_version": "2.14.1+cu130",
+                "cuda_version": "13.0",
+                "capability": "sm_120",
+                "supports_device_arch": True,
+                "pinned_packages": {"torch": "2.14.1+cu130"},
+            }
+            drive_sync.ensure_pip_packages(
+                {"vllm": "vllm", "gguf": "gguf"},
+                min_transformers="5.6.0",
+                runner_fn=lambda cmd: cmds2.append(list(cmd)),
+                inspect_fn=lambda: colab_env,
+                find_spec_fn=lambda mod: None if mod == "gguf" else object(),
+                dist_version_fn=lambda pkg: "5.20.0" if pkg == "transformers" else None,
+                constraint_path=c_path2,
+            )
+            self.assertEqual(len(cmds2), 1)
+            self.assertIn("-c", cmds2[0])
+            self.assertIn(c_path2, cmds2[0])
+            self.assertIn("gguf", cmds2[0])
+            with open(c_path2, encoding="utf-8") as cf:
+                self.assertIn("torch==2.14.1+cu130", cf.read())
+
+            # Non-vLLM package unexpectedly mutating torch_version MUST raise RuntimeError
+            bad_seq = iter([
+                colab_env,
+                {
+                    "installed": True,
+                    "torch_version": "2.5.1+cu124",
+                    "cuda_version": "12.4",
+                    "capability": "sm_120",
+                    "supports_device_arch": True,
+                    "pinned_packages": {"torch": "2.5.1+cu124"},
+                },
+            ])
+            with self.assertRaises(RuntimeError):
+                drive_sync.ensure_pip_packages(
+                    {"gguf": "gguf"},
+                    min_transformers="5.6.0",
+                    runner_fn=lambda cmd: None,
+                    inspect_fn=lambda: next(bad_seq),
+                    find_spec_fn=lambda mod: None,
+                    dist_version_fn=lambda pkg: "5.20.0",
+                    constraint_path=os.path.join(tmp, "constraints2b.txt"),
+                )
+
+            # 3. Missing vllm where supports_device_arch becomes False MUST raise RuntimeError
+            broken_arch_seq = iter([
+                colab_env,
+                {
+                    "installed": True,
+                    "torch_version": "2.5.1+cu124",
+                    "cuda_version": "12.4",
+                    "capability": "sm_120",
+                    "supports_device_arch": False,
+                    "pinned_packages": {"torch": "2.5.1+cu124"},
+                },
+            ])
+            with self.assertRaises(RuntimeError):
+                drive_sync.ensure_pip_packages(
+                    {"vllm": "vllm"},
+                    min_transformers="5.6.0",
+                    runner_fn=lambda cmd: None,
+                    inspect_fn=lambda: next(broken_arch_seq),
+                    find_spec_fn=lambda mod: None,
+                    dist_version_fn=lambda pkg: "5.20.0",
+                    constraint_path=os.path.join(tmp, "constraints3.txt"),
+                )
+
+            # 4. resolve_transformers_install_spec preserves vllm/trl bounds
+            tf_spec = drive_sync.resolve_transformers_install_spec(
+                "5.6.0",
+                vllm_requires=["transformers<5.26.0,>=5.16.1", "torch==2.14.0"],
+                trl_requires=["transformers!=5.25.0,>=4.56.2"],
+            )
+            self.assertIn(">=5.6.0", tf_spec)
+            self.assertIn("<5.26.0", tf_spec)
+            self.assertIn("!=5.25.0", tf_spec)
+
+            # 5. Both launchers sync repo BEFORE ensure_pip_packages (with importlib.reload)
+            for fname in ("colab_launch_g4.py", "colab_launch_a100.py"):
+                with open(os.path.join(SCRIPT_DIR, fname), encoding="utf-8") as lf:
+                    l_src = lf.read()
+                sync_pos = l_src.find("ds.sync_github_repo(")
+                pip_pos = l_src.find("ds.ensure_pip_packages(")
+                self.assertGreater(sync_pos, 0, msg=fname)
+                self.assertGreater(pip_pos, sync_pos, msg=f"{fname}: ensure_pip_packages must run after sync_github_repo")
+                self.assertIn("importlib.reload(ds)", l_src, msg=fname)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

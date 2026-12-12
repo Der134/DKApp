@@ -21,7 +21,9 @@ import base64
 import datetime
 import gzip
 import hashlib
+import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -1050,6 +1052,92 @@ def inspect_torch_cuda_environment(torch_mod: Any = None) -> Dict[str, Any]:
     return info
 
 
+_TORCH_SUBPROCESS_PROBE = """
+import importlib.metadata, json
+info = {
+    "installed": False,
+    "torch_version": None,
+    "cuda_version": None,
+    "capability": None,
+    "arch_list": [],
+    "supports_device_arch": False,
+    "pinned_packages": {},
+}
+try:
+    import torch
+    info["installed"] = True
+    info["torch_version"] = str(getattr(torch, "__version__", ""))
+    ver_obj = getattr(torch, "version", None)
+    info["cuda_version"] = getattr(ver_obj, "cuda", None) if ver_obj is not None else None
+    for pkg_name in ("torch", "torchvision", "torchaudio"):
+        try:
+            info["pinned_packages"][pkg_name] = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    if info["torch_version"] and "torch" not in info["pinned_packages"]:
+        info["pinned_packages"]["torch"] = info["torch_version"]
+    cuda_obj = getattr(torch, "cuda", None)
+    if cuda_obj is not None and cuda_obj.is_available():
+        cap = cuda_obj.get_device_capability(0)
+        arch = f"sm_{cap[0]}{cap[1]}"
+        arch_list = list(cuda_obj.get_arch_list()) if hasattr(cuda_obj, "get_arch_list") else []
+        info["capability"] = arch
+        info["arch_list"] = arch_list
+        info["supports_device_arch"] = (not arch_list) or any(arch in a for a in arch_list)
+    elif info["cuda_version"]:
+        info["supports_device_arch"] = True
+except ImportError:
+    pass
+print(json.dumps(info))
+""".strip()
+
+
+def inspect_torch_cuda_subprocess(python_exe: str = sys.executable) -> Dict[str, Any]:
+    """Inspects on-disk PyTorch/CUDA in a clean child interpreter (avoids stale sys.modules cache)."""
+    out = subprocess.check_output([python_exe, "-c", _TORCH_SUBPROCESS_PROBE], text=True)
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def resolve_transformers_install_spec(
+    min_transformers: str = "5.6.0",
+    *,
+    vllm_requires: Optional[Sequence[str]] = None,
+    trl_requires: Optional[Sequence[str]] = None,
+) -> str:
+    """Computes a transformers install spec respecting installed vllm/trl upper/exclusion caps."""
+    importlib.invalidate_caches()
+    req_lists: List[Sequence[str]] = []
+    for pkg_name, provided in (("vllm", vllm_requires), ("trl", trl_requires)):
+        if provided is not None:
+            req_lists.append(provided)
+        else:
+            try:
+                req_lists.append(importlib.metadata.requires(pkg_name) or [])
+            except importlib.metadata.PackageNotFoundError:
+                pass
+
+    caps: List[str] = []
+    for reqs in req_lists:
+        for req in reqs:
+            req_s = str(req).strip()
+            if "extra ==" in req_s or "extra==" in req_s:
+                continue
+            head = req_s.split(";", 1)[0].strip()
+            m = re.match(r"^transformers(?:\[[^\]]+\])?\s*(.*)$", head, re.IGNORECASE)
+            if not m:
+                continue
+            spec_body = m.group(1).strip()
+            if not spec_body:
+                continue
+            for part in spec_body.split(","):
+                p = part.strip()
+                if p and p.startswith(("<", "<=", "!=", "==", "~=")) and p not in caps:
+                    caps.append(p)
+
+    specifiers = [f">={min_transformers}", *caps]
+    return "transformers" + ",".join(specifiers)
+
+
 def write_torch_constraints_file(
     out_path: Optional[str] = None,
     *,
@@ -1077,46 +1165,123 @@ def ensure_pip_packages(
     module_to_pkg: Dict[str, str],
     *,
     min_transformers: str = "5.6.0",
-) -> None:
+    runner_fn: Optional[Callable[[List[str]], Any]] = None,
+    inspect_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    find_spec_fn: Optional[Callable[[str], Any]] = None,
+    dist_version_fn: Optional[Callable[[str], Optional[str]]] = None,
+    constraint_path: Optional[str] = None,
+) -> Dict[str, Any]:
     os.environ.setdefault("HF_HOME", "/content/hf_cache")
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
+    importlib.invalidate_caches()
 
-    pre_info = inspect_torch_cuda_environment()
-    constraint_file = write_torch_constraints_file(env_info=pre_info)
-    pip_base = [sys.executable, "-m", "pip", "install", "-q", "--upgrade-strategy", "only-if-needed"]
+    run_cmd = runner_fn or (lambda cmd: subprocess.run(cmd, check=True))
+    inspect = inspect_fn or inspect_torch_cuda_subprocess
+
+    def _default_find_spec(mod_name: str) -> Any:
+        try:
+            return importlib.util.find_spec(mod_name)
+        except (ImportError, ModuleNotFoundError, ValueError):
+            return None
+
+    def _default_dist_version(pkg_name: str) -> Optional[str]:
+        importlib.invalidate_caches()
+        try:
+            return importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    find_spec = find_spec_fn or _default_find_spec
+    dist_version = dist_version_fn or _default_dist_version
+
+    pre_info = inspect()
+    missing: List[str] = []
+    for mod, pkg in module_to_pkg.items():
+        if find_spec(mod) is None and pkg not in missing:
+            missing.append(pkg)
+
+    vllm_pkgs = [p for p in missing if re.match(r"^vllm([<>=!~\[; ].*)?$", p.strip(), re.I)]
+    other_pkgs = [p for p in missing if p not in vllm_pkgs]
+
+    if vllm_pkgs:
+        print(
+            "[SETUP] Phase 1: Installing vLLM with prebuilt binary wheels "
+            f"(allowing torch patch alignment): {vllm_pkgs}"
+        )
+        run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--progress-bar=off",
+                "--prefer-binary",
+                "--only-binary=vllm,numba,llvmlite",
+                "--upgrade-strategy",
+                "only-if-needed",
+                *vllm_pkgs,
+            ]
+        )
+        active_info = inspect()
+        if pre_info.get("installed") and pre_info.get("supports_device_arch"):
+            ok_cuda = (not pre_info.get("cuda_version")) or bool(active_info.get("cuda_version"))
+            ok_arch = (not pre_info.get("capability")) or bool(active_info.get("supports_device_arch"))
+            if not active_info.get("installed") or not ok_cuda or not ok_arch:
+                raise RuntimeError(
+                    f"CRITICAL: vLLM install broke CUDA/GPU arch compatibility! before={pre_info}, after={active_info}"
+                )
+    else:
+        active_info = pre_info
+
+    constraint_file = write_torch_constraints_file(out_path=constraint_path, env_info=active_info)
+    pip_base = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--progress-bar=off",
+        "--prefer-binary",
+        "--upgrade-strategy",
+        "only-if-needed",
+    ]
     if constraint_file:
         pip_base.extend(["-c", constraint_file])
 
-    missing: List[str] = []
-    for mod, pkg in module_to_pkg.items():
-        try:
-            __import__(mod)
-        except ImportError:
-            missing.append(pkg)
-    if missing:
-        print(f"[SETUP] Installing missing packages (torch-protected={bool(constraint_file)}): {missing}")
-        subprocess.run([*pip_base, *missing], check=True)
+    if other_pkgs:
+        print(f"[SETUP] Phase 2: Installing remaining packages (torch-protected={bool(constraint_file)}): {other_pkgs}")
+        run_cmd([*pip_base, *other_pkgs])
 
     need_transformers_upgrade = False
-    try:
-        import transformers  # type: ignore
-
-        cur = tuple(int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
+    tf_ver = dist_version("transformers")
+    if not tf_ver:
+        need_transformers_upgrade = True
+    else:
+        cur = tuple(int(x) for x in re.findall(r"\d+", tf_ver)[:2])
         req = tuple(int(x) for x in re.findall(r"\d+", min_transformers)[:2])
         if cur < req:
             need_transformers_upgrade = True
-    except ImportError:
-        need_transformers_upgrade = True
 
     if need_transformers_upgrade:
-        print(f"[SETUP] Upgrading transformers>={min_transformers} (torch-protected={bool(constraint_file)}) ...")
-        subprocess.run([*pip_base, "-U", f"transformers>={min_transformers}"], check=True)
+        tf_spec = resolve_transformers_install_spec(min_transformers)
+        print(f"[SETUP] Upgrading {tf_spec} (torch-protected={bool(constraint_file)}) ...")
+        run_cmd([*pip_base, "-U", tf_spec])
 
     if pre_info.get("installed") and pre_info.get("supports_device_arch"):
-        post_info = inspect_torch_cuda_environment()
-        if post_info.get("torch_version") != pre_info.get("torch_version") or (
-            pre_info.get("capability") and not post_info.get("supports_device_arch")
+        post_info = inspect() if (other_pkgs or need_transformers_upgrade) else active_info
+        ok_cuda = (not pre_info.get("cuda_version")) or bool(post_info.get("cuda_version"))
+        ok_arch = (not pre_info.get("capability")) or bool(post_info.get("supports_device_arch"))
+        if (
+            not post_info.get("installed")
+            or not ok_cuda
+            or not ok_arch
+            or post_info.get("torch_version") != active_info.get("torch_version")
         ):
             raise RuntimeError(
-                f"CRITICAL: PyTorch wheel changed during pip install! before={pre_info}, after={post_info}"
+                "CRITICAL: PyTorch wheel changed or lost CUDA compatibility during pip install! "
+                f"before={active_info}, after={post_info}"
             )
+        return post_info
+
+    return inspect() if (other_pkgs or need_transformers_upgrade) else active_info

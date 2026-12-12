@@ -10,6 +10,7 @@ stage completion flags, Blackwell `sm_120` PyTorch wheel protection, and staged 
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import subprocess
 import sys
@@ -70,6 +71,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.makedirs(args.sync_root, exist_ok=True)
 
     ds.ensure_hf_token(allow_missing=args.allow_no_hf_token)
+    commit = ds.sync_github_repo(GITHUB_REPO_URL, args.repo_dir, with_submodules=False)
+    if os.path.normcase(os.path.abspath(getattr(ds, "__file__", ""))).startswith(
+        os.path.normcase(os.path.abspath(args.repo_dir))
+    ):
+        ds = importlib.reload(ds)
     ds.ensure_pip_packages(
         {
             "vllm": "vllm",
@@ -78,7 +84,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         },
         min_transformers="5.6.0",
     )
-    commit = ds.sync_github_repo(GITHUB_REPO_URL, args.repo_dir, with_submodules=False)
     scripts_dir = os.path.join(args.repo_dir, "scripts")
     local_db = ds.stage_verified_db_from_sync(
         args.sync_root,
