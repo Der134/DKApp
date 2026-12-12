@@ -5,6 +5,7 @@
 # :core-mt JNI & C++ GetMethodID callback reflection
 -keep class com.dkapp.mt.LlamaBridge { *; }
 -keep class com.dkapp.mt.LlamaEmbedBridge { *; }
+-keep class com.dkapp.mt.LlamaMtmdBridge { *; }
 -keep interface com.dkapp.mt.TranslateSink { *; }
 -keep class * implements com.dkapp.mt.TranslateSink {
     public void onToken(java.lang.String);

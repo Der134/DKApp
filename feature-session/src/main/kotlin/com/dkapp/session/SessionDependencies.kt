@@ -1,5 +1,6 @@
 package com.dkapp.session
 
+import android.net.Uri
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.GtcrnDenoiserEngine
 import com.dkapp.asr.PianissimoAsrEngine
@@ -9,6 +10,7 @@ import com.dkapp.asr.SileroVadEngine
 import com.dkapp.asr.XAsrStreamingEngine
 import com.dkapp.audio.AudioRoutePlaybackManager
 import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.mt.HyMt3Engine
@@ -32,5 +34,7 @@ data class SessionEngineDependencies(
     val gtcrnEngine: GtcrnDenoiserEngine,
     val playbackManager: AudioRoutePlaybackManager,
     val onReleaseAuxiliaryEngines: suspend () -> Unit = {},
+    val onReleaseOcrEngine: suspend () -> Unit = {},
+    val onRecognizeGlossaryImage: (suspend (Uri) -> OfflineOcrExtraction)? = null,
     val onSessionStoppedForIndexing: (String) -> Unit = {}
 )

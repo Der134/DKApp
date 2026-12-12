@@ -459,6 +459,15 @@ interface DkStrings {
     val dictPosSwitchPrefix: String
     val ocrSaveWordShort: String
     val ocrSavedWordShort: String
+    val dictOcrModeVlm: String
+    val dictOcrModeFast: String
+    val dictOcrVlmRunning: String
+    val dictOcrFullSectionTitle: String
+    val dictOcrCopyTextBtn: String
+    val dictOcrCopiedToast: String
+    val dictOcrTranslateZhBtn: String
+    val dictOcrTranslateEnBtn: String
+    val dictOcrTranslating: String
     val processTextTitle: String
     val isEnglish: Boolean get() = language == AppUiLanguage.EN
 
@@ -959,6 +968,15 @@ object DkStringsZh : DkStrings {
     override val dictPosSwitchPrefix = "词性切换"
     override val ocrSaveWordShort = "收词"
     override val ocrSavedWordShort = "已收"
+    override val dictOcrModeVlm = "✨ 精识"
+    override val dictOcrModeFast = "⚡ 极速"
+    override val dictOcrVlmRunning = "正在运行 Xiaomi-OCR-0 离线精识与词库纠偏..."
+    override val dictOcrFullSectionTitle = "全文精识与离线整段翻译"
+    override val dictOcrCopyTextBtn = "复制全文"
+    override val dictOcrCopiedToast = "已复制文本到剪贴板"
+    override val dictOcrTranslateZhBtn = "🌐 离线全文译为中文"
+    override val dictOcrTranslateEnBtn = "English"
+    override val dictOcrTranslating = "正在调用 Hy-MT3 分段离线翻译（视觉引擎已卸载）..."
     override val processTextTitle = "DKApp 离线划词速查"
 }
 
@@ -1392,6 +1410,15 @@ object DkStringsEn : DkStrings {
     override val dictPosSwitchPrefix = "POS"
     override val ocrSaveWordShort = "Save"
     override val ocrSavedWordShort = "Saved"
+    override val dictOcrModeVlm = "✨ Accurate"
+    override val dictOcrModeFast = "⚡ Fast"
+    override val dictOcrVlmRunning = "Running Xiaomi-OCR-0 & lexicon snapping..."
+    override val dictOcrFullSectionTitle = "Full Text & Offline Translation"
+    override val dictOcrCopyTextBtn = "Copy Text"
+    override val dictOcrCopiedToast = "Copied to clipboard"
+    override val dictOcrTranslateZhBtn = "🌐 Translate All → 中文"
+    override val dictOcrTranslateEnBtn = "English"
+    override val dictOcrTranslating = "Streaming Hy-MT3 translation (vision engine unloaded)..."
     override val processTextTitle = "DKApp Instant Lookup"
 }
 

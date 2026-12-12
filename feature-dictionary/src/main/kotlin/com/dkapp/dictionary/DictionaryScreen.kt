@@ -88,6 +88,7 @@ fun DictionaryScreen(
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository,
     embeddingEngine: GemmaEmbeddingEngine? = null,
+    vlmOcrPipeline: DanishVlmOcrPipeline? = null,
     isRecordingActiveProvider: () -> Boolean = { false },
     externalQueryRequest: String? = null,
     onConsumeExternalQueryRequest: () -> Unit = {},
@@ -1071,6 +1072,7 @@ fun DictionaryScreen(
             audioController = audioController,
             aiHelper = aiHelper,
             sessionRepository = sessionRepository,
+            vlmOcrPipeline = vlmOcrPipeline,
             onExpandToFullDict = { q ->
                 showOcrSheet = false
                 searchQuery = q

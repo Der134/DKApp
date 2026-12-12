@@ -570,6 +570,7 @@ class DailySessionCoordinator(
         }
 
         scope.launch {
+            runCatching { deps.onReleaseOcrEngine() }
             try {
                 if (previousSession != null) {
                     finalizeClosedSession(previousSession, previousElapsed)
@@ -728,7 +729,9 @@ class DailySessionCoordinator(
                 engineReadyStatus = if (nextPaused) "已暂停收音（点击中间键继续）" else "正在聆听${it.sourceLang.displayName}..."
             )
         }
-        if (nextPaused) {
+        if (!nextPaused) {
+            scope.launch { runCatching { deps.onReleaseOcrEngine() } }
+        } else {
             scope.launch {
                 val flushed = deps.vadEngine.flushStreaming(16_000)
                 val baseMs = _uiState.value.elapsedMs
@@ -960,7 +963,9 @@ class DailySessionCoordinator(
     }
 
     suspend fun recognizeGlossaryImage(uri: Uri): OfflineOcrExtraction =
-        OfflineGlossaryOcr.extractFromImageUri(appContext, uri)
+        deps.onRecognizeGlossaryImage?.let { recognizer ->
+            runCatching { recognizer(uri) }.getOrNull()
+        } ?: OfflineGlossaryOcr.extractFromImageUri(appContext, uri)
 
     suspend fun stagePreMeetingAttachment(uri: Uri): File? =
         deps.repository.stagePreMeetingAttachmentFromUri(uri)

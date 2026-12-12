@@ -22,6 +22,7 @@ import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
+import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.DkemMappedVectorIndex
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.nlp.DanishEntityEngine
@@ -29,6 +30,7 @@ import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.XiaomiOcrEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -60,7 +62,9 @@ class SingleModelBenchmarkSuite(
     private val mtEngine: HyMt3Engine,
     private val piperEngine: PiperTtsEngine,
     private val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
-    private val lexiconEngine: SqliteLexiconEngine? = null
+    private val lexiconEngine: SqliteLexiconEngine? = null,
+    private val xiaomiOcrEngine: XiaomiOcrEngine? = null,
+    private val vlmOcrPipeline: DanishVlmOcrPipeline? = null
 ) {
 
     suspend fun runAll(
@@ -513,6 +517,54 @@ class SingleModelBenchmarkSuite(
             )
         }
         update(embRes)
+
+        // 10. P12 Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)
+        update(SingleModuleBenchResult("xiaomi_ocr_0", "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)", BenchStatus.RUNNING))
+        val vlmOcrRes = runCatching {
+            val ocrModel = registry.resolveOcrModelFile()
+            val ocrMmproj = registry.resolveOcrMmprojFile()
+            val engine = xiaomiOcrEngine
+            if (ocrModel == null || ocrMmproj == null || engine == null) {
+                SingleModuleBenchResult(
+                    moduleId = "xiaomi_ocr_0",
+                    moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                    status = BenchStatus.SKIPPED,
+                    extraNotes = "未检测到 Xiaomi-OCR-0 GGUF 或 mmproj（可运行 scripts/push_p8_p9_assets.ps1）"
+                )
+            } else {
+                releaseAllEnginesForAudit()
+                val res = OcrBenchmarkRunner.runP12VlmBench(engine)
+                val passed = res.fullText.isNotBlank() && res.containsDanishSpecialChars && res.unloadedNativeRssDropKb > 0
+                SingleModuleBenchResult(
+                    moduleId = "xiaomi_ocr_0",
+                    moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                    status = if (passed) BenchStatus.PASSED else BenchStatus.FAILED,
+                    loadMs = res.loadMs,
+                    inferenceMs = res.recognizeMs,
+                    primaryMetricLabel = "推理 %.0fms · æ/ø/å=%s · 回落 %.1fMB".format(
+                        res.recognizeMs,
+                        if (res.containsDanishSpecialChars) "OK" else "MISS",
+                        res.unloadedNativeRssDropKb / 1024.0
+                    ),
+                    peakNativeRssKb = res.peakNativeRssKb,
+                    unloadedNativeRssDropKb = res.unloadedNativeRssDropKb,
+                    outputText = "识别正文:\n${res.fullText.take(260)}\n" +
+                        "包含丹麦语 æ/ø/å: ${res.containsDanishSpecialChars} | 卸载后 VmRSS 回落 ${"%.1f".format(res.unloadedNativeRssDropKb / 1024.0)}MB " +
+                        "(PSS ${res.peakTotalPssKb / 1024}→${res.unloadedTotalPssKb / 1024}MB)",
+                    errorMessage = if (passed) null else "Xiaomi-OCR-0 丹麦语字符或卸载回落未达标",
+                    extraNotes = "${ocrModel.name} + ${ocrMmproj.name}"
+                )
+            }
+        }.getOrElse { err ->
+            runCatching { xiaomiOcrEngine?.unload() }
+            SingleModuleBenchResult(
+                moduleId = "xiaomi_ocr_0",
+                moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                status = BenchStatus.FAILED,
+                errorMessage = err.message ?: err::class.java.simpleName
+            )
+        }
+        update(vlmOcrRes)
 
         FullSuiteOutput(current.toList(), piperAudio)
     }
@@ -1208,6 +1260,7 @@ class SingleModelBenchmarkSuite(
         runCatching { piperEngine.release() }
         runCatching { mtEngine.release() }
         runCatching { gemmaEmbeddingEngine?.unload() }
+        runCatching { xiaomiOcrEngine?.unload() }
         System.gc()
         runCatching { mtEngine.trimNativeMemory() }
         delay(250)

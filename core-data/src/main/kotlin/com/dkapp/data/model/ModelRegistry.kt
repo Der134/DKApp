@@ -24,7 +24,8 @@ enum class ModelSlot(val dirName: String, val displayName: String, val requiredF
     SPEAKER("speaker_campp_int8", "说话人声纹 (CAM++ INT8)", true),
     TTS("tts_piper_da", "丹麦语朗读 (Piper VITS 可选)", false),
     DICTIONARY("dict_da_en_zh", "丹英中离线词典 (dk_lexicon_full.db)", false),
-    EMBEDDING("embed_gemma2_270m", "多语语义向量 (EmbeddingGemma 2 270M Q8_0 可选)", false)
+    EMBEDDING("embed_gemma2_270m", "多语语义向量 (EmbeddingGemma 2 270M Q8_0 可选)", false),
+    OCR_VLM("ocr_xiaomi_0.8b", "高精离线视觉 OCR (Xiaomi-OCR-0 0.8B Q5_K_M 可选)", false)
 }
 
 data class GgufVariant(
@@ -246,6 +247,64 @@ class ModelRegistry(private val context: Context) {
         return null
     }
 
+    /**
+     * 解析离线高精度视觉 OCR 主模型（Xiaomi-OCR-0 GGUF，外部专属目录优先，排除 mmproj）。
+     */
+    fun resolveOcrModelFile(): File? {
+        val dirs = listOfNotNull(
+            externalModelsRoot()?.let { File(it, ModelSlot.OCR_VLM.dirName) },
+            File(internalModelsRoot(), ModelSlot.OCR_VLM.dirName)
+        )
+        for (dir in dirs) {
+            resolveOcrModelFileInDir(dir)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * 解析离线视觉投影器（mmproj），优先级 q8_0 > f16 > bf16。
+     */
+    fun resolveOcrMmprojFile(): File? {
+        val dirs = listOfNotNull(
+            externalModelsRoot()?.let { File(it, ModelSlot.OCR_VLM.dirName) },
+            File(internalModelsRoot(), ModelSlot.OCR_VLM.dirName)
+        )
+        for (dir in dirs) {
+            resolveOcrMmprojFileInDir(dir)?.let { return it }
+        }
+        return null
+    }
+
+    private fun resolveOcrModelFileInDir(dir: File): File? {
+        val files = dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.name.endsWith(".gguf", ignoreCase = true) &&
+                    !it.name.contains("mmproj", ignoreCase = true) &&
+                    it.length() > 1024L
+            }.orEmpty()
+        if (files.isEmpty()) return null
+        return files.firstOrNull { it.name.contains("Q5_K_M", ignoreCase = true) }
+            ?: files.firstOrNull { it.name.contains("Q4_K_M", ignoreCase = true) }
+            ?: files.firstOrNull { it.name.contains("Q6_K", ignoreCase = true) }
+            ?: files.sortedBy { it.name }.first()
+    }
+
+    private fun resolveOcrMmprojFileInDir(dir: File): File? {
+        val files = dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.name.endsWith(".gguf", ignoreCase = true) &&
+                    it.name.contains("mmproj", ignoreCase = true) &&
+                    it.length() > 1024L
+            }.orEmpty()
+        if (files.isEmpty()) return null
+        return files.firstOrNull { it.name.contains("q8_0", ignoreCase = true) }
+            ?: files.firstOrNull { it.name.contains("f16", ignoreCase = true) }
+            ?: files.firstOrNull { it.name.contains("bf16", ignoreCase = true) }
+            ?: files.sortedBy { it.name }.first()
+    }
+
     private fun isSlotDirReady(slot: ModelSlot, dir: File): Boolean {
         return when (slot) {
             ModelSlot.ASR -> PianissimoAsrEngine.resolveModelFiles(dir) != null
@@ -260,6 +319,7 @@ class ModelRegistry(private val context: Context) {
             ModelSlot.EMBEDDING -> dir.listFiles()?.any {
                 it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 1024L
             } == true
+            ModelSlot.OCR_VLM -> resolveOcrModelFileInDir(dir) != null && resolveOcrMmprojFileInDir(dir) != null
         }
     }
 
@@ -275,6 +335,14 @@ class ModelRegistry(private val context: Context) {
                 ModelSlot.TTS -> "未导入（可选，导入后解锁提词朗读与内存回落压测）"
                 ModelSlot.DICTIONARY -> "未导入完整库（可选；内置 92 词丹麦场景引导表已就绪，可通过 SAF 导入 .db/.db.gz）"
                 ModelSlot.EMBEDDING -> "未导入（可选，运行 scripts/push_p8_p9_assets.ps1 导入 EmbeddingGemma 2 270M Q8_0 解锁概念搜词与语义搜句）"
+                ModelSlot.OCR_VLM -> "未导入（可选，导入 Xiaomi-OCR-0 0.8B + mmproj 解锁复杂反光/褶皱丹麦语高精视觉识图）"
+            }
+        }
+        if (slot == ModelSlot.OCR_VLM) {
+            val main = resolveOcrModelFileInDir(dir)
+            val mmproj = resolveOcrMmprojFileInDir(dir)
+            if (main != null && mmproj != null) {
+                return "${main.name} + ${mmproj.name} · ${formatBytes(main.length() + mmproj.length())}"
             }
         }
         return "${files.size} 个文件 · ${formatBytes(files.sumOf { it.length() })} (${dir.parentFile?.parentFile?.name ?: "models"})"

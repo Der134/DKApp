@@ -127,6 +127,90 @@ class DictionaryAiHelper(
         awaitClose { job.cancel() }
     }
 
+    /**
+     * P12 拍图全文按自然段（约 260 字符分块）离线流式翻译：
+     * - 翻译启动前强制执行 [onBeforeLoadMt] 卸载视觉模型（释放 ~800 MB 内存），再唤醒 Hy-MT3-1.8B 逐段输出，
+     *   避免长菜单/配料表在单次 320 token 上限下被截断并消除双模型峰值 OOM。
+     */
+    fun streamDocumentTranslation(
+        fullText: String,
+        targetLangLabel: String = HyMt3PromptBuilder.TARGET_CHINESE,
+        maxChunkChars: Int = 260,
+        onBeforeLoadMt: suspend () -> Unit = {}
+    ): Flow<String> = callbackFlow {
+        val clean = fullText.trim()
+        if (clean.isEmpty()) {
+            close()
+            return@callbackFlow
+        }
+        val job = launch(Dispatchers.IO) {
+            runCatching {
+                onBeforeLoadMt()
+                if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
+                val glossary = loadActiveGlossaryPairs()
+                val chunks = splitIntoTranslationChunks(clean, maxChunkChars)
+                val completed = StringBuilder()
+
+                chunks.forEachIndexed { idx, chunk ->
+                    val chunkSb = StringBuilder()
+                    val res = mtEngine.translate(
+                        sourceText = chunk,
+                        targetLang = targetLangLabel,
+                        glossary = glossary,
+                        usePrefixCache = false,
+                        maxTokens = 384,
+                        priorityHigh = true,
+                        onTokenStream = { piece ->
+                            chunkSb.append(piece)
+                            val preview = if (completed.isEmpty()) {
+                                chunkSb.toString()
+                            } else {
+                                "$completed\n$chunkSb"
+                            }
+                            trySend(preview)
+                        }
+                    )
+                    val finalChunk = res.translatedText.trim().ifBlank { chunkSb.toString().trim() }
+                    if (finalChunk.isNotEmpty()) {
+                        if (completed.isNotEmpty()) completed.append('\n')
+                        completed.append(finalChunk)
+                    }
+                    trySend(completed.toString())
+                    if (idx < chunks.lastIndex) {
+                        mtEngine.trimNativeMemory()
+                    }
+                }
+                close()
+            }.onFailure { err ->
+                close(err)
+            }
+        }
+        awaitClose { job.cancel() }
+    }
+
+    private fun splitIntoTranslationChunks(text: String, maxChunkChars: Int): List<String> {
+        val lines = text.replace("\r\n", "\n")
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return emptyList()
+
+        val out = ArrayList<String>()
+        val cur = StringBuilder()
+        for (ln in lines) {
+            if (cur.isNotEmpty() && cur.length + 1 + ln.length > maxChunkChars) {
+                out.add(cur.toString())
+                cur.clear()
+            }
+            if (cur.isNotEmpty()) cur.append('\n')
+            cur.append(ln)
+        }
+        if (cur.isNotEmpty()) {
+            out.add(cur.toString())
+        }
+        return out
+    }
+
     private suspend fun loadActiveGlossaryPairs(): List<MtGlossaryPair> {
         return runCatching {
             glossaryDao.listDefaultEnabledTerms()

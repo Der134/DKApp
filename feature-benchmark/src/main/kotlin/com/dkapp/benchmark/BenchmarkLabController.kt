@@ -91,7 +91,9 @@ class BenchmarkLabController(
         mtEngine = deps.mtEngine,
         piperEngine = deps.piperEngine,
         gemmaEmbeddingEngine = deps.gemmaEmbeddingEngine,
-        lexiconEngine = deps.lexiconEngine
+        lexiconEngine = deps.lexiconEngine,
+        xiaomiOcrEngine = deps.xiaomiOcrEngine,
+        vlmOcrPipeline = deps.vlmOcrPipeline
     )
 
     private val _uiState = MutableStateFlow(BenchmarkUiState())

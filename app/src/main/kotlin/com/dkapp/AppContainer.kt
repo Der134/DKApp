@@ -15,15 +15,19 @@ import com.dkapp.data.db.DkAppDatabase
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.dictionary.DanishOcrLexiconSnapper
+import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.DictionaryAiHelper
 import com.dkapp.dictionary.DictionaryAudioController
 import com.dkapp.dictionary.LexiconImporter
 import com.dkapp.dictionary.OfflineEnglishTtsPlayer
+import com.dkapp.dictionary.SqliteDanishLexiconLookup
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.dictionary.WordbookRepository
 import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.XiaomiOcrEngine
 import com.dkapp.review.SessionSemanticSearchManager
 import com.dkapp.session.DailySessionCoordinator
 import com.dkapp.session.SessionEngineDependencies
@@ -68,6 +72,32 @@ class AppContainer(context: Context) {
         )
     }
 
+    // P12 离线高精度视觉 OCR 引擎（Xiaomi-OCR-0 0.8B Q5_K_M + libmtmd JNI，冷启动 0 加载，录音互斥）
+    val xiaomiOcrEngine: XiaomiOcrEngine by lazy {
+        XiaomiOcrEngine(
+            modelFileProvider = { modelRegistry.resolveOcrModelFile() },
+            mmprojFileProvider = { modelRegistry.resolveOcrMmprojFile() },
+            isRecordingActiveProvider = {
+                val st = dailySessionCoordinator.uiState.value
+                st.isRecordingActive && !st.isPaused
+            },
+            idleThreadsProvider = {
+                appPreferences.current().idleMtThreads.coerceIn(4, 6)
+            }
+        )
+    }
+
+    val danishOcrLexiconSnapper: DanishOcrLexiconSnapper by lazy {
+        DanishOcrLexiconSnapper(SqliteDanishLexiconLookup(lexiconEngine))
+    }
+
+    val danishVlmOcrPipeline: DanishVlmOcrPipeline by lazy {
+        DanishVlmOcrPipeline(
+            xiaomiOcrEngine = xiaomiOcrEngine,
+            lexiconSnapper = danishOcrLexiconSnapper
+        )
+    }
+
     val benchmarkDependencies: BenchmarkDependencies by lazy {
         BenchmarkDependencies(
             registry = modelRegistry,
@@ -79,7 +109,9 @@ class AppContainer(context: Context) {
             mtEngine = mtEngine,
             piperEngine = piperEngine,
             gemmaEmbeddingEngine = gemmaEmbeddingEngine,
-            lexiconEngine = lexiconEngine
+            lexiconEngine = lexiconEngine,
+            xiaomiOcrEngine = xiaomiOcrEngine,
+            vlmOcrPipeline = danishVlmOcrPipeline
         )
     }
 
@@ -99,7 +131,14 @@ class AppContainer(context: Context) {
                 piperEngine = piperEngine,
                 gtcrnEngine = gtcrnEngine,
                 playbackManager = playbackManager,
-                onReleaseAuxiliaryEngines = { gemmaEmbeddingEngine.unload() },
+                onReleaseAuxiliaryEngines = {
+                    gemmaEmbeddingEngine.unload()
+                    xiaomiOcrEngine.unload()
+                },
+                onReleaseOcrEngine = { xiaomiOcrEngine.unload() },
+                onRecognizeGlossaryImage = { uri ->
+                    danishVlmOcrPipeline.recognizeForGlossary(appContext, uri)
+                },
                 onSessionStoppedForIndexing = { sid ->
                     sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                 }

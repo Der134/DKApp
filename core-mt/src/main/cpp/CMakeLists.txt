@@ -30,21 +30,30 @@ set(GGML_CPU_KLEIDIAI ${DKAPP_ENABLE_KLEIDIAI} CACHE BOOL "" FORCE)
 # 严禁静态加入 +sve/+sve2，避免 Oryon 无 SVE 单元导致运行时 SIGILL
 set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+fp16+bf16+i8mm" CACHE STRING "" FORCE)
 
-add_compile_options(-O3 -DNDEBUG -ffunction-sections -fdata-sections)
+add_compile_options(-O3 -g0 -DNDEBUG -ffunction-sections -fdata-sections)
+
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp llama_build)
 
-add_library(llama_jni SHARED llama_jni.cpp llama_embed_jni.cpp)
+if(TARGET mtmd)
+    target_compile_options(mtmd PRIVATE -Os -g0 -ffunction-sections -fdata-sections)
+endif()
+
+add_library(llama_jni SHARED llama_jni.cpp llama_embed_jni.cpp llama_mtmd_jni.cpp)
 
 target_include_directories(llama_jni PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp/ggml/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp/tools/mtmd
 )
 
 target_compile_options(llama_jni PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections)
-target_link_options(llama_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--exclude-libs,ALL" "-Wl,--gc-sections")
+target_link_options(llama_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--exclude-libs,ALL" "-Wl,--gc-sections" "-Wl,-s")
 
 target_link_libraries(llama_jni PRIVATE
+    mtmd
     llama
     ggml
     log

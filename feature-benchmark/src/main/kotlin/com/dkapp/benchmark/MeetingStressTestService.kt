@@ -31,11 +31,13 @@ import com.dkapp.data.export.StressTestConfig
 import com.dkapp.data.export.ThermalSnapshot
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
+import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.XiaomiOcrEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,7 +63,9 @@ data class BenchmarkDependencies(
     val mtEngine: HyMt3Engine,
     val piperEngine: PiperTtsEngine,
     val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
-    val lexiconEngine: SqliteLexiconEngine? = null
+    val lexiconEngine: SqliteLexiconEngine? = null,
+    val xiaomiOcrEngine: XiaomiOcrEngine? = null,
+    val vlmOcrPipeline: DanishVlmOcrPipeline? = null
 )
 
 interface BenchmarkDependenciesProvider {

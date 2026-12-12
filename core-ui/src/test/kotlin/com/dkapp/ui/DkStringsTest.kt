@@ -66,5 +66,7 @@ class DkStringsTest {
         assertTrue(DkStringsEn.dictConceptChip.isNotBlank())
         assertTrue(DkStringsZh.historySemanticSectionTitle.isNotBlank())
         assertTrue(DkStringsEn.historySemanticSectionTitle.isNotBlank())
+        assertTrue(DkStringsZh.dictOcrTranslateZhBtn.isNotBlank())
+        assertTrue(DkStringsEn.dictOcrTranslateZhBtn.isNotBlank())
     }
 }

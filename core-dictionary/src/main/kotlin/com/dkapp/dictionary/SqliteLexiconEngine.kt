@@ -488,6 +488,121 @@ class SqliteLexiconEngine(
         }
     }
 
+    /**
+     * P12 OCR 词库吸附：批量查询丹麦语精确词头/屈折形最低 freq_rank（零常驻堆内存，复用现有索引）。
+     * 若词形以 -s 结尾且去掉 s 后在词库存在以 -e 结尾的丹麦语动词，则作为合法被动式授予 rank + 1500。
+     */
+    fun findDanishExactRanksSync(wordsLower: Set<String>): Map<String, Int> {
+        val activeDriver = ensureDriver() ?: return emptyMap()
+        val clean = wordsLower.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+
+        val ranks = HashMap<String, Int>(clean.size)
+        fun recordRank(word: String, rank: Int) {
+            val prev = ranks[word]
+            if (prev == null || rank < prev) {
+                ranks[word] = rank
+            }
+        }
+
+        clean.chunked(200).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            val args = chunk.toTypedArray()
+            querySafely(
+                activeDriver,
+                "SELECT lemma_lower AS w, MIN(freq_rank) AS rk FROM entries " +
+                    "WHERE lang = 'da' AND lemma_lower IN ($ph) GROUP BY lemma_lower",
+                args
+            ).forEach { row ->
+                val w = str(row["w"]) ?: return@forEach
+                recordRank(w, intVal(row["rk"], 999_999))
+            }
+            querySafely(
+                activeDriver,
+                "SELECT i.form_lower AS w, MIN(e.freq_rank) AS rk FROM inflections i " +
+                    "JOIN entries e ON e.id = i.entry_id " +
+                    "WHERE i.lang = 'da' AND i.form_lower IN ($ph) GROUP BY i.form_lower",
+                args
+            ).forEach { row ->
+                val w = str(row["w"]) ?: return@forEach
+                recordRank(w, intVal(row["rk"], 999_999))
+            }
+        }
+
+        val passiveStemToWords = HashMap<String, MutableList<String>>()
+        for (w in clean) {
+            if (w !in ranks && w.length >= 4 && w.endsWith('s')) {
+                val stem = w.dropLast(1)
+                if (stem.endsWith('e')) {
+                    passiveStemToWords.getOrPut(stem) { mutableListOf() }.add(w)
+                }
+            }
+        }
+        if (passiveStemToWords.isNotEmpty()) {
+            passiveStemToWords.keys.toList().chunked(200).forEach { chunk ->
+                val ph = chunk.joinToString(",") { "?" }
+                querySafely(
+                    activeDriver,
+                    "SELECT lemma_lower AS w, MIN(freq_rank) AS rk FROM entries " +
+                        "WHERE lang = 'da' AND pos = 'verb' AND lemma_lower IN ($ph) GROUP BY lemma_lower",
+                    chunk.toTypedArray()
+                ).forEach { row ->
+                    val stem = str(row["w"]) ?: return@forEach
+                    val rk = intVal(row["rk"], 999_999) + 1500
+                    passiveStemToWords[stem]?.forEach { passiveWord ->
+                        recordRank(passiveWord, rk)
+                    }
+                }
+            }
+        }
+        return ranks
+    }
+
+    /**
+     * P12 OCR 词库吸附：按规范化 search_ascii / form_ascii 键批量检索含 æ/ø/å 的丹麦语候选词与 freq_rank。
+     */
+    fun findDanishDiacriticCandidatesByAsciiSync(asciiKeys: Set<String>): List<Pair<String, Int>> {
+        val activeDriver = ensureDriver() ?: return emptyList()
+        val clean = asciiKeys.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return emptyList()
+
+        val bestByWord = HashMap<String, Int>()
+        fun accept(word: String, rank: Int) {
+            if (word.any { it == 'æ' || it == 'ø' || it == 'å' }) {
+                val prev = bestByWord[word]
+                if (prev == null || rank < prev) {
+                    bestByWord[word] = rank
+                }
+            }
+        }
+
+        clean.chunked(180).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            val args = chunk.toTypedArray()
+            querySafely(
+                activeDriver,
+                "SELECT lemma_lower AS w, freq_rank AS rk FROM entries " +
+                    "WHERE lang = 'da' AND search_ascii IN ($ph)",
+                args
+            ).forEach { row ->
+                val w = str(row["w"]) ?: return@forEach
+                accept(w, intVal(row["rk"], 999_999))
+            }
+            querySafely(
+                activeDriver,
+                "SELECT i.form_lower AS w, e.freq_rank AS rk FROM inflections i " +
+                    "JOIN entries e ON e.id = i.entry_id " +
+                    "WHERE i.lang = 'da' AND i.form_ascii IN ($ph)",
+                args
+            ).forEach { row ->
+                val w = str(row["w"]) ?: return@forEach
+                accept(w, intVal(row["rk"], 999_999))
+            }
+        }
+
+        return bestByWord.entries.map { it.key to it.value }
+    }
+
     fun close() = synchronized(lock) {
         driver?.let { runCatching { it.close() } }
         driver = null

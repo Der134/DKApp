@@ -183,6 +183,7 @@ class MainActivity : ComponentActivity() {
             val container = (application as? DkAppApplication)?.container ?: return
             CoroutineScope(Dispatchers.Default).launch {
                 runCatching { container.gemmaEmbeddingEngine.unload() }
+                runCatching { container.xiaomiOcrEngine.unload() }
             }
         }
     }
@@ -537,6 +538,7 @@ class MainActivity : ComponentActivity() {
                                             aiHelper = container.dictionaryAiHelper,
                                             sessionRepository = container.sessionRepository,
                                             embeddingEngine = container.gemmaEmbeddingEngine,
+                                            vlmOcrPipeline = container.danishVlmOcrPipeline,
                                             isRecordingActiveProvider = {
                                                 val st = coordinator.uiState.value
                                                 st.isRecordingActive && !st.isPaused

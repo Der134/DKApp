@@ -2,7 +2,10 @@
     [string]$Serial = "3B1647011PA00000",
     [string]$SourceDir = "",
     [switch]$DownloadMissingP7Gguf = $true,
-    [switch]$DownloadP7GgufOnly = $false
+    [switch]$DownloadP7GgufOnly = $false,
+    [switch]$IncludeP12Ocr = $true,
+    [switch]$DownloadMissingP12Gguf = $true,
+    [switch]$PrepareP12Only = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +15,17 @@ $LegacyBackupRoot = "/sdcard/Android/data/com.dkapp/files/models_legacy_backup/m
 $P7GgufUrl = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf"
 $P7GgufBytes = 309855456L
 $P7GgufSha = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+
+$P12MainFile = "Xiaomi-OCR-0.Q5_K_M.gguf"
+$P12MainUrl = "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q5_K_M.gguf"
+$P12MainBytes = 577999104L
+$P12MainSha = "941843ae6fd31dc62eff7619eede813e6b3df664a6eb6a25bb8406fc65641e94"
+
+$P12MmprojBf16File = "Xiaomi-OCR-0.mmproj-bf16.gguf"
+$P12MmprojBf16Url = "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.mmproj-bf16.gguf"
+$P12MmprojBf16Bytes = 207346624L
+$P12MmprojBf16Sha = "634d6bc95781ebf4a3f06570a59859fa5082d488db540fd474bc6b4061aec90e"
+$P12MmprojQ8File = "Xiaomi-OCR-0.mmproj-q8_0.gguf"
 
 $Assets = @(
     @{ Milestone = "P11 ASR 编码器";    Slot = "asr_pianissimo_da_int8"; File = "encoder.int8.onnx";              ExpectedBytes = 880169218L;  ExpectedSha = "a4049f39323e16636d0204ef9c6e5ccb535ad7bebb5d399045d4dfae935ab6b6"; PushIfMismatch = $true },
@@ -34,6 +48,7 @@ function Get-SearchRoots() {
     }
     $defaultRoots = @(
         (Join-Path $repoRoot "dkapp_p11_asr_pianissimo_large"),
+        (Join-Path $repoRoot "dkapp_p12_ocr"),
         (Join-Path $repoRoot "dkapp_p7_embeddings"),
         (Join-Path $repoRoot "models_staging"),
         (Join-Path $repoRoot "dkapp_p6_lexicon"),
@@ -112,6 +127,99 @@ if ($DownloadP7GgufOnly) {
     exit 0
 }
 
+function Ensure-HfFile([string]$fileName, [string]$url, [long]$expectedBytes, [string]$expectedSha, [string]$targetSubdir, [bool]$allowDownload) {
+    $existing = Find-LocalAsset $fileName $expectedBytes $expectedSha
+    if ($null -ne $existing) {
+        Write-Host "[LOCAL] Verified: $existing"
+        return $existing
+    }
+    if (-not $allowDownload) {
+        return $null
+    }
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $dstDir = Join-Path $repoRoot $targetSubdir
+    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+    $dstFile = Join-Path $dstDir $fileName
+    $tmpFile = "$dstFile.tmp"
+    if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
+
+    Write-Host "[DOWNLOAD] Fetching $fileName from Hugging Face..."
+    & curl.exe -L --fail --retry 3 -o "$tmpFile" "$url"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpFile)) {
+        if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
+        throw "Failed to download $fileName from $url"
+    }
+    $len = (Get-Item $tmpFile).Length
+    $sha = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (($expectedBytes -gt 0L -and $len -ne $expectedBytes) -or ($expectedSha -and $sha -ne $expectedSha.ToLowerInvariant())) {
+        Remove-Item -Force $tmpFile
+        throw "Downloaded $fileName mismatch: bytes=$len (expected $expectedBytes), sha256=$sha (expected $expectedSha)"
+    }
+    Move-Item -Force -Path $tmpFile -Destination $dstFile
+    Write-Host "[DOWNLOAD] Verified OK: $dstFile ($len B, $sha)"
+    return $dstFile
+}
+
+function Ensure-LocalP12Assets() {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $stagingDir = Join-Path $repoRoot "models_staging\ocr_xiaomi_0.8b"
+    New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+
+    $mainPath = Ensure-HfFile $P12MainFile $P12MainUrl $P12MainBytes $P12MainSha "models_staging\ocr_xiaomi_0.8b" $DownloadMissingP12Gguf
+    if ($null -eq $mainPath) {
+        throw "Missing P12 main model $P12MainFile"
+    }
+    $bf16Path = Ensure-HfFile $P12MmprojBf16File $P12MmprojBf16Url $P12MmprojBf16Bytes $P12MmprojBf16Sha "models_staging\ocr_xiaomi_0.8b" $DownloadMissingP12Gguf
+    if ($null -eq $bf16Path) {
+        throw "Missing P12 mmproj-bf16 $P12MmprojBf16File"
+    }
+
+    $q8Out = Join-Path $stagingDir $P12MmprojQ8File
+    $manifestOut = Join-Path $stagingDir "mmproj_q8_0_manifest.json"
+    $selectedMmproj = $bf16Path
+    $selectedFile = $P12MmprojBf16File
+
+    $quantScript = Join-Path $PSScriptRoot "quantize_p12_mmproj.py"
+    if (Test-Path $quantScript) {
+        try {
+            $jsonLine = & python "$quantScript" --input "$bf16Path" --output "$q8Out" --mode q8_0 --min-cos 0.9995 --manifest-json "$manifestOut"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $q8Out)) {
+                Write-Host "[P12 QUANT] mmproj Q8_0 ready: $jsonLine"
+                $selectedMmproj = $q8Out
+                $selectedFile = $P12MmprojQ8File
+            } else {
+                Write-Warning "quantize_p12_mmproj.py exited with $LASTEXITCODE; falling back to verified BF16 mmproj."
+            }
+        } catch {
+            Write-Warning "Python mmproj quantization failed ($_); falling back to verified BF16 mmproj."
+        }
+    }
+
+    $selBytes = (Get-Item $selectedMmproj).Length
+    $selSha = (Get-FileHash -Path $selectedMmproj -Algorithm SHA256).Hash.ToLowerInvariant()
+    $mainBytesActual = (Get-Item $mainPath).Length
+    $mainShaActual = (Get-FileHash -Path $mainPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    return @{
+        MainPath = $mainPath
+        MainFile = $P12MainFile
+        MainBytes = $mainBytesActual
+        MainSha = $mainShaActual
+        MmprojPath = $selectedMmproj
+        MmprojFile = $selectedFile
+        MmprojBytes = $selBytes
+        MmprojSha = $selSha
+    }
+}
+
+if ($PrepareP12Only) {
+    $p12Info = Ensure-LocalP12Assets
+    Write-Host "`n=== P12 HOST PREPARATION SUMMARY ==="
+    Write-Host ("  Main  : {0} | {1} B | sha256={2}" -f $p12Info.MainFile, $p12Info.MainBytes, $p12Info.MainSha)
+    Write-Host ("  Mmproj: {0} | {1} B | sha256={2}" -f $p12Info.MmprojFile, $p12Info.MmprojBytes, $p12Info.MmprojSha)
+    exit 0
+}
+
 function Get-RemoteFileStat($remotePath) {
     $out = (& adb -s $Serial shell "if [ -f '$remotePath' ]; then stat -c %s '$remotePath'; sha256sum '$remotePath'; else echo MISSING; fi" 2>$null) -join "`n"
     if ($out -match "MISSING" -or [string]::IsNullOrWhiteSpace($out)) {
@@ -132,10 +240,37 @@ if ($devicesOut -notmatch [regex]::Escape($Serial)) {
     throw "Target device $Serial not found in adb devices."
 }
 
+$EffectiveAssets = New-Object System.Collections.Generic.List[hashtable]
+foreach ($a in $Assets) { $EffectiveAssets.Add($a) }
+
+$selectedP12MmprojName = $null
+if ($IncludeP12Ocr) {
+    $p12Info = Ensure-LocalP12Assets
+    $selectedP12MmprojName = $p12Info.MmprojFile
+    $EffectiveAssets.Add(@{
+        Milestone = "P12 视觉 OCR 主模型"
+        Slot = "ocr_xiaomi_0.8b"
+        File = $p12Info.MainFile
+        LocalPathOverride = $p12Info.MainPath
+        ExpectedBytes = $p12Info.MainBytes
+        ExpectedSha = $p12Info.MainSha
+        PushIfMismatch = $true
+    })
+    $EffectiveAssets.Add(@{
+        Milestone = "P12 视觉投影器"
+        Slot = "ocr_xiaomi_0.8b"
+        File = $p12Info.MmprojFile
+        LocalPathOverride = $p12Info.MmprojPath
+        ExpectedBytes = $p12Info.MmprojBytes
+        ExpectedSha = $p12Info.MmprojSha
+        PushIfMismatch = $true
+    })
+}
+
 $results = @()
 $verifiedDkappMtFiles = @()
 
-foreach ($a in $Assets) {
+foreach ($a in $EffectiveAssets) {
     $remotePath = "$RemoteModelsRoot/$($a.Slot)/$($a.File)"
     $stat = Get-RemoteFileStat $remotePath
     $sizeMatch = ($a.ExpectedBytes -le 0L) -or ($stat.Bytes -eq $a.ExpectedBytes)
@@ -144,7 +279,9 @@ foreach ($a in $Assets) {
 
     if (-not ($stat.Exists -and $sizeMatch -and $shaMatch)) {
         if ($a.PushIfMismatch) {
-            if ($a.File -eq "embeddinggemma-2-Q8_0.gguf") {
+            if ($a.ContainsKey("LocalPathOverride") -and $a.LocalPathOverride) {
+                $localPath = $a.LocalPathOverride
+            } elseif ($a.File -eq "embeddinggemma-2-Q8_0.gguf") {
                 $localPath = Ensure-LocalP7Gguf
             } else {
                 $localPath = Find-LocalAsset $a.File $a.ExpectedBytes $a.ExpectedSha
@@ -202,7 +339,18 @@ if ($verifiedDkappMtFiles.Count -gt 0) {
     }
 }
 
-Write-Host "`n=== P11 + P8 + P7 + P6 DEVICE ASSET AUDIT ==="
+# P12 防冗余：确保 ocr_xiaomi_0.8b/ 下仅保留当前优先选定的单个 mmproj 文件
+if ($IncludeP12Ocr -and $selectedP12MmprojName) {
+    $ocrDir = "$RemoteModelsRoot/ocr_xiaomi_0.8b"
+    $ocrRaw = & adb -s $Serial shell "ls $ocrDir" 2>$null
+    $oldMmprojs = ($ocrRaw -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($_ -match "mmproj.*\.gguf$") -and ($_ -ne $selectedP12MmprojName) }
+    foreach ($oldM in $oldMmprojs) {
+        Write-Host "[CLEANUP] Removing redundant mmproj from ocr_xiaomi_0.8b: $oldM"
+        & adb -s $Serial shell "rm -f '$ocrDir/$oldM'" | Out-Null
+    }
+}
+
+Write-Host "`n=== P12 + P11 + P8 + P7 + P6 DEVICE ASSET AUDIT ==="
 $results | Select-Object Milestone, Slot, File, Bytes, Status, @{ Name = "ShaPrefix"; Expression = { if ($_.Sha256.Length -ge 12) { $_.Sha256.Substring(0, 12) } else { $_.Sha256 } } } | Format-Table -AutoSize
 
 Write-Host "`n=== 7B SLOT (mt_hymt3_7b/) ==="

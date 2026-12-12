@@ -39,3 +39,7 @@ dkapp_p7_embeddings/
 dkapp_p11_asr_pianissimo_large/
 *.emb
 *.emb.gz
+
+# P12 离线视觉 OCR 模型暂存目录
+dkapp_p12_ocr/
+models_staging/ocr_xiaomi_0.8b/
