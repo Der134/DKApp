@@ -1150,7 +1150,8 @@ def stage_eval_ab(args: argparse.Namespace) -> None:
     cand_bf16 = os.path.join(exports_dir, p16.P16_DELIVERABLE_MMPROJ_BF16)
 
     db_path = p16.resolve_readonly_lexicon_db(args.db_path, sync_root, args.work_dir)
-    snapper = p16.DanishOcrLexiconSnapperPy(db_path) if db_path else None
+    aux_db_path = str(args.aux_db_path or "").strip() or None
+    snapper = p16.DanishOcrLexiconSnapperPy(db_path, aux_db_path=aux_db_path) if db_path else None
 
     configs = [
         ("p12_base_q8_0", base_ggufs["q5"], base_ggufs["mmproj_q8"]),
@@ -1276,6 +1277,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--work-dir", default="/content/p16_work")
     ap.add_argument("--img-root", default="/content/p16_imgs")
     ap.add_argument("--db-path", default="")
+    ap.add_argument("--aux-db-path", default="")
     ap.add_argument("--merged-hf-dir", default="")
     ap.add_argument("--xiaomi-model", default=p16.XIAOMI_OCR_MODEL_ID)
     ap.add_argument("--epochs", type=int, default=2)

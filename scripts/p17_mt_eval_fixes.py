@@ -60,6 +60,28 @@ DEFAULT_LENIENT_SYNONYMS: Dict[str, List[str]] = {
 _REPLACEMENT_SRC = "Toget til Aarhus var forsinket i morges, og mange pendlere kom for sent på arbejde."
 _REPLACEMENT_GLOSSARY = [["forsinke", "晚点"]]
 _REPLACEMENT_MUST_CONTAIN = ["晚点"]
+_REPLACEMENT_TARGET = "今天早上开往奥胡斯的列车晚点了，许多通勤者上班迟到了。"
+
+
+def build_hymt3_prompt(
+    source: str,
+    target_lang: str = "中文",
+    glossary: Sequence[Sequence[str]] | None = None,
+) -> str:
+    """1:1 Python mirror of `HyMt3PromptBuilder.buildFullPrompt`."""
+    parts: List[str] = []
+    valid_pairs = [
+        (str(p[0]).strip(), str(p[1]).strip())
+        for p in (glossary or ())
+        if len(p) >= 2 and str(p[0]).strip() and str(p[1]).strip()
+    ]
+    if valid_pairs:
+        parts.append("参考下面的翻译：\n")
+        for src_t, tgt_t in valid_pairs:
+            parts.append(f"{src_t} 翻译成 {tgt_t}\n")
+    parts.append(f"将以下文本翻译为{target_lang}，注意只需要输出翻译后的结果，不要额外解释：\n\n")
+    parts.append(str(source or "").strip())
+    return "".join(parts)
 
 
 class LlamaCppRepeatPenaltyProcessor(_HfLogitsProcessor):
@@ -130,6 +152,11 @@ def fix_holdout_glossary_track(items: Sequence[Mapping[str, Any]]) -> List[Dict[
             item["src"] = _REPLACEMENT_SRC
             item["glossary"] = copy.deepcopy(_REPLACEMENT_GLOSSARY)
             item["must_contain"] = list(_REPLACEMENT_MUST_CONTAIN)
+            item["prompt"] = build_hymt3_prompt(_REPLACEMENT_SRC, "中文", _REPLACEMENT_GLOSSARY)
+            item["target"] = _REPLACEMENT_TARGET
+            for alt_key in ("ref", "reference", "tgt"):
+                if alt_key in item:
+                    item[alt_key] = _REPLACEMENT_TARGET
             item.pop("must_contain_any", None)
             if "id" in item and str(item["id"]).strip():
                 item["id"] = f"{item['id']}_p17_replace"

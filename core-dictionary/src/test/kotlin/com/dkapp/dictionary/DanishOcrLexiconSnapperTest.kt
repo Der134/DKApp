@@ -1,6 +1,8 @@
 package com.dkapp.dictionary
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -113,5 +115,72 @@ class DanishOcrLexiconSnapperTest {
         val lines = result.snappedText.lines()
         assertEquals("Aarhus Kommune · hvor farlige hjortene kan være.", lines[0])
         assertEquals("Pas godt på børnene. BE CAREFUL The stags are rutting and can be aggressive.", lines[1])
+    }
+
+    @Test
+    fun `snapper v2 matches shared golden fixture with and without aux sidecar`() {
+        val stream = javaClass.classLoader!!.getResourceAsStream("p17_snapper_v2_golden.json")
+        assertNotNull("Missing p17_snapper_v2_golden.json test resource", stream)
+        val root = JSONObject(stream!!.bufferedReader(Charsets.UTF_8).use { it.readText() })
+
+        val vocabJson = root.getJSONObject("vocab")
+        val vocab = HashMap<String, Int>()
+        for (k in vocabJson.keys()) {
+            vocab[k] = vocabJson.getInt(k)
+        }
+        val zipfJson = root.getJSONObject("form_zipf")
+        val zipfMap = HashMap<String, Double>()
+        for (k in zipfJson.keys()) {
+            zipfMap[k] = zipfJson.getDouble(k)
+        }
+        val guardArr = root.getJSONArray("en_guard")
+        val enGuard = HashSet<String>()
+        for (i in 0 until guardArr.length()) {
+            enGuard += guardArr.getString(i)
+        }
+
+        fun makeLookup(useAux: Boolean): DanishLexiconLookup = object : DanishLexiconLookup {
+            private fun asciiForms(word: String): List<String> = listOf(
+                word.replace("æ", "a").replace("ø", "o").replace("å", "a"),
+                word.replace("æ", "ae").replace("ø", "o").replace("å", "aa"),
+                word.replace("æ", "ae").replace("ø", "o").replace("å", "a")
+            )
+
+            override fun findExactRanks(wordsLower: Set<String>): Map<String, Int> =
+                wordsLower.mapNotNull { w -> vocab[w]?.let { w to it } }.toMap()
+
+            override fun findDiacriticCandidatesByAscii(asciiKeys: Set<String>): List<Pair<String, Int>> =
+                vocab.entries.mapNotNull { (w, rk) ->
+                    if (w.any { it in "æøå" } && asciiForms(w).any { it in asciiKeys }) w to rk else null
+                }
+
+            override fun findFormZipf(wordsLower: Set<String>): Map<String, Double>? {
+                if (!useAux) return null
+                return wordsLower.mapNotNull { w -> zipfMap[w]?.let { w to it } }.toMap()
+            }
+
+            override fun findEnGuardWords(wordsLower: Set<String>): Set<String>? {
+                if (!useAux) return null
+                return wordsLower.filter { it in enGuard }.toSet()
+            }
+        }
+
+        val snapperWithAux = DanishOcrLexiconSnapper(makeLookup(useAux = true))
+        val snapperNoAux = DanishOcrLexiconSnapper(makeLookup(useAux = false))
+
+        val cases = root.getJSONArray("cases")
+        for (i in 0 until cases.length()) {
+            val obj = cases.getJSONObject(i)
+            val name = obj.getString("name")
+            val input = obj.getString("input")
+            val useAux = obj.getBoolean("aux")
+            val expectedText = obj.getString("expected_text")
+            val expectedChangesArr = obj.getJSONArray("expected_changes")
+            val expectedChanges = (0 until expectedChangesArr.length()).map { expectedChangesArr.getString(it) }
+
+            val res = (if (useAux) snapperWithAux else snapperNoAux).snapDocument(input)
+            assertEquals("Golden text mismatch for $name", expectedText, res.snappedText)
+            assertEquals("Golden changes mismatch for $name", expectedChanges, res.changes)
+        }
     }
 }

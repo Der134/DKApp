@@ -5,16 +5,25 @@ import kotlin.math.abs
 interface DanishLexiconLookup {
     fun findExactRanks(wordsLower: Set<String>): Map<String, Int>
     fun findDiacriticCandidatesByAscii(asciiKeys: Set<String>): List<Pair<String, Int>>
+    fun findFormZipf(wordsLower: Set<String>): Map<String, Double>? = null
+    fun findEnGuardWords(wordsLower: Set<String>): Set<String>? = null
 }
 
 class SqliteDanishLexiconLookup(
-    private val engine: SqliteLexiconEngine
+    private val engine: SqliteLexiconEngine,
+    private val aux: DanishOcrAuxLexicon? = null
 ) : DanishLexiconLookup {
     override fun findExactRanks(wordsLower: Set<String>): Map<String, Int> =
         engine.findDanishExactRanksSync(wordsLower)
 
     override fun findDiacriticCandidatesByAscii(asciiKeys: Set<String>): List<Pair<String, Int>> =
         engine.findDanishDiacriticCandidatesByAsciiSync(asciiKeys)
+
+    override fun findFormZipf(wordsLower: Set<String>): Map<String, Double>? =
+        aux?.findFormZipfSync(wordsLower)
+
+    override fun findEnGuardWords(wordsLower: Set<String>): Set<String>? =
+        aux?.findEnGuardSync(wordsLower)
 }
 
 data class LexiconSnapResult(
@@ -23,13 +32,15 @@ data class LexiconSnapResult(
 )
 
 /**
- * 零常驻堆内存丹麦语 OCR 真机词库吸附器（P12）：
- * - 对齐 dk_lexicon_full.db（25,583 主词条 + 138,618 屈折变位），五重守卫确保德语/英语/邮箱域名/合法复合词 0 误伤；
- * - 三级 OOV 吸附（Tier 1 变音符复原 -> Tier 2 长复合词尾复原 -> Tier 3 光学易混单字编辑距离 1 词频消歧）。
+ * 零常驻堆内存丹麦语 OCR 真机词库吸附器（P12 + P17 v2）：
+ * - 对齐 dk_lexicon_full.db（主词条 + 屈折变位），多语段头状态机 + 强德语/英语护栏避免外语段落误伤；
+ * - 支持 ö->ø / ä->æ 低代价双点音标信道，并在可选边车 `dk_ocr_aux.db` 存在时启用词形级 Zipf 竞争弃权与英语高频词弱 e 信道拦截。
  */
 class DanishOcrLexiconSnapper(
     private val lookup: DanishLexiconLookup
 ) {
+    private enum class SectionState { NEUTRAL, DANISH, FOREIGN }
+
     fun snapDocument(rawText: String): LexiconSnapResult {
         if (rawText.isBlank()) return LexiconSnapResult(rawText, emptyList())
 
@@ -38,10 +49,12 @@ class DanishOcrLexiconSnapper(
         val foreignLineFlags = BooleanArray(rawLines.size)
         val changes = mutableListOf<String>()
 
-        // Pre-pass: 二元搭配消歧 + 外语行隔离判断
+        // Pre-pass: 多语国家代码段头状态机 + 二元搭配消歧
+        var sectionState = SectionState.NEUTRAL
         for (lineIdx in rawLines.indices) {
             val origLine = rawLines[lineIdx]
-            if (isForeignProtectedLine(origLine)) {
+            parseSectionHeader(origLine)?.let { sectionState = it }
+            if (isForeignProtectedLine(origLine, sectionState)) {
                 foreignLineFlags[lineIdx] = true
                 workingLines.add(origLine)
                 continue
@@ -68,7 +81,8 @@ class DanishOcrLexiconSnapper(
             val start: Int,
             val end: Int,
             val surface: String,
-            val lower: String
+            val lower: String,
+            val key: String
         )
 
         val tokenOccs = ArrayList<TokenOcc>()
@@ -85,8 +99,8 @@ class DanishOcrLexiconSnapper(
                 if (isUrlOrEmailProtected(line, s, e)) return@forEach
                 val surf = m.value
                 val low = surf.lowercase()
-                val occ = TokenOcc(lineIdx, s, e, surf, low)
-                lineTokens.add(occ)
+                val key = foldUmlautToDanish(low)
+                lineTokens.add(TokenOcc(lineIdx, s, e, surf, low, key))
             }
             // P13 local English sliding-window protection on mixed DA/EN lines (prevents e.g. 'are' -> 'åre')
             for (k in lineTokens.indices) {
@@ -97,8 +111,8 @@ class DanishOcrLexiconSnapper(
                 val tightEnd = (k + 2).coerceAtMost(lineTokens.lastIndex)
                 val isLocalEnglishPhrase = if (
                     occ.lower in ENGLISH_WINDOW_WORDS &&
-                    !occ.lower.any { it in "æøå" } &&
-                    (tightStart..tightEnd).none { idx -> lineTokens[idx].lower.any { it in "æøå" } }
+                    !occ.lower.any { it in "æøåäö" } &&
+                    (tightStart..tightEnd).none { idx -> lineTokens[idx].lower.any { it in "æøåäö" } }
                 ) {
                     val otherEnglishHits = (wStart..wEnd).count { idx ->
                         idx != k && lineTokens[idx].lower in ENGLISH_WINDOW_WORDS
@@ -113,13 +127,13 @@ class DanishOcrLexiconSnapper(
                 if (isLocalEnglishPhrase) {
                     protectedTokenIndices.add(globalIdx)
                 } else if (occ.lower.length >= 3 && occ.lower !in LOANWORD_WHITELIST) {
-                    exactQueryWords.add(occ.lower)
-                    if (occ.lower.length >= 8) {
-                        for (split in 4..(occ.lower.length - 3)) {
-                            exactQueryWords.add(occ.lower.substring(0, split))
-                            exactQueryWords.add(occ.lower.substring(split))
-                            if (occ.lower[split] == 's' && occ.lower.length - split - 1 >= 3) {
-                                exactQueryWords.add(occ.lower.substring(split + 1))
+                    exactQueryWords.add(occ.key)
+                    if (occ.key.length >= 8) {
+                        for (split in 4..(occ.key.length - 3)) {
+                            exactQueryWords.add(occ.key.substring(0, split))
+                            exactQueryWords.add(occ.key.substring(split))
+                            if (occ.key[split] == 's' && occ.key.length - split - 1 >= 3) {
+                                exactQueryWords.add(occ.key.substring(split + 1))
                             }
                         }
                     }
@@ -132,68 +146,117 @@ class DanishOcrLexiconSnapper(
         }
 
         val exactRanks = lookup.findExactRanks(exactQueryWords)
+        val replacementCache = HashMap<String, String?>()
+        val oovKeyToOrigLows = LinkedHashMap<String, MutableSet<String>>()
 
-        // Identify OOV words needing candidate generation
-        val oovWords = LinkedHashSet<String>()
         for (occIdx in tokenOccs.indices) {
             if (occIdx in protectedTokenIndices) continue
             val occ = tokenOccs[occIdx]
             val low = occ.lower
             if (low.length < 3 || low in LOANWORD_WHITELIST) continue
-            if (low in exactRanks) continue
-            if (isValidDanishCompound(low, exactRanks)) continue
-            oovWords.add(low)
+            val key = occ.key
+            if (key != low) {
+                if (key in exactRanks) {
+                    replacementCache[low] = key
+                } else {
+                    oovKeyToOrigLows.getOrPut(key) { LinkedHashSet() }.add(low)
+                }
+            } else {
+                if (low in exactRanks) continue
+                if (isValidDanishCompound(low, exactRanks)) continue
+                oovKeyToOrigLows.getOrPut(low) { LinkedHashSet() }.add(low)
+            }
         }
 
-        if (oovWords.isEmpty()) {
-            return LexiconSnapResult(workingLines.joinToString("\n"), changes)
-        }
+        if (oovKeyToOrigLows.isNotEmpty()) {
+            val oovKeys = oovKeyToOrigLows.keys
+            val asciiLookupKeys = LinkedHashSet<String>()
+            val opticalVariantsByWord = HashMap<String, Set<String>>()
 
-        // Batch-generate ASCII lookup keys (for Tier 1/2 diacritic restoration) and optical confusion keys (Tier 3)
-        val asciiLookupKeys = LinkedHashSet<String>()
-        val opticalVariantsByWord = HashMap<String, Set<String>>()
-
-        for (oov in oovWords) {
-            collectAsciiKeys(oov, asciiLookupKeys)
-            // Tier 2 compound tail ASCII keys
-            if (oov.length >= 9) {
-                for (split in 4..(oov.length - 4)) {
-                    val pref = oov.substring(0, split)
-                    if (pref in exactRanks) {
-                        val suff1 = oov.substring(split)
-                        collectAsciiKeys(suff1, asciiLookupKeys)
-                        if (oov[split] == 's' && oov.length - split - 1 >= 4) {
-                            collectAsciiKeys(oov.substring(split + 1), asciiLookupKeys)
+            for (oov in oovKeys) {
+                collectAsciiKeys(oov, asciiLookupKeys)
+                if (oov.length >= 9) {
+                    for (split in 4..(oov.length - 4)) {
+                        val pref = oov.substring(0, split)
+                        if (pref in exactRanks) {
+                            val suff1 = oov.substring(split)
+                            collectAsciiKeys(suff1, asciiLookupKeys)
+                            if (oov[split] == 's' && oov.length - split - 1 >= 4) {
+                                collectAsciiKeys(oov.substring(split + 1), asciiLookupKeys)
+                            }
                         }
                     }
                 }
-            }
-            if (oov.length >= 4) {
-                val opts = generateOpticalSingleSubCandidates(oov)
-                if (opts.isNotEmpty()) {
-                    opticalVariantsByWord[oov] = opts
+                if (oov.length >= 4) {
+                    val opts = generateOpticalSingleSubCandidates(oov)
+                    if (opts.isNotEmpty()) {
+                        opticalVariantsByWord[oov] = opts
+                    }
                 }
             }
-        }
 
-        val diacriticCandidates = if (asciiLookupKeys.isNotEmpty()) {
-            lookup.findDiacriticCandidatesByAscii(asciiLookupKeys)
-        } else {
-            emptyList()
-        }
-        val opticalRankMap = if (opticalVariantsByWord.isNotEmpty()) {
-            val allOpts = HashSet<String>()
-            opticalVariantsByWord.values.forEach { allOpts.addAll(it) }
-            lookup.findExactRanks(allOpts)
-        } else {
-            emptyMap()
-        }
+            val diacriticCandidates = if (asciiLookupKeys.isNotEmpty()) {
+                lookup.findDiacriticCandidatesByAscii(asciiLookupKeys)
+            } else {
+                emptyList()
+            }
+            val opticalRankMap = if (opticalVariantsByWord.isNotEmpty()) {
+                val allOpts = HashSet<String>()
+                opticalVariantsByWord.values.forEach { allOpts.addAll(it) }
+                lookup.findExactRanks(allOpts)
+            } else {
+                emptyMap()
+            }
 
-        // Index diacritic candidates by exact normalized ascii form AND collect candidates per length band
-        val replacementCache = HashMap<String, String?>()
-        for (oov in oovWords) {
-            val resolved = resolveOovWord(oov, exactRanks, diacriticCandidates, opticalVariantsByWord[oov], opticalRankMap)
-            replacementCache[oov] = resolved
+            val tier12Cands = LinkedHashMap<String, String>()
+            val tier3Repl = HashMap<String, String?>()
+            for (oov in oovKeys) {
+                val t12 = resolveTier12Oov(oov, exactRanks, diacriticCandidates)
+                if (t12 != null && t12 != oov) {
+                    tier12Cands[oov] = t12
+                } else if (t12 == null) {
+                    tier3Repl[oov] = resolveTier3Optical(oov, opticalVariantsByWord[oov], opticalRankMap)
+                }
+            }
+
+            val replKey = HashMap<String, String?>()
+            if (tier12Cands.isNotEmpty()) {
+                val compSets = HashMap<String, Set<String>>(tier12Cands.size)
+                val allZipfWords = LinkedHashSet<String>()
+                for ((w, cand) in tier12Cands) {
+                    val cset = buildCompetitorSet(w, cand)
+                    compSets[w] = cset
+                    allZipfWords.add(cand)
+                    allZipfWords.addAll(cset)
+                }
+                val zipfMap = lookup.findFormZipf(allZipfWords)
+                val enGuardHits = lookup.findEnGuardWords(tier12Cands.keys.toSet())
+
+                for ((w, cand) in tier12Cands) {
+                    var blocked = false
+                    if (zipfMap != null) {
+                        val zipfC = zipfMap[cand] ?: 0.0
+                        val maxComp = compSets[w]?.maxOfOrNull { zipfMap[it] ?: 0.0 } ?: 0.0
+                        if (maxComp > 0.0 && maxComp >= zipfC) {
+                            blocked = true
+                        }
+                    }
+                    if (!blocked && enGuardHits != null && w in enGuardHits && hasWeakEDiacriticSub(w, cand)) {
+                        blocked = true
+                    }
+                    replKey[w] = if (blocked) null else cand
+                }
+            }
+            for ((w, optCand) in tier3Repl) {
+                replKey[w] = optCand
+            }
+
+            for ((key, origLows) in oovKeyToOrigLows) {
+                val resolved = replKey[key]
+                for (origLow in origLows) {
+                    replacementCache[origLow] = resolved
+                }
+            }
         }
 
         val outLines = ArrayList<String>(workingLines.size)
@@ -229,12 +292,10 @@ class DanishOcrLexiconSnapper(
         return LexiconSnapResult(outLines.joinToString("\n"), changes)
     }
 
-    private fun resolveOovWord(
+    private fun resolveTier12Oov(
         oov: String,
         exactRanks: Map<String, Int>,
-        diacriticCandidates: List<Pair<String, Int>>,
-        opticalVariants: Set<String>?,
-        opticalRanks: Map<String, Int>
+        diacriticCandidates: List<Pair<String, Int>>
     ): String? {
         // Tier 1: pure diacritic restore (1..2 substitutions of o/e->ø, a/aa->å, a/e/ae->æ)
         findBestTier1DiacriticMatch(oov, diacriticCandidates)?.let { return it }
@@ -266,7 +327,14 @@ class DanishOcrLexiconSnapper(
             }
             if (bestCompound != null) return bestCompound!!.first
         }
+        return null
+    }
 
+    private fun resolveTier3Optical(
+        oov: String,
+        opticalVariants: Set<String>?,
+        opticalRanks: Map<String, Int>
+    ): String? {
         // Tier 3: optical single-char confusion (len >= 6; plus w<->v at len >= 4 with strict rank <= 40,000) & 2-char ligatures (len >= 6)
         if (!opticalVariants.isNullOrEmpty() &&
             (oov.length >= 6 || (oov.length >= 4 && ('w' in oov || 'v' in oov)))
@@ -313,15 +381,24 @@ class DanishOcrLexiconSnapper(
         return if (bestWord != null) bestWord!! to (bestSubs to bestRank) else null
     }
 
+    private fun countDiacriticSubstitutions(ocr: String, cand: String): Int =
+        alignDiacriticSubstitutions(ocr, cand).first
+
+    private fun hasWeakEDiacriticSub(ocr: String, cand: String): Boolean {
+        val (subs, usedWeakE) = alignDiacriticSubstitutions(ocr, cand)
+        return subs in 1..2 && usedWeakE
+    }
+
     /**
-     * 计算将 OCR 词 [ocr] 变换为词库候选 [cand] 所需的合法变音符替换次数：
-     * 允许单字符 o/e/ø->ø, a/å->å, a/e/æ->æ 以及双字符 aa->å, ae->æ；若含其他差异返回 -1。
+     * 计算将 OCR 词 [ocr] 变换为词库候选 [cand] 所需的合法变音符替换次数及是否命中弱 e->ø/æ 单字符信道：
+     * 允许单字符 o/e/ø->ø, a/å->å, a/e/æ->æ 以及双字符 aa->å, ae->æ；若含其他差异返回 (-1, false)。
      */
-    private fun countDiacriticSubstitutions(ocr: String, cand: String): Int {
-        if (abs(ocr.length - cand.length) > 2) return -1
+    private fun alignDiacriticSubstitutions(ocr: String, cand: String): Pair<Int, Boolean> {
+        if (abs(ocr.length - cand.length) > 2) return -1 to false
         var i = 0
         var j = 0
         var subs = 0
+        var usedWeakE = false
         while (i < ocr.length && j < cand.length) {
             val a = ocr[i]
             val b = cand[j]
@@ -348,14 +425,45 @@ class DanishOcrLexiconSnapper(
                 'æ' -> a == 'a' || a == 'e' || a == 'æ'
                 else -> false
             }
-            if (!singleMatch) return -1
+            if (!singleMatch) return -1 to false
+            if (a == 'e' && (b == 'ø' || b == 'æ')) {
+                usedWeakE = true
+            }
             subs++
             i++
             j++
-            if (subs > 2) return -1
+            if (subs > 2) return -1 to false
         }
-        if (i != ocr.length || j != cand.length) return -1
-        return subs
+        if (i != ocr.length || j != cand.length) return -1 to false
+        return subs to usedWeakE
+    }
+
+    private fun foldUmlautToDanish(word: String): String =
+        if ('ö' in word || 'ä' in word) word.replace('ö', 'ø').replace('ä', 'æ') else word
+
+    private fun buildCompetitorSet(word: String, candidate: String): Set<String> {
+        val out = HashSet<String>(word.length * 60 + 32)
+        out.add(word)
+        for (i in word.indices) {
+            out.add(word.substring(0, i) + word.substring(i + 1))
+        }
+        for (i in word.indices) {
+            val orig = word[i]
+            val left = word.substring(0, i)
+            val right = word.substring(i + 1)
+            for (ch in DANISH_EDIT1_ALPHABET) {
+                if (ch != orig) out.add(left + ch + right)
+            }
+        }
+        for (i in 0..word.length) {
+            val left = word.substring(0, i)
+            val right = word.substring(i)
+            for (ch in DANISH_EDIT1_ALPHABET) {
+                out.add(left + ch + right)
+            }
+        }
+        out.remove(candidate)
+        return out
     }
 
     private fun collectAsciiKeys(word: String, out: MutableSet<String>) {
@@ -505,16 +613,27 @@ class DanishOcrLexiconSnapper(
         return false
     }
 
-    private fun isForeignProtectedLine(line: String): Boolean {
-        if (GERMAN_SPECIAL_CHAR_REGEX.containsMatchIn(line)) return true
-        val words = WORD_REGEX.findAll(line.lowercase()).map { it.value }.toList()
-        if (words.isEmpty()) return false
-        val deHits = words.count { it in GERMAN_MARKER_WORDS }
-        if (deHits >= 2) return true
+    private fun parseSectionHeader(line: String): SectionState? {
+        val m = SECTION_HEADER_REGEX.matchEntire(line) ?: return null
+        val rest = m.groupValues[2]
+        if (!rest.any { it.isLowerCase() }) return null
+        val codes = m.groupValues[1].trim().split(HEADER_SPLIT_REGEX).filter { it.isNotEmpty() }
+        if (codes.isEmpty() || !codes.all { it in ALL_COUNTRY_CODES }) return null
+        return if (codes.any { it in DANISH_CODES }) SectionState.DANISH else SectionState.FOREIGN
+    }
+
+    private fun isForeignProtectedLine(line: String, state: SectionState): Boolean {
+        if (state == SectionState.FOREIGN) return true
+        if (STRONG_GERMAN_REGEX.containsMatchIn(line)) return true
+        val alphaWords = LETTER_WORD_REGEX.findAll(line.lowercase()).map { it.value }.toList()
+        if (alphaWords.count { it in GERMAN_MARKER_WORDS } >= 2) return true
         val hasDanishChar = line.any { it in "æøåÆØÅ" }
-        if (!hasDanishChar) {
-            val enHits = words.count { it in ENGLISH_WARNING_WORDS }
-            if (enHits >= 3) return true
+        if (!hasDanishChar && alphaWords.count { it in ENGLISH_WARNING_WORDS } >= 3) return true
+        if (state == SectionState.NEUTRAL &&
+            UMLAUT_REGEX.containsMatchIn(line) &&
+            alphaWords.none { it in DANISH_ANCHORS }
+        ) {
+            return true
         }
         return false
     }
@@ -536,10 +655,20 @@ class DanishOcrLexiconSnapper(
     }
 
     companion object {
-        private val WORD_REGEX = Regex("""[a-zæøåA-ZÆØÅ]+""")
-        private val GERMAN_SPECIAL_CHAR_REGEX = Regex("""[äöüßÄÖÜ]""")
-        private val BEDST_FOR_REGEX = Regex("""\b([Bb][Ee][Dd][Ss][Tt])(\s+)([Ff][OoEe][Rr])\b""")
-        private val OPBEVARING_TORT_REGEX = Regex("""(\b[Oo][Pp][Bb][Ee][Vv][Aa][Rr][Ii][Nn][Gg]\s*:\s*)([Tt][OoEe][Rr][Tt])\b""")
+        private val WORD_REGEX = Regex("""[a-zæøåäöA-ZÆØÅÄÖ]+""")
+        private val LETTER_WORD_REGEX = Regex("""\p{L}+""")
+        private val SECTION_HEADER_REGEX = Regex("""^\s*((?:[A-Z]{2}[\s/]+)+)(.*)$""")
+        private val HEADER_SPLIT_REGEX = Regex("""[\s/]+""")
+        private val STRONG_GERMAN_REGEX = Regex("""[üßÜ]""")
+        private val UMLAUT_REGEX = Regex("""[äöÄÖ]""")
+        private val BEDST_FOR_REGEX = Regex("""\b([Bb][Ee][Dd][Ss][Tt])(\s+)([Ff][OoEeÖö][Rr])\b""")
+        private val OPBEVARING_TORT_REGEX = Regex("""(\b[Oo][Pp][Bb][Ee][Vv][Aa][Rr][Ii][Nn][Gg]\s*:\s*)([Tt][OoEeÖö][Rr][Tt])\b""")
+
+        private val DANISH_CODES = setOf("DK", "DA")
+        private val FOREIGN_CODES = setOf("FI", "SE", "NO", "DE", "NL", "PL", "CZ", "HR", "GB", "UK")
+        private val ALL_COUNTRY_CODES = DANISH_CODES + FOREIGN_CODES
+        private val DANISH_ANCHORS = setOf("opbevaring", "opbevares", "bedst")
+        private const val DANISH_EDIT1_ALPHABET = "abcdefghijklmnopqrstuvwxyzæøå"
 
         private val LOANWORD_WHITELIST = setOf(
             "menu", "burger", "cheese", "bacon", "nuggets", "mix",

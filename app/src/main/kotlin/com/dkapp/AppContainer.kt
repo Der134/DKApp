@@ -18,6 +18,7 @@ import com.dkapp.data.device.SystemMemoryProbe
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.dictionary.DanishOcrAuxLexicon
 import com.dkapp.dictionary.DanishOcrLexiconSnapper
 import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.DictionaryAiHelper
@@ -146,8 +147,14 @@ class AppContainer(context: Context) {
         }
     }
 
+    val danishOcrAuxLexicon: DanishOcrAuxLexicon by lazy {
+        DanishOcrAuxLexicon(
+            fileProvider = { modelRegistry.resolveDictionaryOcrAuxFile() }
+        )
+    }
+
     val danishOcrLexiconSnapper: DanishOcrLexiconSnapper by lazy {
-        DanishOcrLexiconSnapper(SqliteDanishLexiconLookup(lexiconEngine))
+        DanishOcrLexiconSnapper(SqliteDanishLexiconLookup(lexiconEngine, danishOcrAuxLexicon))
     }
 
     val danishVlmOcrPipeline: DanishVlmOcrPipeline by lazy {

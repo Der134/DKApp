@@ -1,0 +1,101 @@
+{
+  "vocab": {
+    "miljø": 300,
+    "bævere": 9630,
+    "bevare": 6354,
+    "høre": 3600,
+    "tvær": 5000,
+    "tørt": 850,
+    "før": 80,
+    "bedst": 160,
+    "opbevaring": 1900,
+    "rugbrød": 2100,
+    "åbnet": 3100,
+    "og": 10,
+    "med": 15,
+    "salt": 400,
+    "ingredienser": 900,
+    "de": 9,
+    "kan": 11,
+    "for": 12,
+    "ikke": 14,
+    "ved": 25,
+    "teknik": 1100,
+    "varmt": 1200,
+    "farlige": 1400,
+    "tilsat": 1500,
+    "jod": 2000,
+    "aggressive": 3000,
+    "stuetemperatur": 4000,
+    "være": 250
+  },
+  "form_zipf": {
+    "bevare": 4.2,
+    "bævere": 1.6,
+    "høre": 4.6,
+    "here": 3.0,
+    "tvær": 3.1,
+    "miljø": 4.8,
+    "rugbrød": 3.9,
+    "åbnet": 3.6
+  },
+  "en_guard": ["here", "open"],
+  "cases": [
+    {
+      "name": "bevere_blocked_with_aux",
+      "input": "De kan bevere aggressive",
+      "aux": true,
+      "expected_text": "De kan bevere aggressive",
+      "expected_changes": []
+    },
+    {
+      "name": "bevere_snapped_without_aux",
+      "input": "De kan bevere aggressive",
+      "aux": false,
+      "expected_text": "De kan bævere aggressive",
+      "expected_changes": ["bevere -> bævere"]
+    },
+    {
+      "name": "open_here_blocked_with_aux",
+      "input": "open here",
+      "aux": true,
+      "expected_text": "open here",
+      "expected_changes": []
+    },
+    {
+      "name": "open_here_snapped_without_aux",
+      "input": "open here",
+      "aux": false,
+      "expected_text": "open høre",
+      "expected_changes": ["here -> høre"]
+    },
+    {
+      "name": "multilang_sections_with_aux",
+      "input": "SE FI Salt med jod.\nIngredienser: salt, tvar\nDK Salt tilsat jod.\nOpbevaring: Tört og ikke for varmt. Bedst för:\nHR Jodirana kuhinjska sol. tvar za",
+      "aux": true,
+      "expected_text": "SE FI Salt med jod.\nIngredienser: salt, tvar\nDK Salt tilsat jod.\nOpbevaring: Tørt og ikke for varmt. Bedst før:\nHR Jodirana kuhinjska sol. tvar za",
+      "expected_changes": ["för -> før", "Tört -> Tørt"]
+    },
+    {
+      "name": "multilang_sections_without_aux",
+      "input": "SE FI Salt med jod.\nIngredienser: salt, tvar\nDK Salt tilsat jod.\nOpbevaring: Tört og ikke for varmt. Bedst för:\nHR Jodirana kuhinjska sol. tvar za",
+      "aux": false,
+      "expected_text": "SE FI Salt med jod.\nIngredienser: salt, tvar\nDK Salt tilsat jod.\nOpbevaring: Tørt og ikke for varmt. Bedst før:\nHR Jodirana kuhinjska sol. tvar za",
+      "expected_changes": ["för -> før", "Tört -> Tørt"]
+    },
+    {
+      "name": "neutral_anchor_vs_german_umlaut",
+      "input": "Opbevaring: Tört, ved stuetemperatur\nDi Schwarzbrot gebacken, Bestreut int i 1% røggenkörner.\nNæringsindhold/Nährwerte",
+      "aux": true,
+      "expected_text": "Opbevaring: Tørt, ved stuetemperatur\nDi Schwarzbrot gebacken, Bestreut int i 1% røggenkörner.\nNæringsindhold/Nährwerte",
+      "expected_changes": ["Tört -> Tørt"]
+    },
+    {
+      "name": "allcaps_de_does_not_trigger_foreign_header",
+      "input": "DE KAN VÆRE FARLIGE\nTeknik og Miljo",
+      "aux": true,
+      "expected_text": "DE KAN VÆRE FARLIGE\nTeknik og Miljø",
+      "expected_changes": ["Miljo -> Miljø"]
+    }
+  ]
+}

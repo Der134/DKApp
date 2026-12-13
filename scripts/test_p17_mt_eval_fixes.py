@@ -104,6 +104,9 @@ class P17MtEvalFixesTests(unittest.TestCase):
             "src": "akro- + -onym → akronym",
             "glossary": [["-onym", "-onym"]],
             "must_contain": ["-onym"],
+            "prompt": "参考下面的翻译：\n-onym 翻译成 -onym\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nakro- + -onym → akronym",
+            "target": "akro- + -onym 构成 akronym",
+            "ref": "akro- + -onym 构成 akronym",
         })
 
         fixed = p17.fix_holdout_glossary_track(items)
@@ -117,6 +120,19 @@ class P17MtEvalFixesTests(unittest.TestCase):
         self.assertEqual(rep[0]["glossary"], [["forsinke", "晚点"]])
         self.assertEqual(rep[0]["must_contain"], ["晚点"])
         self.assertIn("forsinket", rep[0]["src"])
+        expected_prompt = (
+            "参考下面的翻译：\nforsinke 翻译成 晚点\n"
+            "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n"
+            "Toget til Aarhus var forsinket i morges, og mange pendlere kom for sent på arbejde."
+        )
+        self.assertEqual(rep[0]["prompt"], expected_prompt)
+        self.assertIn("forsinke", rep[0]["prompt"])
+        self.assertIn("晚点", rep[0]["prompt"])
+        self.assertNotIn("-onym", rep[0]["prompt"])
+        self.assertEqual(rep[0]["target"], "今天早上开往奥胡斯的列车晚点了，许多通勤者上班迟到了。")
+        self.assertEqual(rep[0]["ref"], "今天早上开往奥胡斯的列车晚点了，许多通勤者上班迟到了。")
+        self.assertIn("晚点", rep[0]["target"])
+        self.assertNotIn("-onym", rep[0]["target"])
 
     def test_score_glossary_track_strict_lenient_gate_and_dump(self) -> None:
         items = []

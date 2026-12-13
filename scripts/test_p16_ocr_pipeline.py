@@ -1695,6 +1695,94 @@ class P16OcrPipelineTests(unittest.TestCase):
         cjk_fnt = ImageFont.truetype(msyh_path, 22)
         p16_prep._assert_font_covers(cjk_fnt, "订单编号 #1001 拿铁咖啡 · 谢谢惠顾")
 
+    def test_p17_snapper_v2_golden_fixture(self) -> None:
+        from pathlib import Path
+
+        golden_path = (
+            Path(__file__).resolve().parent.parent
+            / "core-dictionary"
+            / "src"
+            / "test"
+            / "resources"
+            / "p17_snapper_v2_golden.json"
+        )
+        self.assertTrue(golden_path.is_file(), f"Missing golden fixture: {golden_path}")
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "dk.db")
+            aux_path = os.path.join(tmp, "aux.db")
+
+            c1 = sqlite3.connect(db_path)
+            c1.executescript(
+                """
+                CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY,
+                    lang TEXT NOT NULL,
+                    lemma TEXT NOT NULL,
+                    lemma_lower TEXT NOT NULL,
+                    search_ascii TEXT NOT NULL,
+                    pos TEXT NOT NULL,
+                    freq_rank INTEGER DEFAULT 999999
+                );
+                CREATE TABLE inflections (
+                    form_lower TEXT NOT NULL,
+                    form_ascii TEXT NOT NULL,
+                    lang TEXT NOT NULL,
+                    entry_id INTEGER NOT NULL,
+                    gram_tag TEXT,
+                    PRIMARY KEY (form_lower, lang, entry_id)
+                ) WITHOUT ROWID;
+                """
+            )
+            for idx, (word, rk) in enumerate(golden["vocab"].items(), 1):
+                ae_aa = word.replace("æ", "ae").replace("ø", "o").replace("å", "aa")
+                a_o_a = word.replace("æ", "a").replace("ø", "o").replace("å", "a")
+                ae_o_a = word.replace("æ", "ae").replace("ø", "o").replace("å", "a")
+                c1.execute(
+                    "INSERT INTO entries VALUES (?, 'da', ?, ?, ?, 'noun', ?)",
+                    (idx, word, word, ae_aa, int(rk)),
+                )
+                c1.execute(
+                    "INSERT OR IGNORE INTO inflections VALUES (?, ?, 'da', ?, 'sg')",
+                    (word, a_o_a, idx),
+                )
+                c1.execute(
+                    "INSERT OR IGNORE INTO inflections VALUES (?, ?, 'da', ?, 'pl')",
+                    (word, ae_o_a, idx),
+                )
+            c1.commit()
+            c1.close()
+
+            c2 = sqlite3.connect(aux_path)
+            c2.executescript(
+                """
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+                CREATE TABLE form_zipf (form TEXT PRIMARY KEY, zipf REAL NOT NULL) WITHOUT ROWID;
+                CREATE TABLE en_guard (word TEXT PRIMARY KEY) WITHOUT ROWID;
+                """
+            )
+            c2.execute("INSERT INTO meta VALUES ('schema', 'dkapp_ocr_aux_v1')")
+            c2.execute("INSERT INTO meta VALUES ('pad', ?)", ("x" * 1200,))
+            for w, z in golden["form_zipf"].items():
+                c2.execute("INSERT INTO form_zipf VALUES (?, ?)", (w, float(z)))
+            for w in golden["en_guard"]:
+                c2.execute("INSERT INTO en_guard VALUES (?)", (w,))
+            c2.commit()
+            c2.close()
+
+            snap_aux = p16.DanishOcrLexiconSnapperPy(db_path, aux_db_path=aux_path, enable_v2=True)
+            snap_noaux = p16.DanishOcrLexiconSnapperPy(db_path, aux_db_path=None, enable_v2=True)
+            try:
+                for case in golden["cases"]:
+                    snap = snap_aux if case["aux"] else snap_noaux
+                    out, changes = snap.snap_document(case["input"])
+                    self.assertEqual(out, case["expected_text"], msg=f"case={case['name']}")
+                    self.assertEqual(changes, case["expected_changes"], msg=f"changes={case['name']}")
+            finally:
+                snap_aux.close()
+                snap_noaux.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -188,6 +188,21 @@ class ModelRegistry(private val context: Context) {
     }
 
     /**
+     * 解析 P17 可选 OCR 词频/护栏边车库（dk_ocr_aux.db），未推送时返回 null 以便平滑降级。
+     */
+    fun resolveDictionaryOcrAuxFile(): File? {
+        val extDir = externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
+        val intDir = File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)
+        for (dir in listOfNotNull(extDir, intDir)) {
+            val f = File(dir, "dk_ocr_aux.db")
+            if (f.isFile && f.length() > 1024L) {
+                return f
+            }
+        }
+        return null
+    }
+
+    /**
      * 获取词典落盘目录（优先外部私有目录以方便 adb push / SAF 导入）。
      */
     fun preferredDictionaryDir(): File =

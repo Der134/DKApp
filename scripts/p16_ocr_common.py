@@ -932,13 +932,30 @@ def merge_full_and_roi_texts(full_text: str, roi_outputs: Sequence[Tuple[str, st
 class DanishOcrLexiconSnapperPy:
     """
     1:1 read-only Python mirror of core-dictionary/DanishOcrLexiconSnapper.kt
-    backed directly by `dk_lexicon_full_p14.db` (or any compatible v2/v3 SQLite lexicon).
+    backed directly by `dk_lexicon_full_p14.db` (or any compatible v2/v3 SQLite lexicon)
+    and optional sidecar `dk_ocr_aux.db` (`schema=dkapp_ocr_aux_v1`).
+
+    Note: `enable_v2=False` preserves the exact P12 v1 path (legacy line protection,
+    legacy collocations, no ö/ä channel, no aux guards) solely for offline baseline backtests.
     """
 
     _WORD_RE = re.compile(r"[a-zæøåA-ZÆØÅ]+")
+    _WORD_V2_RE = re.compile(r"[a-zæøåäöA-ZÆØÅÄÖ]+")
+    _LETTER_WORD_RE = re.compile(r"[^\W\d_]+")
+    _SECTION_HEADER_RE = re.compile(r"^\s*((?:[A-Z]{2}[\s/]+)+)(.*)$")
+    _HEADER_SPLIT_RE = re.compile(r"[\s/]+")
     _GERMAN_SPECIAL_RE = re.compile(r"[äöüßÄÖÜ]")
+    _STRONG_GERMAN_RE = re.compile(r"[üßÜ]")
+    _UMLAUT_RE = re.compile(r"[äöÄÖ]")
     _BEDST_FOR_RE = re.compile(r"\b([Bb][Ee][Dd][Ss][Tt])(\s+)([Ff][OoEe][Rr])\b")
     _OPBEVARING_TORT_RE = re.compile(r"(\b[Oo][Pp][Bb][Ee][Vv][Aa][Rr][Ii][Nn][Gg]\s*:\s*)([Tt][OoEe][Rr][Tt])\b")
+    _BEDST_FOR_V2_RE = re.compile(r"\b([Bb][Ee][Dd][Ss][Tt])(\s+)([Ff][OoEeÖö][Rr])\b")
+    _OPBEVARING_TORT_V2_RE = re.compile(r"(\b[Oo][Pp][Bb][Ee][Vv][Aa][Rr][Ii][Nn][Gg]\s*:\s*)([Tt][OoEeÖö][Rr][Tt])\b")
+    _DANISH_CODES = frozenset({"DK", "DA"})
+    _FOREIGN_CODES = frozenset({"FI", "SE", "NO", "DE", "NL", "PL", "CZ", "HR", "GB", "UK"})
+    _ALL_COUNTRY_CODES = _DANISH_CODES | _FOREIGN_CODES
+    _DANISH_ANCHORS = frozenset({"opbevaring", "opbevares", "bedst"})
+    _DANISH_EDIT1_ALPHABET = "abcdefghijklmnopqrstuvwxyzæøå"
     _LOANWORDS = frozenset({
         "menu", "burger", "cheese", "bacon", "nuggets", "mix",
         "hotdog", "sandwich", "services", "corona", "virus", "video", "mail", "email",
@@ -958,12 +975,83 @@ class DanishOcrLexiconSnapperPy:
         "distance", "alert", "warning", "please", "not", "will", "animals",
     })
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, aux_db_path: Optional[str] = None, enable_v2: bool = True) -> None:
         self.db_path = db_path
+        self.aux_db_path = aux_db_path
+        self.enable_v2 = bool(enable_v2)
         self._conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
+        self._aux_conn: Optional[sqlite3.Connection] = None
+        if aux_db_path and self.enable_v2:
+            self._open_aux(aux_db_path)
+
+    def _open_aux(self, aux_db_path: str) -> None:
+        try:
+            abs_aux = os.path.abspath(aux_db_path)
+            if not os.path.isfile(abs_aux) or os.path.getsize(abs_aux) <= 1024:
+                print(f"[P17 AUX WARN] Aux DB missing or too small: {aux_db_path}")
+                return
+            conn = sqlite3.connect(f"file:{abs_aux}?mode=ro", uri=True)
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema' LIMIT 1").fetchone()
+            schema = str(row[0]) if row else ""
+            if schema != "dkapp_ocr_aux_v1":
+                conn.close()
+                print(f"[P17 AUX WARN] Aux DB schema mismatch ({schema!r}); degrading smoothly")
+                return
+            self._aux_conn = conn
+        except Exception as exc:
+            if self._aux_conn is not None:
+                try:
+                    self._aux_conn.close()
+                except Exception:
+                    pass
+                self._aux_conn = None
+            print(f"[P17 AUX WARN] Failed to open aux DB ({exc}); degrading smoothly")
 
     def close(self) -> None:
         self._conn.close()
+        if self._aux_conn is not None:
+            try:
+                self._aux_conn.close()
+            finally:
+                self._aux_conn = None
+
+    def _find_form_zipf(self, words_lower: Iterable[str]) -> Optional[Dict[str, float]]:
+        if self._aux_conn is None:
+            return None
+        clean = sorted({w.strip().lower() for w in words_lower if w and w.strip()})
+        if not clean:
+            return {}
+        out: Dict[str, float] = {}
+        try:
+            cur = self._aux_conn.cursor()
+            for i in range(0, len(clean), 500):
+                chunk = clean[i : i + 500]
+                ph = ",".join(["?"] * len(chunk))
+                for f, z in cur.execute(f"SELECT form, zipf FROM form_zipf WHERE form IN ({ph})", chunk):
+                    out[str(f).strip().lower()] = float(z)
+            return out
+        except Exception as exc:
+            print(f"[P17 AUX WARN] form_zipf query failed ({exc})")
+            return None
+
+    def _find_en_guard(self, words_lower: Iterable[str]) -> Optional[Set[str]]:
+        if self._aux_conn is None:
+            return None
+        clean = sorted({w.strip().lower() for w in words_lower if w and w.strip()})
+        if not clean:
+            return set()
+        out: Set[str] = set()
+        try:
+            cur = self._aux_conn.cursor()
+            for i in range(0, len(clean), 500):
+                chunk = clean[i : i + 500]
+                ph = ",".join(["?"] * len(chunk))
+                for (w,) in cur.execute(f"SELECT word FROM en_guard WHERE word IN ({ph})", chunk):
+                    out.add(str(w).strip().lower())
+            return out
+        except Exception as exc:
+            print(f"[P17 AUX WARN] en_guard query failed ({exc})")
+            return None
 
     def _find_exact_ranks(self, words_lower: Iterable[str]) -> Dict[str, int]:
         clean = sorted({w.strip().lower() for w in words_lower if w and w.strip()})
@@ -1053,6 +1141,35 @@ class DanishOcrLexiconSnapperPy:
                 return True
         return False
 
+    @classmethod
+    def _parse_section_header(cls, line: str) -> Optional[str]:
+        m = cls._SECTION_HEADER_RE.match(line)
+        if not m:
+            return None
+        rest = m.group(2)
+        if not any(c.islower() for c in rest):
+            return None
+        codes = [c for c in cls._HEADER_SPLIT_RE.split(m.group(1).strip()) if c]
+        if not codes or not all(c in cls._ALL_COUNTRY_CODES for c in codes):
+            return None
+        return "DANISH" if any(c in cls._DANISH_CODES for c in codes) else "FOREIGN"
+
+    @classmethod
+    def _is_foreign_protected_line_v2(cls, line: str, state: str) -> bool:
+        if state == "FOREIGN":
+            return True
+        if cls._STRONG_GERMAN_RE.search(line):
+            return True
+        alpha_words = [m.group(0).lower() for m in cls._LETTER_WORD_RE.finditer(line)]
+        if sum(1 for w in alpha_words if w in cls._GERMAN_MARKERS) >= 2:
+            return True
+        if not any(c in "æøåÆØÅ" for c in line):
+            if sum(1 for w in alpha_words if w in cls._EN_WARNING_WORDS) >= 3:
+                return True
+        if state == "NEUTRAL" and cls._UMLAUT_RE.search(line) and not any(w in cls._DANISH_ANCHORS for w in alpha_words):
+            return True
+        return False
+
     @staticmethod
     def _is_url_or_email_protected(line: str, s: int, e: int) -> bool:
         prev_c = line[s - 1] if s > 0 else None
@@ -1122,10 +1239,11 @@ class DanishOcrLexiconSnapperPy:
                                 out.add(mid[:j] + r2 + mid[j + 1 :])
 
     @staticmethod
-    def _count_diacritic_subs(ocr: str, cand: str) -> int:
+    def _align_diacritic_subs(ocr: str, cand: str) -> Tuple[int, bool]:
         if abs(len(ocr) - len(cand)) > 2:
-            return -1
+            return -1, False
         i = j = subs = 0
+        used_weak_e = False
         while i < len(ocr) and j < len(cand):
             a, b = ocr[i], cand[j]
             if a == b:
@@ -1143,16 +1261,46 @@ class DanishOcrLexiconSnapperPy:
                 j += 1
                 continue
             if (b == "ø" and a in "oeø") or (b == "å" and a in "aå") or (b == "æ" and a in "aeæ"):
+                if a == "e" and b in ("ø", "æ"):
+                    used_weak_e = True
                 subs += 1
                 i += 1
                 j += 1
                 if subs > 2:
-                    return -1
+                    return -1, False
                 continue
-            return -1
+            return -1, False
         if i != len(ocr) or j != len(cand):
-            return -1
-        return subs
+            return -1, False
+        return subs, used_weak_e
+
+    @classmethod
+    def _count_diacritic_subs(cls, ocr: str, cand: str) -> int:
+        return cls._align_diacritic_subs(ocr, cand)[0]
+
+    @classmethod
+    def _has_weak_e_diacritic_sub(cls, ocr: str, cand: str) -> bool:
+        subs, used_weak_e = cls._align_diacritic_subs(ocr, cand)
+        return 1 <= subs <= 2 and used_weak_e
+
+    @staticmethod
+    def _fold_umlaut_to_danish(word: str) -> str:
+        if "ö" in word or "ä" in word:
+            return word.replace("ö", "ø").replace("ä", "æ")
+        return word
+
+    @classmethod
+    def _build_competitor_set(cls, word: str, candidate: str) -> Set[str]:
+        splits = [(word[:i], word[i:]) for i in range(len(word) + 1)]
+        deletes = [L + R[1:] for L, R in splits if R]
+        replaces = [L + ch + R[1:] for L, R in splits if R for ch in cls._DANISH_EDIT1_ALPHABET if ch != R[0]]
+        inserts = [L + ch + R for L, R in splits for ch in cls._DANISH_EDIT1_ALPHABET]
+        comp = set(deletes)
+        comp.update(replaces)
+        comp.update(inserts)
+        comp.add(word)
+        comp.discard(candidate)
+        return comp
 
     @classmethod
     def _best_tier1(cls, word: str, cands: Sequence[Tuple[str, int]]) -> Optional[Tuple[str, Tuple[int, int]]]:
@@ -1208,6 +1356,11 @@ class DanishOcrLexiconSnapperPy:
     def snap_document(self, raw_text: str) -> Tuple[str, List[str]]:
         if not raw_text or not raw_text.strip():
             return raw_text, []
+        if not self.enable_v2:
+            return self._snap_document_v1(raw_text)
+        return self._snap_document_v2(raw_text)
+
+    def _snap_document_v1(self, raw_text: str) -> Tuple[str, List[str]]:
         raw_lines = raw_text.replace("\r\n", "\n").split("\n")
         working: List[str] = []
         foreign_flags: List[bool] = []
@@ -1360,6 +1513,238 @@ class DanishOcrLexiconSnapperPy:
             for gi, (_, s, e, surf, low) in by_line[l_idx]:
                 parts.append(ln[cur_pos:s])
                 fixed_low = None if gi in protected_idx else repl.get(low)
+                if fixed_low and fixed_low != low:
+                    styled = self._apply_case_style(surf, fixed_low)
+                    parts.append(styled)
+                    changes.append(f"{surf} -> {styled}")
+                else:
+                    parts.append(surf)
+                cur_pos = e
+            parts.append(ln[cur_pos:])
+            out_lines.append("".join(parts))
+        return "\n".join(out_lines), changes
+
+    def _resolve_tier12(
+        self,
+        oov: str,
+        exact_ranks: Mapping[str, int],
+        diac_cands: Sequence[Tuple[str, int]],
+    ) -> Optional[str]:
+        t1 = self._best_tier1(oov, diac_cands)
+        if t1 is not None:
+            return t1[0]
+        best_comp: Optional[Tuple[str, Tuple[int, int]]] = None
+        if len(oov) >= 9:
+            for sp in range(len(oov) - 4, 3, -1):
+                pref = oov[:sp]
+                if pref not in exact_ranks:
+                    continue
+                suff = oov[sp:]
+                if len(suff) >= 4:
+                    m1 = self._best_tier1(suff, diac_cands)
+                    if m1 is not None and (best_comp is None or m1[1] < best_comp[1]):
+                        best_comp = (pref + m1[0], m1[1])
+                if oov[sp] == "s" and len(oov) - sp - 1 >= 4:
+                    m2 = self._best_tier1(oov[sp + 1 :], diac_cands)
+                    if m2 is not None and (best_comp is None or m2[1] < best_comp[1]):
+                        best_comp = (pref + "s" + m2[0], m2[1])
+        return best_comp[0] if best_comp is not None else None
+
+    def _resolve_tier3_optical(
+        self,
+        oov: str,
+        ovs: Optional[Set[str]],
+        opt_ranks: Mapping[str, int],
+    ) -> Optional[str]:
+        if ovs and (len(oov) >= 6 or (len(oov) >= 4 and ("w" in oov or "v" in oov))):
+            cands_rk = []
+            for v in ovs:
+                rk = opt_ranks.get(v)
+                if rk is None:
+                    continue
+                if len(oov) < 6 and rk > 40_000:
+                    continue
+                cands_rk.append((rk, v))
+            cands_rk.sort()
+            if cands_rk and (len(cands_rk) == 1 or cands_rk[0][0] * 4 < cands_rk[1][0]):
+                return cands_rk[0][1]
+        return None
+
+    def _snap_document_v2(self, raw_text: str) -> Tuple[str, List[str]]:
+        raw_lines = raw_text.replace("\r\n", "\n").split("\n")
+        working: List[str] = []
+        foreign_flags: List[bool] = []
+        changes: List[str] = []
+        section_state = "NEUTRAL"
+
+        for orig in raw_lines:
+            hdr = self._parse_section_header(orig)
+            if hdr is not None:
+                section_state = hdr
+            if self._is_foreign_protected_line_v2(orig, section_state):
+                foreign_flags.append(True)
+                working.append(orig)
+                continue
+            foreign_flags.append(False)
+            ln = self._BEDST_FOR_V2_RE.sub(
+                lambda m: (
+                    changes.append(f"{m.group(3)} -> {self._apply_case_style(m.group(3), 'før')}") or ""
+                    if m.group(3) != self._apply_case_style(m.group(3), "før")
+                    else ""
+                )
+                or (m.group(1) + m.group(2) + self._apply_case_style(m.group(3), "før")),
+                orig,
+            )
+            ln = self._OPBEVARING_TORT_V2_RE.sub(
+                lambda m: (
+                    changes.append(f"{m.group(2)} -> {self._apply_case_style(m.group(2), 'tørt')}") or ""
+                    if m.group(2) != self._apply_case_style(m.group(2), "tørt")
+                    else ""
+                )
+                or (m.group(1) + self._apply_case_style(m.group(2), "tørt")),
+                ln,
+            )
+            working.append(ln)
+
+        occs: List[Tuple[int, int, int, str, str, str]] = []
+        protected_idx: Set[int] = set()
+        exact_q: Set[str] = set()
+        for l_idx, ln in enumerate(working):
+            if foreign_flags[l_idx]:
+                continue
+            line_toks = [
+                (
+                    l_idx,
+                    m.start(),
+                    m.end(),
+                    m.group(0),
+                    m.group(0).lower(),
+                    self._fold_umlaut_to_danish(m.group(0).lower()),
+                )
+                for m in self._WORD_V2_RE.finditer(ln)
+                if not self._is_url_or_email_protected(ln, m.start(), m.end())
+            ]
+            for k, occ in enumerate(line_toks):
+                low = occ[4]
+                key = occ[5]
+                ws, we = max(0, k - 3), min(len(line_toks) - 1, k + 3)
+                ts, te = max(0, k - 2), min(len(line_toks) - 1, k + 2)
+                is_en = (
+                    low in self._EN_WINDOW_WORDS
+                    and not any(c in "æøåäö" for c in low)
+                    and not any(any(c in "æøåäö" for c in line_toks[i][4]) for i in range(ts, te + 1))
+                    and sum(1 for i in range(ws, we + 1) if i != k and line_toks[i][4] in self._EN_WINDOW_WORDS) >= 2
+                )
+                g_idx = len(occs)
+                occs.append(occ)
+                if is_en:
+                    protected_idx.add(g_idx)
+                elif len(low) >= 3 and low not in self._LOANWORDS:
+                    exact_q.add(key)
+                    if len(key) >= 8:
+                        for sp in range(4, len(key) - 2):
+                            exact_q.add(key[:sp])
+                            exact_q.add(key[sp:])
+                            if key[sp] == "s" and len(key) - sp - 1 >= 3:
+                                exact_q.add(key[sp + 1 :])
+
+        if not occs:
+            return "\n".join(working), changes
+
+        exact_ranks = self._find_exact_ranks(exact_q)
+        repl_cache: Dict[str, Optional[str]] = {}
+        oov_key_to_lows: Dict[str, Set[str]] = {}
+
+        for gi, occ in enumerate(occs):
+            if gi in protected_idx:
+                continue
+            low, key = occ[4], occ[5]
+            if len(low) < 3 or low in self._LOANWORDS:
+                continue
+            if key != low:
+                if key in exact_ranks:
+                    repl_cache[low] = key
+                else:
+                    oov_key_to_lows.setdefault(key, set()).add(low)
+            else:
+                if low in exact_ranks or self._is_valid_compound(low, exact_ranks):
+                    continue
+                oov_key_to_lows.setdefault(low, set()).add(low)
+
+        if oov_key_to_lows:
+            oov_keys = sorted(oov_key_to_lows.keys())
+            ascii_keys: Set[str] = set()
+            opt_map: Dict[str, Set[str]] = {}
+            for oov in oov_keys:
+                self._collect_ascii_keys(oov, ascii_keys)
+                if len(oov) >= 9:
+                    for sp in range(4, len(oov) - 3):
+                        if oov[:sp] in exact_ranks:
+                            self._collect_ascii_keys(oov[sp:], ascii_keys)
+                            if oov[sp] == "s" and len(oov) - sp - 1 >= 4:
+                                self._collect_ascii_keys(oov[sp + 1 :], ascii_keys)
+                if len(oov) >= 4:
+                    ov = self._optical_variants(oov)
+                    if ov:
+                        opt_map[oov] = ov
+
+            diac_cands = self._find_diacritic_candidates(ascii_keys)
+            all_opts = {v for vs in opt_map.values() for v in vs}
+            opt_ranks = self._find_exact_ranks(all_opts)
+
+            tier12_cands: Dict[str, str] = {}
+            tier3_repl: Dict[str, Optional[str]] = {}
+            for oov in oov_keys:
+                t12 = self._resolve_tier12(oov, exact_ranks, diac_cands)
+                if t12 is not None and t12 != oov:
+                    tier12_cands[oov] = t12
+                elif t12 is None:
+                    tier3_repl[oov] = self._resolve_tier3_optical(oov, opt_map.get(oov), opt_ranks)
+
+            repl_key: Dict[str, Optional[str]] = {}
+            if tier12_cands:
+                comp_sets: Dict[str, Set[str]] = {}
+                all_zipf_words: Set[str] = set()
+                for w, cand in tier12_cands.items():
+                    cset = self._build_competitor_set(w, cand)
+                    comp_sets[w] = cset
+                    all_zipf_words.add(cand)
+                    all_zipf_words.update(cset)
+                zipf_map = self._find_form_zipf(all_zipf_words)
+                en_guard_hits = self._find_en_guard(tier12_cands.keys())
+
+                for w, cand in tier12_cands.items():
+                    blocked = False
+                    if zipf_map is not None:
+                        zipf_c = zipf_map.get(cand, 0.0)
+                        max_comp = max((zipf_map.get(cw, 0.0) for cw in comp_sets[w]), default=0.0)
+                        if max_comp > 0.0 and max_comp >= zipf_c:
+                            blocked = True
+                    if not blocked and en_guard_hits is not None and w in en_guard_hits and self._has_weak_e_diacritic_sub(w, cand):
+                        blocked = True
+                    repl_key[w] = None if blocked else cand
+
+            for w, opt_c in tier3_repl.items():
+                repl_key[w] = opt_c
+
+            for key, orig_lows in oov_key_to_lows.items():
+                resolved = repl_key.get(key)
+                for orig_low in orig_lows:
+                    repl_cache[orig_low] = resolved
+
+        by_line: Dict[int, List[Tuple[int, Tuple[int, int, int, str, str, str]]]] = {}
+        for gi, occ in enumerate(occs):
+            by_line.setdefault(occ[0], []).append((gi, occ))
+        out_lines: List[str] = []
+        for l_idx, ln in enumerate(working):
+            if foreign_flags[l_idx] or l_idx not in by_line:
+                out_lines.append(ln)
+                continue
+            parts: List[str] = []
+            cur_pos = 0
+            for gi, (_, s, e, surf, low, _) in by_line[l_idx]:
+                parts.append(ln[cur_pos:s])
+                fixed_low = None if gi in protected_idx else repl_cache.get(low)
                 if fixed_low and fixed_low != low:
                     styled = self._apply_case_style(surf, fixed_low)
                     parts.append(styled)
