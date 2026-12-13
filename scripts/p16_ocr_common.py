@@ -737,8 +737,113 @@ def crop_upscale_and_stretch_roi(
     return scaled
 
 
-def merge_full_and_roi_texts(full_text: str, roi_outputs: Sequence[Tuple[str, str]]) -> str:
-    """1:1 mirror of EdgeMicroTextRoiDetector.mergeFullAndRoiTexts."""
+ROI_GATE_MAX_FULL_ALNUM = 120
+_FOLD_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def fold_for_dedup(s: str) -> str:
+    """1:1 mirror of EdgeMicroTextRoiDetector.foldForDedup."""
+    if not s:
+        return ""
+    low = s.lower().replace("æ", "ae").replace("ø", "o").replace("å", "aa")
+    return _FOLD_NON_ALNUM_RE.sub(" ", low).strip()
+
+
+def semi_global_coverage(pattern: str, text: str) -> float:
+    """1:1 mirror of EdgeMicroTextRoiDetector.semiGlobalCoverage (Sellers algorithm)."""
+    m = len(pattern)
+    if m == 0:
+        return 0.0
+    n = len(text)
+    if n == 0:
+        return 0.0
+    prev = [0] * (n + 1)
+    cur = [0] * (n + 1)
+    for i in range(1, m + 1):
+        cur[0] = i
+        pi = pattern[i - 1]
+        for j in range(1, n + 1):
+            cost = 0 if pi == text[j - 1] else 1
+            a = prev[j] + 1
+            b = cur[j - 1] + 1
+            c = prev[j - 1] + cost
+            cur[j] = a if (a <= b and a <= c) else (b if b <= c else c)
+        prev, cur = cur, prev
+    best = min(prev)
+    return max(0.0, 1.0 - float(best) / float(m))
+
+
+def is_covered(folded_line: str, folded_corpus: str) -> bool:
+    """1:1 mirror of EdgeMicroTextRoiDetector.isCovered."""
+    m = len(folded_line)
+    if m == 0 or not folded_corpus:
+        return False
+    if m < 6:
+        return folded_line in folded_corpus
+    cov = semi_global_coverage(folded_line, folded_corpus)
+    return cov >= 0.80 if m >= 12 else cov >= 0.90
+
+
+def _levenshtein_at_most_1(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        diffs = 0
+        for i in range(la):
+            if a[i] != b[i]:
+                diffs += 1
+                if diffs > 1:
+                    return False
+        return True
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = 0
+    j = 0
+    skipped = False
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] == longer[j]:
+            i += 1
+            j += 1
+        else:
+            if skipped:
+                return False
+            skipped = True
+            j += 1
+    return True
+
+
+def has_novel_content(folded_line: str, folded_full_tokens: Set[str]) -> bool:
+    """1:1 mirror of EdgeMicroTextRoiDetector.hasNovelContent."""
+    if not folded_line:
+        return False
+    cand_tokens = list(dict.fromkeys(tok for tok in folded_line.split(" ") if len(tok) >= 3))
+    if not cand_tokens:
+        return False
+    novel_count = 0
+    for tok in cand_tokens:
+        has_digit = any("0" <= c <= "9" for c in tok)
+        if has_digit or len(tok) <= 4:
+            known = tok in folded_full_tokens
+        else:
+            known = (tok in folded_full_tokens) or any(_levenshtein_at_most_1(tok, ft) for ft in folded_full_tokens)
+        if not known:
+            novel_count += 1
+    return novel_count >= 2 and novel_count * 2 >= len(cand_tokens)
+
+
+def should_run_roi_pass(full_text: Optional[str]) -> bool:
+    """1:1 mirror of EdgeMicroTextRoiDetector.shouldRunRoiPass."""
+    if full_text is None:
+        return False
+    folded = fold_for_dedup(full_text)
+    alnum = sum(1 for c in folded if c != " ")
+    return alnum < ROI_GATE_MAX_FULL_ALNUM
+
+
+def merge_full_and_roi_texts_legacy_exact(full_text: str, roi_outputs: Sequence[Tuple[str, str]]) -> str:
+    """Legacy exact-substring mirror retained for historical P12 A/B regression comparison."""
     def _norm(s: str) -> str:
         return re.sub(r"\s+", " ", s.lower()).strip()
 
@@ -766,6 +871,61 @@ def merge_full_and_roi_texts(full_text: str, roi_outputs: Sequence[Tuple[str, st
             else:
                 if all(_norm(f) != nrm for f in footer_lines):
                     footer_lines.append(ln)
+    return "\n".join([*header_lines, *full_lines, *footer_lines])
+
+
+def merge_full_and_roi_texts(full_text: str, roi_outputs: Sequence[Tuple[str, str]]) -> str:
+    """1:1 mirror of EdgeMicroTextRoiDetector.mergeFullAndRoiTexts (P17 fuzzy dedup + novel gate)."""
+    def _norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s.lower()).strip()
+
+    full_lines = [ln.rstrip() for ln in (full_text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
+    norm_full = [_norm(ln) for ln in full_lines]
+    folded_full_lines = [f for f in (fold_for_dedup(ln) for ln in full_lines) if f]
+    full_corpus = " ".join(folded_full_lines)
+    full_tokens: Set[str] = set(tok for tok in full_corpus.split(" ") if tok)
+
+    header_lines: List[str] = []
+    footer_lines: List[str] = []
+    added_folded_lines: List[str] = []
+
+    for zone, text in roi_outputs:
+        for raw_ln in (text or "").replace("\r\n", "\n").split("\n"):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            folded = fold_for_dedup(ln)
+            if not folded:
+                nrm = _norm(ln)
+                if not nrm:
+                    continue
+                exists = any(
+                    ex == nrm or (len(nrm) >= 4 and nrm in ex) or (len(ex) >= 6 and ex in nrm)
+                    for ex in norm_full
+                )
+                if exists:
+                    continue
+                if zone == "HEADER":
+                    if all(_norm(h) != nrm for h in header_lines):
+                        header_lines.append(ln)
+                else:
+                    if all(_norm(f) != nrm for f in footer_lines):
+                        footer_lines.append(ln)
+                continue
+
+            if is_covered(folded, full_corpus):
+                continue
+            added_corpus = " ".join(added_folded_lines)
+            if added_corpus and is_covered(folded, added_corpus):
+                continue
+            if not has_novel_content(folded, full_tokens):
+                continue
+
+            added_folded_lines.append(folded)
+            if zone == "HEADER":
+                header_lines.append(ln)
+            else:
+                footer_lines.append(ln)
     return "\n".join([*header_lines, *full_lines, *footer_lines])
 
 

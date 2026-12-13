@@ -32,4 +32,5 @@ dependencies {
     ksp(libs.androidx.room.compiler)
     testImplementation(libs.junit)
     testImplementation(libs.sqlite.jdbc)
+    testImplementation("org.json:json:20240303")
 }

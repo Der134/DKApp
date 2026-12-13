@@ -1640,6 +1640,61 @@ class P16OcrPipelineTests(unittest.TestCase):
             self.assertNotIn("AutoModelForImageTextToText.from_pretrained", src, msg=fname)
             self.assertNotIn("fsync_every_lines", src, msg=fname)
 
+    def test_p17_roi_merge_and_gate_golden_fixture(self) -> None:
+        from pathlib import Path
+
+        golden_path = (
+            Path(__file__).resolve().parent.parent
+            / "core-data"
+            / "src"
+            / "test"
+            / "resources"
+            / "p17_roi_merge_golden.json"
+        )
+        self.assertTrue(golden_path.is_file(), f"Missing golden fixture: {golden_path}")
+        golden = json.loads(golden_path.read_text(encoding="utf-8"))
+
+        for case in golden["merge_cases"]:
+            rois = [(str(z), str(t)) for z, t in case["rois"]]
+            actual = p16.merge_full_and_roi_texts(case["full"], rois)
+            self.assertEqual(actual, case["expected"], msg=f"merge_cases[{case['name']}]")
+            if case["name"] == "wild_02_single_char_diff_long_line_discarded":
+                legacy = p16.merge_full_and_roi_texts_legacy_exact(case["full"], rois)
+                self.assertNotEqual(legacy, case["expected"], msg="legacy exact dedup should duplicate wild_02")
+
+        for gcase in golden["gate_cases"]:
+            self.assertEqual(
+                p16.should_run_roi_pass(gcase["full"]),
+                bool(gcase["expected"]),
+                msg=f"gate_cases[{gcase['name']}]",
+            )
+        self.assertFalse(p16.should_run_roi_pass(None))
+
+    def test_p0_zh_font_guard_and_glyph_coverage(self) -> None:
+        import random
+        from PIL import ImageFont
+
+        rng = random.Random(42)
+        orig_isfile = p16_prep.os.path.isfile
+        try:
+            p16_prep.os.path.isfile = lambda _p: False  # type: ignore[assignment]
+            with self.assertRaises(RuntimeError):
+                p16_prep.render_clean_en_zh_doc(9001, "zh", (None, None, None), rng)
+        finally:
+            p16_prep.os.path.isfile = orig_isfile  # type: ignore[assignment]
+
+        arial_path = r"C:\Windows\Fonts\arial.ttf"
+        msyh_path = r"C:\Windows\Fonts\msyh.ttc"
+        if not (os.path.isfile(arial_path) and os.path.isfile(msyh_path)):
+            self.skipTest("Windows reference fonts arial.ttf / msyh.ttc not available")
+
+        latin_fnt = ImageFont.truetype(arial_path, 22)
+        with self.assertRaises(RuntimeError):
+            p16_prep._assert_font_covers(latin_fnt, "订单编号 #1001")
+
+        cjk_fnt = ImageFont.truetype(msyh_path, 22)
+        p16_prep._assert_font_covers(cjk_fnt, "订单编号 #1001 拿铁咖啡 · 谢谢惠顾")
+
 
 if __name__ == "__main__":
     unittest.main()

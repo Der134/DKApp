@@ -261,6 +261,56 @@ class XiaomiOcrEngine(
             return total
         }
 
+        /**
+         * 与 C++ `llama_mtmd_jni.cpp` `detect_long_period_loop_trim` 1:1 对齐的长周期行循环检测
+         * （端侧最多触发 2 次 `seq_rm` + `logit_bias` 定向逃逸，超出后回退尾部截断）：
+         * - 检测周期 25..160 token、连续重复 >= 3 次、且单周期内含字母 token >= 2 的整行循环；
+         * - 仅在连续块逐 token 完全相等时触发，确保价格表/营养表等数字逐行变化文档 0 误伤。
+         */
+        fun detectLongPeriodLoopTrim(
+            tokens: IntArray,
+            alphaFlags: BooleanArray,
+            minW: Int = 25,
+            maxW: Int = 160,
+            minRepeats: Int = 3,
+            minAlphaTokens: Int = 2
+        ): Int {
+            val total = tokens.size
+            if (alphaFlags.size != total || minRepeats < 2 || minW < 1) return 0
+            val upper = minOf(maxW, total / minRepeats)
+            for (w in minW..upper) {
+                val base = total - w * minRepeats
+                var allEqual = true
+                var r = 1
+                while (r < minRepeats && allEqual) {
+                    for (k in 0 until w) {
+                        if (tokens[base + k] != tokens[base + r * w + k]) {
+                            allEqual = false
+                            break
+                        }
+                    }
+                    r++
+                }
+                if (!allEqual) continue
+                var alphaCnt = 0
+                for (k in 0 until w) {
+                    if (alphaFlags[base + k]) {
+                        alphaCnt++
+                        if (alphaCnt >= minAlphaTokens) break
+                    }
+                }
+                if (alphaCnt >= minAlphaTokens) {
+                    return w * (minRepeats - 1)
+                }
+            }
+            return 0
+        }
+
+        /**
+         * 与 C++ `llama_mtmd_jni.cpp` 逃逸裁剪点对齐（端侧最多 2 次逃逸）。
+         */
+        fun computeLoopEscapeCut(total: Int, trim: Int): Int = total - trim
+
         fun cleanVlmOcrText(raw: String): String {
             if (raw.isEmpty()) return ""
             var s = raw.replace("\r\n", "\n").replace('\r', '\n')

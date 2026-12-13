@@ -603,6 +603,34 @@ class SqliteLexiconEngine(
         return bestByWord.entries.map { it.key to it.value }
     }
 
+    /**
+     * P17 术语动态命中词形还原：批量将丹麦语屈折词形映射回词库主词头集合（供 MT 术语过滤器使用）。
+     */
+    fun findDanishLemmasForFormsSync(formsLower: Set<String>): Map<String, Set<String>> {
+        val activeDriver = ensureDriver() ?: return emptyMap()
+        val clean = formsLower.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return emptyMap()
+
+        val result = HashMap<String, MutableSet<String>>(clean.size)
+        clean.chunked(500).forEach { chunk ->
+            val ph = chunk.joinToString(",") { "?" }
+            querySafely(
+                activeDriver,
+                "SELECT i.form_lower AS f, e.lemma_lower AS l FROM inflections i " +
+                    "JOIN entries e ON e.id = i.entry_id " +
+                    "WHERE i.lang = 'da' AND i.form_lower IN ($ph)",
+                chunk.toTypedArray()
+            ).forEach { row ->
+                val form = str(row["f"])?.trim()?.lowercase() ?: return@forEach
+                val lemma = str(row["l"])?.trim()?.lowercase() ?: return@forEach
+                if (form.isNotEmpty() && lemma.isNotEmpty()) {
+                    result.getOrPut(form) { HashSet() }.add(lemma)
+                }
+            }
+        }
+        return result
+    }
+
     fun close() = synchronized(lock) {
         driver?.let { runCatching { it.close() } }
         driver = null

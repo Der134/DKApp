@@ -51,7 +51,8 @@ data class MtTranslationResult(
     val ttftMs: Double,
     val decodeMs: Double,
     val tokensPerSec: Double,
-    val usedPrefixCache: Boolean
+    val usedPrefixCache: Boolean,
+    val injectedGlossaryTerms: Int = 0
 )
 
 /**
@@ -67,6 +68,9 @@ class HyMt3Engine {
     private var loadedPath: String? = null
     private var currentThreads: Int = 4
     private var warmedPrefix: String? = null
+
+    @Volatile
+    var glossaryLemmaResolver: GlossaryHitFilter.LemmaResolver? = null
 
     fun currentModelPath(): String? = loadedPath
     fun isLoaded(): Boolean = handle != 0L
@@ -115,13 +119,16 @@ class HyMt3Engine {
         }
     }
 
+    /**
+     * 预热 Hy-MT3 静态翻译前缀（术语改为逐句命中后动态注入，静态前缀不再包含术语）。
+     */
     suspend fun warmupPrefix(
         targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
-        glossary: List<MtGlossaryPair> = emptyList()
+        @Suppress("UNUSED_PARAMETER") glossary: List<MtGlossaryPair> = emptyList()
     ): Double = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
             check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
-            val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, glossary)
+            val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, emptyList())
             val ms = bridge.nativeWarmupPrefix(handle, prefix)
             check(ms >= 0.0) { "KV 前缀预热失败 (code=$ms)" }
             warmedPrefix = prefix
@@ -145,13 +152,20 @@ class HyMt3Engine {
                 return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
             }
 
-            val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, glossary)
-            if (usePrefixCache && warmedPrefix != expectedPrefix) {
+            val effective = GlossaryHitFilter.select(
+                source = cleanSource,
+                glossary = glossary,
+                targetLang = targetLang,
+                resolver = glossaryLemmaResolver
+            )
+            val wantCache = usePrefixCache && effective.isEmpty()
+            val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)
+            if (wantCache && warmedPrefix != expectedPrefix) {
                 val ms = bridge.nativeWarmupPrefix(handle, expectedPrefix)
                 warmedPrefix = if (ms >= 0.0) expectedPrefix else null
             }
 
-            val applyPrefixCache = usePrefixCache && (warmedPrefix == expectedPrefix)
+            val applyPrefixCache = wantCache && (warmedPrefix == expectedPrefix)
             val inputToNative = if (applyPrefixCache) {
                 cleanSource
             } else {
@@ -192,7 +206,8 @@ class HyMt3Engine {
                                 ttftMs = ttftMs,
                                 decodeMs = decodeMs,
                                 tokensPerSec = tokensPerSec,
-                                usedPrefixCache = applyPrefixCache
+                                usedPrefixCache = applyPrefixCache,
+                                injectedGlossaryTerms = effective.size
                             )
                         }
                     }

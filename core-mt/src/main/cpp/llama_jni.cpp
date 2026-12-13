@@ -416,16 +416,13 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
     }
     const double prefill_ms = ms_since(t_start);
 
-    // 官方推荐采样链：top_k=20, top_p=0.6, repeat_penalty=1.05, temp=0.7
+    // 与云端 llama-server 主门禁对齐：greedy + repeat_penalty 1.05, last_n=64
     auto sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
     const int32_t n_vocab = llama_vocab_n_tokens(s->vocab);
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.6f, 1));
     llama_sampler_chain_add(smpl, llama_sampler_init_penalties(n_vocab, 64, 1.05f, 0.0f, 0.0f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
     jclass sink_cls = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
     jmethodID on_token_mid = sink_cls != nullptr

@@ -215,7 +215,7 @@ class DictionaryAiHelper(
         return runCatching {
             glossaryDao.listDefaultEnabledTerms()
                 .filter { it.danishTerm.isNotBlank() && it.preferredChinese.isNotBlank() }
-                .take(24)
+                .take(500)
                 .map { MtGlossaryPair(it.danishTerm, it.preferredChinese) }
         }.getOrDefault(emptyList())
     }

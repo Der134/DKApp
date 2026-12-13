@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <malloc.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -77,6 +78,57 @@ static size_t detect_loop_trim_count(
             }
         }
         if (all_equal) {
+            return w * (min_repeats - 1);
+        }
+    }
+    return 0;
+}
+
+static bool token_has_alpha(const llama_vocab * vocab, llama_token tok) {
+    char buf[128];
+    const int32_t len = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
+    if (len <= 0) return false;
+    const int32_t n = std::min<int32_t>(len, static_cast<int32_t>(sizeof(buf)));
+    for (int32_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(buf[i]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0xC0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t detect_long_period_loop_trim(
+    const std::vector<llama_token> & tokens,
+    const std::vector<uint8_t> & alpha,
+    size_t min_w = 25,
+    size_t max_w = 160,
+    size_t min_repeats = 3,
+    size_t min_alpha = 2
+) {
+    const size_t total = tokens.size();
+    if (alpha.size() != total || min_repeats < 2 || min_w < 1) return 0;
+    const size_t upper = std::min(max_w, total / min_repeats);
+    for (size_t w = min_w; w <= upper; ++w) {
+        const size_t base = total - w * min_repeats;
+        bool all_equal = true;
+        for (size_t r = 1; r < min_repeats && all_equal; ++r) {
+            for (size_t k = 0; k < w; ++k) {
+                if (tokens[base + k] != tokens[base + r * w + k]) {
+                    all_equal = false;
+                    break;
+                }
+            }
+        }
+        if (!all_equal) continue;
+        size_t alpha_cnt = 0;
+        for (size_t k = 0; k < w; ++k) {
+            if (alpha[base + k] != 0) {
+                alpha_cnt++;
+                if (alpha_cnt >= min_alpha) break;
+            }
+        }
+        if (alpha_cnt >= min_alpha) {
             return w * (min_repeats - 1);
         }
     }
@@ -359,21 +411,76 @@ Java_com_dkapp_mt_LlamaMtmdBridge_nativeOcrRecognizeRgb(
     llama_sampler * smpl = llama_sampler_init_greedy();
     const int32_t max_steps = std::clamp<int32_t>(static_cast<int32_t>(max_predict_tokens), 32, 1024);
     std::vector<llama_token> gen_tokens;
+    std::vector<uint8_t> alpha_flags;
     gen_tokens.reserve(static_cast<size_t>(std::min(max_steps, 512)));
+    alpha_flags.reserve(static_cast<size_t>(std::min(max_steps, 512)));
+
+    const llama_pos n_past_gen_start = n_past;
+    const int32_t n_vocab = llama_vocab_n_tokens(handle->vocab);
+    int escapes = 0;
+    llama_token pending_ban = -1;
 
     for (int32_t step = 0; step < max_steps; ++step) {
         if (n_past >= handle->n_ctx - 2) {
             break;
         }
-        const llama_token id = llama_sampler_sample(smpl, handle->lctx, -1);
+        llama_token id = -1;
+        if (pending_ban >= 0) {
+            auto sparams = llama_sampler_chain_default_params();
+            sparams.no_perf = true;
+            llama_sampler * tmp = llama_sampler_chain_init(sparams);
+            const llama_logit_bias lb = { pending_ban, -INFINITY };
+            llama_sampler_chain_add(tmp, llama_sampler_init_logit_bias(n_vocab, 1, &lb));
+            llama_sampler_chain_add(tmp, llama_sampler_init_greedy());
+            id = llama_sampler_sample(tmp, handle->lctx, -1);
+            llama_sampler_free(tmp);
+            pending_ban = -1;
+        } else {
+            id = llama_sampler_sample(smpl, handle->lctx, -1);
+        }
         if (llama_vocab_is_eog(handle->vocab, id)) {
             break;
         }
         gen_tokens.push_back(id);
+        alpha_flags.push_back(token_has_alpha(handle->vocab, id) ? 1 : 0);
 
-        const size_t trim_count = detect_loop_trim_count(gen_tokens);
+        size_t trim_count = detect_loop_trim_count(gen_tokens);
+        if (trim_count == 0) {
+            trim_count = detect_long_period_loop_trim(gen_tokens, alpha_flags);
+        }
         if (trim_count > 0 && trim_count < gen_tokens.size()) {
-            gen_tokens.resize(gen_tokens.size() - trim_count);
+            const size_t s = gen_tokens.size() - trim_count;
+            if (escapes < 2 && s >= 1) {
+                const llama_token banned = gen_tokens[s];
+                const llama_pos rm_pos = n_past_gen_start + static_cast<llama_pos>(s - 1);
+                if (!llama_memory_seq_rm(llama_get_memory(handle->lctx), 0, rm_pos, -1)) {
+                    gen_tokens.resize(s);
+                    alpha_flags.resize(s);
+                    LOGI("Loop breaker seq_rm unsupported at step %d, trimmed %zu tokens", step, trim_count);
+                    break;
+                }
+                gen_tokens.resize(s);
+                alpha_flags.resize(s);
+
+                llama_batch_ext_clear(handle->batch);
+                const int32_t re_idx = llama_batch_ext_add_token(handle->batch, 0, gen_tokens[s - 1]);
+                if (re_idx < 0 || !llama_batch_ext_set_pos(handle->batch, re_idx, &rm_pos)) {
+                    LOGE("llama_batch_ext escape setup failed at step=%d pos=%d", step, rm_pos);
+                    break;
+                }
+                llama_batch_ext_set_output_logits(handle->batch, re_idx, true);
+                if (llama_process(handle->lctx, LLAMA_PROCESS_TYPE_DECODE, handle->batch) != 0) {
+                    LOGE("llama_process escape decode failed at step=%d pos=%d", step, rm_pos);
+                    break;
+                }
+                n_past = n_past_gen_start + static_cast<llama_pos>(s);
+                escapes++;
+                pending_ban = banned;
+                LOGI("Loop escape #%d at step %d cut=%zu ban=%d", escapes, step, trim_count, static_cast<int>(banned));
+                continue;
+            }
+            gen_tokens.resize(s);
+            alpha_flags.resize(s);
             LOGI("N-gram loop breaker triggered at step %d, trimmed %zu tokens", step, trim_count);
             break;
         }

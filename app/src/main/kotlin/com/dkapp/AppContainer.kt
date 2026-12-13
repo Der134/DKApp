@@ -28,6 +28,7 @@ import com.dkapp.dictionary.SqliteDanishLexiconLookup
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.dictionary.WordbookRepository
 import com.dkapp.mt.GemmaEmbeddingEngine
+import com.dkapp.mt.GlossaryHitFilter
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.XiaomiOcrEngine
@@ -56,7 +57,13 @@ class AppContainer(context: Context) {
     val vadEngine: SileroVadEngine by lazy { SileroVadEngine() }
     val asrEngine: PianissimoAsrEngine by lazy { PianissimoAsrEngine() }
     val camppEngine: CamppSpeakerEngine by lazy { CamppSpeakerEngine() }
-    val mtEngine: HyMt3Engine by lazy { HyMt3Engine() }
+    val mtEngine: HyMt3Engine by lazy {
+        HyMt3Engine().apply {
+            glossaryLemmaResolver = GlossaryHitFilter.LemmaResolver { forms ->
+                lexiconEngine.findDanishLemmasForFormsSync(forms)
+            }
+        }
+    }
     val gtcrnEngine: GtcrnDenoiserEngine by lazy { GtcrnDenoiserEngine() }
     val playbackManager: AudioRoutePlaybackManager by lazy {
         AudioRoutePlaybackManager(

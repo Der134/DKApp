@@ -1,0 +1,96 @@
+{
+  "merge_cases": [
+    {
+      "name": "existing_unit_test_case",
+      "full": "NATUR OG MILJØ\nPas på hjortene i brunsttiden.\nHold mindst 50 meters afstand.",
+      "rois": [
+        ["HEADER", "NATUR OG MILJØ\nAarhus Kommune · Teknik og Miljø"],
+        ["FOOTER", "Hold mindst 50 meters afstand.\nTlf. 8940 2000 · naturogmiljo@aarhus.dk"]
+      ],
+      "expected": "Aarhus Kommune · Teknik og Miljø\nNATUR OG MILJØ\nPas på hjortene i brunsttiden.\nHold mindst 50 meters afstand.\nTlf. 8940 2000 · naturogmiljo@aarhus.dk"
+    },
+    {
+      "name": "wild_02_single_char_diff_long_line_discarded",
+      "full": "Pas på at du ikke kommer for tæt på de store kronhjorte i brunstperioden.",
+      "rois": [
+        ["HEADER", "Pas på at du ikke kommer for tæt på de store kronhjorte i brunstporioden."]
+      ],
+      "expected": "Pas på at du ikke kommer for tæt på de store kronhjorte i brunstperioden."
+    },
+    {
+      "name": "aeoa_folding_teknik_og_miljo_discarded",
+      "full": "Aarhus Kommune · Teknik og Miljø",
+      "rois": [
+        ["HEADER", "Aarhus Kommune - Teknik og Miljo"]
+      ],
+      "expected": "Aarhus Kommune · Teknik og Miljø"
+    },
+    {
+      "name": "single_digit_diff_keeps_full",
+      "full": "Kontakt Aarhus Kommune på Tlf. 8940 2000 alle hverdage.",
+      "rois": [
+        ["FOOTER", "Kontakt Aarhus Kommune på Tlf. 8940 2001 alle hverdage."]
+      ],
+      "expected": "Kontakt Aarhus Kommune på Tlf. 8940 2000 alle hverdage."
+    },
+    {
+      "name": "roi_line_spanning_two_full_lines_discarded",
+      "full": "Hold mindst 50 meters\nafstand til dyrene i skoven.",
+      "rois": [
+        ["FOOTER", "Hold mindst 50 meters afstand til dyrene i skoven."]
+      ],
+      "expected": "Hold mindst 50 meters\nafstand til dyrene i skoven."
+    },
+    {
+      "name": "novel_footer_line_appended",
+      "full": "Velkommen til Marselisborg Dyrehave.\nHold afstand til hjortene.",
+      "rois": [
+        ["FOOTER", "Åbent dagligt fra solopgang til solnedgang."]
+      ],
+      "expected": "Velkommen til Marselisborg Dyrehave.\nHold afstand til hjortene.\nÅbent dagligt fra solopgang til solnedgang."
+    },
+    {
+      "name": "two_fuzzy_duplicate_novel_rois_added_once",
+      "full": "Velkommen til Dyrehaven.",
+      "rois": [
+        ["FOOTER", "Kontakt skovfoged på mail skov@aarhus.dk"],
+        ["FOOTER", "Kontakt skovfoged pa mail skov@aarhus.dk"]
+      ],
+      "expected": "Velkommen til Dyrehaven.\nKontakt skovfoged på mail skov@aarhus.dk"
+    },
+    {
+      "name": "single_novel_word_below_coverage_discarded",
+      "full": "Pas på hjortene i brunsttiden.",
+      "rois": [
+        ["FOOTER", "Pas på hjortene i brunsttiden ekstraordinært"]
+      ],
+      "expected": "Pas på hjortene i brunsttiden."
+    },
+    {
+      "name": "pure_cjk_fallback_exact_dedup",
+      "full": "谢谢惠顾",
+      "rois": [
+        ["FOOTER", "谢谢惠顾\n请保留小票"]
+      ],
+      "expected": "谢谢惠顾\n请保留小票"
+    },
+    {
+      "name": "empty_roi_list_returns_full",
+      "full": "Linje 1  \n\nLinje 2\n",
+      "rois": [],
+      "expected": "Linje 1\nLinje 2"
+    }
+  ],
+  "gate_cases": [
+    {
+      "name": "short_text_below_120_alnum_runs_roi",
+      "full": "NATUR OG MILJØ\nPas på hjortene i brunsttiden.\nHold mindst 50 meters afstand.",
+      "expected": true
+    },
+    {
+      "name": "long_536_char_sign_skips_roi",
+      "full": "PAS PÅ HJORTENE I BRUNSTTIDEN. Kronhjorte kan være aggressive i september og oktober, så hold altid mindst 50 meters afstand til dyrene og gå aldrig mellem en hjort og dens hinder. Hunde skal holdes i snor året rundt i hele Dyrehaven for at beskytte vildtet. Cykling er kun tilladt på de afmærkede skovveje og stier. Tak for hjælpen og god tur i Marselisborg Dyrehave ved Aarhus Kommune, Teknik og Miljø, Naturforvaltningen. Kontakt vagttelefon 8940 2000 ved akutte observationer eller spørgsmål om færdsel i området.",
+      "expected": false
+    }
+  ]
+}

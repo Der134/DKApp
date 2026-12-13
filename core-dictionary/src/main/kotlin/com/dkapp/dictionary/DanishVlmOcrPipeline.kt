@@ -109,7 +109,10 @@ class DanishVlmOcrPipeline(
             )
 
             if (fullTextRaw != null && allowRoi) {
-                val rois = EdgeMicroTextRoiDetector.detectMicroTextRois(upright)
+                val alnumCount = EdgeMicroTextRoiDetector.foldForDedup(fullTextRaw).count { it != ' ' }
+                val runRoi = EdgeMicroTextRoiDetector.shouldRunRoiPass(fullTextRaw)
+                Log.i("DKAppP12Ocr", "ROI_GATE run=$runRoi alnum=$alnumCount")
+                val rois = if (runRoi) EdgeMicroTextRoiDetector.detectMicroTextRois(upright) else emptyList()
                 if (rois.isNotEmpty()) {
                     val roiOutputs = ArrayList<Pair<RoiZone, String>>(rois.size)
                     for (roi in rois) {

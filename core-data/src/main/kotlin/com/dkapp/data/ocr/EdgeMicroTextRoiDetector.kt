@@ -47,6 +47,7 @@ object EdgeMicroTextRoiDetector {
     const val DEFAULT_ROI_MAX_EDGE = 896
     const val DEFAULT_ALIGN_MULTIPLE = 28
     const val MAX_ROIS = 4
+    const val ROI_GATE_MAX_FULL_ALNUM = 120
 
     fun alignToPatchMultiple(value: Int, multiple: Int = DEFAULT_ALIGN_MULTIPLE, maxBound: Int): Int {
         val step = multiple.coerceAtLeast(1)
@@ -528,7 +529,143 @@ object EdgeMicroTextRoiDetector {
     }
 
     /**
-     * 按阅读顺序（HEADER -> 主图 -> FOOTER）拼接结果，并自动对主图首/尾已覆盖的重叠短行原地去重。
+     * 用于模糊去重与 ROI 门控的 ASCII 折叠规范化：
+     * lowercase -> æ/ø/å 折叠 -> 仅保留显式 ASCII [a-z0-9] 并折叠连续空白。
+     */
+    fun foldForDedup(s: String): String {
+        if (s.isEmpty()) return ""
+        val sb = StringBuilder(s.length + 8)
+        var pendingSpace = false
+        for (ch in s.lowercase()) {
+            when (ch) {
+                'æ' -> {
+                    if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                    pendingSpace = false
+                    sb.append("ae")
+                }
+                'ø' -> {
+                    if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                    pendingSpace = false
+                    sb.append('o')
+                }
+                'å' -> {
+                    if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                    pendingSpace = false
+                    sb.append("aa")
+                }
+                in 'a'..'z', in '0'..'9' -> {
+                    if (pendingSpace && sb.isNotEmpty()) sb.append(' ')
+                    pendingSpace = false
+                    sb.append(ch)
+                }
+                else -> pendingSpace = true
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Sellers 半全局近似子串覆盖率：`1.0 - min_j D[m][j] / m`，用于跨换行与单字符差异去重。
+     */
+    fun semiGlobalCoverage(pattern: String, text: String): Double {
+        val m = pattern.length
+        if (m == 0) return 0.0
+        val n = text.length
+        if (n == 0) return 0.0
+
+        var prev = IntArray(n + 1)
+        var cur = IntArray(n + 1)
+        for (i in 1..m) {
+            cur[0] = i
+            val pi = pattern[i - 1]
+            for (j in 1..n) {
+                val cost = if (pi == text[j - 1]) 0 else 1
+                cur[j] = minOf(
+                    prev[j] + 1,
+                    cur[j - 1] + 1,
+                    prev[j - 1] + cost
+                )
+            }
+            val tmp = prev
+            prev = cur
+            cur = tmp
+        }
+        var best = prev[0]
+        for (j in 1..n) {
+            if (prev[j] < best) best = prev[j]
+        }
+        return (1.0 - best.toDouble() / m.toDouble()).coerceAtLeast(0.0)
+    }
+
+    fun isCovered(foldedLine: String, foldedCorpus: String): Boolean {
+        val m = foldedLine.length
+        if (m == 0 || foldedCorpus.isEmpty()) return false
+        if (m < 6) return foldedCorpus.contains(foldedLine)
+        val cov = semiGlobalCoverage(foldedLine, foldedCorpus)
+        return if (m >= 12) cov >= 0.80 else cov >= 0.90
+    }
+
+    fun hasNovelContent(foldedLine: String, foldedFullTokens: Set<String>): Boolean {
+        if (foldedLine.isEmpty()) return false
+        val candidateTokens = LinkedHashSet<String>()
+        for (tok in foldedLine.split(' ')) {
+            if (tok.length >= 3) {
+                candidateTokens.add(tok)
+            }
+        }
+        if (candidateTokens.isEmpty()) return false
+
+        var novelCount = 0
+        for (tok in candidateTokens) {
+            val hasDigit = tok.any { it in '0'..'9' }
+            val known = if (hasDigit || tok.length <= 4) {
+                tok in foldedFullTokens
+            } else {
+                tok in foldedFullTokens || foldedFullTokens.any { levenshteinAtMost1(tok, it) }
+            }
+            if (!known) novelCount++
+        }
+        return novelCount >= 2 && novelCount * 2 >= candidateTokens.size
+    }
+
+    fun shouldRunRoiPass(fullText: String?): Boolean =
+        fullText != null && foldForDedup(fullText).count { it != ' ' } < ROI_GATE_MAX_FULL_ALNUM
+
+    private fun levenshteinAtMost1(a: String, b: String): Boolean {
+        if (a == b) return true
+        val la = a.length
+        val lb = b.length
+        if (abs(la - lb) > 1) return false
+        if (la == lb) {
+            var diffs = 0
+            for (i in 0 until la) {
+                if (a[i] != b[i]) {
+                    diffs++
+                    if (diffs > 1) return false
+                }
+            }
+            return true
+        }
+        val shorter = if (la < lb) a else b
+        val longer = if (la < lb) b else a
+        var i = 0
+        var j = 0
+        var skipped = false
+        while (i < shorter.length && j < longer.length) {
+            if (shorter[i] == longer[j]) {
+                i++
+                j++
+            } else {
+                if (skipped) return false
+                skipped = true
+                j++
+            }
+        }
+        return true
+    }
+
+    /**
+     * 按阅读顺序（HEADER -> 主图 -> FOOTER）拼接结果，并基于折叠半全局覆盖率与新词元门控去重。
      */
     fun mergeFullAndRoiTexts(
         fullText: String,
@@ -539,9 +676,17 @@ object EdgeMicroTextRoiDetector {
             .map { it.trimEnd() }
             .filter { it.isNotBlank() }
         val normalizedFull = fullLines.map { normalizeForDedup(it) }
+        val foldedFullLines = fullLines.map { foldForDedup(it) }.filter { it.isNotEmpty() }
+        val fullCorpus = foldedFullLines.joinToString(" ")
+        val fullTokens = if (fullCorpus.isEmpty()) {
+            emptySet()
+        } else {
+            fullCorpus.split(' ').filter { it.isNotEmpty() }.toSet()
+        }
 
         val headerLines = ArrayList<String>()
         val footerLines = ArrayList<String>()
+        val addedFoldedLines = ArrayList<String>()
 
         for ((zone, text) in roiOutputs) {
             val rawLines = text.replace("\r\n", "\n")
@@ -549,18 +694,34 @@ object EdgeMicroTextRoiDetector {
                 .map { it.trim() }
                 .filter { it.isNotBlank() }
             for (ln in rawLines) {
-                val norm = normalizeForDedup(ln)
-                if (norm.isEmpty()) continue
-                val alreadyExists = normalizedFull.any { existing ->
-                    existing == norm ||
-                        (norm.length >= 4 && existing.contains(norm)) ||
-                        (existing.length >= 6 && norm.contains(existing))
+                val folded = foldForDedup(ln)
+                if (folded.isEmpty()) {
+                    val norm = normalizeForDedup(ln)
+                    if (norm.isEmpty()) continue
+                    val alreadyExists = normalizedFull.any { existing ->
+                        existing == norm ||
+                            (norm.length >= 4 && existing.contains(norm)) ||
+                            (existing.length >= 6 && norm.contains(existing))
+                    }
+                    if (alreadyExists) continue
+                    if (zone == RoiZone.HEADER) {
+                        if (headerLines.none { normalizeForDedup(it) == norm }) headerLines.add(ln)
+                    } else {
+                        if (footerLines.none { normalizeForDedup(it) == norm }) footerLines.add(ln)
+                    }
+                    continue
                 }
-                if (alreadyExists) continue
+
+                if (isCovered(folded, fullCorpus)) continue
+                val addedCorpus = addedFoldedLines.joinToString(" ")
+                if (addedCorpus.isNotEmpty() && isCovered(folded, addedCorpus)) continue
+                if (!hasNovelContent(folded, fullTokens)) continue
+
+                addedFoldedLines.add(folded)
                 if (zone == RoiZone.HEADER) {
-                    if (headerLines.none { normalizeForDedup(it) == norm }) headerLines.add(ln)
+                    headerLines.add(ln)
                 } else {
-                    if (footerLines.none { normalizeForDedup(it) == norm }) footerLines.add(ln)
+                    footerLines.add(ln)
                 }
             }
         }

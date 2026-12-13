@@ -1414,6 +1414,30 @@ def render_synthetic_hard_sample(
     return buf.getvalue(), aug_img.width, aug_img.height, ph, "\n".join(gt_lines)
 
 
+def _assert_font_covers(fnt: Any, text: str) -> None:
+    """Fail fast if a font renders non-ASCII non-whitespace characters as .notdef tofu."""
+    try:
+        missing_mask = fnt.getmask("\U0010FFFD")
+        missing_sig: Optional[Tuple[Tuple[int, int], bytes]] = (missing_mask.size, bytes(missing_mask))
+    except Exception:
+        missing_sig = None
+
+    for ch in text:
+        if ord(ch) < 128 or ch.isspace():
+            continue
+        if hasattr(fnt, "getbbox"):
+            try:
+                bbox = fnt.getbbox(ch)
+            except Exception:
+                bbox = None
+            if not bbox or (bbox[2] - bbox[0]) <= 0 or (bbox[3] - bbox[1]) <= 0:
+                raise RuntimeError(f"Font lacks glyph bbox for {ch!r} (U+{ord(ch):04X}); install fonts-noto-cjk")
+        mask = fnt.getmask(ch)
+        sig = (mask.size, bytes(mask))
+        if sig[0][0] <= 0 or sig[0][1] <= 0 or (missing_sig is not None and sig == missing_sig):
+            raise RuntimeError(f"Font lacks glyph mask for {ch!r} (U+{ord(ch):04X}); install fonts-noto-cjk")
+
+
 def render_clean_en_zh_doc(sample_idx: int, lang: str, fonts: Tuple[Optional[str], Optional[str], Optional[str]], rng: random.Random) -> Tuple[bytes, int, int, str, str]:
     """Generates crisp layout-varied English or Chinese doc/receipt for anti-regression & replay."""
     sans_p, bold_p, mono_p = fonts
@@ -1434,26 +1458,75 @@ def render_clean_en_zh_doc(sample_idx: int, lang: str, fonts: Tuple[Optional[str
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\simsun.ttc",
         ]
-        zf = next((p for p in zh_fonts if os.path.isfile(p)), sans_p)
+        zf = next((p for p in zh_fonts if os.path.isfile(p)), None)
+        if not zf:
+            raise RuntimeError("CJK font missing: apt-get install -y fonts-noto-cjk")
         fnt = _get_font(zf, font_sz)
-        lines = [
-            f"订单编号 #{1000 + sample_idx}",
-            f"拿铁咖啡 (大杯) x{rng.randint(1, 3)}   {rng.randint(24, 68)}.00",
-            f"全麦吐司三明治 x1   {rng.randint(18, 36)}.50",
-            f"合计金额: {rng.randint(42, 110)}.50 元",
-            "谢谢惠顾 · 请保留小票",
-        ]
+        tmpl = sample_idx % 3
+        if tmpl == 0:
+            p1 = rng.randint(24, 58)
+            q1 = rng.randint(1, 3)
+            p2 = rng.randint(18, 36)
+            total = p1 * q1 + p2
+            lines = [
+                f"订单编号 #{1000 + sample_idx}",
+                f"拿铁咖啡 (大杯) x{q1}   {p1 * q1}.00",
+                f"全麦吐司三明治 x1   {p2}.50",
+                f"合计金额: {total}.50 元",
+                "谢谢惠顾 · 请保留小票",
+            ]
+        elif tmpl == 1:
+            p1 = rng.randint(14, 28)
+            p2 = rng.randint(22, 42)
+            p3 = rng.randint(12, 24)
+            lines = [
+                f"超市购物小票 #{3000 + sample_idx}",
+                f"有机纯牛奶 1L x1      {p1}.00",
+                f"黑麦酸面团面包 x1     {p2}.00",
+                f"鲜榨橙汁 500ml x1     {p3}.50",
+                f"实付总额: {p1 + p2 + p3}.50 元",
+                "欢迎再次光临 · 售后凭证",
+            ]
+        else:
+            p1 = rng.randint(15, 45)
+            p2 = rng.randint(30, 75)
+            lines = [
+                f"服务受理凭证 #{5000 + sample_idx}",
+                f"城市交通一日通票 x1   {p1}.00",
+                f"站内行李寄存 24h x1   {p2}.00",
+                f"应收合计: {p1 + p2}.00 元",
+                "请妥善保管 · 窗口服务确认",
+            ]
+        _assert_font_covers(fnt, "\n".join(lines))
     else:
         fnt = _get_font(mono_p or sans_p, font_sz)
         price1 = round(rng.uniform(3.2, 19.9), 2)
         price2 = round(rng.uniform(2.5, 14.5), 2)
-        lines = [
-            f"FRESH MARKET RECEIPT #{2040 + sample_idx}",
-            f"Sourdough Bread Loaf      {price1:.2f}",
-            f"Organic Whole Milk 1L     {price2:.2f}",
-            f"TOTAL DUE GBP             {price1 + price2:.2f}",
-            "THANK YOU FOR SHOPPING",
-        ]
+        tmpl_en = sample_idx % 3
+        if tmpl_en == 0:
+            lines = [
+                f"FRESH MARKET RECEIPT #{2040 + sample_idx}",
+                f"Sourdough Bread Loaf      {price1:.2f}",
+                f"Organic Whole Milk 1L     {price2:.2f}",
+                f"TOTAL DUE GBP             {price1 + price2:.2f}",
+                "THANK YOU FOR SHOPPING",
+            ]
+        elif tmpl_en == 1:
+            lines = [
+                f"CITY BAKERY ORDER #{4080 + sample_idx}",
+                f"Rye Sandwich Roll x2      {price1:.2f}",
+                f"Filter Coffee Medium      {price2:.2f}",
+                f"AMOUNT PAID EUR           {price1 + price2:.2f}",
+                "PLEASE KEEP YOUR RECEIPT",
+            ]
+        else:
+            lines = [
+                f"STATION TICKET SLIP #{6120 + sample_idx}",
+                f"Zone 1-4 Day Pass         {price1:.2f}",
+                f"Airport Express Supplement {price2:.2f}",
+                f"CARD TOTAL DKK            {price1 + price2:.2f}",
+                "VALID FOR DATE OF ISSUE",
+            ]
     for ln in lines:
         draw.text((x_pad, y), ln, fill=(24, 24, 28), font=fnt)
         y += line_step
@@ -1872,60 +1945,97 @@ def run_prepare_dataset(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 wiki_last_log = now_w
 
-        # Add 2 EN/ZH anti-regression eval images (CORD receipt + clean ZH doc/menu)
-        cord_iter = iter_cord_replay_images(limit=replay_target + 10)
-        cord_first = next(cord_iter, None)
-        if cord_first is not None:
-            _, raw_b, cord_gt = cord_first
+        # Add 10 EN + 10 ZH anti-regression eval images (CORD receipts + clean EN/ZH docs)
+        cord_iter = iter_cord_replay_images(limit=replay_target + 30)
+        used_eval_cord_ids: Set[str] = set()
+        en_anti_count = 0
+        for cid, raw_b, cord_gt in cord_iter:
+            if en_anti_count >= 10:
+                break
+            if not str(cord_gt or "").strip():
+                continue
             val = _validate_and_encode_jpeg(raw_b, min_short_edge=300)
-            if val:
-                jb, w, h, ph = val
-                sid = "anti_reg_en_01"
-                rel_p = f"eval/{sid}.jpg"
-                eval_tar_entries.append((rel_p, jb))
-                eval_hashes[sid] = ph
-                eval_gt_records.append(
-                    {
-                        "sample_id": sid,
-                        "rel_path": rel_p,
-                        "scene_group": "anti_reg_en_zh",
-                        "gt_immutable": bool(cord_gt.strip()),
-                        "gt_status": "locked_human" if cord_gt.strip() else "pending_adjudication",
-                        "ground_truth": cord_gt,
-                        "is_full_transcription_gt": True,
-                        "hard_target_terms": [],
-                        "danish_aeoa_words": [],
-                        "phash": ph,
-                        "width": w,
-                        "height": h,
-                    }
-                )
-        # ZH anti-regression sample
-        zh_jb, zh_w, zh_h, zh_ph, zh_gt = render_clean_en_zh_doc(9001, "zh", fonts, rng)
-        eval_tar_entries.append(("eval/anti_reg_zh_01.jpg", zh_jb))
-        eval_hashes["anti_reg_zh_01"] = zh_ph
-        eval_gt_records.append(
-            {
-                "sample_id": "anti_reg_zh_01",
-                "rel_path": "eval/anti_reg_zh_01.jpg",
-                "scene_group": "anti_reg_en_zh",
-                "gt_immutable": True,
-                "gt_status": "locked_exact",
-                "ground_truth": zh_gt,
-                "is_full_transcription_gt": True,
-                "hard_target_terms": [],
-                "danish_aeoa_words": [],
-                "phash": zh_ph,
-                "width": zh_w,
-                "height": zh_h,
-            }
-        )
+            if not val:
+                continue
+            jb, w, h, ph = val
+            if any((int(ph, 16) ^ int(eph, 16)).bit_count() <= 10 for eph in eval_hashes.values()):
+                continue
+            en_anti_count += 1
+            used_eval_cord_ids.add(cid)
+            sid = f"anti_reg_en_{en_anti_count:02d}"
+            rel_p = f"eval/{sid}.jpg"
+            eval_tar_entries.append((rel_p, jb))
+            eval_hashes[sid] = ph
+            eval_gt_records.append(
+                {
+                    "sample_id": sid,
+                    "rel_path": rel_p,
+                    "scene_group": "anti_reg_en_zh",
+                    "gt_immutable": True,
+                    "gt_status": "locked_human",
+                    "ground_truth": cord_gt,
+                    "is_full_transcription_gt": True,
+                    "hard_target_terms": [],
+                    "danish_aeoa_words": [],
+                    "phash": ph,
+                    "width": w,
+                    "height": h,
+                }
+            )
+        while en_anti_count < 10:
+            en_anti_count += 1
+            jb, w, h, ph, en_gt = render_clean_en_zh_doc(9100 + en_anti_count, "en", fonts, rng)
+            sid = f"anti_reg_en_{en_anti_count:02d}"
+            rel_p = f"eval/{sid}.jpg"
+            eval_tar_entries.append((rel_p, jb))
+            eval_hashes[sid] = ph
+            eval_gt_records.append(
+                {
+                    "sample_id": sid,
+                    "rel_path": rel_p,
+                    "scene_group": "anti_reg_en_zh",
+                    "gt_immutable": True,
+                    "gt_status": "locked_exact",
+                    "ground_truth": en_gt,
+                    "is_full_transcription_gt": True,
+                    "hard_target_terms": [],
+                    "danish_aeoa_words": [],
+                    "phash": ph,
+                    "width": w,
+                    "height": h,
+                }
+            )
+        # 10 ZH anti-regression samples (9001..9010)
+        for zh_idx in range(1, 11):
+            zh_jb, zh_w, zh_h, zh_ph, zh_gt = render_clean_en_zh_doc(9000 + zh_idx, "zh", fonts, rng)
+            sid = f"anti_reg_zh_{zh_idx:02d}"
+            rel_p = f"eval/{sid}.jpg"
+            eval_tar_entries.append((rel_p, zh_jb))
+            eval_hashes[sid] = zh_ph
+            eval_gt_records.append(
+                {
+                    "sample_id": sid,
+                    "rel_path": rel_p,
+                    "scene_group": "anti_reg_en_zh",
+                    "gt_immutable": True,
+                    "gt_status": "locked_exact",
+                    "ground_truth": zh_gt,
+                    "is_full_transcription_gt": True,
+                    "hard_target_terms": [],
+                    "danish_aeoa_words": [],
+                    "phash": zh_ph,
+                    "width": zh_w,
+                    "height": zh_h,
+                }
+            )
 
         # General replay train pool (~1200-1500 EN receipts + ZH/EN docs)
         replay_kept = 0
         for cid, raw_b, cord_gt in cord_iter:
             if replay_kept >= replay_target:
                 break
+            if cid in used_eval_cord_ids:
+                continue
             val = _validate_and_encode_jpeg(raw_b, min_short_edge=320)
             if not val:
                 continue

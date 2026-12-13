@@ -1099,7 +1099,14 @@ def _format_ab_markdown(summary: Mapping[str, Any], promo: Mapping[str, Any]) ->
     for cfg in ("p12_base_q8_0", "p16_cand_q8_0", "p12_base_bf16", "p16_cand_bf16"):
         if cfg not in summary:
             continue
-        for mode in ("raw_1008px", "p12_roi_plus_lexicon"):
+        for mode in (
+            "raw_1008px",
+            "p12_roi_plus_lexicon",
+            "p17_fuzzy_roi_plus_lexicon",
+            "p17_gated_fuzzy_roi_plus_lexicon",
+        ):
+            if mode not in summary[cfg]:
+                continue
             gs = summary[cfg][mode]["groups"]
             g7 = gs.get("p12_orig_7", {})
             ge = gs.get("p16_ext_da", {})
@@ -1195,13 +1202,26 @@ def stage_eval_ab(args: argparse.Namespace) -> None:
                     )
                     if roi_txt:
                         roi_outputs.append((rbox["zone"], roi_txt))
-                merged_pred = p16.merge_full_and_roi_texts(raw_pred, roi_outputs)
-                snap_changes: List[str] = []
-                if snapper is not None and er.get("scene_group") != "anti_reg_en_zh":
-                    snapped_pred, snap_changes = snapper.snap_document(merged_pred)
-                else:
-                    snapped_pred = merged_pred
-                full_metrics = p16.evaluate_ocr_sample(snapped_pred, gt, terms, aeoa)
+                def _snap_and_eval(merged_txt: str) -> Tuple[Dict[str, Any], List[str]]:
+                    if snapper is not None and er.get("scene_group") != "anti_reg_en_zh":
+                        snapped_txt, chg = snapper.snap_document(merged_txt)
+                    else:
+                        snapped_txt, chg = merged_txt, []
+                    return p16.evaluate_ocr_sample(snapped_txt, gt, terms, aeoa), chg
+
+                # Mode 2: Legacy P12 Pipeline (exact-substring merge + Lexicon Snapper)
+                merged_pred = p16.merge_full_and_roi_texts_legacy_exact(raw_pred, roi_outputs)
+                full_metrics, snap_changes = _snap_and_eval(merged_pred)
+
+                # Mode 3: P17 Fuzzy ROI Merge + Lexicon Snapper (ungated)
+                fuzzy_merged = p16.merge_full_and_roi_texts(raw_pred, roi_outputs)
+                fuzzy_metrics, _ = _snap_and_eval(fuzzy_merged)
+
+                # Mode 4: P17 Gated Fuzzy ROI Merge + Lexicon Snapper
+                roi_gate_run = p16.should_run_roi_pass(raw_pred)
+                gated_roi_outputs = roi_outputs if roi_gate_run else []
+                gated_merged = p16.merge_full_and_roi_texts(raw_pred, gated_roi_outputs)
+                gated_metrics, _ = _snap_and_eval(gated_merged)
 
                 per_sample.append(
                     {
@@ -1209,15 +1229,20 @@ def stage_eval_ab(args: argparse.Namespace) -> None:
                         "scene_group": er.get("scene_group", "unknown"),
                         "is_full_transcription_gt": bool(er.get("is_full_transcription_gt", True)),
                         "roi_count": len(roi_boxes),
+                        "roi_gate_run": roi_gate_run,
                         "snap_changes": snap_changes,
                         "raw_1008px": raw_metrics,
                         "p12_roi_plus_lexicon": full_metrics,
+                        "p17_fuzzy_roi_plus_lexicon": fuzzy_metrics,
+                        "p17_gated_fuzzy_roi_plus_lexicon": gated_metrics,
                     }
                 )
             detailed_rows[cfg_name] = per_sample
             summary[cfg_name] = {
                 "raw_1008px": _aggregate_mode_metrics(per_sample, "raw_1008px"),
                 "p12_roi_plus_lexicon": _aggregate_mode_metrics(per_sample, "p12_roi_plus_lexicon"),
+                "p17_fuzzy_roi_plus_lexicon": _aggregate_mode_metrics(per_sample, "p17_fuzzy_roi_plus_lexicon"),
+                "p17_gated_fuzzy_roi_plus_lexicon": _aggregate_mode_metrics(per_sample, "p17_gated_fuzzy_roi_plus_lexicon"),
             }
     finally:
         if snapper is not None:

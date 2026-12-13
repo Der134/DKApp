@@ -48,4 +48,49 @@ class XiaomiOcrPromptAndLoopBreakerTest {
         assertEquals(prefix.size + pattern.size, newLen)
         assertArrayEquals(prefix + pattern, combined.copyOf(newLen))
     }
+
+    @Test
+    fun `detectLongPeriodLoopTrim triggers on 30-token alpha block repeated 3 times`() {
+        val prefix = intArrayOf(1, 2, 3, 4)
+        val prefixAlpha = BooleanArray(prefix.size) { true }
+        val block = IntArray(30) { idx -> 200 + idx }
+        val blockAlpha = BooleanArray(30) { idx -> idx < 3 }
+        val tokens = prefix + block + block + block
+        val alpha = prefixAlpha + blockAlpha + blockAlpha + blockAlpha
+
+        val trim = XiaomiOcrEngine.detectLongPeriodLoopTrim(tokens, alpha)
+        assertEquals(60, trim)
+        assertEquals(prefix.size + block.size, XiaomiOcrEngine.computeLoopEscapeCut(tokens.size, trim))
+    }
+
+    @Test
+    fun `detectLongPeriodLoopTrim ignores non-alpha numeric-or-pipe blocks`() {
+        val block = IntArray(30) { idx -> 300 + idx }
+        val alpha = BooleanArray(30) { false }
+        val tokens = block + block + block
+        val flags = alpha + alpha + alpha
+        assertEquals(0, XiaomiOcrEngine.detectLongPeriodLoopTrim(tokens, flags))
+    }
+
+    @Test
+    fun `detectLongPeriodLoopTrim preserves legitimate table rows with changing numbers`() {
+        val row1 = IntArray(28) { idx -> 400 + idx }
+        val row2 = row1.copyOf().also { it[20] = 999 }
+        val row3 = row1.copyOf().also { it[20] = 1000 }
+        val rowAlpha = BooleanArray(28) { idx -> idx < 5 }
+        val tokens = row1 + row2 + row3
+        val flags = rowAlpha + rowAlpha + rowAlpha
+        assertEquals(0, XiaomiOcrEngine.detectLongPeriodLoopTrim(tokens, flags))
+    }
+
+    @Test
+    fun `detectLongPeriodLoopTrim requires at least 3 repeats and width at least 25`() {
+        val block30 = IntArray(30) { idx -> 500 + idx }
+        val alpha30 = BooleanArray(30) { true }
+        assertEquals(0, XiaomiOcrEngine.detectLongPeriodLoopTrim(block30 + block30, alpha30 + alpha30))
+
+        val block24 = IntArray(24) { idx -> 600 + idx }
+        val alpha24 = BooleanArray(24) { true }
+        assertEquals(0, XiaomiOcrEngine.detectLongPeriodLoopTrim(block24 + block24 + block24, alpha24 + alpha24 + alpha24))
+    }
 }
