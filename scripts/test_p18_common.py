@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Unit tests for `scripts/p18_common.py` (runnable locally without PyTorch)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+import numpy as np
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    import torch  # noqa: F401
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+import p18_common as p18  # noqa: E402
+
+
+class P18CommonTests(unittest.TestCase):
+    def test_pinned_hashes_and_tiers(self) -> None:
+        self.assertEqual(p18.P14_EMB_BYTES, 6_658_924)
+        self.assertTrue(p18.P14_EMB_SHA256.startswith("b38866a6ff2b"))
+        self.assertEqual(len(p18.P14_EMB_SHA256), 64)
+        self.assertEqual(p18.P82_SCRIPT_SHA256, "b9ed1b6b2485688db327c32a2847cf50d187ed43fa0459f0dae7ce95b7bdf866")
+        self.assertEqual(p18.EXPORT_PROMOTION_TIERS, ("Q8_0", "Q4_K_M", "IQ4_XS"))
+        self.assertEqual(p18.EXPORT_OBSERVATION_TIERS, ("IQ4_NL",))
+        self.assertEqual(p18.COMET_MODEL_ID, "Unbabel/wmt22-comet-da")
+        self.assertIn("泄漏", p18.P8_LEAK_ANNOTATION)
+
+    def test_verify_file_sha256_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sample.bin"
+            data = b"dkapp-p18-test"
+            p.write_bytes(data)
+            sha = hashlib.sha256(data).hexdigest()
+            self.assertEqual(p18.verify_file_sha256(p, sha, expected_bytes=len(data)), sha)
+            self.assertEqual(p18.verify_file_sha256(p, sha[:8], prefix_only=True), sha)
+            with self.assertRaises(RuntimeError):
+                p18.verify_file_sha256(p, "0" * 64)
+            with self.assertRaises(RuntimeError):
+                p18.verify_file_sha256(p, sha, expected_bytes=999)
+            with self.assertRaises(RuntimeError):
+                p18.verify_file_sha256(Path(td) / "missing.bin", sha)
+
+    def test_fp32_lora_mixing_numpy_single_cast(self) -> None:
+        rng = np.random.default_rng(7)
+        base = rng.normal(0.0, 0.2, size=(16, 12)).astype(np.float32)
+        a1 = rng.normal(0.0, 0.05, size=(4, 12)).astype(np.float32)
+        b1 = rng.normal(0.0, 0.05, size=(16, 4)).astype(np.float32)
+        a2 = rng.normal(0.0, 0.05, size=(4, 12)).astype(np.float32)
+        b2 = rng.normal(0.0, 0.05, size=(16, 4)).astype(np.float32)
+        s1 = s2 = 2.0
+
+        w0 = p18.mix_lora_weights_fp32_numpy(base, a1, b1, s1, a2, b2, s2, alpha=0.0)
+        w1 = p18.mix_lora_weights_fp32_numpy(base, a1, b1, s1, a2, b2, s2, alpha=1.0)
+        w_half = p18.mix_lora_weights_fp32_numpy(base, a1, b1, s1, a2, b2, s2, alpha=0.5)
+
+        np.testing.assert_allclose(w0, base + (b2 @ a2) * s2, atol=1e-6)
+        np.testing.assert_allclose(w1, base + (b1 @ a1) * s1, atol=1e-6)
+        np.testing.assert_allclose(w_half, 0.5 * w1 + 0.5 * w0, atol=1e-6)
+
+    @unittest.skipUnless(HAS_TORCH, "torch not installed locally")
+    def test_fp32_lora_mixing_torch_inplace_matches_numpy(self) -> None:
+        import torch
+        import torch.nn as nn
+
+        with tempfile.TemporaryDirectory() as td:
+            c1 = Path(td) / "c1.pt"
+            c2 = Path(td) / "c2.pt"
+            a1 = torch.randn(4, 8, dtype=torch.float32) * 0.05
+            b1 = torch.randn(6, 4, dtype=torch.float32) * 0.05
+            a2 = torch.randn(4, 8, dtype=torch.float32) * 0.05
+            b2 = torch.randn(6, 4, dtype=torch.float32) * 0.05
+            torch.save({"lora_state": {"proj.lora_A": a1, "proj.lora_B": b1}}, c1)
+            torch.save({"lora_state": {"proj.lora_A": a2, "proj.lora_B": b2}}, c2)
+
+            l1 = p18.load_lora_ab_fp32(c1, expected_r=4)
+            l2 = p18.load_lora_ab_fp32(c2, expected_r=4)
+            mod = nn.Module()
+            mod.proj = nn.Linear(8, 6, bias=False).to(torch.bfloat16)
+            base_snap = {"proj.weight": mod.proj.weight.detach().clone()}
+            p18.apply_soup_alpha_inplace(mod, base_snap, l1, l2, alpha=0.35)
+            expected = p18.mix_lora_weights_fp32_numpy(
+                base_snap["proj.weight"].float().numpy(),
+                a1.numpy(), b1.numpy(), 2.0,
+                a2.numpy(), b2.numpy(), 2.0,
+                alpha=0.35,
+            )
+            torch_expected = torch.from_numpy(expected).to(torch.bfloat16)
+            self.assertTrue(torch.equal(mod.proj.weight.cpu(), torch_expected))
+
+    def test_paired_bootstrap_ci_determinism_and_direction(self) -> None:
+        cand = [1.0, 1.2, 0.8, 1.1, 0.9, 1.0, 1.1, 0.95]
+        base = [1.5, 1.6, 1.3, 1.5, 1.4, 1.5, 1.4, 1.35]
+        r1 = p18.paired_bootstrap_ci(cand, base, n_resamples=1000, seed=20261218)
+        r2 = p18.paired_bootstrap_ci(cand, base, n_resamples=1000, seed=20261218)
+        self.assertEqual(r1, r2)
+        self.assertLess(r1["mean_delta"], 0.0)
+        self.assertLess(r1["ci95_hi"], 0.0)
+        self.assertGreater(r1["p_cand_better"], 0.99)
+
+        # Higher-is-better (COMET)
+        rc = p18.paired_bootstrap_ci(base, cand, n_resamples=1000, seed=20261218, higher_is_better=True)
+        self.assertGreater(rc["mean_delta"], 0.0)
+        self.assertGreater(rc["p_cand_better"], 0.99)
+
+    def test_comet_metricx_direction_conflict(self) -> None:
+        # MetricX improved (-0.15) while COMET dropped (-0.015) -> conflict!
+        self.assertTrue(p18.detect_comet_metricx_direction_conflict(-0.15, -0.015))
+        # Both improved -> no conflict
+        self.assertFalse(p18.detect_comet_metricx_direction_conflict(-0.15, +0.012))
+        # Both worsened -> no conflict
+        self.assertFalse(p18.detect_comet_metricx_direction_conflict(+0.15, -0.012))
+        # Tiny jitter within tolerance -> no conflict
+        self.assertFalse(p18.detect_comet_metricx_direction_conflict(-0.005, -0.001))
+
+    def test_evaluate_alpha_gates_uses_lenient_glossary_and_tiebreaker(self) -> None:
+        def _make_metrics(mx_clean: float, mx_wild: float, strict_r: float, lenient_r: float) -> Dict[str, Any]:
+            return {
+                "clean_pure_mx": mx_clean,
+                "p11_aligned_mx": 2.1,
+                "p16_wild_real_150_mx": mx_wild,
+                "p16_wild_real_150_rule_pass_rate": 0.98,
+                "holdout_noleak_chrf": 52.0,
+                "glossary_strict_rate": strict_r,
+                "glossary_lenient_rate": lenient_r,
+                "zero_chatter_pct": 100.0,
+            }
+
+        boot_p82_ok = {
+            "clean_pure": {"mean_delta": 0.01, "ci95_hi": 0.05},
+            "p11_aligned": {"mean_delta": 0.02, "ci95_hi": 0.07},
+            "p16_wild_real_150": {"mean_delta": -0.25, "ci95_hi": -0.05},
+            "holdout_noleak_chrf": {"mean_delta": 0.10, "ci95_lo": -0.20},
+        }
+        boot_p8_ok = {
+            "clean_pure": {"mean_delta": -0.10, "ci95_hi": 0.02},
+            "p16_wild_real_150": {"mean_delta": -0.35, "ci95_hi": -0.10},
+        }
+
+        # Strict is 0.90 (<0.95), lenient is 0.95 (>=0.95) -> MUST PASS under Revision #3!
+        g_pass = p18.evaluate_alpha_gates(_make_metrics(1.40, 1.80, 0.90, 0.95), boot_p82_ok, boot_p8_ok)
+        self.assertTrue(g_pass["all_pass"])
+
+        # Lenient 0.925 -> MUST FAIL
+        g_fail = p18.evaluate_alpha_gates(_make_metrics(1.40, 1.80, 0.90, 0.925), boot_p82_ok, boot_p8_ok)
+        self.assertFalse(g_fail["all_pass"])
+        self.assertFalse(g_fail["checks"]["holdout_160_ok"])
+
+        # Tiebreaker: wild MX diff < 0.03 -> pick lower clean_pure MX
+        res_map = {
+            "0.50": {"metrics": _make_metrics(1.45, 1.80, 0.95, 0.975), "gates": {"all_pass": True}},
+            "0.35": {"metrics": _make_metrics(1.38, 1.82, 0.95, 0.975), "gates": {"all_pass": True}},
+        }
+        self.assertEqual(p18.select_winning_alpha(res_map), "0.35")
+
+        # Non-tie: wild MX diff >= 0.03 -> pick lowest wild MX
+        res_map["0.50"]["metrics"]["p16_wild_real_150_mx"] = 1.78
+        self.assertEqual(p18.select_winning_alpha(res_map), "0.50")
+
+    def test_evaluate_quant_loss_and_three_tier_promotion(self) -> None:
+        bf16_mx = {
+            "clean_pure": [1.0, 1.2, 1.1, 1.0, 1.15, 1.05],
+            "p16_wild_real_150": [1.5, 1.6, 1.4, 1.55, 1.45, 1.5],
+        }
+        q4_ok_mx = {
+            "clean_pure": [x + 0.08 for x in bf16_mx["clean_pure"]],
+            "p16_wild_real_150": [x + 0.10 for x in bf16_mx["p16_wild_real_150"]],
+        }
+        q4_ok = p18.evaluate_quant_loss("Q4_K_M", q4_ok_mx, bf16_mx, tier_strict_glossary_hits=37, bf16_strict_glossary_hits=38)
+        self.assertTrue(q4_ok["quant_loss_ok"])
+
+        # Strict glossary drop of 2 vs BF16 -> FAIL
+        q4_drop2 = p18.evaluate_quant_loss("Q4_K_M", q4_ok_mx, bf16_mx, tier_strict_glossary_hits=36, bf16_strict_glossary_hits=38)
+        self.assertFalse(q4_drop2["quant_loss_ok"])
+
+        # Promotion logic: Q4_K_M fails -> PROMOTE_MAIN=False AND PROMOTE_IQ4=False
+        p1 = p18.evaluate_three_tier_promotion(
+            {
+                "Q8_0": {"tier_pass": True},
+                "Q4_K_M": {"tier_pass": False},
+                "IQ4_XS": {"tier_pass": True},
+            },
+            winner_tag="alpha_0.50",
+        )
+        self.assertFalse(p1["PROMOTE_MAIN"])
+        self.assertFalse(p1["PROMOTE_IQ4"])
+        self.assertEqual(p1["tier_version_table"]["Q8_0"], "P8")
+        self.assertEqual(p1["tier_version_table"]["Q4_K_M"], "P8")
+        self.assertEqual(p1["tier_version_table"]["IQ4_XS"], "P8")
+        self.assertIn("OBSERVATION_ONLY", p1["tier_version_table"]["IQ4_NL"])
+
+        # Q8_0 & Q4_K_M pass, IQ4_XS fails -> PROMOTE_MAIN=True, PROMOTE_IQ4=False
+        p2 = p18.evaluate_three_tier_promotion(
+            {
+                "Q8_0": {"tier_pass": True},
+                "Q4_K_M": {"tier_pass": True},
+                "IQ4_XS": {"tier_pass": False},
+            },
+            winner_tag="alpha_0.50",
+        )
+        self.assertTrue(p2["PROMOTE_MAIN"])
+        self.assertFalse(p2["PROMOTE_IQ4"])
+        self.assertEqual(p2["tier_version_table"]["Q8_0"], "alpha_0.50")
+        self.assertEqual(p2["tier_version_table"]["Q4_K_M"], "alpha_0.50")
+        self.assertEqual(p2["tier_version_table"]["IQ4_XS"], "P8")
+
+    def test_dk_section_extraction_and_dedup_helpers(self) -> None:
+        multi = (
+            "SE Ingredienser: Vetemjöl, vatten.\n"
+            "DK/NO Ingredienser: Rugmel, vand, salt, gær.\n"
+            "Opbevaring: Tørt og ikke for varmt.\n"
+            "FI Ainesosat: Ruisjauho, vesi.\n"
+            "DE Zutaten: Roggenmehl, Wasser."
+        )
+        dk = p18.extract_dk_section_text(multi)
+        self.assertIn("Rugmel, vand, salt, gær.", dk)
+        self.assertIn("Opbevaring:", dk)
+        self.assertNotIn("Vetemjöl", dk)
+        self.assertNotIn("Ruisjauho", dk)
+        self.assertNotIn("Roggenmehl", dk)
+
+        self.assertEqual(p18.normalize_off_barcode("0005701234567890"), "5701234567890")
+        self.assertGreater(p18.char_5gram_jaccard("Rugmel, vand, salt og gær", "Rugmel, vand, salt, gær!"), 0.5)
+        self.assertLess(p18.char_5gram_jaccard("Rugmel, vand, salt", "Københavns Lufthavn terminal 3"), 0.2)
+
+    def test_gemini_model_selection_direction_assignment_and_rule_qc(self) -> None:
+        with self.assertRaises(RuntimeError):
+            p18.select_live_pinned_gemini_model(["gemini-pro-latest", "gemini-2.5-pro-preview"])
+        picked = p18.select_live_pinned_gemini_model(
+            ["models/gemini-2.5-flash", "models/gemini-2.5-pro", "models/gemini-2.5-pro-preview"]
+        )
+        self.assertEqual(picked, "gemini-2.5-pro")
+
+        sids = [f"s_{i:03d}" for i in range(150)]
+        dirs = p18.assign_target_langs_120zh_30en(sids, seed=20261218)
+        self.assertEqual(len(dirs), 150)
+        self.assertEqual(sum(1 for v in dirs.values() if v == "中文"), 120)
+        self.assertEqual(sum(1 for v in dirs.values() if v == "英语"), 30)
+
+        qc_ok = p18.check_ref_translation_rules("Nettovægt: 500 g. Pris 24,95 kr.", "净重：500克。价格24.95丹麦克朗。", "中文")
+        self.assertTrue(qc_ok["ok"])
+        qc_bad_num = p18.check_ref_translation_rules("Nettovægt: 500 g.", "净重：400克。", "中文")
+        self.assertFalse(qc_bad_num["ok"])
+        qc_bad_md = p18.check_ref_translation_rules("Rugbrød 500 g", "**黑麦面包** 500克", "中文")
+        self.assertFalse(qc_bad_md["ok"])
+
+    def test_run_mode4_ocr_exact_preserves_4_rois_and_zero_empty_fallback(self) -> None:
+        calls: List[Tuple[str, int]] = []
+
+        class _FakeCrop:
+            def save(self, path: str, format: str = "PNG") -> None:
+                Path(path).write_bytes(b"png")
+
+        class _FakeP16:
+            DEFAULT_FULL_MAX_TOKENS = 256
+            DEFAULT_ROI_MAX_TOKENS = 96
+
+            @staticmethod
+            def should_run_roi_pass(_txt: str) -> bool:
+                return True
+
+            @staticmethod
+            def detect_edge_micro_text_rois_py(_img: str) -> List[Dict[str, Any]]:
+                return [{"zone": "HEADER"}, {"zone": "FOOTER"}, {"zone": "FOOTER"}, {"zone": "HEADER"}]
+
+            @staticmethod
+            def crop_upscale_and_stretch_roi(_img: str, _box: Dict[str, Any]) -> _FakeCrop:
+                return _FakeCrop()
+
+            @staticmethod
+            def merge_full_and_roi_texts(full: str, rois: Sequence[Tuple[str, str]]) -> str:
+                return "\n".join([full] + [f"{z}:{t}" for z, t in rois])
+
+        class _FakeRunner:
+            def __init__(self, empty: bool = False) -> None:
+                self.empty = empty
+
+            def run_once(self, _m: str, _mm: str, img_p: str, *, max_predict_tokens: int, temp_dir: str) -> str:
+                calls.append((Path(img_p).name, max_predict_tokens))
+                return "" if self.empty else f"txt_{Path(img_p).stem}"
+
+        class _FakeSnapper:
+            _aux_conn = object()
+
+            @staticmethod
+            def snap_document(txt: str) -> Tuple[str, List[str]]:
+                return txt, (["a -> b"] if txt else [])
+
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "photo.jpg"
+            img.write_bytes(b"jpg")
+            out, meta = p18.run_mode4_ocr_exact(_FakeP16(), _FakeRunner(empty=False), "m.gguf", "mm.gguf", str(img), _FakeSnapper(), td)
+            self.assertEqual(meta["roi_used"], 4)
+            self.assertFalse(meta["is_empty"])
+            self.assertEqual(len(calls), 5)
+
+            calls.clear()
+            out_e, meta_e = p18.run_mode4_ocr_exact(_FakeP16(), _FakeRunner(empty=True), "m.gguf", "mm.gguf", str(img), _FakeSnapper(), td)
+            self.assertEqual(out_e, "")
+            self.assertTrue(meta_e["is_empty"])
+
+    def test_build_p18_imatrix_calib_4_buckets_zero_leak(self) -> None:
+        p81_rows = [
+            {
+                "module": "C_p12_ocr_gold",
+                "prompt": f"p81_ocr_{i}",
+                "target": f"t81_ocr_{i}",
+                "clean_src": f"Dette er en dansk tekst nummer {i}.",
+            }
+            for i in range(160)
+        ]
+        # Inject one eval-leaking sample and one non-Danish sample
+        p81_rows[0]["clean_src"] = "LEAK_ME"
+        p82_rows = (
+            [{"module": "B_p8_4track_glossary", "prompt": f"参考下面的翻译：\ng_{i}", "target": f"tg_{i}", "src": f"sg_{i}"} for i in range(140)]
+            + [{"module": "D1_clean_flores_multidir", "target_lang": "中文", "prompt": f"d1z_{i}", "target": f"td1z_{i}", "src": f"sd1z_{i}"} for i in range(50)]
+            + [{"module": "D1_clean_flores_multidir", "target_lang": "英语", "prompt": f"d1e_{i}", "target": f"td1e_{i}", "src": f"sd1e_{i}"} for i in range(50)]
+            + [{"module": "D1_clean_flores_multidir", "target_lang": "丹麦语", "prompt": f"d1d_{i}", "target": f"td1d_{i}", "src": f"sd1d_{i}"} for i in range(50)]
+            + [{"module": "A_lexicon_bilingual", "prompt": f"ax_{i}", "target": f"tax_{i}", "src": f"sax_{i}"} for i in range(70)]
+            + [{"module": "D2_fleurs_aligned_asr", "prompt": f"d2_{i}", "target": f"td2_{i}", "src": f"sd2_{i}"} for i in range(50)]
+        )
+        forbid = {"leak_me"}
+        with tempfile.TemporaryDirectory() as td:
+            out_txt = Path(td) / "calib.txt"
+            man_json = Path(td) / "calib_manifest.json"
+            man = p18.build_p18_imatrix_calib(p81_rows, p82_rows, [], forbid, out_txt, man_json)
+            self.assertGreaterEqual(man["bucket_counts"]["ocr"], 120)
+            self.assertEqual(man["leak_hits_blocked"], 1)
+            txt = out_txt.read_text(encoding="utf-8")
+            self.assertNotIn("LEAK_ME", txt)
+            self.assertIn("<｜hy_place▁holder▁no▁2｜>", txt)
+
+            # Assert <120 OCR rows raises RuntimeError
+            with self.assertRaises(RuntimeError):
+                p18.build_p18_imatrix_calib(p81_rows[:50], p82_rows, [], forbid, out_txt, man_json)
+
+
+if __name__ == "__main__":
+    unittest.main()

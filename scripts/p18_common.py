@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""
+DKApp Milestone P18 Shared Pure Logic, Pinned Hashes & Statistical Gate Helpers.
+
+All constants and gates follow the locked P18 Phase 1-4 specification:
+  - Dual-device verified P14 `.emb` (`6,658,924 B`, `b38866a6ff2b...`) and `.db` (`c6f234ad...`).
+  - Read-only `dkapp_p8_2_g4_surgical.py` SHA-256 lock (`b9ed1b6b...`).
+  - Single-cast FP32 LoRA soup mixing (`alpha * delta_p81 + (1 - alpha) * delta_p82`).
+  - Deterministic Paired Bootstrap (`B=1000, seed=20261218`) for MetricX, COMET, and chrF++.
+  - Lenient glossary >= 95% primary gate in Phase 4a & 4b, with strict <= 1 drop quant-loss check.
+  - Same-tier promotion (`PROMOTE_MAIN` & `PROMOTE_IQ4`) plus observation-only `IQ4_NL`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Pinned Immutable Asset Checksums & Constants
+# ---------------------------------------------------------------------------
+
+P82_SCRIPT_SHA256 = "b9ed1b6b2485688db327c32a2847cf50d187ed43fa0459f0dae7ce95b7bdf866"
+
+P14_LEXICON_DB_BYTES = 198_922_240
+P14_LEXICON_DB_SHA256 = "c6f234ad67452ca8a70aa77a759f32ba7a1a3b84e333e900917e3077c9d6023c"
+P14_LEXICON_DB_SHA256_PREFIX = "c6f234ad"
+
+P14_EMB_BYTES = 6_658_924
+P14_EMB_SHA256 = "b38866a6ff2bb17a07631027236172d0ae2409e3cd5f1612bff0fb64ccc30372"
+
+P4_AUX_DB_BYTES = 671_744
+P4_AUX_DB_SHA256 = "c0b205321d5cc234cacefddcbd294921f10417ac616278d06484b06e8e761da9"
+
+P8_ONLINE_BASELINE_MANIFEST: Dict[str, Dict[str, Any]] = {
+    "Q8_0": {
+        "filename": "Hy-MT3-1.8B-DKApp-Q8_0.gguf",
+        "bytes": 1_908_529_824,
+        "sha256": "733c30887d6d71105b934626d52a0842b785f81e01b52a319248da1937a9d822",
+    },
+    "Q4_K_M": {
+        "filename": "Hy-MT3-1.8B-DKApp-Q4_K_M.gguf",
+        "bytes": 1_133_082_048,
+        "sha256": "f040a4646a2810347625e55d818716c4a3f373fd5d3e0a30b439041a237e1696",
+    },
+    "IQ4_XS": {
+        "filename": "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf",
+        "bytes": 1_033_860_544,
+        "sha256": "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e",
+    },
+}
+
+ALPHA_GRID: Tuple[float, ...] = (0.00, 0.25, 0.35, 0.50, 0.65, 0.75, 1.00)
+BOOTSTRAP_RESAMPLES = 1000
+BOOTSTRAP_SEED = 20261218
+
+GLOSSARY_LENIENT_GATE = 0.95
+MAX_STRICT_GLOSSARY_DROP_VS_BF16 = 1
+
+QUANT_LOSS_THRESHOLDS: Dict[str, Dict[str, float]] = {
+    "Q8_0": {"mean_max": 0.05, "ci95_hi_max": 0.10},
+    "Q4_K_M": {"mean_max": 0.15, "ci95_hi_max": 0.25},
+    "IQ4_XS": {"mean_max": 0.35, "ci95_hi_max": 0.50},
+}
+
+EXPORT_PROMOTION_TIERS: Tuple[str, ...] = ("Q8_0", "Q4_K_M", "IQ4_XS")
+EXPORT_OBSERVATION_TIERS: Tuple[str, ...] = ("IQ4_NL",)
+
+COMET_MODEL_ID = "Unbabel/wmt22-comet-da"
+PREFERRED_GEMINI_STABLE_MODELS: Tuple[str, ...] = ("gemini-2.5-pro", "gemini-2.5-flash")
+
+P8_LEAK_ANNOTATION = (
+    "基线 P8 存在训练集泄漏（holdout 37 道单术语题中 35 道原文在 p8_2_baseline_seen_keys.json 内）"
+)
+
+_DANISH_SECTION_CODES = frozenset({"DK", "DA"})
+_FOREIGN_SECTION_CODES = frozenset({"FI", "SE", "NO", "DE", "NL", "PL", "CZ", "HR", "GB", "UK", "FR", "ES", "IT"})
+_ALL_SECTION_CODES = _DANISH_SECTION_CODES | _FOREIGN_SECTION_CODES
+_SECTION_LINE_RE = re.compile(r"^\s*((?:[A-Z]{2})(?:[\s/]+[A-Z]{2})*)(?:[\s:]+(.*))?$")
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+# ---------------------------------------------------------------------------
+# Checksum & Integrity Helpers
+# ---------------------------------------------------------------------------
+
+def compute_file_sha256(path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> str:
+    """Compute lowercase SHA-256 hex digest of a file without loading all bytes into RAM."""
+    h = hashlib.sha256()
+    with open(path, "rb") as rf:
+        while True:
+            blk = rf.read(chunk_bytes)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(
+    path: Path,
+    expected: str,
+    *,
+    prefix_only: bool = False,
+    expected_bytes: Optional[int] = None,
+) -> str:
+    """Assert file exists, matches expected byte size (if given) and SHA-256."""
+    if not path.is_file():
+        raise RuntimeError(f"Required file missing: {path}")
+    actual_bytes = path.stat().st_size
+    if expected_bytes is not None and actual_bytes != expected_bytes:
+        raise RuntimeError(
+            f"Byte size mismatch for {path.name}: got {actual_bytes}, expected {expected_bytes}"
+        )
+    actual = compute_file_sha256(path)
+    exp = expected.strip().lower()
+    ok = actual.startswith(exp) if prefix_only else (actual == exp)
+    if not ok:
+        raise RuntimeError(f"SHA-256 mismatch for {path.name}: got {actual}, expected {exp}")
+    return actual
+
+
+# ---------------------------------------------------------------------------
+# FP32 Exact LoRA Soup Mixing (PyTorch + NumPy Reference)
+# ---------------------------------------------------------------------------
+
+def mix_lora_weights_fp32_numpy(
+    base_w: np.ndarray,
+    a1: np.ndarray,
+    b1: np.ndarray,
+    s1: float,
+    a2: np.ndarray,
+    b2: np.ndarray,
+    s2: float,
+    alpha: float,
+) -> np.ndarray:
+    """Exact single-accumulation FP32 weight soup reference: W + alpha*s1*(B1@A1) + (1-alpha)*s2*(B2@A2)."""
+    w = np.array(base_w, dtype=np.float32, copy=True)
+    if alpha > 0.0:
+        w += (float(alpha) * float(s1)) * (b1.astype(np.float32) @ a1.astype(np.float32))
+    if alpha < 1.0:
+        w += (float(1.0 - alpha) * float(s2)) * (b2.astype(np.float32) @ a2.astype(np.float32))
+    return w
+
+
+def load_lora_ab_fp32(ckpt_path: Path, expected_r: int = 64) -> Dict[str, Tuple[Any, Any, float]]:
+    """Load LoRA A/B tensors in FP32 without pre-casting deltas to BF16."""
+    import torch
+
+    payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    state: Dict[str, Any] = payload["lora_state"]
+    prefixes = sorted({k[: -len(".lora_A")] for k in state if k.endswith(".lora_A")})
+    if not prefixes:
+        raise RuntimeError(f"No .lora_A tensors found in {ckpt_path}")
+    out: Dict[str, Tuple[Any, Any, float]] = {}
+    for pref in prefixes:
+        a = state[f"{pref}.lora_A"].float()
+        b = state[f"{pref}.lora_B"].float()
+        r = int(a.shape[0])
+        if r != expected_r:
+            raise RuntimeError(f"Unexpected LoRA rank {r} (expected {expected_r}) in {ckpt_path.name}:{pref}")
+        scale = float(2 * r) / float(r)
+        out[f"{pref}.weight"] = (a, b, scale)
+    return out
+
+
+def apply_soup_alpha_inplace(
+    model: Any,
+    base_weights_cpu: Dict[str, Any],
+    lora_p81: Mapping[str, Tuple[Any, Any, float]],
+    lora_p82: Mapping[str, Tuple[Any, Any, float]],
+    alpha: float,
+) -> None:
+    """Accumulate `alpha * P8.1 + (1 - alpha) * P8.2` in FP32 and cast once to BF16 in-place."""
+    import torch
+
+    if set(lora_p81.keys()) != set(lora_p82.keys()):
+        raise RuntimeError("P8.1 and P8.2 LoRA target key mismatch!")
+    param_map = dict(model.named_parameters())
+    with torch.no_grad():
+        for k_w, (a1, b1, s1) in lora_p81.items():
+            a2, b2, s2 = lora_p82[k_w]
+            p = param_map[k_w]
+            dev = p.device
+            w = base_weights_cpu[k_w].to(dev, dtype=torch.float32)
+            if alpha > 0.0:
+                w.addmm_(b1.to(dev), a1.to(dev), beta=1.0, alpha=float(alpha) * float(s1))
+            if alpha < 1.0:
+                w.addmm_(b2.to(dev), a2.to(dev), beta=1.0, alpha=float(1.0 - alpha) * float(s2))
+            p.data.copy_(w.to(torch.bfloat16))
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Paired Bootstrap & Cross-Family Conflict Check
+# ---------------------------------------------------------------------------
+
+def paired_bootstrap_ci(
+    cand_vals: Sequence[float],
+    base_vals: Sequence[float],
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+    *,
+    higher_is_better: bool = False,
+) -> Dict[str, float]:
+    """Paired bootstrap CI on per-item score differences (`cand - base`)."""
+    c = np.asarray(cand_vals, dtype=np.float64)
+    b = np.asarray(base_vals, dtype=np.float64)
+    if len(c) == 0 or len(c) != len(b):
+        raise ValueError(f"Paired bootstrap length mismatch: cand={len(c)}, base={len(b)}")
+    diffs = c - b
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(diffs), size=(n_resamples, len(diffs)))
+    boot_means = diffs[idx].mean(axis=1)
+    p_better = float((boot_means > 0).mean()) if higher_is_better else float((boot_means < 0).mean())
+    return {
+        "mean_delta": round(float(diffs.mean()), 4),
+        "ci95_lo": round(float(np.percentile(boot_means, 2.5)), 4),
+        "ci95_hi": round(float(np.percentile(boot_means, 97.5)), 4),
+        "p_cand_better": round(p_better, 4),
+    }
+
+
+def paired_bootstrap_chrf_ci(
+    cand_hyps: Sequence[str],
+    base_hyps: Sequence[str],
+    refs: Sequence[str],
+    n_resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+    chrf_fn: Optional[Callable[[Sequence[str], Sequence[str]], float]] = None,
+) -> Dict[str, float]:
+    """Paired corpus-level chrF++ bootstrap CI (`cand - base`, higher is better)."""
+    n = len(refs)
+    if n == 0 or len(cand_hyps) != n or len(base_hyps) != n:
+        raise ValueError("chrF++ bootstrap input length mismatch")
+    if chrf_fn is None:
+        import sacrebleu
+
+        def chrf_fn(hs: Sequence[str], rs: Sequence[str]) -> float:
+            return float(sacrebleu.corpus_chrf(list(hs), [list(rs)], word_order=2).score)
+
+    point_delta = float(chrf_fn(cand_hyps, refs)) - float(chrf_fn(base_hyps, refs))
+    rng = np.random.default_rng(seed)
+    deltas = np.empty(n_resamples, dtype=np.float64)
+    for b in range(n_resamples):
+        idx = rng.integers(0, n, size=n)
+        c_sub = [cand_hyps[i] for i in idx]
+        b_sub = [base_hyps[i] for i in idx]
+        r_sub = [refs[i] for i in idx]
+        deltas[b] = float(chrf_fn(c_sub, r_sub)) - float(chrf_fn(b_sub, r_sub))
+    return {
+        "mean_delta": round(point_delta, 4),
+        "ci95_lo": round(float(np.percentile(deltas, 2.5)), 4),
+        "ci95_hi": round(float(np.percentile(deltas, 97.5)), 4),
+        "p_cand_better": round(float((deltas > 0).mean()), 4),
+    }
+
+
+def detect_comet_metricx_direction_conflict(
+    mx_delta: float,
+    comet_delta: float,
+    *,
+    mx_tol: float = 0.02,
+    comet_tol: float = 0.002,
+) -> bool:
+    """
+    Return True when MetricX (`<0` better) and COMET (`>0` better) disagree outside noise tolerance.
+    """
+    mx_better = mx_delta < -mx_tol
+    mx_worse = mx_delta > mx_tol
+    comet_better = comet_delta > comet_tol
+    comet_worse = comet_delta < -comet_tol
+    return (mx_better and comet_worse) or (mx_worse and comet_better)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4a & 4b Promotion Gates + Quantization Loss Logic
+# ---------------------------------------------------------------------------
+
+def evaluate_alpha_gates(
+    metrics: Mapping[str, Any],
+    boot_vs_p82: Mapping[str, Mapping[str, float]],
+    boot_vs_p8: Mapping[str, Mapping[str, float]],
+) -> Dict[str, Any]:
+    """
+    Evaluate the 4 Phase 4 promotion gates for a candidate (vs P8.2 & online P8):
+      1. clean_pure non-inferiority: vs P8.2 ci95_hi <= +0.08 & mean_delta <= +0.05; vs P8 ci95_hi <= +0.05.
+      2. p11_aligned non-inferiority: vs P8.2 ci95_hi <= +0.08.
+      3. p16_wild_real_150 OCR lift: vs P8 ci95_hi <= 0.00, vs P8.2 mean_delta < 0.0, rule_pass_rate >= 0.95.
+      4. holdout_160: NOLEAK_BLIND chrF++ vs P8.2 ci95_lo >= -0.50, LENIENT glossary >= 0.95, zero_chatter >= 99.0%.
+    """
+    b82_clean = boot_vs_p82["clean_pure"]
+    b8_clean = boot_vs_p8["clean_pure"]
+    b82_p11 = boot_vs_p82["p11_aligned"]
+    b8_wild = boot_vs_p8["p16_wild_real_150"]
+    b82_wild = boot_vs_p82["p16_wild_real_150"]
+    b82_chrf = boot_vs_p82["holdout_noleak_chrf"]
+
+    clean_ok = (
+        b82_clean["ci95_hi"] <= 0.08
+        and b82_clean["mean_delta"] <= 0.05
+        and b8_clean["ci95_hi"] <= 0.05
+    )
+    p11_ok = b82_p11["ci95_hi"] <= 0.08
+    wild_ok = (
+        b8_wild["ci95_hi"] <= 0.0
+        and b82_wild["mean_delta"] < 0.0
+        and float(metrics["p16_wild_real_150_rule_pass_rate"]) >= 0.95
+    )
+    holdout_ok = (
+        b82_chrf["ci95_lo"] >= -0.50
+        and float(metrics["glossary_lenient_rate"]) >= GLOSSARY_LENIENT_GATE
+        and float(metrics["zero_chatter_pct"]) >= 99.0
+    )
+    checks = {
+        "clean_pure_ok": bool(clean_ok),
+        "p11_aligned_ok": bool(p11_ok),
+        "p16_wild_real_150_ok": bool(wild_ok),
+        "holdout_160_ok": bool(holdout_ok),
+    }
+    return {"checks": checks, "all_pass": all(checks.values())}
+
+
+def select_winning_alpha(alpha_results: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+    """
+    Pick best all-green alpha by lowest `p16_wild_real_150` MetricX;
+    if within < 0.03 of the minimum, prefer lowest `clean_pure` MetricX.
+    """
+    passing = [(k, v) for k, v in alpha_results.items() if v.get("gates", {}).get("all_pass")]
+    if not passing:
+        return None
+    min_wild = min(float(v["metrics"]["p16_wild_real_150_mx"]) for _, v in passing)
+    near_best = [
+        (k, v) for k, v in passing if float(v["metrics"]["p16_wild_real_150_mx"]) - min_wild < 0.03
+    ]
+    near_best.sort(key=lambda kv: (float(kv[1]["metrics"]["clean_pure_mx"]), float(kv[1]["metrics"]["p16_wild_real_150_mx"])))
+    return near_best[0][0]
+
+
+def evaluate_quant_loss(
+    tier: str,
+    tier_suite_mx: Mapping[str, Sequence[float]],
+    bf16_suite_mx: Mapping[str, Sequence[float]],
+    tier_strict_glossary_hits: int,
+    bf16_strict_glossary_hits: int,
+    *,
+    seed: int = BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """Verify per-tier quantization degradation vs same-alpha BF16 on clean_pure + p16_wild_real_150 + strict glossary."""
+    if tier not in QUANT_LOSS_THRESHOLDS:
+        raise ValueError(f"No quant-loss threshold defined for tier {tier!r}")
+    lim = QUANT_LOSS_THRESHOLDS[tier]
+    suites_out: Dict[str, Dict[str, Any]] = {}
+    all_suites_ok = True
+    for sname in ("clean_pure", "p16_wild_real_150"):
+        ci = paired_bootstrap_ci(tier_suite_mx[sname], bf16_suite_mx[sname], seed=seed)
+        ok = (ci["mean_delta"] <= lim["mean_max"]) and (ci["ci95_hi"] <= lim["ci95_hi_max"])
+        suites_out[sname] = {**ci, "ok": bool(ok)}
+        if not ok:
+            all_suites_ok = False
+    gloss_drop = int(bf16_strict_glossary_hits) - int(tier_strict_glossary_hits)
+    gloss_ok = gloss_drop <= MAX_STRICT_GLOSSARY_DROP_VS_BF16
+    return {
+        "tier": tier,
+        "thresholds": lim,
+        "suites": suites_out,
+        "strict_glossary_hits": int(tier_strict_glossary_hits),
+        "bf16_strict_glossary_hits": int(bf16_strict_glossary_hits),
+        "strict_glossary_drop": gloss_drop,
+        "strict_glossary_drop_ok": bool(gloss_ok),
+        "quant_loss_ok": bool(all_suites_ok and gloss_ok),
+    }
+
+
+def evaluate_three_tier_promotion(
+    tier_gate_results: Mapping[str, Mapping[str, Any]],
+    *,
+    winner_tag: str,
+) -> Dict[str, Any]:
+    """
+    Compute `PROMOTE_MAIN` (Q8_0 & Q4_K_M both pass), `PROMOTE_IQ4` (only if PROMOTE_MAIN & IQ4_XS passes),
+    and the final tier -> deployed version table (`IQ4_NL` is strictly observation-only).
+    """
+    q8_ok = bool(tier_gate_results["Q8_0"]["tier_pass"])
+    q4_ok = bool(tier_gate_results["Q4_K_M"]["tier_pass"])
+    iq4_ok = bool(tier_gate_results["IQ4_XS"]["tier_pass"])
+    promote_main = q8_ok and q4_ok
+    promote_iq4 = promote_main and iq4_ok
+    return {
+        "PROMOTE_MAIN": promote_main,
+        "PROMOTE_IQ4": promote_iq4,
+        "tier_version_table": {
+            "Q8_0": winner_tag if promote_main else "P8",
+            "Q4_K_M": winner_tag if promote_main else "P8",
+            "IQ4_XS": winner_tag if promote_iq4 else "P8",
+            "IQ4_NL": "OBSERVATION_ONLY (not pushed)",
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Dataset Curation, Deduplication & Gemini Ref QC Helpers
+# ---------------------------------------------------------------------------
+
+def extract_dk_section_text(text: str) -> str:
+    """
+    Extract Danish (`DK`/`DA`) block when a label has explicit country section headers
+    (`SE`, `DK/NO`, `FI`, `DE`, etc.). Returns full text unchanged if no section headers appear.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    has_any_header = False
+    active_dk = False
+    dk_lines: List[str] = []
+
+    for ln in lines:
+        m = _SECTION_LINE_RE.match(ln)
+        if m:
+            codes = [c for c in re.split(r"[\s/]+", m.group(1).strip()) if c]
+            if codes and all(c in _ALL_SECTION_CODES for c in codes):
+                has_any_header = True
+                active_dk = any(c in _DANISH_SECTION_CODES for c in codes)
+                rest = (m.group(2) or "").strip()
+                if active_dk and rest:
+                    dk_lines.append(rest)
+                continue
+        if active_dk:
+            dk_lines.append(ln.strip())
+
+    if has_any_header and dk_lines:
+        return "\n".join(x for x in dk_lines if x).strip()
+    return raw
+
+
+def normalize_off_barcode(raw: str) -> str:
+    """Normalize OpenFoodFacts product barcode by stripping non-digits and leading zeros."""
+    digits = re.sub(r"\D+", "", str(raw or ""))
+    return digits.lstrip("0") or digits
+
+
+def char_5gram_jaccard(a: str, b: str) -> float:
+    """Character 5-gram Jaccard similarity on normalized whitespace-collapsed lowercase strings."""
+    na = re.sub(r"\s+", " ", str(a or "").lower().strip())
+    nb = re.sub(r"\s+", " ", str(b or "").lower().strip())
+    if not na or not nb:
+        return 0.0
+    ga = {na[i : i + 5] for i in range(max(1, len(na) - 4))}
+    gb = {nb[i : i + 5] for i in range(max(1, len(nb) - 4))}
+    if not ga or not gb:
+        return 0.0
+    return float(len(ga & gb)) / float(len(ga | gb))
+
+
+def assign_target_langs_120zh_30en(sample_ids: Sequence[str], seed: int = BOOTSTRAP_SEED) -> Dict[str, str]:
+    """Deterministically assign 120 `中文` and 30 `英语` targets across 150 sample IDs."""
+    if len(sample_ids) != 150:
+        raise ValueError(f"Expected 150 sample_ids for 120/30 split, got {len(sample_ids)}")
+    ordered = sorted(str(s) for s in sample_ids)
+    langs = ["中文"] * 120 + ["英语"] * 30
+    rng = random.Random(seed)
+    rng.shuffle(langs)
+    return dict(zip(ordered, langs))
+
+
+def select_live_pinned_gemini_model(live_model_names: Sequence[str]) -> str:
+    """Pick the highest-priority GA stable Gemini model from live `v1beta/models` (forbids `-latest`/`-preview`)."""
+    cleaned: Set[str] = set()
+    for m in live_model_names:
+        name = str(m or "").strip()
+        if name.startswith("models/"):
+            name = name[len("models/") :]
+        low = name.lower()
+        if not low or any(bad in low for bad in ("latest", "preview", "exp", "image", "tts", "audio")):
+            continue
+        cleaned.add(name)
+    for pref in PREFERRED_GEMINI_STABLE_MODELS:
+        if pref in cleaned:
+            return pref
+    raise RuntimeError(
+        f"No stable GA Gemini model from {PREFERRED_GEMINI_STABLE_MODELS} found in live list: {sorted(cleaned)[:20]}"
+    )
+
+
+def build_gemini_ref_prompt(clean_src: str, target_lang: str) -> str:
+    """Build strict zero-glossary, zero-Markdown prompt for Gemini reference generation."""
+    if target_lang == "中文":
+        lang_instruction = "将以下丹麦语文本准确翻译为简体中文"
+    elif target_lang == "英语":
+        lang_instruction = "Translate the following Danish text accurately into English"
+    else:
+        raise ValueError(f"Unsupported target_lang: {target_lang!r}")
+    return (
+        f"{lang_instruction}。\n"
+        "严格要求：\n"
+        "1. 仅输出最终译文，禁止输出任何解释、注释、前言或 Markdown 格式（如 **、#、```）。\n"
+        "2. 完整保留原文中的数字、计量单位、价格、日期、条码及品牌专有名词。\n"
+        "3. 不要自行扩写或省略信息。\n\n"
+        f"{clean_src.strip()}"
+    )
+
+
+def _extract_normalized_numbers(text: str) -> List[str]:
+    return sorted(tok.replace(",", ".") for tok in _NUMBER_TOKEN_RE.findall(str(text or "")))
+
+
+def check_ref_translation_rules(clean_src: str, ref_text: str, target_lang: str) -> Dict[str, Any]:
+    """Flag rule violations on generated reference translations (marking only; never picks by Hy-MT metrics)."""
+    src = str(clean_src or "").strip()
+    ref = str(ref_text or "").strip()
+    reasons: List[str] = []
+    if not ref:
+        reasons.append("empty")
+    if any(tok in ref for tok in ("**", "```", "Translation:", "Note:", "解释：", "注：")):
+        reasons.append("chatter_or_markdown")
+    src_nums = _extract_normalized_numbers(src)
+    ref_nums = _extract_normalized_numbers(ref)
+    if src_nums != ref_nums:
+        reasons.append(f"number_mismatch({src_nums}!={ref_nums})")
+    if src and ref:
+        ratio = len(ref) / float(max(1, len(src)))
+        if target_lang == "中文" and not (0.12 <= ratio <= 2.2):
+            reasons.append(f"zh_len_ratio_out_of_range({ratio:.2f})")
+        elif target_lang == "英语" and not (0.40 <= ratio <= 2.5):
+            reasons.append(f"en_len_ratio_out_of_range({ratio:.2f})")
+    return {"ok": len(reasons) == 0, "reasons": reasons}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.1 Exact P16 Mode 4 Wrapper (Zero Silent Fallback)
+# ---------------------------------------------------------------------------
+
+def run_mode4_ocr_exact(
+    p16: Any,
+    runner: Any,
+    model_gguf: str,
+    mmproj_gguf: str,
+    img_path: str,
+    snapper: Any,
+    tmp_dir: str,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    1:1 mirror of `p16_g4_train_export_eval.py:1179-1225`:
+      - Requires `snapper._aux_conn is not None` (no silent P4 degradation).
+      - Preserves all `detect_edge_micro_text_rois_py` boxes (`rois[:4]`).
+      - Merges once via `merge_full_and_roi_texts` + `snapper.snap_document`.
+      - Never falls back to `clean_src` when OCR output is empty.
+    """
+    if getattr(snapper, "_aux_conn", None) is None:
+        raise RuntimeError("Snapper v2 aux DB (`dk_ocr_aux.db`) is not attached!")
+    raw_pred = runner.run_once(
+        model_gguf,
+        mmproj_gguf,
+        img_path,
+        max_predict_tokens=p16.DEFAULT_FULL_MAX_TOKENS,
+        temp_dir=tmp_dir,
+    )
+    roi_outputs: List[Tuple[str, str]] = []
+    roi_gate = bool(p16.should_run_roi_pass(raw_pred))
+    if roi_gate:
+        roi_boxes = p16.detect_edge_micro_text_rois_py(img_path)
+        for r_idx, rbox in enumerate(roi_boxes):
+            crop_img = p16.crop_upscale_and_stretch_roi(img_path, rbox)
+            crop_p = os.path.join(tmp_dir, f"{Path(img_path).stem}_roi_{r_idx}.png")
+            crop_img.save(crop_p, format="PNG")
+            roi_txt = runner.run_once(
+                model_gguf,
+                mmproj_gguf,
+                crop_p,
+                max_predict_tokens=p16.DEFAULT_ROI_MAX_TOKENS,
+                temp_dir=tmp_dir,
+            )
+            if roi_txt:
+                roi_outputs.append((rbox["zone"], roi_txt))
+    merged = p16.merge_full_and_roi_texts(raw_pred, roi_outputs)
+    snapped, changes = snapper.snap_document(merged)
+    out = str(snapped or "").strip()
+    return out, {
+        "roi_gate": roi_gate,
+        "roi_used": len(roi_outputs),
+        "snap_changes": len(changes),
+        "is_empty": len(out) == 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.7 Stratified 4-Bucket imatrix Calibration Builder
+# ---------------------------------------------------------------------------
+
+def _row_keys(row: Mapping[str, Any]) -> Tuple[str, ...]:
+    keys: List[str] = []
+    for k in ("src", "clean_src", "noisy_src", "target", "prompt"):
+        v = re.sub(r"\s+", " ", str(row.get(k) or "").strip().lower())
+        if v:
+            keys.append(v)
+    return tuple(keys)
+
+
+def _looks_danish_text(text: str) -> bool:
+    s = str(text or "").strip()
+    if len(s) < 6:
+        return False
+    # Reject CJK/Cyrillic/Arabic-dominated OCR noise while keeping Danish Latin text
+    non_latin = sum(1 for ch in s if ord(ch) > 0x024F and not ch.isspace())
+    return non_latin <= max(2, int(len(s) * 0.1))
+
+
+def build_p18_imatrix_calib(
+    p81_mix_rows: Sequence[Mapping[str, Any]],
+    p82_mix_rows: Sequence[Mapping[str, Any]],
+    real_ocr_rows: Sequence[Mapping[str, Any]],
+    forbid_keys: Set[str],
+    out_txt: Path,
+    manifest_json: Path,
+    *,
+    seed: int = BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """
+    Build ~480-sample 4-bucket stratified `llama-imatrix` calibration file:
+      - 30% (~144): LID-filtered P8.1 `C_p12_ocr_gold` + real OCR (HARD assert >= 120!)
+      - 25% (~120): `B_p8_4track_glossary` with glossary prefix
+      - 25% (~120): Balanced `D1_clean_flores_multidir` (DA->ZH / DA->EN / EN->DA)
+      - 20% (~96):  `A_lexicon_bilingual` + `D2_fleurs_aligned_asr`
+    """
+    rng = random.Random(seed)
+    leak_blocked = 0
+
+    def _is_clean(row: Mapping[str, Any]) -> bool:
+        nonlocal leak_blocked
+        for rk in _row_keys(row):
+            if rk in forbid_keys:
+                leak_blocked += 1
+                return False
+        return bool(row.get("prompt")) and bool(row.get("target"))
+
+    # Bucket 1: OCR (~144, >= 120 required)
+    ocr_pool: List[Dict[str, Any]] = []
+    for r in list(p81_mix_rows) + list(real_ocr_rows):
+        if str(r.get("module") or "") != "C_p12_ocr_gold" and r not in real_ocr_rows:
+            continue
+        if not _is_clean(r):
+            continue
+        src_txt = str(r.get("clean_src") or r.get("src") or r.get("prompt") or "")
+        if _looks_danish_text(src_txt):
+            ocr_pool.append(dict(r))
+    rng.shuffle(ocr_pool)
+    b_ocr = ocr_pool[:144]
+    if len(b_ocr) < 120:
+        raise RuntimeError(f"Stratified imatrix OCR bucket too small: {len(b_ocr)} < 120 required!")
+
+    # Bucket 2: Glossary (~120)
+    gl_pool = [
+        dict(r)
+        for r in p82_mix_rows
+        if (str(r.get("module") or "").startswith("B_") or "参考下面的翻译" in str(r.get("prompt") or ""))
+        and _is_clean(r)
+    ]
+    rng.shuffle(gl_pool)
+    b_gl = gl_pool[:120]
+
+    # Bucket 3: Balanced D1 FLORES (~120 across 3 target directions)
+    d1_by_lang: Dict[str, List[Dict[str, Any]]] = {"中文": [], "英语": [], "丹麦语": []}
+    for r in p82_mix_rows:
+        if str(r.get("module") or "").startswith("D1_") and _is_clean(r):
+            tl = str(r.get("target_lang") or "中文")
+            d1_by_lang.setdefault(tl, []).append(dict(r))
+    b_d1: List[Dict[str, Any]] = []
+    for tl in ("中文", "英语", "丹麦语"):
+        pool = d1_by_lang.get(tl, [])
+        rng.shuffle(pool)
+        b_d1.extend(pool[:40])
+    if len(b_d1) < 120:
+        rem = [dict(r) for r in p82_mix_rows if str(r.get("module") or "").startswith("D1_") and _is_clean(r)]
+        rng.shuffle(rem)
+        seen_p = {x["prompt"] for x in b_d1}
+        for x in rem:
+            if x["prompt"] not in seen_p:
+                b_d1.append(x)
+                seen_p.add(x["prompt"])
+            if len(b_d1) >= 120:
+                break
+
+    # Bucket 4: A_lexicon + D2_asr (~96)
+    a_pool = [dict(r) for r in p82_mix_rows if str(r.get("module") or "").startswith("A_") and _is_clean(r)]
+    d2_pool = [dict(r) for r in p82_mix_rows if str(r.get("module") or "").startswith("D2_") and _is_clean(r)]
+    rng.shuffle(a_pool)
+    rng.shuffle(d2_pool)
+    b_ad2 = a_pool[:56] + d2_pool[:40]
+
+    all_calib = b_ocr + b_gl + b_d1 + b_ad2
+    rng.shuffle(all_calib)
+
+    lines = [
+        f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{r['prompt']}<｜hy_Assistant｜>{r['target']}<｜hy_place▁holder▁no▁2｜>"
+        for r in all_calib
+    ]
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    est_tokens = sum(max(1, len(ln) // 3) for ln in lines)
+    manifest = {
+        "total_samples": len(all_calib),
+        "estimated_tokens": est_tokens,
+        "leak_hits_blocked": leak_blocked,
+        "bucket_counts": {
+            "ocr": len(b_ocr),
+            "glossary": len(b_gl),
+            "d1_flores_multidir": len(b_d1),
+            "a_lexicon_plus_d2_asr": len(b_ad2),
+        },
+        "txt_path": str(out_txt),
+        "txt_sha256": compute_file_sha256(out_txt),
+    }
+    manifest_json.parent.mkdir(parents=True, exist_ok=True)
+    manifest_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return manifest
