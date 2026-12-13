@@ -1200,6 +1200,15 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     h160_prompts = [c["prompt"] for c in clean_holdout]
 
     suites = _prepare_eval_suites(p82, nvme, save_dir)
+    self_check = p18c.run_rule_and_glossary_self_check(
+        suites, p82.validate_danish_rules, gl_items, mtf.score_glossary_track
+    )
+    self_check_local = work_dir / "p18_verifier_self_check.json"
+    _atomic_write_json(self_check_local, self_check)
+    _atomic_copy_to_drive(self_check_local, save_dir / "p18_verifier_self_check.json")
+    if not self_check["ok"]:
+        raise RuntimeError("[VERIFIER SELF-CHECK FAILED] " + "; ".join(self_check["failures"]))
+
     jni_exe = _build_jni_batch_eval_bin(args.repo_dir, work_dir)
     _, bin_dir, _ = p82.resolve_llama_cpp_toolchain(work_dir)
 
@@ -1252,6 +1261,27 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     mx_scores: Dict[str, Dict[str, List[float]]] = {t: {} for t in tags}
     scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
     try:
+        ordering_res: Dict[str, Any] = {}
+        ordering_failures: List[str] = []
+        for sn in p18c.VERIFIER_PRIMARY_SUITES:
+            sd = suites[sn]
+            mx_ref = scorer.score_batch(list(zip(sd["clean_srcs"], sd["refs"], sd["refs"])))
+            mx_copy = scorer.score_batch(list(zip(sd["clean_srcs"], sd["clean_srcs"], sd["refs"])))
+            mx_trunc = scorer.score_batch(
+                list(zip(sd["clean_srcs"], [p18c.truncate_half(r) for r in sd["refs"]], sd["refs"]))
+            )
+            ord_s = p18c.evaluate_metricx_ordering(mx_ref, mx_copy, mx_trunc)
+            ordering_res[sn] = ord_s
+            if not ord_s["ok"]:
+                ordering_failures.append(
+                    f"{sn}(copy={ord_s['copy_order_rate']}, trunc={ord_s['trunc_order_rate']})"
+                )
+        self_check["metricx_ordering"] = ordering_res
+        _atomic_write_json(self_check_local, self_check)
+        _atomic_copy_to_drive(self_check_local, save_dir / "p18_verifier_self_check.json")
+        if ordering_failures:
+            raise RuntimeError("[METRICX ORDERING SELF-CHECK FAILED] " + "; ".join(ordering_failures))
+
         for t in tags:
             for sn, sd in suites.items():
                 mx_scores[t][sn] = scorer.score_batch(list(zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])))
@@ -1288,13 +1318,23 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             [clean_holdout[i]["target"] for i in noleak_idx],
             chrf_fn=p82.compute_chrf_pp,
         )
-        r_flags = [p82.validate_danish_rules(cs, h, tl) for cs, h, tl in zip(suites["p16_wild_real_150"]["clean_srcs"], blk["suites"]["p16_wild_real_150"], suites["p16_wild_real_150"]["tlangs"])]
+        wild_sd = suites["p16_wild_real_150"]
+        wild_hyps = blk["suites"]["p16_wild_real_150"]
+        r_flags = [
+            p18c.p18_rule_pass(p82.validate_danish_rules, cs, h, tl)
+            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
+        ]
+        r_flags_legacy = [
+            p82.validate_danish_rules(cs, h, tl)
+            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
+        ]
         metrics = {
             "clean_pure_mx": round(float(np.mean(mx_scores[tag]["clean_pure"])), 4),
             "p11_aligned_mx": round(float(np.mean(mx_scores[tag]["p11_aligned"])), 4),
             "p11_aligned_clean_src_mx": round(float(np.mean(mx_scores[tag]["p11_aligned_clean_src"])), 4),
             "p16_wild_real_150_mx": round(float(np.mean(mx_scores[tag]["p16_wild_real_150"])), 4),
             "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
+            "p16_wild_real_150_rule_pass_rate_legacy": round(sum(1 for f in r_flags_legacy if f) / max(1, len(r_flags_legacy)), 4),
             "holdout_noleak_chrf": float(h160_sc["NOLEAK_BLIND"]["chrf_pp"]),
             "glossary_strict_rate": float(gl_res["strict_rate"]),
             "glossary_strict_hits": int(gl_res["strict_hits"]),
@@ -1513,12 +1553,22 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
         h_sc = p82.score_p8_holdout_160(clean_holdout, gguf_hyps[cm]["holdout_160"], cm, p8_seen_keys=seen_keys)
         gl_res = mtf.score_glossary_track(gl_items, [p for c, p in zip(clean_holdout, gguf_hyps[cm]["holdout_160"]) if c.get("track") == "glossary"], gate_threshold=p18c.GLOSSARY_LENIENT_GATE)
         mtf.dump_per_item_jsonl(gl_res, str(save_dir / "p18_eval_preds" / f"glossary_per_item_{cm}.jsonl"))
-        r_flags = [p82.validate_danish_rules(cs, h, tl) for cs, h, tl in zip(suites["p16_wild_real_150"]["clean_srcs"], gguf_hyps[cm]["suites"]["p16_wild_real_150"], suites["p16_wild_real_150"]["tlangs"])]
+        wild_sd_4b = suites["p16_wild_real_150"]
+        wild_hyps_4b = gguf_hyps[cm]["suites"]["p16_wild_real_150"]
+        r_flags = [
+            p18c.p18_rule_pass(p82.validate_danish_rules, cs, h, tl)
+            for cs, h, tl in zip(wild_sd_4b["clean_srcs"], wild_hyps_4b, wild_sd_4b["tlangs"])
+        ]
+        r_flags_legacy = [
+            p82.validate_danish_rules(cs, h, tl)
+            for cs, h, tl in zip(wild_sd_4b["clean_srcs"], wild_hyps_4b, wild_sd_4b["tlangs"])
+        ]
         metrics = {
             "clean_pure_mx": round(float(np.mean(mx_4b[cm]["clean_pure"])), 4),
             "p11_aligned_mx": round(float(np.mean(mx_4b[cm]["p11_aligned"])), 4),
             "p16_wild_real_150_mx": round(float(np.mean(mx_4b[cm]["p16_wild_real_150"])), 4),
             "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
+            "p16_wild_real_150_rule_pass_rate_legacy": round(sum(1 for f in r_flags_legacy if f) / max(1, len(r_flags_legacy)), 4),
             "holdout_noleak_chrf": float(h_sc["NOLEAK_BLIND"]["chrf_pp"]),
             "glossary_strict_rate": float(gl_res["strict_rate"]),
             "glossary_strict_hits": int(gl_res["strict_hits"]),

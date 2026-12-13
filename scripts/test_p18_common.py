@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -406,6 +407,106 @@ class P18CommonTests(unittest.TestCase):
             # Assert <120 OCR rows raises RuntimeError
             with self.assertRaises(RuntimeError):
                 p18.build_p18_imatrix_calib(p81_rows[:50], p82_rows, [], forbid, out_txt, man_json)
+
+    def test_target_script_ok_and_en_copy(self) -> None:
+        legacy_validate = lambda _s, h, t: (
+            bool(re.search(r"[\u4e00-\u9fff0-9]", h))
+            if t == "中文"
+            else (bool(re.search(r"[a-zA-Z]", h)) if t == "英语" else bool(str(h or "").strip()))
+        )
+        da_num_src = "Bedst før 12.05.2027, opbevares tørt"
+        self.assertTrue(legacy_validate(da_num_src, da_num_src, "中文"))
+        self.assertFalse(p18.p18_rule_pass(legacy_validate, da_num_src, da_num_src, "中文"))
+        self.assertTrue(
+            p18.p18_rule_pass(legacy_validate, da_num_src, "最佳食用期至2027年5月12日，请干燥保存", "中文")
+        )
+        self.assertFalse(p18.p18_rule_pass(legacy_validate, "今天天气不错", "今天天气不错", "丹麦语"))
+
+        long_da = "Dette er en lang dansk meddelelse om åbningstider i butikken."
+        self.assertFalse(p18.p18_rule_pass(legacy_validate, long_da, long_da, "英语"))
+        self.assertTrue(p18.p18_rule_pass(legacy_validate, "Coca-Cola Zero", "Coca-Cola Zero", "英语"))
+
+    def test_rule_and_glossary_self_check(self) -> None:
+        import p17_mt_eval_fixes as mtf
+
+        legacy_validate = lambda _s, h, t: (
+            bool(str(h or "").strip())
+            and (
+                bool(re.search(r"[\u4e00-\u9fff0-9]", h))
+                if t == "中文"
+                else (bool(re.search(r"[a-zA-Z]", h)) if t == "英语" else True)
+            )
+        )
+        mini_suite = {
+            "clean_srcs": [
+                "Bedst før 12.05.2027, opbevares tørt",
+                "Dette er en lang dansk meddelelse om åbningstider i butikken.",
+                "今天天气很好，我们去图书馆。",
+            ],
+            "refs": [
+                "最佳食用期至2027年5月12日，请干燥保存",
+                "This is a long Danish notice about opening hours in the store.",
+                "Det er godt vejr i dag, vi går på biblioteket.",
+            ],
+            "tlangs": ["中文", "英语", "丹麦语"],
+        }
+        suites = {sn: mini_suite for sn in p18.VERIFIER_PRIMARY_SUITES}
+        gl_items = [
+            {
+                "id": "g1",
+                "track": "glossary",
+                "src": "Hvorfor er det sådan?",
+                "must_contain": ["因此"],
+                "target": "因此就是这样。",
+                "glossary": [["hvorfor", "因此"]],
+            },
+            {
+                "id": "g2",
+                "track": "glossary",
+                "src": "Toget er forsinket.",
+                "must_contain": ["晚点"],
+                "target": "列车晚点了。",
+                "glossary": [["forsinke", "晚点"]],
+            },
+        ]
+        res = p18.run_rule_and_glossary_self_check(suites, legacy_validate, gl_items, mtf.score_glossary_track)
+        self.assertTrue(res["ok"], msg=f"Unexpected failures: {res['failures']}")
+        self.assertEqual(res["glossary"]["gold_strict_hits"], 2)
+        self.assertEqual(res["glossary"]["gold_lenient_hits"], 2)
+        self.assertEqual(res["glossary"]["neg_strict_hits"], 0)
+        self.assertEqual(res["glossary"]["neg_lenient_hits"], 0)
+        self.assertGreaterEqual(res["glossary"]["synonym_probe_count"], 1)
+        self.assertEqual(res["glossary"]["synonym_strict_hits"], 0)
+        self.assertEqual(res["glossary"]["synonym_lenient_hits"], res["glossary"]["synonym_probe_count"])
+        self.assertGreater(res["suites"]["clean_pure"]["legacy_copy_pass_rate"], 0.0)
+
+        bad_suites = {
+            sn: {
+                "clean_srcs": mini_suite["clean_srcs"],
+                "refs": ["", "", ""],
+                "tlangs": mini_suite["tlangs"],
+            }
+            for sn in p18.VERIFIER_PRIMARY_SUITES
+        }
+        res_bad = p18.run_rule_and_glossary_self_check(bad_suites, lambda *_a: True, gl_items, mtf.score_glossary_track)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(len(res_bad["failures"]) > 0)
+
+    def test_evaluate_metricx_ordering(self) -> None:
+        mx_ref = [1.0] * 20
+        mx_copy = [4.0] * 20
+        mx_trunc = [2.5] * 20
+        ok_res = p18.evaluate_metricx_ordering(mx_ref, mx_copy, mx_trunc)
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["copy_order_rate"], 1.0)
+        self.assertEqual(ok_res["trunc_order_rate"], 1.0)
+
+        low_copy = [1.8] * 20
+        bad_res = p18.evaluate_metricx_ordering(mx_ref, low_copy, mx_trunc)
+        self.assertFalse(bad_res["ok"])
+
+        with self.assertRaises(ValueError):
+            p18.evaluate_metricx_ordering([1.0, 2.0], [3.0], [2.0, 3.0])
 
 
 if __name__ == "__main__":

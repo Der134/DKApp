@@ -98,6 +98,22 @@ _ALL_SECTION_CODES = _DANISH_SECTION_CODES | _FOREIGN_SECTION_CODES
 _SECTION_LINE_RE = re.compile(r"^\s*((?:[A-Z]{2})(?:[\s/]+[A-Z]{2})*)(?:[\s:]+(.*))?$")
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-zÆØÅæøåÄÖÜäöüß]")
+EN_COPY_JACCARD_MAX = 0.80
+EN_COPY_MIN_SRC_CHARS = 30
+VERIFIER_GOLD_RULE_PASS_MIN = 0.98
+VERIFIER_COPY_FAIL_MIN = 0.95
+VERIFIER_MX_COPY_MARGIN = 1.0
+VERIFIER_MX_COPY_ORDER_MIN = 0.95
+VERIFIER_MX_TRUNC_ORDER_MIN = 0.90
+VERIFIER_PRIMARY_SUITES: Tuple[str, ...] = (
+    "clean_pure",
+    "p11_aligned",
+    "p11_aligned_clean_src",
+    "p16_wild_real_150",
+)
+
 
 # ---------------------------------------------------------------------------
 # Checksum & Integrity Helpers
@@ -768,3 +784,196 @@ def build_p18_imatrix_calib(
     manifest_json.parent.mkdir(parents=True, exist_ok=True)
     manifest_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# Verifier Self-Check & Hardened Script/Copy Rule Gate
+# ---------------------------------------------------------------------------
+
+def target_script_ok(src: str, hyp: str, target_lang: str) -> bool:
+    """Reject source-language copies across CJK/Latin script boundaries."""
+    hyp_s = str(hyp or "")
+    cjk = len(_CJK_RE.findall(hyp_s))
+    lat = len(_LATIN_RE.findall(hyp_s))
+    if target_lang == "中文":
+        src_lat = len(_LATIN_RE.findall(str(src or "")))
+        if src_lat >= 6:
+            return cjk >= 2 and (cjk / float(max(1, cjk + lat))) >= 0.25
+        return True
+    if target_lang in ("英语", "丹麦语"):
+        return lat >= 2 and (cjk / float(max(1, cjk + lat))) <= 0.10
+    return True
+
+
+def is_en_source_copy(src: str, hyp: str, target_lang: str) -> bool:
+    """Detect long Danish->English outputs that copy the Danish source nearly verbatim."""
+    if target_lang != "英语":
+        return False
+    s = str(src or "").strip()
+    if len(s) < EN_COPY_MIN_SRC_CHARS:
+        return False
+    return char_5gram_jaccard(s, str(hyp or "")) >= EN_COPY_JACCARD_MAX
+
+
+def p18_rule_pass(
+    validate_fn: Callable[[str, str, str], bool],
+    src: str,
+    hyp: str,
+    tl: str,
+) -> bool:
+    """Hardened rule gate wrapping legacy `validate_danish_rules` with script and copy checks."""
+    return (
+        bool(validate_fn(src, hyp, tl))
+        and target_script_ok(src, hyp, tl)
+        and not is_en_source_copy(src, hyp, tl)
+    )
+
+
+def truncate_half(text: str) -> str:
+    """Return the first half of trimmed text for truncated-translation MetricX probes."""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    return t[: max(1, len(t) // 2)]
+
+
+def run_rule_and_glossary_self_check(
+    suites: Mapping[str, Mapping[str, Any]],
+    validate_fn: Callable[[str, str, str], bool],
+    gl_items: Sequence[Mapping[str, Any]],
+    score_glossary_fn: Callable[..., Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Validate rule and glossary verifiers before any model generation:
+      - Gold references must pass >= VERIFIER_GOLD_RULE_PASS_MIN.
+      - Empty predictions must fail 100%, source-copy predictions >= VERIFIER_COPY_FAIL_MIN.
+      - Glossary gold targets hit 100%; term-stripped negatives hit 0%; frozen synonym probes pass lenient & fail strict.
+    """
+    failures: List[str] = []
+    suite_stats: Dict[str, Dict[str, Any]] = {}
+
+    for sn in VERIFIER_PRIMARY_SUITES:
+        if sn not in suites:
+            failures.append(f"suite[{sn}]: missing primary suite")
+            continue
+        sd = suites[sn]
+        srcs = list(sd.get("clean_srcs") or ())
+        refs = list(sd.get("refs") or ())
+        tls = list(sd.get("tlangs") or ())
+        n = len(srcs)
+        if n == 0 or len(refs) != n or len(tls) != n:
+            failures.append(f"suite[{sn}]: invalid size n={n}, refs={len(refs)}, tlangs={len(tls)}")
+            continue
+
+        gold_pass = sum(1 for cs, rf, tl in zip(srcs, refs, tls) if p18_rule_pass(validate_fn, cs, rf, tl))
+        empty_fail = sum(1 for cs, tl in zip(srcs, tls) if not p18_rule_pass(validate_fn, cs, "", tl))
+        copy_fail = sum(1 for cs, tl in zip(srcs, tls) if not p18_rule_pass(validate_fn, cs, cs, tl))
+        legacy_copy_pass = sum(1 for cs, tl in zip(srcs, tls) if bool(validate_fn(cs, cs, tl)))
+
+        gold_rate = gold_pass / float(n)
+        empty_rate = empty_fail / float(n)
+        copy_rate = copy_fail / float(n)
+        legacy_copy_rate = legacy_copy_pass / float(n)
+
+        suite_stats[sn] = {
+            "n": n,
+            "gold_pass_rate": round(gold_rate, 4),
+            "empty_fail_rate": round(empty_rate, 4),
+            "copy_fail_rate": round(copy_rate, 4),
+            "legacy_copy_pass_rate": round(legacy_copy_rate, 4),
+        }
+        if gold_rate < VERIFIER_GOLD_RULE_PASS_MIN:
+            failures.append(f"suite[{sn}]: gold_pass_rate={gold_rate:.4f} < {VERIFIER_GOLD_RULE_PASS_MIN}")
+        if empty_rate < 1.0:
+            failures.append(f"suite[{sn}]: empty_fail_rate={empty_rate:.4f} < 1.0")
+        if copy_rate < VERIFIER_COPY_FAIL_MIN:
+            failures.append(f"suite[{sn}]: copy_fail_rate={copy_rate:.4f} < {VERIFIER_COPY_FAIL_MIN}")
+
+    n_gl = len(gl_items)
+    glossary_stats: Dict[str, Any] = {"n": n_gl}
+    if n_gl == 0:
+        failures.append("glossary: empty gl_items")
+    else:
+        targets = [str(it.get("target") or "") for it in gl_items]
+        gold_res = score_glossary_fn(gl_items, targets, gate_threshold=GLOSSARY_LENIENT_GATE)
+        gold_strict = int(gold_res["strict_hits"])
+        gold_lenient = int(gold_res["lenient_hits"])
+        glossary_stats["gold_strict_hits"] = gold_strict
+        glossary_stats["gold_lenient_hits"] = gold_lenient
+        if gold_strict != n_gl or gold_lenient != n_gl:
+            failures.append(f"glossary: gold hits strict={gold_strict}/{n_gl}, lenient={gold_lenient}/{n_gl}")
+
+        stripped_targets: List[str] = []
+        for it in gl_items:
+            t = str(it.get("target") or "")
+            for term in (it.get("must_contain") or ()):
+                t = t.replace(str(term), "")
+            stripped_targets.append(t)
+        neg_res = score_glossary_fn(gl_items, stripped_targets, gate_threshold=GLOSSARY_LENIENT_GATE)
+        neg_strict = int(neg_res["strict_hits"])
+        neg_lenient = int(neg_res["lenient_hits"])
+        glossary_stats["neg_strict_hits"] = neg_strict
+        glossary_stats["neg_lenient_hits"] = neg_lenient
+        if neg_strict != 0 or neg_lenient != 0:
+            failures.append(f"glossary: negative hits strict={neg_strict}, lenient={neg_lenient} (expected 0/0)")
+
+        syn_items: List[Mapping[str, Any]] = []
+        syn_preds: List[str] = []
+        for it in gl_items:
+            t = str(it.get("target") or "")
+            for mc in (it.get("must_contain") or ()):
+                mc_s = str(mc)
+                alts = [v for v in FROZEN_LENIENT_SYNONYMS.get(mc_s, ()) if v != mc_s]
+                if alts and mc_s in t:
+                    syn_items.append(it)
+                    syn_preds.append(t.replace(mc_s, alts[0]))
+                    break
+        glossary_stats["synonym_probe_count"] = len(syn_items)
+        if syn_items:
+            syn_res = score_glossary_fn(syn_items, syn_preds, gate_threshold=GLOSSARY_LENIENT_GATE)
+            syn_strict = int(syn_res["strict_hits"])
+            syn_lenient = int(syn_res["lenient_hits"])
+            glossary_stats["synonym_strict_hits"] = syn_strict
+            glossary_stats["synonym_lenient_hits"] = syn_lenient
+            if syn_strict != 0 or syn_lenient != len(syn_items):
+                failures.append(
+                    f"glossary: synonym probe strict={syn_strict}/0, lenient={syn_lenient}/{len(syn_items)}"
+                )
+
+    return {
+        "suites": suite_stats,
+        "glossary": glossary_stats,
+        "failures": failures,
+        "ok": len(failures) == 0,
+    }
+
+
+def evaluate_metricx_ordering(
+    mx_ref: Sequence[float],
+    mx_copy: Sequence[float],
+    mx_trunc: Sequence[float],
+) -> Dict[str, Any]:
+    """Verify MetricX-24 scores degrade on source-copy and half-truncated probes vs gold references."""
+    n = len(mx_ref)
+    if n == 0 or len(mx_copy) != n or len(mx_trunc) != n:
+        raise ValueError(
+            f"MetricX ordering inputs must be non-empty and equal length: ref={n}, copy={len(mx_copy)}, trunc={len(mx_trunc)}"
+        )
+    ref_arr = [float(x) for x in mx_ref]
+    copy_arr = [float(x) for x in mx_copy]
+    trunc_arr = [float(x) for x in mx_trunc]
+    copy_order_rate = sum(1 for c, r in zip(copy_arr, ref_arr) if c > r + VERIFIER_MX_COPY_MARGIN) / float(n)
+    trunc_order_rate = sum(1 for t, r in zip(trunc_arr, ref_arr) if t > r) / float(n)
+    ok = (
+        copy_order_rate >= VERIFIER_MX_COPY_ORDER_MIN
+        and trunc_order_rate >= VERIFIER_MX_TRUNC_ORDER_MIN
+    )
+    return {
+        "n": n,
+        "copy_order_rate": round(copy_order_rate, 4),
+        "trunc_order_rate": round(trunc_order_rate, 4),
+        "mean_mx_ref": round(sum(ref_arr) / float(n), 4),
+        "mean_mx_copy": round(sum(copy_arr) / float(n), 4),
+        "mean_mx_trunc": round(sum(trunc_arr) / float(n), 4),
+        "ok": bool(ok),
+    }
