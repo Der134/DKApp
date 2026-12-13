@@ -126,7 +126,13 @@ class P18CommonTests(unittest.TestCase):
         self.assertFalse(p18.detect_comet_metricx_direction_conflict(-0.005, -0.001))
 
     def test_evaluate_alpha_gates_uses_lenient_glossary_and_tiebreaker(self) -> None:
-        def _make_metrics(mx_clean: float, mx_wild: float, strict_r: float, lenient_r: float) -> Dict[str, Any]:
+        def _make_metrics(
+            mx_clean: float,
+            mx_wild: float,
+            strict_r: float,
+            lenient_r: float,
+            strict_hits: int = 36,
+        ) -> Dict[str, Any]:
             return {
                 "clean_pure_mx": mx_clean,
                 "p11_aligned_mx": 2.1,
@@ -134,6 +140,7 @@ class P18CommonTests(unittest.TestCase):
                 "p16_wild_real_150_rule_pass_rate": 0.98,
                 "holdout_noleak_chrf": 52.0,
                 "glossary_strict_rate": strict_r,
+                "glossary_strict_hits": strict_hits,
                 "glossary_lenient_rate": lenient_r,
                 "zero_chatter_pct": 100.0,
             }
@@ -149,12 +156,32 @@ class P18CommonTests(unittest.TestCase):
             "p16_wild_real_150": {"mean_delta": -0.35, "ci95_hi": -0.10},
         }
 
-        # Strict is 0.90 (<0.95), lenient is 0.95 (>=0.95) -> MUST PASS under Revision #3!
-        g_pass = p18.evaluate_alpha_gates(_make_metrics(1.40, 1.80, 0.90, 0.95), boot_p82_ok, boot_p8_ok)
+        # Lenient = 0.95 and strict_hits = p82 - 1 (35 vs 36) -> MUST PASS
+        g_pass = p18.evaluate_alpha_gates(
+            _make_metrics(1.40, 1.80, 0.875, 0.95, strict_hits=35),
+            boot_p82_ok,
+            boot_p8_ok,
+            p82_strict_hits=36,
+        )
         self.assertTrue(g_pass["all_pass"])
 
-        # Lenient 0.925 -> MUST FAIL
-        g_fail = p18.evaluate_alpha_gates(_make_metrics(1.40, 1.80, 0.90, 0.925), boot_p82_ok, boot_p8_ok)
+        # Lenient = 0.95 but strict_hits = p82 - 2 (34 vs 36) -> holdout_160_ok MUST FAIL
+        g_drop2 = p18.evaluate_alpha_gates(
+            _make_metrics(1.40, 1.80, 0.85, 0.95, strict_hits=34),
+            boot_p82_ok,
+            boot_p8_ok,
+            p82_strict_hits=36,
+        )
+        self.assertFalse(g_drop2["all_pass"])
+        self.assertFalse(g_drop2["checks"]["holdout_160_ok"])
+
+        # Lenient = 0.925 even with strict_hits equal to p82 (36 vs 36) -> MUST FAIL
+        g_fail = p18.evaluate_alpha_gates(
+            _make_metrics(1.40, 1.80, 0.90, 0.925, strict_hits=36),
+            boot_p82_ok,
+            boot_p8_ok,
+            p82_strict_hits=36,
+        )
         self.assertFalse(g_fail["all_pass"])
         self.assertFalse(g_fail["checks"]["holdout_160_ok"])
 
@@ -168,6 +195,40 @@ class P18CommonTests(unittest.TestCase):
         # Non-tie: wild MX diff >= 0.03 -> pick lowest wild MX
         res_map["0.50"]["metrics"]["p16_wild_real_150_mx"] = 1.78
         self.assertEqual(p18.select_winning_alpha(res_map), "0.50")
+
+    def test_frozen_lenient_synonyms_match_p17(self) -> None:
+        import p17_mt_eval_fixes as mtf
+
+        p17_path = Path(SCRIPT_DIR) / "p17_mt_eval_fixes.py"
+        self.assertEqual(mtf.DEFAULT_LENIENT_SYNONYMS, p18.FROZEN_LENIENT_SYNONYMS)
+        self.assertEqual(p18.compute_file_sha256(p17_path), p18.P17_MT_EVAL_FIXES_SHA256)
+
+    def test_pareto_report_md_never_recommends_finetune(self) -> None:
+        all_gates = ("clean_pure_ok", "p11_aligned_ok", "p16_wild_real_150_ok", "holdout_160_ok")
+        alpha_results: Dict[str, Any] = {}
+        for i, a in enumerate(p18.ALPHA_GRID):
+            tag = f"alpha_{a:.2f}"
+            checks = {g: (i % 4 != gi) for gi, g in enumerate(all_gates)}
+            checks[all_gates[i % 4]] = False
+            alpha_results[tag] = {
+                "metrics": {
+                    "clean_pure_mx": 1.40 + 0.01 * i,
+                    "p11_aligned_mx": 2.10 + 0.01 * i,
+                    "p16_wild_real_150_mx": 1.80 - 0.01 * i,
+                    "glossary_lenient_rate": 0.925,
+                    "glossary_strict_rate": 0.85,
+                    "glossary_strict_hits": 34,
+                },
+                "gates": {"checks": checks, "all_pass": False},
+            }
+        md = p18.build_pareto_report_md(alpha_results, p18.P8_LEAK_ANNOTATION)
+        low = md.lower()
+        self.assertNotIn("p8.3", low)
+        self.assertNotIn("fine-tun", low)
+        self.assertNotIn("微调", md)
+        for gate_name in all_gates:
+            self.assertIn(gate_name, md)
+        self.assertIn("glossary_per_item_alpha_0.00.jsonl", md)
 
     def test_evaluate_quant_loss_and_three_tier_promotion(self) -> None:
         bf16_mx = {

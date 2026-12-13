@@ -182,8 +182,15 @@ def _import_repo_and_readonly_p82(repo_dir: str, p82_dir: Path) -> Tuple[Any, An
     import p16_prepare_ocr_dataset as p16_prep
     import dkapp_p8_2_g4_surgical as p82
 
+    mtf_reloaded = importlib.reload(mtf)
+    p18c.verify_file_sha256(Path(scripts_dir) / "p17_mt_eval_fixes.py", p18c.P17_MT_EVAL_FIXES_SHA256)
+    if dict(mtf_reloaded.DEFAULT_LENIENT_SYNONYMS) != p18c.FROZEN_LENIENT_SYNONYMS:
+        raise RuntimeError(
+            "p17_mt_eval_fixes.DEFAULT_LENIENT_SYNONYMS diverged from p18_common.FROZEN_LENIENT_SYNONYMS!"
+        )
+
     return (
-        importlib.reload(mtf),
+        mtf_reloaded,
         importlib.reload(p16),
         importlib.reload(p16_prep),
         importlib.reload(p82),
@@ -1257,6 +1264,12 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     alpha_results: Dict[str, Any] = {}
     base82 = "alpha_0.00"
     base8 = "p8_q8_jni"
+    p82_gl_res = mtf.score_glossary_track(
+        gl_items,
+        [p for c, p in zip(clean_holdout, all_hyps[base82]["holdout_160"]) if c.get("track") == "glossary"],
+        gate_threshold=p18c.GLOSSARY_LENIENT_GATE,
+    )
+    p82_strict_hits = int(p82_gl_res["strict_hits"])
     for a in p18c.ALPHA_GRID:
         tag = f"alpha_{a:.2f}"
         blk = all_hyps[tag]
@@ -1284,6 +1297,7 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
             "holdout_noleak_chrf": float(h160_sc["NOLEAK_BLIND"]["chrf_pp"]),
             "glossary_strict_rate": float(gl_res["strict_rate"]),
+            "glossary_strict_hits": int(gl_res["strict_hits"]),
             "glossary_lenient_rate": float(gl_res["lenient_rate"]),
             "zero_chatter_pct": float(h160_sc["ALL_160"]["zero_chatter_pct"]),
             "comet_clean_pure": round(float(np.mean(comet_scores[tag]["clean_pure"])), 5),
@@ -1299,7 +1313,7 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             "clean_pure": p18c.paired_bootstrap_ci(mx_scores[tag]["clean_pure"], mx_scores[base8]["clean_pure"]),
             "p16_wild_real_150": p18c.paired_bootstrap_ci(mx_scores[tag]["p16_wild_real_150"], mx_scores[base8]["p16_wild_real_150"]),
         }
-        gates = p18c.evaluate_alpha_gates(metrics, boot82, boot8)
+        gates = p18c.evaluate_alpha_gates(metrics, boot82, boot8, p82_strict_hits=p82_strict_hits)
         alpha_results[tag] = {"metrics": metrics, "boot_vs_p82": boot82, "boot_vs_p8": boot8, "gates": gates, "holdout_160": h160_sc}
 
     winner = p18c.select_winning_alpha(alpha_results)
@@ -1316,24 +1330,8 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     _atomic_copy_to_drive(work_dir / "p18_phase4a_report.json", save_dir / "p18_phase4a_report.json")
 
     if winner is None:
-        pareto_md = [
-            "# DKApp P18 Phase 4a Pareto Report (Circuit Breaker Triggered)",
-            "",
-            f"- Note: {p18c.P8_LEAK_ANNOTATION}",
-            "- Status: 0/7 alphas passed all 4 gates. GGUF export skipped.",
-            "",
-            "| Candidate | clean_pure MX | p11_aligned MX | p16_wild_real_150 MX | Glossary Lenient | Glossary Strict | Failed Checks |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
-        ]
-        for tag_k, blk_v in alpha_results.items():
-            m = blk_v["metrics"]
-            failed = [ck for ck, ok in blk_v["gates"]["checks"].items() if not ok]
-            pareto_md.append(
-                f"| `{tag_k}` | {m['clean_pure_mx']:.4f} | {m['p11_aligned_mx']:.4f} | "
-                f"{m['p16_wild_real_150_mx']:.4f} | {m['glossary_lenient_rate']*100:.1f}% | "
-                f"{m['glossary_strict_rate']*100:.1f}% | {', '.join(failed)} |"
-            )
-        _atomic_write_bytes(work_dir / "p18_phase4a_pareto_report.md", ("\n".join(pareto_md) + "\n").encode("utf-8"))
+        pareto_txt = p18c.build_pareto_report_md(alpha_results, p18c.P8_LEAK_ANNOTATION)
+        _atomic_write_bytes(work_dir / "p18_phase4a_pareto_report.md", pareto_txt.encode("utf-8"))
         _atomic_copy_to_drive(work_dir / "p18_phase4a_pareto_report.md", save_dir / "p18_phase4a_pareto_report.md")
         _log("[CIRCUIT BREAKER] 0/7 alphas passed all 4 gates; halting before GGUF export.")
         return None
@@ -1502,6 +1500,13 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
         if p82.norm_key(c.get("src", "")) not in seen_keys and not (c.get("track") == "glossary" and len(c.get("glossary") or []) == 1)
     ]
 
+    p82_gl_4b = mtf.score_glossary_track(
+        gl_items,
+        [p for c, p in zip(clean_holdout, bf16_hyps["alpha_0.00"]["holdout_160"]) if c.get("track") == "glossary"],
+        gate_threshold=p18c.GLOSSARY_LENIENT_GATE,
+    )
+    p82_strict_hits_4b = int(p82_gl_4b["strict_hits"])
+
     for tier in all_export_tiers:
         cm = f"cand_{tier}"
         pm = f"p8_{tier}" if tier in p18c.EXPORT_PROMOTION_TIERS else "p8_IQ4_XS"
@@ -1516,6 +1521,7 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
             "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
             "holdout_noleak_chrf": float(h_sc["NOLEAK_BLIND"]["chrf_pp"]),
             "glossary_strict_rate": float(gl_res["strict_rate"]),
+            "glossary_strict_hits": int(gl_res["strict_hits"]),
             "glossary_lenient_rate": float(gl_res["lenient_rate"]),
             "zero_chatter_pct": float(h_sc["ALL_160"]["zero_chatter_pct"]),
             "comet_clean_pure": round(float(np.mean(comet_4b[cm]["clean_pure"])), 5),
@@ -1537,7 +1543,7 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
             "p16_wild_real_150": p18c.paired_bootstrap_ci(mx_4b[cm]["p16_wild_real_150"], mx_4b[pm]["p16_wild_real_150"]),
         }
         if tier in p18c.EXPORT_PROMOTION_TIERS:
-            gates = p18c.evaluate_alpha_gates(metrics, boot82, boot8)
+            gates = p18c.evaluate_alpha_gates(metrics, boot82, boot8, p82_strict_hits=p82_strict_hits_4b)
             qloss = p18c.evaluate_quant_loss(tier, mx_4b[cm], bf16_mx_ref, gl_res["strict_hits"], bf16_gl["strict_hits"])
             tier_pass = bool(gates["all_pass"] and qloss["quant_loss_ok"])
         else:

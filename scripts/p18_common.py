@@ -61,7 +61,19 @@ ALPHA_GRID: Tuple[float, ...] = (0.00, 0.25, 0.35, 0.50, 0.65, 0.75, 1.00)
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 20261218
 
+P17_MT_EVAL_FIXES_SHA256 = "8b2535d97e86df10b62b0e9aece99dd78d4b521f8378a74ea5bc9a665eea69ee"
+
+FROZEN_LENIENT_SYNONYMS: Dict[str, List[str]] = {
+    "一点儿也不": ["一点儿也不", "一点也不"],
+    "切腹自杀": ["切腹自杀", "切腹"],
+    "因此": ["因此", "所以"],
+    "强迫性思维": ["强迫性思维", "强迫思维", "强迫观念"],
+    "通用语": ["通用语", "通用语言"],
+    "否认": ["否认"],
+}
+
 GLOSSARY_LENIENT_GATE = 0.95
+MAX_STRICT_GLOSSARY_DROP_VS_P82 = 1
 MAX_STRICT_GLOSSARY_DROP_VS_BF16 = 1
 
 QUANT_LOSS_THRESHOLDS: Dict[str, Dict[str, float]] = {
@@ -286,13 +298,14 @@ def evaluate_alpha_gates(
     metrics: Mapping[str, Any],
     boot_vs_p82: Mapping[str, Mapping[str, float]],
     boot_vs_p8: Mapping[str, Mapping[str, float]],
+    p82_strict_hits: int,
 ) -> Dict[str, Any]:
     """
     Evaluate the 4 Phase 4 promotion gates for a candidate (vs P8.2 & online P8):
       1. clean_pure non-inferiority: vs P8.2 ci95_hi <= +0.08 & mean_delta <= +0.05; vs P8 ci95_hi <= +0.05.
       2. p11_aligned non-inferiority: vs P8.2 ci95_hi <= +0.08.
       3. p16_wild_real_150 OCR lift: vs P8 ci95_hi <= 0.00, vs P8.2 mean_delta < 0.0, rule_pass_rate >= 0.95.
-      4. holdout_160: NOLEAK_BLIND chrF++ vs P8.2 ci95_lo >= -0.50, LENIENT glossary >= 0.95, zero_chatter >= 99.0%.
+      4. holdout_160: NOLEAK_BLIND chrF++ vs P8.2 ci95_lo >= -0.50, glossary (宽松口径 >= 0.95，且严格命中数 >= P8.2 - 1), zero_chatter >= 99.0%.
     """
     b82_clean = boot_vs_p82["clean_pure"]
     b8_clean = boot_vs_p8["clean_pure"]
@@ -315,6 +328,7 @@ def evaluate_alpha_gates(
     holdout_ok = (
         b82_chrf["ci95_lo"] >= -0.50
         and float(metrics["glossary_lenient_rate"]) >= GLOSSARY_LENIENT_GATE
+        and int(metrics["glossary_strict_hits"]) >= int(p82_strict_hits) - MAX_STRICT_GLOSSARY_DROP_VS_P82
         and float(metrics["zero_chatter_pct"]) >= 99.0
     )
     checks = {
@@ -324,6 +338,40 @@ def evaluate_alpha_gates(
         "holdout_160_ok": bool(holdout_ok),
     }
     return {"checks": checks, "all_pass": all(checks.values())}
+
+
+def build_pareto_report_md(
+    alpha_results: Mapping[str, Mapping[str, Any]],
+    leak_note: str,
+    *,
+    preds_rel_dir: str = "p18_eval_preds",
+) -> str:
+    """
+    Build the Phase 4a circuit-breaker Pareto report in Markdown.
+    Reports candidate metrics, failed gate checks, and per-item glossary error links only;
+    never infers next-stage training or tuning actions.
+    """
+    lines = [
+        "# DKApp P18 Phase 4a Pareto Report (Circuit Breaker Triggered)",
+        "",
+        f"- Note: {leak_note}",
+        "- Status: 0/7 alphas passed all 4 gates. GGUF export skipped.",
+        "",
+        "| Candidate | clean_pure MX | p11_aligned MX | p16_wild_real_150 MX | Glossary Lenient | Glossary Strict (Hits) | Failed Checks | Per-Item Errors |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for tag_k, blk_v in alpha_results.items():
+        m = blk_v["metrics"]
+        failed = [ck for ck, ok in blk_v["gates"]["checks"].items() if not ok]
+        strict_hits = int(m.get("glossary_strict_hits", 0))
+        err_link = f"[{preds_rel_dir}/glossary_per_item_{tag_k}.jsonl]({preds_rel_dir}/glossary_per_item_{tag_k}.jsonl)"
+        lines.append(
+            f"| `{tag_k}` | {float(m['clean_pure_mx']):.4f} | {float(m['p11_aligned_mx']):.4f} | "
+            f"{float(m['p16_wild_real_150_mx']):.4f} | {float(m['glossary_lenient_rate']) * 100:.1f}% | "
+            f"{float(m['glossary_strict_rate']) * 100:.1f}% ({strict_hits}) | "
+            f"{', '.join(failed) if failed else '-'} | {err_link} |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def select_winning_alpha(alpha_results: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
