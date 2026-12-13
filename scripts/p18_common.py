@@ -622,6 +622,38 @@ def phash_restore_ok(orig_phash: str, new_phash: str, max_dist: int = 4) -> bool
         return False
 
 
+class OffIdleStopper:
+    """
+    Early-stop tracker for the OpenFoodFacts tail scan. Row groups are only counted as idle AFTER the
+    scan has met at least one unseen Danish barcode (the already-harvested tail prefix never counts);
+    any new keep resets the counter. `max_idle_rgs <= 0` disables early stopping.
+    """
+
+    def __init__(self, max_idle_rgs: int) -> None:
+        self.max_idle_rgs = int(max_idle_rgs)
+        self.seen_any_fresh = False
+        self.idle_rgs_since_last_keep = 0
+
+    def step(self, *, had_fresh: bool, kept_delta: int) -> bool:
+        if had_fresh:
+            self.seen_any_fresh = True
+        if kept_delta > 0:
+            self.idle_rgs_since_last_keep = 0
+        elif self.seen_any_fresh:
+            self.idle_rgs_since_last_keep += 1
+        return self.should_stop()
+
+    def note_keep(self) -> None:
+        self.idle_rgs_since_last_keep = 0
+
+    def should_stop(self) -> bool:
+        return (
+            self.max_idle_rgs > 0
+            and self.seen_any_fresh
+            and self.idle_rgs_since_last_keep >= self.max_idle_rgs
+        )
+
+
 GEMMA_PREFILTER_MIN_DK_CHARS = 30
 GEMMA_PREFILTER_LEN_SLACK = 35
 GEMMA_PREFILTER_LEX_MIN_RATIO = 0.40

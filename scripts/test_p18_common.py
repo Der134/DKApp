@@ -673,5 +673,166 @@ class P18ResumeHelpersTests(unittest.TestCase):
         )
 
 
+class P18OffIdleAndFetchTests(unittest.TestCase):
+    def test_off_idle_stopper_ignores_seen_prefix(self) -> None:
+        st = p18.OffIdleStopper(5)
+        for _ in range(400):  # already-harvested tail: no fresh barcodes at all
+            self.assertFalse(st.step(had_fresh=False, kept_delta=0))
+        self.assertFalse(st.seen_any_fresh)
+        self.assertEqual(st.idle_rgs_since_last_keep, 0)
+
+    def test_off_idle_stopper_triggers_on_exhaustion_and_resets(self) -> None:
+        st = p18.OffIdleStopper(3)
+        self.assertFalse(st.step(had_fresh=True, kept_delta=0))   # idle 1
+        self.assertFalse(st.step(had_fresh=False, kept_delta=0))  # idle 2
+        self.assertFalse(st.step(had_fresh=True, kept_delta=2))   # reset
+        self.assertEqual(st.idle_rgs_since_last_keep, 0)
+        self.assertFalse(st.step(had_fresh=False, kept_delta=0))
+        self.assertFalse(st.step(had_fresh=False, kept_delta=0))
+        self.assertTrue(st.step(had_fresh=False, kept_delta=0))   # idle 3 -> stop
+        st.note_keep()
+        self.assertFalse(st.should_stop())
+        off = p18.OffIdleStopper(0)
+        for _ in range(1000):
+            self.assertFalse(off.step(had_fresh=True, kept_delta=0))
+
+    def test_incremental_fetch_checkpoints_preserve_prefix_and_early_stop(self) -> None:
+        import argparse
+        import io
+        import types
+
+        from PIL import Image
+
+        try:
+            import p16_ocr_common as p16c
+            import p16_prepare_ocr_dataset as realprep
+            import p18_surgical_eval as ev
+        except Exception as exc:  # pragma: no cover - optional deps missing
+            self.skipTest(f"p16/p18 modules unavailable: {exc}")
+
+        def mkimg(seed: int) -> bytes:
+            rng = np.random.default_rng(seed)
+            small = (rng.random((8, 8, 3)) * 255).astype("uint8")
+            img = Image.fromarray(small).resize((600, 450), resample=Image.NEAREST)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
+        def http_get(url: str) -> bytes:
+            import zlib
+
+            return mkimg(zlib.crc32(url.encode("utf-8")))  # deterministic per URL (thread-safe)
+
+        class Col:
+            def __init__(self, v: List[Any]) -> None:
+                self.v = v
+
+            def to_pylist(self) -> List[Any]:
+                return self.v
+
+        class Tbl:
+            def __init__(self, rows: List[Dict[str, Any]]) -> None:
+                self.rows = rows
+
+            def column(self, n: str) -> Col:
+                return Col([r[n] for r in self.rows])
+
+            def take(self, idx: Sequence[int]) -> "Tbl":
+                return Tbl([self.rows[i] for i in idx])
+
+            def to_pylist(self) -> List[Dict[str, Any]]:
+                return self.rows
+
+        n_rg = 40
+        # rg 39..36 = already-seen tail prefix; 35..30 fresh with images; below: fresh but no images (exhausted)
+        rows_by_rg: Dict[int, List[Dict[str, Any]]] = {}
+        for rg in range(n_rg):
+            rows_by_rg[rg] = [
+                {"code": f"57{rg:03d}{i:07d}", "countries_tags": ["en:denmark"],
+                 "url": (f"https://off/{rg}/{i}.jpg" if rg >= 30 else "")}
+                for i in range(3)
+            ]
+
+        class FakePF:
+            def __init__(self, *a: Any, **k: Any) -> None:
+                self.num_row_groups = n_rg
+                self.schema = types.SimpleNamespace(names=["code", "countries_tags", "url"])
+                self.schema_arrow = self.schema
+
+            def read_row_group(self, rg: int, columns: Any = None) -> Tbl:
+                return Tbl(rows_by_rg[rg])
+
+        fake_prep = types.SimpleNamespace(
+            WIKIMEDIA_CATEGORIES_DA=("A",),
+            OFF_REQUIRED_COLUMNS=("code", "countries_tags", "url"),
+            _validate_and_encode_jpeg=realprep._validate_and_encode_jpeg,
+            has_readable_text_cpu=lambda b: (True, "fake"),
+            fetch_wikimedia_candidates=lambda **kw: [{"url": f"https://w/{i}.jpg"} for i in range(6)],
+            _http_get_bytes=http_get,
+            _is_danish_country_tags=lambda v: True,
+            _format_off_row=lambda row: {"code": row["code"], "url": row["url"], "ingredients_text_da": ""},
+        )
+
+        saved_mods = {k: sys.modules.get(k) for k in ("pyarrow", "pyarrow.parquet", "huggingface_hub")}
+        pa_mod = types.ModuleType("pyarrow")
+        pq_mod = types.ModuleType("pyarrow.parquet")
+        pq_mod.ParquetFile = FakePF  # type: ignore[attr-defined]
+        pa_mod.parquet = pq_mod  # type: ignore[attr-defined]
+        hf_mod = types.ModuleType("huggingface_hub")
+        hf_mod.HfFileSystem = lambda: None  # type: ignore[attr-defined]
+        sys.modules.update({"pyarrow": pa_mod, "pyarrow.parquet": pq_mod, "huggingface_hub": hf_mod})
+        old_ckpt = ev.OFF_CHECKPOINT_EVERY
+        ev.OFF_CHECKPOINT_EVERY = 4
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                work, save = Path(td) / "work", Path(td) / "drive"
+                meta = work / "staged_inputs" / "p16_meta"
+                meta.mkdir(parents=True)
+                save.mkdir()
+                (meta / "p16_train_manifest.jsonl").write_text("", encoding="utf-8")
+                (meta / "eval_p16_gt_locked.json").write_text(json.dumps({"records": []}), encoding="utf-8")
+                prev = []
+                for sid, src, url in (
+                    ("p18_wiki_0000", "wikimedia_da", "https://w/0.jpg"),
+                    ("p18_off_57039" + "0000000", "openfoodfacts_da", "https://off/39/0.jpg"),
+                ):
+                    jpeg = realprep._validate_and_encode_jpeg(http_get(url))[0]
+                    tmp_img = Path(td) / "o.jpg"
+                    tmp_img.write_bytes(jpeg)
+                    prev.append({"sample_id": sid, "source": src, "rel_path": f"{sid}.jpg", "local_path": "x",
+                                 "url": url, "sha256": p18.compute_file_sha256(tmp_img),
+                                 "phash": p16c.compute_phash64(str(tmp_img))})
+                # mark the 4 tail row groups as already harvested
+                rej = [{"sample_id": f"off_{r['code']}", "source": "openfoodfacts_da", "url": r["url"], "reason": "dup"}
+                       for rg in range(36, 40) for r in rows_by_rg[rg]]
+                ev._atomic_write_json(save / ev.CANDS_AUDIT_DRIVE_NAME, {"candidates": prev, "rejected": rej})
+                orig_sha = p18.compute_file_sha256(save / ev.CANDS_AUDIT_DRIVE_NAME)
+
+                args = argparse.Namespace(work_dir=str(work), save_dir=str(save), force=False,
+                                          target_wiki=4, target_off=50, off_max_idle_rgs=5)
+                ev.run_phase3_fetch(args, p16c, fake_prep)
+                b = json.loads((save / ev.CANDS_AUDIT_DRIVE_NAME).read_text(encoding="utf-8"))
+                ids = [c["sample_id"] for c in b["candidates"]]
+                self.assertEqual(ids[:2], [c["sample_id"] for c in prev])
+                self.assertEqual(b["n_preserved_prefix"], 2)
+                new_rej = [r.get("reason") for r in b["rejected"][len(rej):]]
+                self.assertEqual(b["counts"]["wikimedia_da"], 4, msg=f"rejected={new_rej}")
+                self.assertEqual(b["counts"]["openfoodfacts_da"], 1 + 18)  # rg 35..30 x 3 rows
+                self.assertEqual(b["off_early_stopped_idle_rgs"], 5)
+                self.assertTrue(b["fetch_complete"])
+                self.assertEqual(len(set(ids)), len(ids))
+                self.assertEqual(p18.compute_file_sha256(save / ev.CANDS_AUDIT_V1_BACKUP_NAME), orig_sha)
+                # idle limit is first hit at rg31 with 15 pending -> forced flush (keeps) resets; the 3 rows of rg30 stay
+                # pending until the next idle hit (rg26) flushes them; then rg25..21 are truly idle -> stop at rg21.
+                self.assertEqual(b["off_scan_last_rg"], 21)
+        finally:
+            ev.OFF_CHECKPOINT_EVERY = old_ckpt
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

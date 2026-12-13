@@ -592,6 +592,9 @@ IMGS_TAR_NAME = "p16_wild_fresh_imgs.tar"
 RESTORE_REPORT_NAME = "p18_image_restore_report.json"
 RESTORE_FAILED_MAX = 25
 RESTORE_DOWNLOAD_WORKERS = 8
+OFF_DOWNLOAD_WORKERS = 8
+OFF_DOWNLOAD_BATCH = 16
+OFF_CHECKPOINT_EVERY = 50
 VISION_PARALLEL_CHUNK = 24
 
 
@@ -800,6 +803,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     out_manifest = work_dir / CANDS_MANIFEST_NAME
     target_wiki = int(getattr(args, "target_wiki", 130))
     target_off = int(getattr(args, "target_off", 260))
+    off_max_idle_rgs = int(getattr(args, "off_max_idle_rgs", 0) or 0)
 
     prev_cands: List[Dict[str, Any]] = []
     prev_rejected: List[Dict[str, Any]] = []
@@ -955,7 +959,63 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             "pris kr skilt",
             "informationstavle dansk",
         )
+    if target_wiki > 240:
+        extended_da_categories = extended_da_categories + (
+            "Train_stations_in_Denmark",
+            "Street_name_signs_in_Denmark",
+            "Memorial_plaques_in_Denmark",
+            "Plaques_in_Denmark",
+            "Bookshops_in_Denmark",
+            "Hotels_in_Denmark",
+            "Hospitals_in_Denmark",
+            "Supermarkets_in_Denmark",
+        )
+        da_search_queries = da_search_queries + (
+            "åbningstider butik",
+            "velkommen skilt",
+            "køreplan bus tog",
+            "betaling parkering",
+            "tilbud pris",
+            "mindetavle danmark",
+        )
     from concurrent.futures import ThreadPoolExecutor
+    import signal as _signal
+
+    stop_flag = {"sigterm": False}
+    prev_sigterm = None
+    try:
+        prev_sigterm = _signal.signal(_signal.SIGTERM, lambda _s, _f: stop_flag.__setitem__("sigterm", True))
+    except (ValueError, OSError, AttributeError):
+        prev_sigterm = None  # not in main thread / unsupported platform
+
+    drive_audit = save_dir / CANDS_AUDIT_DRIVE_NAME
+    drive_backup = save_dir / CANDS_AUDIT_V1_BACKUP_NAME
+    fetch_meta: Dict[str, Any] = {"off_early_stopped_idle_rgs": None, "off_scan_last_rg": None, "interrupted": False}
+
+    def _flush_fetch_manifest(*, final: bool) -> None:
+        if prev_cands and [c["sample_id"] for c in candidates[: len(prev_cands)]] != [c["sample_id"] for c in prev_cands]:
+            raise RuntimeError("Incremental fetch broke the preserved candidate prefix order!")
+        n_wiki = sum(1 for c in candidates if c.get("source") == "wikimedia_da")
+        n_off = sum(1 for c in candidates if c.get("source") == "openfoodfacts_da")
+        bundle = {
+            "seed": p18c.BOOTSTRAP_SEED,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "counts": {"wikimedia_da": n_wiki, "openfoodfacts_da": n_off, "total": len(candidates)},
+            "targets": {"wikimedia_da": target_wiki, "openfoodfacts_da": target_off},
+            "n_preserved_prefix": len(prev_cands),
+            "fetch_complete": bool(final and not fetch_meta["interrupted"]),
+            "off_max_idle_rgs": off_max_idle_rgs,
+            **fetch_meta,
+            "candidates": candidates,
+            "rejected": rejected_audit,
+        }
+        if prev_cands and drive_audit.is_file() and not drive_backup.is_file():
+            _atomic_copy_to_drive(drive_audit, drive_backup)
+            _log(f"[PHASE3 FETCH] Backed up original Drive audit -> {drive_backup.name}")
+        _atomic_write_json(out_manifest, bundle)
+        _atomic_copy_to_drive(out_manifest, drive_audit)
+        _log(f"[PHASE3 FETCH CHECKPOINT] {'final' if final else 'partial'} manifest synced: "
+             f"wiki={n_wiki}, off={n_off}, total={len(candidates)}, rejected={len(rejected_audit)}")
 
     wiki_kept = sum(1 for c in prev_cands if c.get("source") == "wikimedia_da")
     wiki_kept_start = wiki_kept
@@ -964,9 +1024,9 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
         wiki_rows = p16_prep.fetch_wikimedia_candidates(
             categories=extended_da_categories,
             search_queries=da_search_queries,
-            max_per_source=max(180, int(target_wiki * 2.5)),
+            max_per_source=max(180, int(target_wiki * (3 if target_wiki > 240 else 2.5))),
             max_depth=3,
-            max_subcats=72 if target_wiki <= 130 else 120,
+            max_subcats=72 if target_wiki <= 130 else (120 if target_wiki <= 240 else 180),
         )
     wiki_queue: List[Tuple[int, Dict[str, Any], str]] = []
     for idx, r in enumerate(wiki_rows):
@@ -986,7 +1046,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             return None, str(exc)
 
     for chunk_start in range(0, len(wiki_queue), 16):
-        if wiki_kept >= target_wiki:
+        if wiki_kept >= target_wiki or stop_flag["sigterm"]:
             break
         chunk = wiki_queue[chunk_start : chunk_start + 16]
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1002,6 +1062,8 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             if _try_register("wikimedia_da", f"p18_wiki_{idx:04d}", url, raw_b, check_text_cpu=True):
                 wiki_kept += 1
     _log(f"[P18 WIKI FETCH] kept={wiki_kept}/{target_wiki} (new={wiki_kept - wiki_kept_start}) from {len(wiki_queue)} unique Wikimedia URLs")
+    if wiki_kept > wiki_kept_start:
+        _flush_fetch_manifest(final=False)
 
     # 2) OpenFoodFacts tail-first reverse row-group scan (disjoint from P16 rg=0 prefix, zero-leak preserved)
     import pyarrow.parquet as pq
@@ -1023,9 +1085,48 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     off_kept_start = off_kept
     fresh_yielded = 0
     last_off_log = time.monotonic()
+    stopper = p18c.OffIdleStopper(off_max_idle_rgs)
+    pending: List[Dict[str, Any]] = []
+    last_ckpt_kept = off_kept
+
+    def _dl_off(item: Mapping[str, Any]) -> bytes:
+        if item.get("raw") is not None:
+            return item["raw"]
+        return p16_prep._http_get_bytes(item["url"])
+
+    def _flush_pending() -> int:
+        nonlocal off_kept, last_ckpt_kept
+        if not pending:
+            return 0
+        batch = list(pending)
+        pending.clear()
+        if off_kept >= target_off:
+            return 0
+        gained = 0
+        for item, raw_b, err in p18c.run_ordered_parallel(_dl_off, batch, OFF_DOWNLOAD_WORKERS):
+            if off_kept >= target_off:
+                break
+            if err:
+                rejected_audit.append({"sample_id": f"off_{item['bc']}", "source": "openfoodfacts_da", "url": item["url"], "reason": f"download_err:{err}"})
+                continue
+            if not raw_b:
+                continue
+            if _try_register("openfoodfacts_da", f"p18_off_{item['bc']}", item["url"], raw_b, hint=item["hint"], check_text_cpu=False):
+                off_kept += 1
+                gained += 1
+                if off_kept - last_ckpt_kept >= OFF_CHECKPOINT_EVERY:
+                    _flush_fetch_manifest(final=False)
+                    last_ckpt_kept = off_kept
+        return gained
+
     for rg_step, rg_idx in enumerate(range(total_rgs - 1, -1, -1), 1):
         if off_kept >= target_off:
             break
+        if stop_flag["sigterm"]:
+            fetch_meta["interrupted"] = True
+            break
+        kept_before_rg = off_kept
+        fetch_meta["off_scan_last_rg"] = rg_idx
         probe_tbl = off_pf.read_row_group(rg_idx, columns=["countries_tags", "code"])
         ctags_col = probe_tbl.column("countries_tags").to_pylist()
         codes_col = probe_tbl.column("code").to_pylist()
@@ -1058,44 +1159,39 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
                     continue
                 seen_barcodes.add(bc)
                 seen_urls.add(url)
-                raw_b = r.get("image_bytes")
-                if raw_b is None:
-                    try:
-                        raw_b = p16_prep._http_get_bytes(url)
-                    except Exception as exc:
-                        rejected_audit.append({"sample_id": f"off_{bc}", "source": "openfoodfacts_da", "url": url, "reason": f"download_err:{exc}"})
-                        continue
-                if not raw_b:
-                    continue
-                if _try_register("openfoodfacts_da", f"p18_off_{bc}", url, raw_b, hint=hint, check_text_cpu=False):
-                    off_kept += 1
+                pending.append({"bc": bc, "url": url, "hint": hint, "raw": r.get("image_bytes")})
+        if len(pending) >= OFF_DOWNLOAD_BATCH:
+            _flush_pending()
+        if stopper.step(had_fresh=bool(fresh_indices), kept_delta=off_kept - kept_before_rg):
+            if pending and _flush_pending() > 0:
+                stopper.note_keep()
+            else:
+                fetch_meta["off_early_stopped_idle_rgs"] = stopper.idle_rgs_since_last_keep
+                _log(f"[P18 OFF EARLY STOP] {stopper.idle_rgs_since_last_keep} row groups without a new keep "
+                     f"(limit={off_max_idle_rgs}) at rg={rg_idx}; off_kept={off_kept}/{target_off}")
+                break
         now_t = time.monotonic()
         if rg_step % 25 == 0 or (now_t - last_off_log) >= 10.0 or off_kept >= target_off:
-            _log(f"[P18 OFF TAIL SCAN] rg={rg_idx}/{total_rgs} fresh_yielded={fresh_yielded} off_kept={off_kept}/{target_off}")
+            _log(f"[P18 OFF TAIL SCAN] rg={rg_idx}/{total_rgs} fresh_yielded={fresh_yielded} off_kept={off_kept}/{target_off} "
+                 f"pending={len(pending)} idle_rgs={stopper.idle_rgs_since_last_keep}")
             last_off_log = now_t
+    _flush_pending()
+    if stop_flag["sigterm"]:
+        fetch_meta["interrupted"] = True
+    if prev_sigterm is not None:
+        try:
+            _signal.signal(_signal.SIGTERM, prev_sigterm)
+        except (ValueError, OSError):
+            pass
 
-    bundle = {
-        "seed": p18c.BOOTSTRAP_SEED,
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "counts": {"wikimedia_da": wiki_kept, "openfoodfacts_da": off_kept, "total": len(candidates)},
-        "targets": {"wikimedia_da": target_wiki, "openfoodfacts_da": target_off},
-        "n_preserved_prefix": len(prev_cands),
-        "candidates": candidates,
-        "rejected": rejected_audit,
-    }
-    if prev_cands and [c["sample_id"] for c in candidates[: len(prev_cands)]] != [c["sample_id"] for c in prev_cands]:
-        raise RuntimeError("Incremental fetch broke the preserved candidate prefix order!")
-    drive_audit = save_dir / CANDS_AUDIT_DRIVE_NAME
-    drive_backup = save_dir / CANDS_AUDIT_V1_BACKUP_NAME
-    if prev_cands and drive_audit.is_file() and not drive_backup.is_file():
-        _atomic_copy_to_drive(drive_audit, drive_backup)
-        _log(f"[PHASE3 FETCH] Backed up original Drive audit -> {drive_backup.name}")
-    _atomic_write_json(out_manifest, bundle)
-    _atomic_copy_to_drive(out_manifest, drive_audit)
+    _flush_fetch_manifest(final=True)
     _log(
         f"[PHASE3 FETCH] Registered {len(candidates)} fresh candidates (wiki={wiki_kept} new={wiki_kept - wiki_kept_start}, "
-        f"off={off_kept} new={off_kept - off_kept_start}, preserved={len(prev_cands)}, rejected={len(rejected_audit)})."
+        f"off={off_kept} new={off_kept - off_kept_start}, preserved={len(prev_cands)}, rejected={len(rejected_audit)}, "
+        f"early_stop_idle_rgs={fetch_meta['off_early_stopped_idle_rgs']})."
     )
+    if fetch_meta["interrupted"]:
+        raise RuntimeError("[PHASE3 FETCH] Interrupted by SIGTERM; partial manifest checkpointed (re-run to resume).")
     _sync_images_tar(args, candidates)
     return out_manifest
 
@@ -2715,6 +2811,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--max-dk-chars", type=int, default=240)
     ap.add_argument("--gemma-prefilter-by-qwen", action="store_true")
     ap.add_argument("--vllm-workers", type=int, default=8)
+    ap.add_argument("--off-max-idle-rgs", type=int, default=250)
     return ap.parse_args(argv)
 
 
