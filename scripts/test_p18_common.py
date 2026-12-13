@@ -593,5 +593,85 @@ class P18CommonTests(unittest.TestCase):
         self.assertFalse(p18.is_score_cache_valid(valid_cache, "abc123", ["t1"], ["s1", "s3"]))
 
 
+class P18ResumeHelpersTests(unittest.TestCase):
+    def test_run_ordered_parallel_preserves_order_and_isolates_errors(self) -> None:
+        import threading
+        import time as _time
+
+        seen_threads = set()
+
+        def _fn(x: int) -> int:
+            seen_threads.add(threading.get_ident())
+            _time.sleep(0.02 * ((7 - x) % 5))  # finish out of order
+            if x == 3:
+                raise ValueError("boom3")
+            return x * 10
+
+        items = list(range(8))
+        out = p18.run_ordered_parallel(_fn, items, max_workers=4)
+        self.assertEqual([it for it, _, _ in out], items)
+        self.assertEqual([r for _, r, e in out if not e], [0, 10, 20, 40, 50, 60, 70])
+        self.assertEqual(out[3][1], None)
+        self.assertIn("ValueError", out[3][2])
+        self.assertIn("boom3", out[3][2])
+        self.assertTrue(all(e == "" for i, (_, _, e) in enumerate(out) if i != 3))
+        self.assertGreater(len(seen_threads), 1)
+        self.assertEqual(p18.run_ordered_parallel(_fn, [], max_workers=8), [])
+        single = p18.run_ordered_parallel(lambda x: x + 1, [1, 2], max_workers=1)
+        self.assertEqual(single, [(1, 2, ""), (2, 3, "")])
+
+    def test_phash_restore_ok_boundaries(self) -> None:
+        base = "0000000000000000"
+        self.assertTrue(p18.phash_restore_ok(base, base))
+        self.assertTrue(p18.phash_restore_ok(base, "000000000000000f"))  # dist 4
+        self.assertFalse(p18.phash_restore_ok(base, "000000000000001f"))  # dist 5
+        self.assertTrue(p18.phash_restore_ok(base, "000000000000001f", max_dist=5))
+        self.assertFalse(p18.phash_restore_ok("", base))
+        self.assertFalse(p18.phash_restore_ok(base, "zz"))
+        self.assertEqual(p18.phash_hamming_distance_hex("ffffffffffffffff", base), 64)
+        try:
+            import p16_ocr_common as p16c
+        except Exception:
+            p16c = None
+        if p16c is not None:
+            for a, b in (("0123456789abcdef", "fedcba9876543210"), (base, "000000000000001f")):
+                self.assertEqual(p18.phash_hamming_distance_hex(a, b), p16c.phash_hamming_distance(a, b))
+
+    def test_should_run_gemma_given_qwen(self) -> None:
+        vocab = {"mælk", "sukker", "salt", "vand", "hvede", "mel", "indeholder", "og", "kan", "spor", "af"}
+        good = "Ingredienser: hvede mel, vand, sukker, salt og mælk. Kan indeholde spor af nødder."
+        self.assertGreaterEqual(len(good), 40)
+        self.assertEqual(p18.should_run_gemma_given_qwen(good, vocab), (True, "ok"))
+        self.assertEqual(p18.should_run_gemma_given_qwen("", vocab), (False, "qwen_empty_or_loop"))
+        self.assertEqual(
+            p18.should_run_gemma_given_qwen(good, vocab, loop_fn=lambda t: True), (False, "qwen_empty_or_loop")
+        )
+        self.assertEqual(
+            p18.should_run_gemma_given_qwen("SE\nsocker salt vatten\nFI\nsokeri suola vesi", vocab),
+            (False, "qwen_no_dk_section"),
+        )
+        # length slack: 30..(max+35) passes the length check, outside is pruned
+        short_ok = "mælk sukker salt vand hvede mel og"  # 34 chars
+        self.assertEqual(len(short_ok), 34)
+        self.assertEqual(p18.should_run_gemma_given_qwen(short_ok, vocab), (True, "ok"))
+        self.assertEqual(p18.should_run_gemma_given_qwen("mælk sukker salt vand", vocab), (False, "qwen_len_far_out_of_range"))
+        long_ok = ("mælk og " * 40)[: 240 + 35].strip()
+        self.assertLessEqual(len(long_ok), 275)
+        self.assertTrue(p18.should_run_gemma_given_qwen(long_ok, vocab)[0])
+        too_long = "mælk og " * 40  # 320 chars
+        self.assertEqual(p18.should_run_gemma_given_qwen(too_long, vocab), (False, "qwen_len_far_out_of_range"))
+        self.assertTrue(p18.should_run_gemma_given_qwen(too_long, vocab, max_dk_chars=300)[0])
+        # lexicon: ratio 0.40 passes (looser than real 0.50 gate), below is pruned
+        words5 = "mælk sukker qqqa qqqb qqqc mælk sukker qqqd qqqe qqqf"  # 4/10 = 0.40
+        self.assertEqual(p18.should_run_gemma_given_qwen(words5, vocab), (True, "ok"))
+        words3 = "mælk qqqa qqqb qqqc qqqd qqqe mælk qqqf qqqg qqqh sukker"  # 3/11 < 0.40
+        self.assertEqual(p18.should_run_gemma_given_qwen(words3, vocab), (False, "qwen_non_danish_far_below"))
+        # strip_fn is applied before checks
+        self.assertEqual(
+            p18.should_run_gemma_given_qwen("**" + good + "**", vocab, strip_fn=lambda t: t.replace("**", "")),
+            (True, "ok"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

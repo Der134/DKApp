@@ -576,6 +576,89 @@ def char_5gram_jaccard(a: str, b: str) -> float:
     return float(len(ga & gb)) / float(len(ga | gb))
 
 
+def run_ordered_parallel(
+    fn: Callable[[Any], Any],
+    items: Sequence[Any],
+    max_workers: int,
+) -> List[Tuple[Any, Any, str]]:
+    """
+    Run `fn(item)` over `items` in a thread pool and return `(item, result, error_str)` tuples
+    in the SAME order as `items`. A failing item yields `(item, None, "<ExcType>: msg")` without
+    interrupting the others.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    seq = list(items)
+    if not seq:
+        return []
+
+    def _safe(it: Any) -> Tuple[Any, str]:
+        try:
+            return fn(it), ""
+        except Exception as exc:  # noqa: BLE001 - isolation is the point
+            return None, f"{type(exc).__name__}: {exc}"[:300]
+
+    workers = max(1, min(int(max_workers), len(seq)))
+    if workers == 1:
+        outs = [_safe(it) for it in seq]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outs = list(pool.map(_safe, seq))
+    return [(it, res, err) for it, (res, err) in zip(seq, outs)]
+
+
+def phash_hamming_distance_hex(h1: str, h2: str) -> int:
+    """Hamming distance between two 64-bit hex pHashes (same as `p16_ocr_common.phash_hamming_distance`)."""
+    return bin(int(str(h1), 16) ^ int(str(h2), 16)).count("1")
+
+
+def phash_restore_ok(orig_phash: str, new_phash: str, max_dist: int = 4) -> bool:
+    """True when a re-downloaded image's pHash is within `max_dist` bits of the original pHash."""
+    if not orig_phash or not new_phash:
+        return False
+    try:
+        return phash_hamming_distance_hex(orig_phash, new_phash) <= int(max_dist)
+    except ValueError:
+        return False
+
+
+GEMMA_PREFILTER_MIN_DK_CHARS = 30
+GEMMA_PREFILTER_LEN_SLACK = 35
+GEMMA_PREFILTER_LEX_MIN_RATIO = 0.40
+GEMMA_PREFILTER_LEX_MIN_WORDS = 3
+
+
+def should_run_gemma_given_qwen(
+    qwen_text: str,
+    da_vocab: Set[str],
+    *,
+    max_dk_chars: int = 240,
+    strip_fn: Optional[Callable[[str], str]] = None,
+    loop_fn: Optional[Callable[[str], bool]] = None,
+) -> Tuple[bool, str]:
+    """
+    Conservative superset pre-filter: skip Gemma only when the Qwen transcript already fails the
+    downstream Gemma-independent filters by a wide margin (looser thresholds than the real gate).
+    """
+    txt = str(qwen_text or "")
+    if strip_fn is not None:
+        txt = strip_fn(txt)
+    txt = txt.strip()
+    if not txt or (loop_fn is not None and loop_fn(txt)):
+        return False, "qwen_empty_or_loop"
+    dk = extract_dk_section_text(txt)
+    if not dk:
+        return False, "qwen_no_dk_section"
+    if len(dk) < GEMMA_PREFILTER_MIN_DK_CHARS or len(dk) > int(max_dk_chars) + GEMMA_PREFILTER_LEN_SLACK:
+        return False, "qwen_len_far_out_of_range"
+    chk = is_danish_text_by_lexicon(
+        dk, da_vocab, min_ratio=GEMMA_PREFILTER_LEX_MIN_RATIO, min_words=GEMMA_PREFILTER_LEX_MIN_WORDS
+    )
+    if not chk["ok"]:
+        return False, "qwen_non_danish_far_below"
+    return True, "ok"
+
+
 def assign_target_langs_120zh_30en(sample_ids: Sequence[str], seed: int = BOOTSTRAP_SEED) -> Dict[str, str]:
     """Deterministically assign 120 `中文` and 30 `英语` targets across 150 sample IDs."""
     if len(sample_ids) != 150:

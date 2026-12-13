@@ -29,6 +29,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -66,6 +67,7 @@ ALL_STAGES: Tuple[str, ...] = (
     "phase2_tail",
     "phase2_sanity",
     "phase3_fetch",
+    "phase3_restore_images",
     "phase3_vision_gt",
     "phase3_freeze_ocr_and_refs",
     "phase3_lock_dataset",
@@ -582,16 +584,238 @@ def run_phase2_sanity(args: argparse.Namespace, p82: Any) -> Dict[str, Any]:
 # Phase 3: Unbiased Fresh Fetch, Dual Vision Consensus, Mode 4 & Gemini Refs
 # ---------------------------------------------------------------------------
 
+CANDS_MANIFEST_NAME = "p16_wild_fresh_candidates.json"
+CANDS_AUDIT_DRIVE_NAME = "p16_wild_real_candidates_audit.json"
+CANDS_AUDIT_V1_BACKUP_NAME = "p16_wild_real_candidates_audit.v1_390.json"
+IMGS_DIR_NAME = "p16_wild_fresh_imgs"
+IMGS_TAR_NAME = "p16_wild_fresh_imgs.tar"
+RESTORE_REPORT_NAME = "p18_image_restore_report.json"
+RESTORE_FAILED_MAX = 25
+RESTORE_DOWNLOAD_WORKERS = 8
+VISION_PARALLEL_CHUNK = 24
+
+
+def _read_sha256_sidecar(path: Path) -> str:
+    sc = Path(str(path) + ".sha256")
+    if not sc.is_file():
+        return ""
+    toks = sc.read_text(encoding="utf-8").strip().split()
+    return toks[0].lower() if toks else ""
+
+
+def _ensure_local_candidates_manifest(args: argparse.Namespace) -> Optional[Path]:
+    """Return the local candidates manifest, restoring it from the Drive audit copy (SHA-256 verified) if needed."""
+    work_dir = Path(args.work_dir)
+    local = work_dir / CANDS_MANIFEST_NAME
+    if local.is_file():
+        return local
+    drive = Path(args.save_dir) / CANDS_AUDIT_DRIVE_NAME
+    if not drive.is_file():
+        return None
+    exp = _read_sha256_sidecar(drive)
+    if not exp:
+        raise RuntimeError(f"Missing/empty SHA-256 sidecar for {drive}; refusing to restore manifest")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(local) + ".part")
+    shutil.copyfile(drive, tmp)
+    p18c.verify_file_sha256(tmp, exp)
+    os.replace(tmp, local)
+    _log(f"[PHASE3 MANIFEST] Restored {local.name} from Drive {drive.name} (sha256={exp[:12]}...)")
+    return local
+
+
+def _load_prev_restore_shas(args: argparse.Namespace) -> Dict[str, str]:
+    """sample_id -> accepted re-encoded sha256 for previously `ok_phash`-restored images."""
+    for p in (Path(args.work_dir) / RESTORE_REPORT_NAME, Path(args.save_dir) / RESTORE_REPORT_NAME):
+        if p.is_file():
+            try:
+                rep = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            return {
+                str(r["sample_id"]): str(r["restored_sha256"])
+                for r in rep.get("items") or []
+                if r.get("status") == "ok_phash" and r.get("restored_sha256")
+            }
+    return {}
+
+
+def _sync_images_tar(args: argparse.Namespace, candidates: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Pack candidate images into `p16_wild_fresh_imgs.tar` and atomically copy it (+ .sha256) to Drive."""
+    work_dir = Path(args.work_dir)
+    imgs_dir = work_dir / IMGS_DIR_NAME
+    missing = [c["sample_id"] for c in candidates if not (imgs_dir / c["rel_path"]).is_file()]
+    if missing:
+        _log(f"[PHASE3 TAR DEFER] {len(missing)} candidate images not present locally (e.g. {missing[:3]}); "
+             "tar sync deferred to phase3_restore_images")
+        return None
+    import tarfile
+
+    local_tar = work_dir / IMGS_TAR_NAME
+    tmp = Path(str(local_tar) + ".part")
+    with tarfile.open(tmp, "w") as tf:
+        for c in sorted(candidates, key=lambda r: str(r["rel_path"])):
+            tf.add(str(imgs_dir / c["rel_path"]), arcname=f"{IMGS_DIR_NAME}/{c['rel_path']}")
+    os.replace(tmp, local_tar)
+    sha = _atomic_copy_to_drive(local_tar, Path(args.save_dir) / IMGS_TAR_NAME)
+    size_mb = local_tar.stat().st_size / 1e6
+    local_tar.unlink(missing_ok=True)
+    _log(f"[PHASE3 TAR] Synced {len(candidates)} images -> Drive {IMGS_TAR_NAME} ({size_mb:.1f} MB, sha256={sha[:12]}...)")
+    return sha
+
+
+def _extract_images_tar(tar_path: Path, work_dir: Path) -> int:
+    import tarfile
+
+    n = 0
+    imgs_dir = work_dir / IMGS_DIR_NAME
+    imgs_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar_path, "r") as tf:
+        for m in tf.getmembers():
+            name = m.name.replace("\\", "/")
+            parts = name.split("/")
+            if not m.isfile() or len(parts) != 2 or parts[0] != IMGS_DIR_NAME or parts[1] in ("", ".", ".."):
+                continue
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            dst = imgs_dir / parts[1]
+            tmp = Path(str(dst) + ".part")
+            with open(tmp, "wb") as wf:
+                shutil.copyfileobj(src, wf)
+            os.replace(tmp, dst)
+            n += 1
+    return n
+
+
+def run_phase3_restore_images(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
+    """Restore candidate images (Drive tar cache, else URL re-download with sha256/pHash checks)."""
+    work_dir = Path(args.work_dir)
+    save_dir = Path(args.save_dir)
+    imgs_dir = work_dir / IMGS_DIR_NAME
+    imgs_dir.mkdir(parents=True, exist_ok=True)
+    manifest = _ensure_local_candidates_manifest(args)
+    if manifest is None:
+        raise RuntimeError("No candidates manifest locally or on Drive; run phase3_fetch first")
+    cands = list(json.loads(manifest.read_text(encoding="utf-8"))["candidates"])
+    prev_ok_sha = _load_prev_restore_shas(args)
+
+    drive_tar = save_dir / IMGS_TAR_NAME
+    tar_valid = False
+    n_extracted = 0
+    if drive_tar.is_file():
+        exp = _read_sha256_sidecar(drive_tar)
+        act = p18c.compute_file_sha256(drive_tar)
+        if exp and act == exp:
+            n_extracted = _extract_images_tar(drive_tar, work_dir)
+            tar_valid = True
+            _log(f"[PHASE3 RESTORE] Extracted {n_extracted} images from Drive {IMGS_TAR_NAME} (sha256 ok)")
+        else:
+            _log(f"[PHASE3 RESTORE WARN] Drive {IMGS_TAR_NAME} sha256 mismatch/missing sidecar (exp={exp[:12]}, got={act[:12]}); ignoring tar")
+
+    items: Dict[str, Dict[str, Any]] = {}
+    to_download: List[Dict[str, Any]] = []
+    for c in cands:
+        p = imgs_dir / c["rel_path"]
+        if p.is_file():
+            sha = p18c.compute_file_sha256(p)
+            if sha == str(c.get("sha256") or "").lower():
+                items[c["sample_id"]] = {"status": "ok_exact", "sha256_match": True, "phash_dist": 0, "via": "local_or_tar"}
+                continue
+            if prev_ok_sha.get(c["sample_id"]) == sha:
+                items[c["sample_id"]] = {"status": "ok_phash", "sha256_match": False, "restored_sha256": sha, "via": "local_or_tar"}
+                continue
+        to_download.append(c)
+
+    if to_download:
+        _log(f"[PHASE3 RESTORE] Re-downloading {len(to_download)}/{len(cands)} images from source URLs "
+             f"({RESTORE_DOWNLOAD_WORKERS} threads) ...")
+
+    def _dl(c: Mapping[str, Any]) -> bytes:
+        raw = p16_prep._http_get_bytes(str(c["url"]))
+        val = p16_prep._validate_and_encode_jpeg(raw)
+        if val is None:
+            raise RuntimeError("invalid_or_low_res")
+        return val[0]
+
+    for done_i, (c, jpeg, err) in enumerate(p18c.run_ordered_parallel(_dl, to_download, RESTORE_DOWNLOAD_WORKERS), 1):
+        sid = c["sample_id"]
+        p = imgs_dir / c["rel_path"]
+        if err or not jpeg:
+            p.unlink(missing_ok=True)
+            items[sid] = {"status": "restore_failed", "sha256_match": False, "via": "url", "error": err or "empty"}
+            continue
+        tmp = Path(str(p) + ".part")
+        tmp.write_bytes(jpeg)
+        os.replace(tmp, p)
+        sha = p18c.compute_file_sha256(p)
+        new_ph = p16.compute_phash64(str(p))
+        orig_ph = str(c.get("phash") or "")
+        dist = p18c.phash_hamming_distance_hex(orig_ph, new_ph) if orig_ph else None
+        if sha == str(c.get("sha256") or "").lower():
+            items[sid] = {"status": "ok_exact", "sha256_match": True, "phash_dist": dist, "via": "url"}
+        elif p18c.phash_restore_ok(orig_ph, new_ph):
+            items[sid] = {"status": "ok_phash", "sha256_match": False, "phash_dist": dist, "restored_sha256": sha, "via": "url"}
+        else:
+            p.unlink(missing_ok=True)
+            items[sid] = {"status": "restore_failed", "sha256_match": False, "phash_dist": dist, "via": "url", "error": "phash_dist_gt_4"}
+        if done_i % 50 == 0 or done_i == len(to_download):
+            _log(f"[PHASE3 RESTORE] downloaded {done_i}/{len(to_download)}")
+
+    counts: Dict[str, int] = {"ok_exact": 0, "ok_phash": 0, "restore_failed": 0}
+    for v in items.values():
+        counts[v["status"]] = counts.get(v["status"], 0) + 1
+    failed_ids = [c["sample_id"] for c in cands if items[c["sample_id"]]["status"] == "restore_failed"]
+    report = {
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "n_candidates": len(cands),
+        "drive_tar_valid": tar_valid,
+        "n_extracted_from_tar": n_extracted,
+        "n_redownloaded": len(to_download),
+        "counts": counts,
+        "restore_failed_ids": failed_ids,
+        "items": [{"sample_id": c["sample_id"], "source": c["source"], **items[c["sample_id"]]} for c in cands],
+    }
+    rep_local = work_dir / RESTORE_REPORT_NAME
+    _atomic_write_json(rep_local, report)
+    _atomic_copy_to_drive(rep_local, save_dir / RESTORE_REPORT_NAME)
+    _log(f"[PHASE3 RESTORE] report: {counts} (n={len(cands)}, tar_valid={tar_valid}, redownloaded={len(to_download)})")
+    if len(failed_ids) > RESTORE_FAILED_MAX:
+        raise RuntimeError(f"[PHASE3 RESTORE] restore_failed={len(failed_ids)} > {RESTORE_FAILED_MAX}; stopping. ids={failed_ids[:30]}")
+    newly_restored = any(
+        v.get("via") == "url" and v["status"] != "restore_failed" for v in items.values()
+    )
+    if newly_restored or not tar_valid:
+        ok_cands = [c for c in cands if items[c["sample_id"]]["status"] != "restore_failed"]
+        _sync_images_tar(args, ok_cands)
+    return rep_local
+
+
 def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     work_dir = Path(args.work_dir)
     nvme = work_dir / "staged_inputs"
     save_dir = Path(args.save_dir)
-    cands_dir = work_dir / "p16_wild_fresh_imgs"
+    cands_dir = work_dir / IMGS_DIR_NAME
     cands_dir.mkdir(parents=True, exist_ok=True)
-    out_manifest = work_dir / "p16_wild_fresh_candidates.json"
-    if out_manifest.is_file() and not args.force:
-        _log(f"[PHASE3 FETCH SKIP] Reusing {out_manifest}")
-        return out_manifest
+    out_manifest = work_dir / CANDS_MANIFEST_NAME
+    target_wiki = int(getattr(args, "target_wiki", 130))
+    target_off = int(getattr(args, "target_off", 260))
+
+    prev_cands: List[Dict[str, Any]] = []
+    prev_rejected: List[Dict[str, Any]] = []
+    if not args.force:
+        existing = _ensure_local_candidates_manifest(args)
+        if existing is not None:
+            prev_bundle = json.loads(existing.read_text(encoding="utf-8"))
+            prev_cands = list(prev_bundle.get("candidates") or [])
+            prev_rejected = list(prev_bundle.get("rejected") or [])
+            pw = sum(1 for c in prev_cands if c.get("source") == "wikimedia_da")
+            po = sum(1 for c in prev_cands if c.get("source") == "openfoodfacts_da")
+            if pw >= target_wiki and po >= target_off:
+                _log(f"[PHASE3 FETCH SKIP] Reusing {out_manifest} (wiki={pw}>={target_wiki}, off={po}>={target_off})")
+                return out_manifest
+            _log(f"[PHASE3 FETCH INCREMENTAL] Existing wiki={pw}/{target_wiki}, off={po}/{target_off}, "
+                 f"rejected={len(prev_rejected)}; appending only the gap (existing order preserved)")
 
     # Build ALL-P16 zero-leak reference sets (including rejected rows in manifest + eval_p16_gt_locked)
     p16_manifest = _load_jsonl(nvme / "p16_meta" / "p16_train_manifest.jsonl")
@@ -621,13 +845,30 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             if len(tv) >= 20:
                 forbidden_texts.append(tv)
 
-    candidates: List[Dict[str, Any]] = []
-    rejected_audit: List[Dict[str, Any]] = []
+    candidates: List[Dict[str, Any]] = list(prev_cands)
+    rejected_audit: List[Dict[str, Any]] = list(prev_rejected)
     seen_barcodes: Set[str] = set(forbidden_barcodes)
     seen_urls: Set[str] = set(forbidden_urls)
     seen_phashes: List[str] = list(forbidden_phashes)
+    used_sids: Set[str] = set()
+    for row in prev_cands + prev_rejected:
+        uv = str(row.get("url") or "").strip()
+        if uv:
+            seen_urls.add(uv)
+        bc_m = re.search(r"(\d{8,14})", str(row.get("sample_id") or ""))
+        if bc_m and str(row.get("source") or "") == "openfoodfacts_da":
+            seen_barcodes.add(p18c.normalize_off_barcode(bc_m.group(1)))
+    for row in prev_cands:
+        used_sids.add(str(row["sample_id"]))
+        if row.get("phash"):
+            seen_phashes.append(str(row["phash"]))
 
     def _try_register(source: str, sid: str, url: str, raw_bytes: bytes, hint: str = "", *, check_text_cpu: bool = False) -> bool:
+        if sid in used_sids:
+            base_sid, k = sid, 2
+            while f"{base_sid}_r{k}" in used_sids:
+                k += 1
+            sid = f"{base_sid}_r{k}"
         val = p16_prep._validate_and_encode_jpeg(raw_bytes)
         if val is None:
             rejected_audit.append({"sample_id": sid, "source": source, "url": url, "reason": "invalid_or_low_res"})
@@ -651,6 +892,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             rejected_audit.append({"sample_id": sid, "source": source, "url": url, "sha256": sha, "reason": "hint_5gram_gt_0.5"})
             return False
         seen_phashes.append(ph)
+        used_sids.add(sid)
         candidates.append({
             "sample_id": sid,
             "source": source,
@@ -691,16 +933,41 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
         "parkering forbudt danmark",
         "busstoppested movia",
     )
+    if target_wiki > 130:
+        # Incremental expansion: extra Danish real-photo sign/menu sources (appended so original BFS order is kept).
+        extended_da_categories = extended_da_categories + (
+            "Shop_signs_in_Denmark",
+            "Signs_in_Copenhagen",
+            "Shops_in_Copenhagen",
+            "Restaurants_in_Copenhagen",
+            "Markets_in_Denmark",
+            "Bus_stations_in_Denmark",
+            "Information_boards_in_Denmark",
+            "Signs_in_Aarhus",
+        )
+        da_search_queries = da_search_queries + (
+            "skilt butik københavn",
+            "menukort restaurant",
+            "spisekort café",
+            "udsalg skilt",
+            "adgang forbudt skilt",
+            "indgang skilt dansk",
+            "pris kr skilt",
+            "informationstavle dansk",
+        )
     from concurrent.futures import ThreadPoolExecutor
 
-    wiki_rows = p16_prep.fetch_wikimedia_candidates(
-        categories=extended_da_categories,
-        search_queries=da_search_queries,
-        max_per_source=180,
-        max_depth=3,
-        max_subcats=72,
-    )
-    wiki_kept = 0
+    wiki_kept = sum(1 for c in prev_cands if c.get("source") == "wikimedia_da")
+    wiki_kept_start = wiki_kept
+    wiki_rows: List[Dict[str, Any]] = []
+    if wiki_kept < target_wiki:
+        wiki_rows = p16_prep.fetch_wikimedia_candidates(
+            categories=extended_da_categories,
+            search_queries=da_search_queries,
+            max_per_source=max(180, int(target_wiki * 2.5)),
+            max_depth=3,
+            max_subcats=72 if target_wiki <= 130 else 120,
+        )
     wiki_queue: List[Tuple[int, Dict[str, Any], str]] = []
     for idx, r in enumerate(wiki_rows):
         url = str(r.get("url") or "").strip()
@@ -719,13 +986,13 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             return None, str(exc)
 
     for chunk_start in range(0, len(wiki_queue), 16):
-        if wiki_kept >= 130:
+        if wiki_kept >= target_wiki:
             break
         chunk = wiki_queue[chunk_start : chunk_start + 16]
         with ThreadPoolExecutor(max_workers=8) as pool:
             fetched_chunk = list(pool.map(_fetch_url_bytes, chunk))
         for (idx, r, url), (raw_b, err_msg) in zip(chunk, fetched_chunk):
-            if wiki_kept >= 130:
+            if wiki_kept >= target_wiki:
                 break
             if err_msg is not None:
                 rejected_audit.append({"sample_id": f"wiki_{idx}", "source": "wikimedia_da", "url": url, "reason": f"download_err:{err_msg}"})
@@ -734,7 +1001,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
                 continue
             if _try_register("wikimedia_da", f"p18_wiki_{idx:04d}", url, raw_b, check_text_cpu=True):
                 wiki_kept += 1
-    _log(f"[P18 WIKI FETCH] kept={wiki_kept}/130 from {len(wiki_queue)} unique Wikimedia URLs")
+    _log(f"[P18 WIKI FETCH] kept={wiki_kept}/{target_wiki} (new={wiki_kept - wiki_kept_start}) from {len(wiki_queue)} unique Wikimedia URLs")
 
     # 2) OpenFoodFacts tail-first reverse row-group scan (disjoint from P16 rg=0 prefix, zero-leak preserved)
     import pyarrow.parquet as pq
@@ -752,11 +1019,12 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     selected_cols = [c for c in p16_prep.OFF_REQUIRED_COLUMNS if c in off_schema]
     total_rgs = int(off_pf.num_row_groups)
 
-    off_kept = 0
+    off_kept = sum(1 for c in prev_cands if c.get("source") == "openfoodfacts_da")
+    off_kept_start = off_kept
     fresh_yielded = 0
     last_off_log = time.monotonic()
     for rg_step, rg_idx in enumerate(range(total_rgs - 1, -1, -1), 1):
-        if off_kept >= 260:
+        if off_kept >= target_off:
             break
         probe_tbl = off_pf.read_row_group(rg_idx, columns=["countries_tags", "code"])
         ctags_col = probe_tbl.column("countries_tags").to_pylist()
@@ -771,7 +1039,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
         if fresh_indices:
             dk_tbl = off_pf.read_row_group(rg_idx, columns=selected_cols).take(fresh_indices)
             for row in dk_tbl.to_pylist():
-                if off_kept >= 260:
+                if off_kept >= target_off:
                     break
                 r = p16_prep._format_off_row(row)
                 if r is None:
@@ -802,20 +1070,33 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
                 if _try_register("openfoodfacts_da", f"p18_off_{bc}", url, raw_b, hint=hint, check_text_cpu=False):
                     off_kept += 1
         now_t = time.monotonic()
-        if rg_step % 25 == 0 or (now_t - last_off_log) >= 10.0 or off_kept >= 260:
-            _log(f"[P18 OFF TAIL SCAN] rg={rg_idx}/{total_rgs} fresh_yielded={fresh_yielded} off_kept={off_kept}/260")
+        if rg_step % 25 == 0 or (now_t - last_off_log) >= 10.0 or off_kept >= target_off:
+            _log(f"[P18 OFF TAIL SCAN] rg={rg_idx}/{total_rgs} fresh_yielded={fresh_yielded} off_kept={off_kept}/{target_off}")
             last_off_log = now_t
 
     bundle = {
         "seed": p18c.BOOTSTRAP_SEED,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "counts": {"wikimedia_da": wiki_kept, "openfoodfacts_da": off_kept, "total": len(candidates)},
+        "targets": {"wikimedia_da": target_wiki, "openfoodfacts_da": target_off},
+        "n_preserved_prefix": len(prev_cands),
         "candidates": candidates,
         "rejected": rejected_audit,
     }
+    if prev_cands and [c["sample_id"] for c in candidates[: len(prev_cands)]] != [c["sample_id"] for c in prev_cands]:
+        raise RuntimeError("Incremental fetch broke the preserved candidate prefix order!")
+    drive_audit = save_dir / CANDS_AUDIT_DRIVE_NAME
+    drive_backup = save_dir / CANDS_AUDIT_V1_BACKUP_NAME
+    if prev_cands and drive_audit.is_file() and not drive_backup.is_file():
+        _atomic_copy_to_drive(drive_audit, drive_backup)
+        _log(f"[PHASE3 FETCH] Backed up original Drive audit -> {drive_backup.name}")
     _atomic_write_json(out_manifest, bundle)
-    _atomic_copy_to_drive(out_manifest, save_dir / "p16_wild_real_candidates_audit.json")
-    _log(f"[PHASE3 FETCH] Registered {len(candidates)} fresh candidates (wiki={wiki_kept}, off={off_kept}, rejected={len(rejected_audit)}).")
+    _atomic_copy_to_drive(out_manifest, drive_audit)
+    _log(
+        f"[PHASE3 FETCH] Registered {len(candidates)} fresh candidates (wiki={wiki_kept} new={wiki_kept - wiki_kept_start}, "
+        f"off={off_kept} new={off_kept - off_kept_start}, preserved={len(prev_cands)}, rejected={len(rejected_audit)})."
+    )
+    _sync_images_tar(args, candidates)
     return out_manifest
 
 
@@ -830,8 +1111,32 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         _log(f"[PHASE3 VISION GT SKIP] Reusing {out_raw150}")
         return out_raw150
 
-    bundle = json.loads((work_dir / "p16_wild_fresh_candidates.json").read_text(encoding="utf-8"))
+    manifest = _ensure_local_candidates_manifest(args)
+    if manifest is None:
+        raise RuntimeError("No candidates manifest locally or on Drive; run phase3_fetch first")
+    bundle = json.loads(manifest.read_text(encoding="utf-8"))
     candidates = list(bundle["candidates"])
+    imgs_dir = work_dir / IMGS_DIR_NAME
+    for it in candidates:
+        it["local_path"] = str(imgs_dir / it["rel_path"])
+    max_dk_chars = int(getattr(args, "max_dk_chars", 240))
+    vllm_workers = int(getattr(args, "vllm_workers", 1) or 1)
+
+    restore_failed_ids: Set[str] = set()
+    rep_path = work_dir / RESTORE_REPORT_NAME
+    if not rep_path.is_file() and (save_dir / RESTORE_REPORT_NAME).is_file():
+        rep_path = save_dir / RESTORE_REPORT_NAME
+    if rep_path.is_file():
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        restore_failed_ids = {str(s) for s in rep.get("restore_failed_ids") or []}
+    missing_img_ids = {it["sample_id"] for it in candidates if not Path(it["local_path"]).is_file()}
+    excluded_ids = restore_failed_ids | missing_img_ids
+    if missing_img_ids - restore_failed_ids:
+        _log(f"[VISION WARN] {len(missing_img_ids - restore_failed_ids)} candidate images missing locally "
+             f"(not in restore report) -> excluded; run phase3_restore_images first if unexpected")
+    eff_candidates = [it for it in candidates if it["sample_id"] not in excluded_ids]
+    _log(f"[VISION] candidates={len(candidates)} effective={len(eff_candidates)} excluded={len(excluded_ids)} "
+         f"(restore_failed={len(restore_failed_ids)}); max_dk_chars={max_dk_chars}, vllm_workers={vllm_workers}")
 
     sys_prompt = (
         "You are an exact optical character recognition (OCR) transcriber for Danish, English, and German "
@@ -845,7 +1150,9 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         "3. Do NOT translate, correct, summarize, or omit small header/footer text."
     )
 
-    def _infer_teacher_resumable(model_id: str, tag: str, local_jsonl: Path, drive_jsonl: Path) -> Dict[str, str]:
+    def _infer_teacher_resumable(
+        model_id: str, tag: str, local_jsonl: Path, drive_jsonl: Path, items: Sequence[Mapping[str, Any]]
+    ) -> Dict[str, str]:
         preds: Dict[str, str] = {}
         if args.force:
             local_jsonl.unlink(missing_ok=True)
@@ -859,63 +1166,110 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
                     if sid_k:
                         preds[sid_k] = str(row.get("text") or "")
 
-        missing = [it for it in candidates if it["sample_id"] not in preds]
+        n_items = len(items)
+        missing = [it for it in items if it["sample_id"] not in preds]
+        n_have = n_items - len(missing)
         if not missing:
-            _log(f"[VISION {tag} SKIP] Reused all {len(preds)}/{len(candidates)} transcripts from {local_jsonl.name}")
+            _log(f"[VISION {tag} SKIP] Reused all {n_have}/{n_items} transcripts from {local_jsonl.name}")
             return preds
 
-        _log(f"[VISION {tag}] Resuming {len(preds)}/{len(candidates)}; {len(missing)} remaining with {model_id} ...")
+        _log(f"[VISION {tag}] Resuming {n_have}/{n_items}; {len(missing)} remaining with {model_id} ...")
         local_jsonl.parent.mkdir(parents=True, exist_ok=True)
         with p16.VllmVisionOrTransformersSession(model_id, port=8000, log_dir=str(work_dir)) as sess, open(
             local_jsonl, "a", encoding="utf-8"
         ) as wf:
-            for done_i, it in enumerate(missing, 1):
-                sid = it["sample_id"]
-                err_msg = ""
-                try:
-                    raw = sess.infer_image(it["local_path"], sys_prompt, user_prompt, max_tokens=1024)
-                    txt = p16.strip_teacher_markdown(raw)
-                except Exception as exc:
-                    txt = ""
-                    err_msg = str(exc)[:300]
-                preds[sid] = txt
+            backend = str(getattr(sess, "backend", "unknown"))
+            conc = vllm_workers if (backend == "vllm" and vllm_workers > 1) else 1
+            _log(f"[VISION {tag}] backend={backend} concurrency={conc}")
+
+            def _infer_one(it_row: Mapping[str, Any]) -> str:
+                raw_txt = sess.infer_image(it_row["local_path"], sys_prompt, user_prompt, max_tokens=1024)
+                return p16.strip_teacher_markdown(raw_txt)
+
+            def _write_row(it_row: Mapping[str, Any], txt_v: str, err_v: str) -> None:
+                preds[it_row["sample_id"]] = txt_v
                 rec_line = {
-                    "sample_id": sid,
+                    "sample_id": it_row["sample_id"],
                     "model_id": model_id,
-                    "text": txt,
+                    "text": txt_v,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "backend": backend,
+                    "concurrency": conc,
                 }
-                if err_msg:
-                    rec_line["error"] = err_msg
+                if err_v:
+                    rec_line["error"] = err_v
                 wf.write(json.dumps(rec_line, ensure_ascii=False) + "\n")
                 wf.flush()
                 os.fsync(wf.fileno())
-                if done_i % 10 == 0 or done_i == len(missing):
-                    _log(f"[VISION {tag}] {len(preds)}/{len(candidates)} done (new={done_i}/{len(missing)})")
-                if done_i % 25 == 0:
+
+            if conc > 1:
+                done_n = 0
+                for cs in range(0, len(missing), VISION_PARALLEL_CHUNK):
+                    chunk = missing[cs : cs + VISION_PARALLEL_CHUNK]
+                    t_chunk = time.monotonic()
+                    for it_row, txt_v, err_v in p18c.run_ordered_parallel(_infer_one, chunk, conc):
+                        _write_row(it_row, "" if err_v else str(txt_v or ""), err_v)
+                    done_n += len(chunk)
+                    dt = time.monotonic() - t_chunk
+                    _log(f"[VISION {tag}] {n_have + done_n}/{n_items} done (new={done_n}/{len(missing)}, "
+                         f"chunk {len(chunk)} in {dt:.1f}s = {dt / max(1, len(chunk)):.2f}s/img, conc={conc})")
                     _atomic_copy_to_drive(local_jsonl, drive_jsonl, write_sha256=False)
+            else:
+                for done_i, it in enumerate(missing, 1):
+                    err_msg = ""
+                    try:
+                        txt = _infer_one(it)
+                    except Exception as exc:
+                        txt = ""
+                        err_msg = str(exc)[:300]
+                    _write_row(it, txt, err_msg)
+                    if done_i % 10 == 0 or done_i == len(missing):
+                        _log(f"[VISION {tag}] {n_have + done_i}/{n_items} done (new={done_i}/{len(missing)})")
+                    if done_i % 25 == 0:
+                        _atomic_copy_to_drive(local_jsonl, drive_jsonl, write_sha256=False)
         _atomic_copy_to_drive(local_jsonl, drive_jsonl, write_sha256=False)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         return preds
 
+    da_vocab = p18c.load_danish_vocab_from_db(staged["lex_db"])
+    if len(da_vocab) < 20_000:
+        raise RuntimeError(f"Danish vocab from {staged['lex_db']} unexpectedly small: {len(da_vocab)}")
+
     qwen_preds = _infer_teacher_resumable(
         QWEN_VISION_MODEL,
         "QWEN",
         work_dir / "p18_vision_teacher_qwen.jsonl",
         save_dir / "p18_vision_teacher_qwen.jsonl",
+        eff_candidates,
     )
+
+    gemma_pruned: Dict[str, str] = {}
+    gemma_items = list(eff_candidates)
+    if getattr(args, "gemma_prefilter_by_qwen", False):
+        gemma_items = []
+        for it in eff_candidates:
+            ok_run, why = p18c.should_run_gemma_given_qwen(
+                qwen_preds.get(it["sample_id"], ""),
+                da_vocab,
+                max_dk_chars=max_dk_chars,
+                strip_fn=p16.strip_teacher_markdown,
+                loop_fn=p16.detect_repetition_loop,
+            )
+            if ok_run:
+                gemma_items.append(it)
+            else:
+                gemma_pruned[it["sample_id"]] = why
+        _log(f"[VISION GEMMA PREFILTER] run={len(gemma_items)} pruned={len(gemma_pruned)} "
+             f"of {len(eff_candidates)} (reasons={dict(sorted(Counter(gemma_pruned.values()).items()))})")
     gemma_preds = _infer_teacher_resumable(
         GEMMA_VISION_MODEL,
         "GEMMA",
         work_dir / "p18_vision_teacher_gemma.jsonl",
         save_dir / "p18_vision_teacher_gemma.jsonl",
+        gemma_items,
     )
-
-    da_vocab = p18c.load_danish_vocab_from_db(staged["lex_db"])
-    if len(da_vocab) < 20_000:
-        raise RuntimeError(f"Danish vocab from {staged['lex_db']} unexpectedly small: {len(da_vocab)}")
 
     wiki_keep: List[Dict[str, Any]] = []
     off_keep: List[Dict[str, Any]] = []
@@ -931,6 +1285,12 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
 
     for it in candidates:
         sid = it["sample_id"]
+        if sid in excluded_ids:
+            _reject_filter(it, "restore_failed" if sid in restore_failed_ids else "image_missing")
+            continue
+        if sid in gemma_pruned:
+            _reject_filter(it, "gemma_pruned_by_qwen_hard_fail", prefilter_reason=gemma_pruned[sid])
+            continue
         q_txt = qwen_preds.get(sid, "")
         g_txt = gemma_preds.get(sid, "")
         if not q_txt or not g_txt or p16.detect_repetition_loop(q_txt) or p16.detect_repetition_loop(g_txt):
@@ -947,7 +1307,7 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         if not dk_txt:
             _reject_filter(it, "no_dk_section", cer_qg=round(cer_qg, 5))
             continue
-        if not (40 <= len(dk_txt) <= 240):
+        if not (40 <= len(dk_txt) <= max_dk_chars):
             _reject_filter(it, "len_out_of_range", length=len(dk_txt), cer_qg=round(cer_qg, 5))
             continue
         da_chk = p18c.is_danish_text_by_lexicon(dk_txt, da_vocab)
@@ -987,6 +1347,14 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         "cer_pass_cnt": cer_pass_cnt,
         "consensus_pass_rate": round(cer_pass_cnt / float(max(1, cer_eval_cnt)), 4),
         "da_vocab_size": len(da_vocab),
+        "max_dk_chars": max_dk_chars,
+        "restore_failed_excluded": {"count": len(excluded_ids), "restore_failed": sorted(restore_failed_ids), "image_missing": sorted(missing_img_ids - restore_failed_ids)},
+        "gemma_pruned_by_qwen_hard_fail": {
+            "enabled": bool(getattr(args, "gemma_prefilter_by_qwen", False)),
+            "count": len(gemma_pruned),
+            "reason_counts": dict(Counter(gemma_pruned.values())),
+        },
+        "teacher_runs": {"qwen_items": len(eff_candidates), "gemma_items": len(gemma_items), "vllm_workers": vllm_workers},
         "wiki_kept": len(wiki_keep),
         "off_kept": len(off_keep),
         "selected_counts": {"wikimedia_da": len(selected_wiki), "openfoodfacts_da": len(selected_off), "total": len(selected)},
@@ -999,7 +1367,7 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
 
     if len(selected) < 150:
         raise RuntimeError(
-            f"Only {len(selected)} Danish consensus (CER<=0.08, DK lex>={p18c.DANISH_LEXICON_RATIO_MIN}, 40..240 chars) "
+            f"Only {len(selected)} Danish consensus (CER<=0.08, DK lex>={p18c.DANISH_LEXICON_RATIO_MIN}, 40..{max_dk_chars} chars) "
             f"fresh images available (<150)! wiki={len(selected_wiki)}, off={len(selected_off)}, reasons={filter_reasons}"
         )
 
@@ -2342,6 +2710,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--approve-gate2", action="store_true")
     ap.add_argument("--ignore-comet-conflict", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--target-wiki", type=int, default=130)
+    ap.add_argument("--target-off", type=int, default=260)
+    ap.add_argument("--max-dk-chars", type=int, default=240)
+    ap.add_argument("--gemma-prefilter-by-qwen", action="store_true")
+    ap.add_argument("--vllm-workers", type=int, default=8)
     return ap.parse_args(argv)
 
 
@@ -2358,6 +2731,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_phase2_sanity(args, p82)
     if "phase3_fetch" in stages:
         run_phase3_fetch(args, p16, p16_prep)
+    if "phase3_restore_images" in stages:
+        run_phase3_restore_images(args, p16, p16_prep)
     if "phase3_vision_gt" in stages:
         run_phase3_vision_gt(args, p16, staged)
     if "phase3_freeze_ocr_and_refs" in stages:
