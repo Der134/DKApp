@@ -18,6 +18,7 @@ import json
 import os
 import random
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -474,7 +475,8 @@ def evaluate_three_tier_promotion(
 def extract_dk_section_text(text: str) -> str:
     """
     Extract Danish (`DK`/`DA`) block when a label has explicit country section headers
-    (`SE`, `DK/NO`, `FI`, `DE`, etc.). Returns full text unchanged if no section headers appear.
+    (`SE`, `DK/NO`, `FI`, `DE`, etc.). Returns `""` if headers appear without any `DK`/`DA` section,
+    or returns full text unchanged if no section headers appear.
     """
     raw = str(text or "").strip()
     if not raw:
@@ -498,9 +500,61 @@ def extract_dk_section_text(text: str) -> str:
         if active_dk:
             dk_lines.append(ln.strip())
 
-    if has_any_header and dk_lines:
+    if has_any_header:
         return "\n".join(x for x in dk_lines if x).strip()
     return raw
+
+
+DANISH_LEXICON_RATIO_MIN = 0.50
+DANISH_LEXICON_MIN_WORDS = 4
+_DA_ALPHA_WORD_RE = re.compile(r"[A-Za-zÆØÅæøåÄÖÜäöüß]+")
+
+
+def load_danish_vocab_from_db(db_path: Path) -> Set[str]:
+    """Load lowercase Danish lemma and inflection word forms from read-only P14 SQLite DB."""
+    abs_db = Path(db_path).resolve()
+    if not abs_db.is_file():
+        raise FileNotFoundError(f"Danish lexicon DB not found: {abs_db}")
+    vocab: Set[str] = set()
+    con = sqlite3.connect(f"file:{abs_db}?mode=ro", uri=True)
+    try:
+        for (w,) in con.execute(
+            "SELECT lemma_lower FROM entries WHERE lang = 'da' AND lemma_lower IS NOT NULL"
+        ):
+            s = str(w or "").strip().lower()
+            if s:
+                vocab.add(s)
+        for (w,) in con.execute(
+            "SELECT i.form_lower FROM inflections i "
+            "JOIN entries e ON i.entry_id = e.id "
+            "WHERE e.lang = 'da' AND i.form_lower IS NOT NULL"
+        ):
+            s = str(w or "").strip().lower()
+            if s:
+                vocab.add(s)
+    finally:
+        con.close()
+    return vocab
+
+
+def is_danish_text_by_lexicon(
+    text: str,
+    da_vocab: Set[str],
+    *,
+    min_ratio: float = DANISH_LEXICON_RATIO_MIN,
+    min_words: int = DANISH_LEXICON_MIN_WORDS,
+) -> Dict[str, Any]:
+    """Check whether `text` has enough Danish vocabulary coverage (`len >= 2` alpha words)."""
+    words = [w.lower() for w in _DA_ALPHA_WORD_RE.findall(str(text or "")) if len(w) >= 2]
+    total = len(words)
+    hits = sum(1 for w in words if w in da_vocab)
+    ratio = (hits / float(total)) if total > 0 else 0.0
+    return {
+        "ok": bool(total >= min_words and ratio >= min_ratio),
+        "ratio": round(ratio, 4),
+        "hits": hits,
+        "total": total,
+    }
 
 
 def normalize_off_barcode(raw: str) -> str:
@@ -977,3 +1031,60 @@ def evaluate_metricx_ordering(
         "mean_mx_trunc": round(sum(trunc_arr) / float(n), 4),
         "ok": bool(ok),
     }
+
+
+def translate_with_empty_ocr_mask(
+    prompts: Sequence[str],
+    empty_mask: Sequence[bool],
+    translate_fn: Callable[[List[str]], List[str]],
+) -> List[str]:
+    """Translate active prompts only; entries with `empty_mask[i] == True` get `""` without fallback."""
+    if len(prompts) != len(empty_mask):
+        raise ValueError(f"prompts ({len(prompts)}) and empty_mask ({len(empty_mask)}) length mismatch")
+    active_idx = [i for i, emp in enumerate(empty_mask) if not emp]
+    out: List[str] = [""] * len(prompts)
+    if not active_idx:
+        return out
+    active_prompts = [str(prompts[i]) for i in active_idx]
+    preds = translate_fn(active_prompts)
+    if len(preds) != len(active_idx):
+        raise RuntimeError(f"translate_fn returned {len(preds)} predictions for {len(active_idx)} active prompts")
+    for idx, pred in zip(active_idx, preds):
+        out[idx] = str(pred or "")
+    return out
+
+
+def is_score_cache_valid(
+    cache_obj: Any,
+    expected_hyps_sha256: str,
+    required_tags: Sequence[str],
+    required_suites: Sequence[str],
+    *,
+    mx_key: str = "mx_scores",
+    comet_key: str = "comet_scores",
+) -> bool:
+    """Validate hash-bound score cache coverage before reusing cached MetricX/COMET arrays."""
+    if not isinstance(cache_obj, Mapping):
+        return False
+    exp = str(expected_hyps_sha256 or "").strip().lower()
+    if not exp:
+        return False
+    if str(cache_obj.get("hyps_sha256") or "").strip().lower() != exp:
+        return False
+    mx_map = cache_obj.get(mx_key)
+    cm_map = cache_obj.get(comet_key)
+    if not isinstance(mx_map, Mapping) or not isinstance(cm_map, Mapping):
+        return False
+    for tag in required_tags:
+        mx_t = mx_map.get(tag)
+        cm_t = cm_map.get(tag)
+        if not isinstance(mx_t, Mapping) or not isinstance(cm_t, Mapping):
+            return False
+        for sn in required_suites:
+            mx_vals = mx_t.get(sn)
+            cm_vals = cm_t.get(sn)
+            if not isinstance(mx_vals, list) or len(mx_vals) == 0:
+                return False
+            if not isinstance(cm_vals, list) or len(cm_vals) == 0:
+                return False
+    return True

@@ -547,14 +547,27 @@ def run_phase2_sanity(args: argparse.Namespace, p82: Any) -> Dict[str, Any]:
         p18c.apply_soup_alpha_inplace(model, base_snap, lora_p81, lora_p82, alpha=alpha)
         preds = p82.batch_generate_jni_bf16(model, tokenizer, prompts, batch_size=64, max_new_tokens=128)
         scores = p82.score_p8_holdout_160(holdout_raw, preds, f"{label}_SANITY", p8_seen_keys=seen_keys)
-        for metric_key in ("ALL_160", "NOLEAK_BLIND"):
+        required_keys = ("ALL_160",) if label == "P8.1" else ("ALL_160", "NOLEAK_BLIND")
+        noleak_historical_absent = "NOLEAK_BLIND" not in reported
+        for metric_key in required_keys:
+            if metric_key not in reported:
+                raise RuntimeError(f"Phase 2.4 sanity missing required key {metric_key} in reported eval for {label}")
             got = float(scores[metric_key]["chrf_pp"])
             exp = float(reported[metric_key]["chrf_pp"])
             diff = abs(got - exp)
             _log(f"[PHASE2 SANITY {label} {metric_key}] repro={got:.2f} vs reported={exp:.2f} (|diff|={diff:.2f})")
             if diff > 0.15:
                 raise RuntimeError(f"Phase 2.4 sanity gate FAILED for {label} {metric_key}: |{got} - {exp}| = {diff:.4f} > 0.15")
-        results[label] = {"repro": scores, "reported": reported}
+        if noleak_historical_absent:
+            _log(
+                f"[PHASE2 SANITY {label} NOLEAK_BLIND] repro={float(scores['NOLEAK_BLIND']['chrf_pp']):.2f} "
+                f"(not in historical {label} eval JSON)"
+            )
+        results[label] = {
+            "repro": scores,
+            "reported": reported,
+            "noleak_historical_absent": noleak_historical_absent,
+        }
 
     del model, base_snap
     gc.collect()
@@ -568,22 +581,6 @@ def run_phase2_sanity(args: argparse.Namespace, p82: Any) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Phase 3: Unbiased Fresh Fetch, Dual Vision Consensus, Mode 4 & Gemini Refs
 # ---------------------------------------------------------------------------
-
-def _compute_phash_hex(img_path: Path) -> str:
-    from PIL import Image
-
-    with Image.open(img_path) as im:
-        g = im.convert("L").resize((32, 32), Image.Resampling.BICUBIC)
-        arr = np.asarray(g, dtype=np.float32)
-    # 8x8 low-freq DCT-free mean hash (compatible fallback if p16 lacks raw bytes helper)
-    small = np.asarray(
-        Image.open(img_path).convert("L").resize((8, 8), Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    )
-    med = float(np.median(small))
-    bits = "".join("1" if v > med else "0" for v in small.flatten())
-    return f"{int(bits, 2):016x}"
-
 
 def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     work_dir = Path(args.work_dir)
@@ -601,10 +598,20 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
     eval_locked = json.loads((nvme / "p16_meta" / "eval_p16_gt_locked.json").read_text(encoding="utf-8")).get("records") or []
     forbidden_phashes: List[str] = []
     forbidden_barcodes: Set[str] = set()
+    forbidden_urls: Set[str] = set()
     forbidden_texts: List[str] = []
     for row in p16_manifest + eval_locked:
         if row.get("phash"):
             forbidden_phashes.append(str(row["phash"]))
+        for uk in ("url", "src_url", "image_url"):
+            uv = str(row.get(uk) or "").strip()
+            if uv:
+                forbidden_urls.add(uv)
+        raw_urls = row.get("urls")
+        if isinstance(raw_urls, (list, tuple)):
+            for uv in raw_urls:
+                if str(uv or "").strip():
+                    forbidden_urls.add(str(uv).strip())
         sid = str(row.get("sample_id") or "")
         bc_m = re.search(r"(\d{8,14})", sid)
         if bc_m:
@@ -614,28 +621,35 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             if len(tv) >= 20:
                 forbidden_texts.append(tv)
 
-    # Fetch ~260 OFF + ~130 Wikimedia fresh candidates
-    off_rows = list(p16_prep.iter_openfoodfacts_danish_records(max_candidates=260))
-    wiki_rows = list(p16_prep.fetch_wikimedia_candidates(target=130))
-
     candidates: List[Dict[str, Any]] = []
     rejected_audit: List[Dict[str, Any]] = []
     seen_barcodes: Set[str] = set(forbidden_barcodes)
+    seen_urls: Set[str] = set(forbidden_urls)
     seen_phashes: List[str] = list(forbidden_phashes)
 
-    def _try_register(source: str, sid: str, url: str, raw_bytes: bytes, hint: str = "") -> None:
+    def _try_register(source: str, sid: str, url: str, raw_bytes: bytes, hint: str = "", *, check_text_cpu: bool = False) -> bool:
+        val = p16_prep._validate_and_encode_jpeg(raw_bytes)
+        if val is None:
+            rejected_audit.append({"sample_id": sid, "source": source, "url": url, "reason": "invalid_or_low_res"})
+            return False
+        jpeg_bytes, width, height, _ = val
+        if check_text_cpu:
+            has_txt, det_backend = p16_prep.has_readable_text_cpu(jpeg_bytes)
+            if not has_txt:
+                rejected_audit.append({"sample_id": sid, "source": source, "url": url, "reason": f"no_readable_text:{det_backend}"})
+                return False
         img_p = cands_dir / f"{sid}.jpg"
-        img_p.write_bytes(raw_bytes)
+        img_p.write_bytes(jpeg_bytes)
         sha = p18c.compute_file_sha256(img_p)
-        ph = p16.compute_image_phash(str(img_p)) if hasattr(p16, "compute_image_phash") else _compute_phash_hex(img_p)
+        ph = p16.compute_phash64(str(img_p))
         if any(p16.phash_hamming_distance(ph, fph) <= 10 for fph in seen_phashes):
             img_p.unlink(missing_ok=True)
             rejected_audit.append({"sample_id": sid, "source": source, "url": url, "sha256": sha, "reason": "phash_le_10"})
-            return
+            return False
         if hint and any(p18c.char_5gram_jaccard(hint, ft) > 0.5 for ft in forbidden_texts):
             img_p.unlink(missing_ok=True)
             rejected_audit.append({"sample_id": sid, "source": source, "url": url, "sha256": sha, "reason": "hint_5gram_gt_0.5"})
-            return
+            return False
         seen_phashes.append(ph)
         candidates.append({
             "sample_id": sid,
@@ -643,55 +657,169 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             "rel_path": img_p.name,
             "local_path": str(img_p),
             "url": url,
+            "width": width,
+            "height": height,
             "sha256": sha,
             "phash": ph,
             "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         })
+        return True
 
-    for idx, r in enumerate(off_rows):
-        bc = p18c.normalize_off_barcode(str(r.get("code") or r.get("sample_id") or ""))
-        if not bc or bc in seen_barcodes:
-            rejected_audit.append({"sample_id": f"off_{idx}", "source": "openfoodfacts_da", "reason": "duplicate_barcode"})
-            continue
-        url = str(r.get("image_url") or "")
-        raw_b = r.get("image_bytes")
-        if raw_b is None and url:
-            try:
-                raw_b = p16_prep._http_get_bytes(url)
-            except Exception as exc:
-                rejected_audit.append({"sample_id": f"off_{bc}", "source": "openfoodfacts_da", "url": url, "reason": f"download_err:{exc}"})
-                continue
-        if not raw_b:
-            continue
-        seen_barcodes.add(bc)
-        _try_register("openfoodfacts_da", f"p18_off_{bc}", url, raw_b, hint=str(r.get("ingredients_text") or ""))
+    # 1) Wikimedia Commons fresh Danish street/sign/menu/station/packaging photos (target ~130)
+    extended_da_categories = tuple(p16_prep.WIKIMEDIA_CATEGORIES_DA) + (
+        "Signs_in_Denmark",
+        "Advertising_in_Denmark",
+        "Billboards_in_Denmark",
+        "Food_packaging_in_Denmark",
+        "Cafes_in_Denmark",
+        "Restaurants_in_Denmark",
+        "Bakeries_in_Denmark",
+        "Pharmacies_in_Denmark",
+        "DSB_stations",
+        "Copenhagen_Metro_stations",
+        "Notice_boards_in_Denmark",
+        "Posters_in_Denmark",
+        "Traffic_signs_in_Denmark",
+    )
+    da_search_queries = (
+        "skilt danmark",
+        "åbningstider skilt",
+        "menu danmark",
+        "tilbud supermarked danmark",
+        "station skilt københavn",
+        "ingredienser dansk",
+        "parkering forbudt danmark",
+        "busstoppested movia",
+    )
+    from concurrent.futures import ThreadPoolExecutor
 
+    wiki_rows = p16_prep.fetch_wikimedia_candidates(
+        categories=extended_da_categories,
+        search_queries=da_search_queries,
+        max_per_source=180,
+        max_depth=3,
+        max_subcats=72,
+    )
+    wiki_kept = 0
+    wiki_queue: List[Tuple[int, Dict[str, Any], str]] = []
     for idx, r in enumerate(wiki_rows):
-        url = str(r.get("url") or "")
-        raw_b = r.get("image_bytes")
-        if raw_b is None and url:
-            try:
-                raw_b = p16_prep._http_get_bytes(url)
-            except Exception as exc:
-                rejected_audit.append({"sample_id": f"wiki_{idx}", "source": "wikimedia_da", "url": url, "reason": f"download_err:{exc}"})
-                continue
-        if not raw_b:
+        url = str(r.get("url") or "").strip()
+        if not url or url in seen_urls:
             continue
-        _try_register("wikimedia_da", f"p18_wiki_{idx:04d}", url, raw_b)
+        seen_urls.add(url)
+        wiki_queue.append((idx, r, url))
+
+    def _fetch_url_bytes(item_tuple: Tuple[int, Dict[str, Any], str]) -> Tuple[Optional[bytes], Optional[str]]:
+        _, row_obj, u = item_tuple
+        if row_obj.get("image_bytes") is not None:
+            return row_obj.get("image_bytes"), None
+        try:
+            return p16_prep._http_get_bytes(u), None
+        except Exception as exc:
+            return None, str(exc)
+
+    for chunk_start in range(0, len(wiki_queue), 16):
+        if wiki_kept >= 130:
+            break
+        chunk = wiki_queue[chunk_start : chunk_start + 16]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fetched_chunk = list(pool.map(_fetch_url_bytes, chunk))
+        for (idx, r, url), (raw_b, err_msg) in zip(chunk, fetched_chunk):
+            if wiki_kept >= 130:
+                break
+            if err_msg is not None:
+                rejected_audit.append({"sample_id": f"wiki_{idx}", "source": "wikimedia_da", "url": url, "reason": f"download_err:{err_msg}"})
+                continue
+            if not raw_b:
+                continue
+            if _try_register("wikimedia_da", f"p18_wiki_{idx:04d}", url, raw_b, check_text_cpu=True):
+                wiki_kept += 1
+    _log(f"[P18 WIKI FETCH] kept={wiki_kept}/130 from {len(wiki_queue)} unique Wikimedia URLs")
+
+    # 2) OpenFoodFacts tail-first reverse row-group scan (disjoint from P16 rg=0 prefix, zero-leak preserved)
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfFileSystem
+
+    off_fs = HfFileSystem()
+    try:
+        off_pf = pq.ParquetFile("datasets/openfoodfacts/product-database/food.parquet", filesystem=off_fs)
+    except Exception:
+        off_pf = pq.ParquetFile(
+            "datasets/openfoodfacts/product-database/refs/convert/parquet/default/food/0000.parquet",
+            filesystem=off_fs,
+        )
+    off_schema = list(getattr(getattr(off_pf, "schema_arrow", None), "names", None) or off_pf.schema.names)
+    selected_cols = [c for c in p16_prep.OFF_REQUIRED_COLUMNS if c in off_schema]
+    total_rgs = int(off_pf.num_row_groups)
+
+    off_kept = 0
+    fresh_yielded = 0
+    last_off_log = time.monotonic()
+    for rg_step, rg_idx in enumerate(range(total_rgs - 1, -1, -1), 1):
+        if off_kept >= 260:
+            break
+        probe_tbl = off_pf.read_row_group(rg_idx, columns=["countries_tags", "code"])
+        ctags_col = probe_tbl.column("countries_tags").to_pylist()
+        codes_col = probe_tbl.column("code").to_pylist()
+        fresh_indices = [
+            row_i
+            for row_i, (c_val, c_code) in enumerate(zip(ctags_col, codes_col))
+            if p16_prep._is_danish_country_tags(c_val)
+            and (nb := p18c.normalize_off_barcode(str(c_code or "")))
+            and nb not in seen_barcodes
+        ]
+        if fresh_indices:
+            dk_tbl = off_pf.read_row_group(rg_idx, columns=selected_cols).take(fresh_indices)
+            for row in dk_tbl.to_pylist():
+                if off_kept >= 260:
+                    break
+                r = p16_prep._format_off_row(row)
+                if r is None:
+                    continue
+                fresh_yielded += 1
+                bc = p18c.normalize_off_barcode(str(r.get("code") or r.get("sample_id") or ""))
+                if not bc or bc in seen_barcodes:
+                    rejected_audit.append({"sample_id": f"off_{rg_idx}_{fresh_yielded}", "source": "openfoodfacts_da", "reason": "duplicate_barcode"})
+                    continue
+                url = str(r.get("url") or "").strip()
+                if not url or url in seen_urls:
+                    continue
+                hint = str(r.get("ingredients_text_da") or "")
+                if hint and any(p18c.char_5gram_jaccard(hint, ft) > 0.5 for ft in forbidden_texts):
+                    rejected_audit.append({"sample_id": f"off_{bc}", "source": "openfoodfacts_da", "url": url, "reason": "hint_5gram_gt_0.5"})
+                    continue
+                seen_barcodes.add(bc)
+                seen_urls.add(url)
+                raw_b = r.get("image_bytes")
+                if raw_b is None:
+                    try:
+                        raw_b = p16_prep._http_get_bytes(url)
+                    except Exception as exc:
+                        rejected_audit.append({"sample_id": f"off_{bc}", "source": "openfoodfacts_da", "url": url, "reason": f"download_err:{exc}"})
+                        continue
+                if not raw_b:
+                    continue
+                if _try_register("openfoodfacts_da", f"p18_off_{bc}", url, raw_b, hint=hint, check_text_cpu=False):
+                    off_kept += 1
+        now_t = time.monotonic()
+        if rg_step % 25 == 0 or (now_t - last_off_log) >= 10.0 or off_kept >= 260:
+            _log(f"[P18 OFF TAIL SCAN] rg={rg_idx}/{total_rgs} fresh_yielded={fresh_yielded} off_kept={off_kept}/260")
+            last_off_log = now_t
 
     bundle = {
         "seed": p18c.BOOTSTRAP_SEED,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "counts": {"wikimedia_da": wiki_kept, "openfoodfacts_da": off_kept, "total": len(candidates)},
         "candidates": candidates,
         "rejected": rejected_audit,
     }
     _atomic_write_json(out_manifest, bundle)
     _atomic_copy_to_drive(out_manifest, save_dir / "p16_wild_real_candidates_audit.json")
-    _log(f"[PHASE3 FETCH] Registered {len(candidates)} fresh candidates ({len(rejected_audit)} rejected).")
+    _log(f"[PHASE3 FETCH] Registered {len(candidates)} fresh candidates (wiki={wiki_kept}, off={off_kept}, rejected={len(rejected_audit)}).")
     return out_manifest
 
 
-def run_phase3_vision_gt(args: argparse.Namespace, p16: Any) -> Path:
+def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str, Path]) -> Path:
     import torch
 
     work_dir = Path(args.work_dir)
@@ -717,48 +845,132 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any) -> Path:
         "3. Do NOT translate, correct, summarize, or omit small header/footer text."
     )
 
-    def _infer_teacher(model_id: str) -> Dict[str, str]:
+    def _infer_teacher_resumable(model_id: str, tag: str, local_jsonl: Path, drive_jsonl: Path) -> Dict[str, str]:
         preds: Dict[str, str] = {}
-        with p16.VllmVisionOrTransformersSession(model_id, port=8000, log_dir=str(work_dir)) as sess:
-            for it in candidates:
+        if args.force:
+            local_jsonl.unlink(missing_ok=True)
+            drive_jsonl.unlink(missing_ok=True)
+        else:
+            if not local_jsonl.is_file() and drive_jsonl.is_file():
+                shutil.copy2(drive_jsonl, local_jsonl)
+            if local_jsonl.is_file():
+                for row in _load_jsonl(local_jsonl):
+                    sid_k = str(row.get("sample_id") or "")
+                    if sid_k:
+                        preds[sid_k] = str(row.get("text") or "")
+
+        missing = [it for it in candidates if it["sample_id"] not in preds]
+        if not missing:
+            _log(f"[VISION {tag} SKIP] Reused all {len(preds)}/{len(candidates)} transcripts from {local_jsonl.name}")
+            return preds
+
+        _log(f"[VISION {tag}] Resuming {len(preds)}/{len(candidates)}; {len(missing)} remaining with {model_id} ...")
+        local_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with p16.VllmVisionOrTransformersSession(model_id, port=8000, log_dir=str(work_dir)) as sess, open(
+            local_jsonl, "a", encoding="utf-8"
+        ) as wf:
+            for done_i, it in enumerate(missing, 1):
+                sid = it["sample_id"]
+                err_msg = ""
                 try:
                     raw = sess.infer_image(it["local_path"], sys_prompt, user_prompt, max_tokens=1024)
-                    preds[it["sample_id"]] = p16.strip_teacher_markdown(raw)
-                except Exception:
-                    preds[it["sample_id"]] = ""
+                    txt = p16.strip_teacher_markdown(raw)
+                except Exception as exc:
+                    txt = ""
+                    err_msg = str(exc)[:300]
+                preds[sid] = txt
+                rec_line = {
+                    "sample_id": sid,
+                    "model_id": model_id,
+                    "text": txt,
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                if err_msg:
+                    rec_line["error"] = err_msg
+                wf.write(json.dumps(rec_line, ensure_ascii=False) + "\n")
+                wf.flush()
+                os.fsync(wf.fileno())
+                if done_i % 10 == 0 or done_i == len(missing):
+                    _log(f"[VISION {tag}] {len(preds)}/{len(candidates)} done (new={done_i}/{len(missing)})")
+                if done_i % 25 == 0:
+                    _atomic_copy_to_drive(local_jsonl, drive_jsonl, write_sha256=False)
+        _atomic_copy_to_drive(local_jsonl, drive_jsonl, write_sha256=False)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         return preds
 
-    qwen_preds = _infer_teacher(QWEN_VISION_MODEL)
-    gemma_preds = _infer_teacher(GEMMA_VISION_MODEL)
+    qwen_preds = _infer_teacher_resumable(
+        QWEN_VISION_MODEL,
+        "QWEN",
+        work_dir / "p18_vision_teacher_qwen.jsonl",
+        save_dir / "p18_vision_teacher_qwen.jsonl",
+    )
+    gemma_preds = _infer_teacher_resumable(
+        GEMMA_VISION_MODEL,
+        "GEMMA",
+        work_dir / "p18_vision_teacher_gemma.jsonl",
+        save_dir / "p18_vision_teacher_gemma.jsonl",
+    )
+
+    da_vocab = p18c.load_danish_vocab_from_db(staged["lex_db"])
+    if len(da_vocab) < 20_000:
+        raise RuntimeError(f"Danish vocab from {staged['lex_db']} unexpectedly small: {len(da_vocab)}")
 
     wiki_keep: List[Dict[str, Any]] = []
     off_keep: List[Dict[str, Any]] = []
     seen_texts: List[str] = []
     cer_pass_cnt = 0
     cer_eval_cnt = 0
+    filter_reasons: Dict[str, int] = {}
+    filter_rejected_details: List[Dict[str, Any]] = []
+
+    def _reject_filter(it_row: Mapping[str, Any], reason: str, **extra: Any) -> None:
+        filter_reasons[reason] = filter_reasons.get(reason, 0) + 1
+        filter_rejected_details.append({"sample_id": it_row["sample_id"], "source": it_row["source"], "reason": reason, **extra})
 
     for it in candidates:
         sid = it["sample_id"]
         q_txt = qwen_preds.get(sid, "")
         g_txt = gemma_preds.get(sid, "")
         if not q_txt or not g_txt or p16.detect_repetition_loop(q_txt) or p16.detect_repetition_loop(g_txt):
+            _reject_filter(it, "empty_or_loop")
             continue
         cer_eval_cnt += 1
         cer_qg = p16.normalized_cer(q_txt, g_txt, collapse_ws=True)
         if cer_qg > 0.08:
+            _reject_filter(it, "cer_gt_0.08", cer_qg=round(cer_qg, 5))
             continue
         cer_pass_cnt += 1
         chosen = g_txt if len(g_txt) >= len(q_txt) else q_txt
         dk_txt = p18c.extract_dk_section_text(chosen)
+        if not dk_txt:
+            _reject_filter(it, "no_dk_section", cer_qg=round(cer_qg, 5))
+            continue
         if not (40 <= len(dk_txt) <= 240):
+            _reject_filter(it, "len_out_of_range", length=len(dk_txt), cer_qg=round(cer_qg, 5))
+            continue
+        da_chk = p18c.is_danish_text_by_lexicon(dk_txt, da_vocab)
+        if not da_chk["ok"]:
+            _reject_filter(
+                it,
+                "non_danish_lexicon_ratio",
+                danish_lex_ratio=da_chk["ratio"],
+                hits=da_chk["hits"],
+                total=da_chk["total"],
+                preview=dk_txt[:120],
+            )
             continue
         if any(p18c.char_5gram_jaccard(dk_txt, st) > 0.5 for st in seen_texts):
+            _reject_filter(it, "dup_5gram", danish_lex_ratio=da_chk["ratio"])
             continue
         seen_texts.append(dk_txt)
-        rec = {**it, "clean_src": dk_txt, "teacher_cer_qg": round(cer_qg, 5)}
+        rec = {
+            **it,
+            "clean_src": dk_txt,
+            "teacher_cer_qg": round(cer_qg, 5),
+            "danish_lex_ratio": da_chk["ratio"],
+        }
         if it["source"] == "wikimedia_da":
             wiki_keep.append(rec)
         else:
@@ -768,21 +980,50 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any) -> Path:
     need_off = 150 - len(selected_wiki)
     selected_off = off_keep[:need_off]
     selected = selected_wiki + selected_off
+
+    filter_audit = {
+        "total_candidates": len(candidates),
+        "cer_eval_cnt": cer_eval_cnt,
+        "cer_pass_cnt": cer_pass_cnt,
+        "consensus_pass_rate": round(cer_pass_cnt / float(max(1, cer_eval_cnt)), 4),
+        "da_vocab_size": len(da_vocab),
+        "wiki_kept": len(wiki_keep),
+        "off_kept": len(off_keep),
+        "selected_counts": {"wikimedia_da": len(selected_wiki), "openfoodfacts_da": len(selected_off), "total": len(selected)},
+        "reject_reason_counts": filter_reasons,
+        "rejected_details": filter_rejected_details,
+    }
+    audit_local = work_dir / "p18_vision_filter_audit.json"
+    _atomic_write_json(audit_local, filter_audit)
+    _atomic_copy_to_drive(audit_local, save_dir / "p18_vision_filter_audit.json")
+
     if len(selected) < 150:
         raise RuntimeError(
-            f"Only {len(selected)} consensus (CER<=0.08, 40..240 chars) fresh images available (<150)! "
-            f"wiki={len(selected_wiki)}, off={len(selected_off)}, consensus_pass={cer_pass_cnt}/{max(1, cer_eval_cnt)}"
+            f"Only {len(selected)} Danish consensus (CER<=0.08, DK lex>={p18c.DANISH_LEXICON_RATIO_MIN}, 40..240 chars) "
+            f"fresh images available (<150)! wiki={len(selected_wiki)}, off={len(selected_off)}, reasons={filter_reasons}"
         )
 
     rng = random.Random(p18c.BOOTSTRAP_SEED)
     review_10 = rng.sample(selected, 10)
     out_obj = {
-        "consensus_pass_rate": round(cer_pass_cnt / float(max(1, cer_eval_cnt)), 4),
+        "consensus_pass_rate": filter_audit["consensus_pass_rate"],
         "actual_counts": {"wikimedia_da": len(selected_wiki), "openfoodfacts_da": len(selected_off)},
         "records": selected,
     }
     _atomic_write_json(out_raw150, out_obj)
-    _atomic_write_json(gate1_path, [{"sample_id": r["sample_id"], "url": r["url"], "clean_src": r["clean_src"], "teacher_cer_qg": r["teacher_cer_qg"]} for r in review_10])
+    _atomic_write_json(
+        gate1_path,
+        [
+            {
+                "sample_id": r["sample_id"],
+                "url": r["url"],
+                "clean_src": r["clean_src"],
+                "teacher_cer_qg": r["teacher_cer_qg"],
+                "danish_lex_ratio": r["danish_lex_ratio"],
+            }
+            for r in review_10
+        ],
+    )
     if not args.approve_gate1:
         raise RuntimeError(
             f"[HUMAN GATE #1] Exported 10 sampled clean_src items -> {gate1_path}. "
@@ -802,22 +1043,43 @@ def _call_gemini_live_select_model(api_key: str) -> str:
     return p18c.select_live_pinned_gemini_model(names)
 
 
-def _call_gemini_translate(api_key: str, model_id: str, prompt: str) -> Tuple[str, str, str]:
+def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retries: int = 3) -> Tuple[str, str, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
     }).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=body,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    model_ver = str(raw.get("modelVersion") or model_id)
-    text = raw["candidates"][0]["content"]["parts"][0]["text"].strip()
-    return text, model_ver, json.dumps(raw, ensure_ascii=False)
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            model_ver = str(raw.get("modelVersion") or model_id)
+            text = raw["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return text, model_ver, json.dumps(raw, ensure_ascii=False)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            if exc.code in (400, 401, 403):
+                raise RuntimeError(f"Gemini API non-retryable HTTP {exc.code}: {err_body}") from exc
+            if exc.code not in (429, 500, 503) or attempt >= max_retries:
+                raise RuntimeError(f"Gemini API HTTP {exc.code} after {attempt} retries: {err_body}") from exc
+            last_exc = exc
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as exc:
+            if attempt >= max_retries:
+                raise RuntimeError(f"Gemini API transport failure after {attempt} retries: {exc}") from exc
+            last_exc = exc
+        time.sleep(2.0 * (2 ** attempt) + random.uniform(0.2, 0.8))
+    raise RuntimeError(f"Gemini API failed: {last_exc}")
 
 
 def _resolve_staged_paths(args: argparse.Namespace) -> Dict[str, Path]:
@@ -896,11 +1158,13 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
         os.replace(part_tar, local_tar)
         _atomic_copy_to_drive(local_tar, save_dir / "p16_wild_real_150.tar", write_sha256=True)
 
-    # 2) Run exact Mode 4 OCR with Snapper v2 + dk_ocr_aux.db
-    _, bin_dir, _ = p82.resolve_llama_cpp_toolchain(work_dir)
-    mtmd_bin = bin_dir / "llama-mtmd-cli"
-    if not mtmd_bin.is_file():
-        raise RuntimeError(f"Missing llama-mtmd-cli at {mtmd_bin}")
+    # 2) Build/load llama-mtmd-cli strictly cached under dkapp_p18_surgical/llama_bins_cache
+    mtmd_bin_dir = p16.ensure_p16_llama_mtmd_bins(
+        llama_src_dir=os.path.join(args.repo_dir, "third_party", "llama.cpp"),
+        build_dir=str(work_dir / "llama_mtmd_build"),
+        p16_cache_dir=str(save_dir / "llama_bins_cache"),
+    )
+    mtmd_bin = Path(p16.resolve_llama_bin(mtmd_bin_dir, "llama-mtmd-cli"))
 
     snapper = p16.DanishOcrLexiconSnapperPy(str(staged["lex_db"]), aux_db_path=str(staged["aux_db"]), enable_v2=True)
     if getattr(snapper, "_aux_conn", None) is None:
@@ -911,11 +1175,40 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
     model_gguf = str(nvme / "p16_exports" / "Xiaomi-OCR-0-DKApp-P16.Q5_K_M.gguf")
     mmproj_gguf = str(nvme / "p16_exports" / "Xiaomi-OCR-0-DKApp-P16.mmproj-q8_0.gguf")
 
+    ocr_ckpt_path = work_dir / "p18_mode4_ocr_ckpt.json"
+    ocr_ckpt: Dict[str, Any] = (
+        json.loads(ocr_ckpt_path.read_text(encoding="utf-8"))
+        if (ocr_ckpt_path.is_file() and not args.force)
+        else {"real_150": {}, "dev_17": {}}
+    )
+
+    eval_wild_dir = work_dir / "eval_p16_wild_extracted"
+    p16.extract_tar_once(str(nvme / "p16_meta" / "eval_p16_wild.tar"), str(eval_wild_dir))
+    eval_locked = json.loads((nvme / "p16_meta" / "eval_p16_gt_locked.json").read_text(encoding="utf-8")).get("records") or []
+
+    def _find_dev17_image(er: Mapping[str, Any]) -> Path:
+        cands_rel = [str(er.get("rel_path") or "").strip(), f"eval/{er['sample_id']}.jpg", f"{er['sample_id']}.jpg"]
+        for rel in cands_rel:
+            if rel and (eval_wild_dir / rel).is_file():
+                return eval_wild_dir / rel
+        hits = list(eval_wild_dir.rglob(f"{er['sample_id']}.*"))
+        if hits:
+            return hits[0]
+        raise RuntimeError(f"Missing extracted eval_p16_wild image for {er['sample_id']} in {eval_wild_dir}")
+
     ocr_empty = 0
     cers: List[float] = []
+    dev_meta_rows: List[Dict[str, Any]] = []
     try:
         for r in records:
-            noisy, meta = p18c.run_mode4_ocr_exact(p16, runner, model_gguf, mmproj_gguf, r["local_path"], snapper, ocr_tmp)
+            sid = r["sample_id"]
+            if sid in ocr_ckpt["real_150"]:
+                noisy = str(ocr_ckpt["real_150"][sid]["noisy_src"])
+                meta = dict(ocr_ckpt["real_150"][sid]["mode4_meta"])
+            else:
+                noisy, meta = p18c.run_mode4_ocr_exact(p16, runner, model_gguf, mmproj_gguf, r["local_path"], snapper, ocr_tmp)
+                ocr_ckpt["real_150"][sid] = {"noisy_src": noisy, "mode4_meta": meta}
+                _atomic_write_json(ocr_ckpt_path, ocr_ckpt, write_sha256=False)
             if meta["is_empty"]:
                 ocr_empty += 1
             cer = float(p16.normalized_cer(noisy, r["clean_src"], collapse_ws=True))
@@ -923,57 +1216,117 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
             r["ocr_cer"] = round(cer, 5)
             r["mode4_meta"] = meta
             cers.append(cer)
+
+        for er in eval_locked:
+            if er.get("scene_group") == "anti_reg_en_zh" or str(er.get("sample_id", "")).startswith("anti_reg_"):
+                continue
+            gt = str(er.get("ground_truth") or "").strip()
+            if not gt:
+                continue
+            sid = str(er["sample_id"])
+            dk_seg = p18c.extract_dk_section_text(gt)[:220].strip()
+            if sid in ocr_ckpt["dev_17"]:
+                noisy_seg = str(ocr_ckpt["dev_17"][sid]["noisy_src"])
+                meta_d = dict(ocr_ckpt["dev_17"][sid]["mode4_meta"])
+            else:
+                img_p = _find_dev17_image(er)
+                noisy_full, meta_d = p18c.run_mode4_ocr_exact(p16, runner, model_gguf, mmproj_gguf, str(img_p), snapper, ocr_tmp)
+                noisy_seg = p18c.extract_dk_section_text(noisy_full)[:220].strip()
+                ocr_ckpt["dev_17"][sid] = {"noisy_src": noisy_seg, "mode4_meta": meta_d}
+                _atomic_write_json(ocr_ckpt_path, ocr_ckpt, write_sha256=False)
+            dev_meta_rows.append({
+                "sample_id": sid,
+                "clean_src": dk_seg,
+                "noisy_src": noisy_seg,
+                "mode4_meta": meta_d,
+            })
     finally:
         snapper.close()
 
-    # 3) Gemini GA ref generation (120 DA->ZH + 30 DA->EN + dev_17)
+    # 3) Gemini GA ref generation (120 DA->ZH + 30 DA->EN + dev_17) with resumable JSONL ckpt
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY must be set in Colab environment for Phase 3 ref generation!")
     pinned_model = _call_gemini_live_select_model(api_key)
     _log(f"[GEMINI PINNED] Live GA model selected: {pinned_model}")
 
+    refs_ckpt_p = save_dir / "p16_wild_real_150_refs_ckpt.jsonl"
+    dev_ckpt_p = save_dir / "p16_wild_dev_17_refs_ckpt.jsonl"
+    if args.force:
+        refs_ckpt_p.unlink(missing_ok=True)
+        dev_ckpt_p.unlink(missing_ok=True)
+
+    refs_by_id: Dict[str, Dict[str, Any]] = {}
+    if refs_ckpt_p.is_file():
+        for row in _load_jsonl(refs_ckpt_p):
+            refs_by_id[str(row["sample_id"])] = row
+        _log(f"[GEMINI RESUME] Loaded {len(refs_by_id)}/150 cached refs from {refs_ckpt_p.name}")
+
     tlang_map = p18c.assign_target_langs_120zh_30en([r["sample_id"] for r in records], seed=p18c.BOOTSTRAP_SEED)
     refs_raw: List[Dict[str, Any]] = []
-    for r in records:
-        tl = tlang_map[r["sample_id"]]
-        prompt = p18c.build_gemini_ref_prompt(r["clean_src"], tl)
-        ref_txt, model_ver, raw_resp = _call_gemini_translate(api_key, pinned_model, prompt)
-        qc = p18c.check_ref_translation_rules(r["clean_src"], ref_txt, tl)
-        r["target_lang"] = tl
-        r["gold_translation"] = ref_txt
-        r["ref_rule_qc"] = qc
-        refs_raw.append({
-            "sample_id": r["sample_id"],
-            "target_lang": tl,
-            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "model_id": pinned_model,
-            "model_version": model_ver,
-            "prompt": prompt,
-            "ref_text": ref_txt,
-            "raw_response": raw_resp,
-            "rule_qc": qc,
-        })
+    with open(refs_ckpt_p, "a", encoding="utf-8") as ck_wf:
+        for r in records:
+            sid = r["sample_id"]
+            tl = tlang_map[sid]
+            if sid in refs_by_id:
+                item_raw = refs_by_id[sid]
+                ref_txt = str(item_raw["ref_text"])
+                qc = dict(item_raw["rule_qc"])
+            else:
+                prompt = p18c.build_gemini_ref_prompt(r["clean_src"], tl)
+                ref_txt, model_ver, raw_resp = _call_gemini_translate(api_key, pinned_model, prompt)
+                qc = p18c.check_ref_translation_rules(r["clean_src"], ref_txt, tl)
+                item_raw = {
+                    "sample_id": sid,
+                    "target_lang": tl,
+                    "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "model_id": pinned_model,
+                    "model_version": model_ver,
+                    "prompt": prompt,
+                    "ref_text": ref_txt,
+                    "raw_response": raw_resp,
+                    "rule_qc": qc,
+                }
+                ck_wf.write(json.dumps(item_raw, ensure_ascii=False) + "\n")
+                ck_wf.flush()
+                os.fsync(ck_wf.fileno())
+                refs_by_id[sid] = item_raw
+            r["target_lang"] = tl
+            r["gold_translation"] = ref_txt
+            r["ref_rule_qc"] = qc
+            refs_raw.append(item_raw)
 
-    # Segmented p16_wild_dev_17 (<=220 chars per segment)
-    eval_locked = json.loads((nvme / "p16_meta" / "eval_p16_gt_locked.json").read_text(encoding="utf-8")).get("records") or []
+    dev_by_id: Dict[str, Dict[str, Any]] = {}
+    if dev_ckpt_p.is_file():
+        for row in _load_jsonl(dev_ckpt_p):
+            dev_by_id[str(row["sample_id"])] = row
+
     dev_rows: List[Dict[str, Any]] = []
-    for er in eval_locked:
-        if er.get("scene_group") == "anti_reg_en_zh" or str(er.get("sample_id", "")).startswith("anti_reg_"):
-            continue
-        gt = str(er.get("ground_truth") or "").strip()
-        if not gt:
-            continue
-        dk_seg = p18c.extract_dk_section_text(gt)[:220].strip()
-        ref_txt, model_ver, _ = _call_gemini_translate(api_key, pinned_model, p18c.build_gemini_ref_prompt(dk_seg, "中文"))
-        dev_rows.append({
-            "sample_id": er["sample_id"],
-            "clean_src": dk_seg,
-            "noisy_src": dk_seg,
-            "target_lang": "中文",
-            "gold_translation": ref_txt,
-            "model_version": model_ver,
-        })
+    with open(dev_ckpt_p, "a", encoding="utf-8") as dev_wf:
+        for dr in dev_meta_rows:
+            sid = dr["sample_id"]
+            if sid in dev_by_id:
+                row_d = dict(dev_by_id[sid])
+                row_d["noisy_src"] = dr["noisy_src"]
+                row_d["mode4_meta"] = dr["mode4_meta"]
+            else:
+                ref_txt, model_ver, _ = _call_gemini_translate(
+                    api_key, pinned_model, p18c.build_gemini_ref_prompt(dr["clean_src"], "中文")
+                )
+                row_d = {
+                    "sample_id": sid,
+                    "clean_src": dr["clean_src"],
+                    "noisy_src": dr["noisy_src"],
+                    "mode4_meta": dr["mode4_meta"],
+                    "target_lang": "中文",
+                    "gold_translation": ref_txt,
+                    "model_version": model_ver,
+                }
+                dev_wf.write(json.dumps(row_d, ensure_ascii=False) + "\n")
+                dev_wf.flush()
+                os.fsync(dev_wf.fileno())
+                dev_by_id[sid] = row_d
+            dev_rows.append(row_d)
 
     # MetricX-24 QE marking only (no Hy-MT selection!)
     scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
@@ -1074,26 +1427,52 @@ def _prepare_eval_suites(p82: Any, nvme: Path, save_dir: Path) -> Dict[str, Dict
         "p11_aligned": (_load_jsonl(nvme / "p82" / "p8_2_eval_p11_aligned.jsonl"), True),
         "p11_aligned_clean_src": (_load_jsonl(nvme / "p82" / "p8_2_eval_p11_aligned.jsonl"), False),
         "p16_wild_real_150": (_load_jsonl(save_dir / "p16_wild_real_150.jsonl"), True),
-        "p16_wild_dev_17": (_load_jsonl(save_dir / "p16_wild_dev_17.jsonl"), False),
+        "p16_wild_dev_17": (_load_jsonl(save_dir / "p16_wild_dev_17.jsonl"), True),
         "p12_wild": (_load_jsonl(nvme / "p15" / "a100_p15_eval_p12_wild.jsonl"), True),
     }
     prepared: Dict[str, Dict[str, Any]] = {}
     for sn, (rows, use_noisy) in raw_specs.items():
-        prompts, clean_srcs, refs, tlangs = [], [], [], []
+        prompts, clean_srcs, refs, tlangs, empty_mask = [], [], [], [], []
+        ocr_empty_count = 0
         for r in rows:
             tl = p82.normalize_target_lang(str(r.get("target_lang") or "中文"))
             cs = str(r.get("clean_src") or r.get("ref_text") or r.get("src") or "").strip()
-            inp = str(r.get("noisy_src") or r.get("noisy_input") or cs).strip() if use_noisy else cs
             ref = str(r.get("gold_translation") or r.get("reference") or r.get("target") or "").strip()
-            if not cs or not inp or not ref:
-                raise RuntimeError(f"Suite {sn} contains empty clean_src/input/ref row (refusing MetricX QE degradation!)")
-            prompts.append(p82.build_hymt3_prompt(inp, tl, None))
+            if not cs or not ref:
+                raise RuntimeError(
+                    f"Suite {sn} contains empty clean_src/ref row (refusing MetricX QE degradation!)"
+                )
+            if use_noisy:
+                if "noisy_src" in r:
+                    inp = str(r["noisy_src"] or "").strip()
+                elif "noisy_input" in r:
+                    inp = str(r["noisy_input"] or "").strip()
+                else:
+                    inp = cs
+            else:
+                inp = cs
+
+            if not inp:
+                ocr_empty_count += 1
+                empty_mask.append(True)
+                prompts.append("")
+            else:
+                empty_mask.append(False)
+                prompts.append(p82.build_hymt3_prompt(inp, tl, None))
             clean_srcs.append(cs)
             refs.append(ref)
             tlangs.append(tl)
         if not prompts:
             raise RuntimeError(f"Suite {sn} is empty!")
-        prepared[sn] = {"prompts": prompts, "clean_srcs": clean_srcs, "refs": refs, "tlangs": tlangs}
+        _log(f"[SUITE {sn}] n={len(prompts)}, use_noisy={use_noisy}, ocr_empty_count={ocr_empty_count}")
+        prepared[sn] = {
+            "prompts": prompts,
+            "clean_srcs": clean_srcs,
+            "refs": refs,
+            "tlangs": tlangs,
+            "empty_input_mask": empty_mask,
+            "ocr_empty_count": ocr_empty_count,
+        }
     return prepared
 
 
@@ -1165,20 +1544,28 @@ def _verify_left_padding_consistency(mtf: Any, model: Any, tokenizer: Any, clean
     return 1, False
 
 
-def _score_comet_suites(suites: Mapping[str, Mapping[str, Any]], hyps_by_suite: Mapping[str, Sequence[str]]) -> Dict[str, List[float]]:
+def _score_comet_all_tags(
+    suites: Mapping[str, Mapping[str, Any]],
+    all_hyps: Mapping[str, Mapping[str, Any]],
+    tags: Sequence[str],
+) -> Dict[str, Dict[str, List[float]]]:
+    import torch
     from comet import download_model, load_from_checkpoint
 
     ckpt_path = download_model(p18c.COMET_MODEL_ID)
     comet_model = load_from_checkpoint(ckpt_path)
-    out: Dict[str, List[float]] = {}
+    out: Dict[str, Dict[str, List[float]]] = {t: {} for t in tags}
     try:
-        for sn, sd in suites.items():
-            data = [{"src": s, "mt": h, "ref": r} for s, h, r in zip(sd["clean_srcs"], hyps_by_suite[sn], sd["refs"])]
-            res = comet_model.predict(data, batch_size=32, gpus=1)
-            out[sn] = [float(x) for x in res.scores]
+        for t in tags:
+            for sn, sd in suites.items():
+                data = [{"src": s, "mt": h, "ref": r} for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])]
+                res = comet_model.predict(data, batch_size=32, gpus=1)
+                out[t][sn] = [float(x) for x in res.scores]
     finally:
         del comet_model
         gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     return out
 
 
@@ -1204,8 +1591,9 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
         suites, p82.validate_danish_rules, gl_items, mtf.score_glossary_track
     )
     self_check_local = work_dir / "p18_verifier_self_check.json"
+    self_check_drive = save_dir / "p18_verifier_self_check.json"
     _atomic_write_json(self_check_local, self_check)
-    _atomic_copy_to_drive(self_check_local, save_dir / "p18_verifier_self_check.json")
+    _atomic_copy_to_drive(self_check_local, self_check_drive)
     if not self_check["ok"]:
         raise RuntimeError("[VERIFIER SELF-CHECK FAILED] " + "; ".join(self_check["failures"]))
 
@@ -1219,13 +1607,27 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     if "p8_q8_jni" not in all_hyps:
         all_hyps["p8_q8_jni"] = {
             "holdout_160": _run_jni_batch_eval(jni_exe, staged["p8_Q8_0"], h160_prompts, work_dir, "p8_q8_h160"),
-            "suites": {sn: _run_jni_batch_eval(jni_exe, staged["p8_Q8_0"], sd["prompts"], work_dir, f"p8_q8_{sn}") for sn, sd in suites.items()},
+            "suites": {
+                sn: p18c.translate_with_empty_ocr_mask(
+                    sd["prompts"],
+                    sd["empty_input_mask"],
+                    lambda ps, _sn=sn: _run_jni_batch_eval(jni_exe, staged["p8_Q8_0"], ps, work_dir, f"p8_q8_{_sn}"),
+                )
+                for sn, sd in suites.items()
+            },
         }
         _atomic_write_json(hyps_cache_path, all_hyps)
     if "p8_q8_server" not in all_hyps:
         all_hyps["p8_q8_server"] = {
             "holdout_160": p82.gguf_translate_batch_via_server(h160_prompts, staged["p8_Q8_0"], bin_dir, work_dir),
-            "suites": {sn: p82.gguf_translate_batch_via_server(sd["prompts"], staged["p8_Q8_0"], bin_dir, work_dir) for sn, sd in suites.items()},
+            "suites": {
+                sn: p18c.translate_with_empty_ocr_mask(
+                    sd["prompts"],
+                    sd["empty_input_mask"],
+                    lambda ps: p82.gguf_translate_batch_via_server(ps, staged["p8_Q8_0"], bin_dir, work_dir),
+                )
+                for sn, sd in suites.items()
+            },
         }
         _atomic_write_json(hyps_cache_path, all_hyps)
 
@@ -1243,52 +1645,179 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
         base_snap = {k_w: p.detach().cpu().clone() for k_w, p in model.named_parameters() if k_w in lora_p81}
         p18c.apply_soup_alpha_inplace(model, base_snap, lora_p81, lora_p82, alpha=need_alphas[0])
         bs, use_pos = _verify_left_padding_consistency(mtf, model, tokenizer, clean_holdout)
+        all_hyps["_left_pad_check"] = {"batch_size": bs, "explicit_pos_ids": use_pos}
         for alpha in need_alphas:
             tag = f"alpha_{alpha:.2f}"
             _log(f"[ALPHA SWEEP] Generating BF16 predictions for {tag} (bs={bs}, explicit_pos={use_pos}) ...")
             p18c.apply_soup_alpha_inplace(model, base_snap, lora_p81, lora_p82, alpha=alpha)
             all_hyps[tag] = {
                 "holdout_160": _batch_generate_bf16(mtf, model, tokenizer, h160_prompts, batch_size=bs, explicit_pos_ids=use_pos),
-                "suites": {sn: _batch_generate_bf16(mtf, model, tokenizer, sd["prompts"], batch_size=bs, explicit_pos_ids=use_pos) for sn, sd in suites.items()},
+                "suites": {
+                    sn: p18c.translate_with_empty_ocr_mask(
+                        sd["prompts"],
+                        sd["empty_input_mask"],
+                        lambda ps: _batch_generate_bf16(mtf, model, tokenizer, ps, batch_size=bs, explicit_pos_ids=use_pos),
+                    )
+                    for sn, sd in suites.items()
+                },
             }
             _atomic_write_json(hyps_cache_path, all_hyps)
         del model, base_snap
         gc.collect()
         torch.cuda.empty_cache()
 
-    # Unified MetricX-24 XXL + Unbabel/wmt22-comet-da scoring
+    # Unified MetricX-24 XXL + single-load Unbabel/wmt22-comet-da scoring (hash-bound + ordering self-check)
     tags = ["p8_q8_jni", "p8_q8_server"] + [f"alpha_{a:.2f}" for a in p18c.ALPHA_GRID]
-    mx_scores: Dict[str, Dict[str, List[float]]] = {t: {} for t in tags}
-    scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
-    try:
-        ordering_res: Dict[str, Any] = {}
-        ordering_failures: List[str] = []
-        for sn in p18c.VERIFIER_PRIMARY_SUITES:
-            sd = suites[sn]
-            mx_ref = scorer.score_batch(list(zip(sd["clean_srcs"], sd["refs"], sd["refs"])))
-            mx_copy = scorer.score_batch(list(zip(sd["clean_srcs"], sd["clean_srcs"], sd["refs"])))
-            mx_trunc = scorer.score_batch(
-                list(zip(sd["clean_srcs"], [p18c.truncate_half(r) for r in sd["refs"]], sd["refs"]))
-            )
-            ord_s = p18c.evaluate_metricx_ordering(mx_ref, mx_copy, mx_trunc)
-            ordering_res[sn] = ord_s
-            if not ord_s["ok"]:
-                ordering_failures.append(
-                    f"{sn}(copy={ord_s['copy_order_rate']}, trunc={ord_s['trunc_order_rate']})"
+    hyps_sha = p18c.compute_file_sha256(hyps_cache_path)
+    scores_cache_local = work_dir / "p18_phase4a_scores_per_item.json"
+    scores_cache_drive = save_dir / "p18_phase4a_scores_per_item.json"
+
+    reused_scores = False
+    if scores_cache_drive.is_file() and self_check_drive.is_file() and not args.force:
+        try:
+            cached_sc = json.loads(scores_cache_drive.read_text(encoding="utf-8"))
+            prev_self = json.loads(self_check_drive.read_text(encoding="utf-8"))
+            prev_ord = prev_self.get("metricx_ordering")
+            ord_ok = (
+                isinstance(prev_ord, Mapping)
+                and all(
+                    sn in prev_ord
+                    and isinstance(prev_ord[sn], Mapping)
+                    and bool(prev_ord[sn].get("ok"))
+                    and int(prev_ord[sn].get("n", -1)) == len(suites[sn]["clean_srcs"])
+                    for sn in p18c.VERIFIER_PRIMARY_SUITES
                 )
-        self_check["metricx_ordering"] = ordering_res
-        _atomic_write_json(self_check_local, self_check)
-        _atomic_copy_to_drive(self_check_local, save_dir / "p18_verifier_self_check.json")
-        if ordering_failures:
-            raise RuntimeError("[METRICX ORDERING SELF-CHECK FAILED] " + "; ".join(ordering_failures))
+            )
+            if ord_ok and p18c.is_score_cache_valid(cached_sc, hyps_sha, tags, list(suites.keys())):
+                mx_scores = cached_sc["mx_scores"]
+                comet_scores = cached_sc["comet_scores"]
+                self_check["metricx_ordering"] = dict(prev_ord)
+                _atomic_write_json(self_check_local, self_check)
+                _atomic_copy_to_drive(self_check_local, self_check_drive)
+                reused_scores = True
+                _log(f"[PHASE4A SCORES] Reused hash-verified per-item scores from {scores_cache_drive} (hyps_sha={hyps_sha[:12]})")
+        except Exception as exc:
+            _log(f"[PHASE4A SCORES WARN] Cache/self-check invalid ({exc}); recomputing ...")
 
-        for t in tags:
-            for sn, sd in suites.items():
-                mx_scores[t][sn] = scorer.score_batch(list(zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])))
-    finally:
-        scorer.unload()
+    if not reused_scores:
+        mx_scores = {t: {} for t in tags}
+        scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
+        try:
+            ordering_res: Dict[str, Any] = {}
+            ordering_failures: List[str] = []
+            for sn in p18c.VERIFIER_PRIMARY_SUITES:
+                sd = suites[sn]
+                mx_ref = scorer.score_batch(list(zip(sd["clean_srcs"], sd["refs"], sd["refs"])))
+                mx_copy = scorer.score_batch(list(zip(sd["clean_srcs"], sd["clean_srcs"], sd["refs"])))
+                mx_trunc = scorer.score_batch(
+                    list(zip(sd["clean_srcs"], [p18c.truncate_half(r) for r in sd["refs"]], sd["refs"]))
+                )
+                ord_s = p18c.evaluate_metricx_ordering(mx_ref, mx_copy, mx_trunc)
+                ordering_res[sn] = ord_s
+                if not ord_s["ok"]:
+                    ordering_failures.append(
+                        f"{sn}(copy={ord_s['copy_order_rate']}, trunc={ord_s['trunc_order_rate']})"
+                    )
+            self_check["metricx_ordering"] = ordering_res
+            _atomic_write_json(self_check_local, self_check)
+            _atomic_copy_to_drive(self_check_local, self_check_drive)
+            if ordering_failures:
+                raise RuntimeError("[METRICX ORDERING SELF-CHECK FAILED] " + "; ".join(ordering_failures))
 
-    comet_scores = {t: _score_comet_suites(suites, all_hyps[t]["suites"]) for t in tags}
+            for t in tags:
+                for sn, sd in suites.items():
+                    mx_scores[t][sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])))]
+        finally:
+            scorer.unload()
+        comet_scores = _score_comet_all_tags(suites, all_hyps, tags)
+        _atomic_write_json(
+            scores_cache_local,
+            {"hyps_sha256": hyps_sha, "mx_scores": mx_scores, "comet_scores": comet_scores},
+        )
+        _atomic_copy_to_drive(scores_cache_local, scores_cache_drive)
+
+    def _compute_tag_summary(tag: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        blk = all_hyps[tag]
+        h160_sc = p82.score_p8_holdout_160(clean_holdout, blk["holdout_160"], tag, p8_seen_keys=seen_keys)
+        gl_preds = [p for c, p in zip(clean_holdout, blk["holdout_160"]) if c.get("track") == "glossary"]
+        gl_res = mtf.score_glossary_track(gl_items, gl_preds, gate_threshold=p18c.GLOSSARY_LENIENT_GATE)
+        mtf.dump_per_item_jsonl(gl_res, str(preds_dir / f"glossary_per_item_{tag}.jsonl"))
+        wild_sd = suites["p16_wild_real_150"]
+        wild_hyps = blk["suites"]["p16_wild_real_150"]
+        r_flags = [
+            p18c.p18_rule_pass(p82.validate_danish_rules, cs, h, tl)
+            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
+        ]
+        r_flags_legacy = [
+            p82.validate_danish_rules(cs, h, tl)
+            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
+        ]
+        p11_noisy = float(np.mean(mx_scores[tag]["p11_aligned"]))
+        p11_clean = float(np.mean(mx_scores[tag]["p11_aligned_clean_src"]))
+        metrics = {
+            "clean_pure_mx": round(float(np.mean(mx_scores[tag]["clean_pure"])), 4),
+            "p11_aligned_mx": round(p11_noisy, 4),
+            "p11_aligned_clean_src_mx": round(p11_clean, 4),
+            "p11_asr_vs_mt_gap": round(p11_noisy - p11_clean, 4),
+            "p16_wild_real_150_mx": round(float(np.mean(mx_scores[tag]["p16_wild_real_150"])), 4),
+            "p16_wild_dev_17_mx": round(float(np.mean(mx_scores[tag]["p16_wild_dev_17"])), 4),
+            "p12_wild_mx": round(float(np.mean(mx_scores[tag]["p12_wild"])), 4),
+            "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
+            "p16_wild_real_150_rule_pass_rate_legacy": round(sum(1 for f in r_flags_legacy if f) / max(1, len(r_flags_legacy)), 4),
+            "holdout_noleak_chrf": float(h160_sc["NOLEAK_BLIND"]["chrf_pp"]),
+            "holdout_all160_chrf": float(h160_sc["ALL_160"]["chrf_pp"]),
+            "glossary_strict_rate": float(gl_res["strict_rate"]),
+            "glossary_strict_hits": int(gl_res["strict_hits"]),
+            "glossary_lenient_rate": float(gl_res["lenient_rate"]),
+            "zero_chatter_pct": float(h160_sc["ALL_160"]["zero_chatter_pct"]),
+            "comet_clean_pure": round(float(np.mean(comet_scores[tag]["clean_pure"])), 5),
+            "comet_p11_aligned": round(float(np.mean(comet_scores[tag]["p11_aligned"])), 5),
+            "comet_p11_aligned_clean_src": round(float(np.mean(comet_scores[tag]["p11_aligned_clean_src"])), 5),
+            "comet_p16_wild_real_150": round(float(np.mean(comet_scores[tag]["p16_wild_real_150"])), 5),
+            "comet_p16_wild_dev_17": round(float(np.mean(comet_scores[tag]["p16_wild_dev_17"])), 5),
+            "comet_p12_wild": round(float(np.mean(comet_scores[tag]["p12_wild"])), 5),
+        }
+        return metrics, h160_sc
+
+    baseline_results: Dict[str, Any] = {}
+    for btag in ("p8_q8_jni", "p8_q8_server"):
+        b_metrics, b_h160 = _compute_tag_summary(btag)
+        baseline_results[btag] = {
+            "p8_leak_note": p18c.P8_LEAK_ANNOTATION,
+            "metrics": b_metrics,
+            "holdout_160": b_h160,
+        }
+
+    p8_dual_diff = {
+        "metricx_suites": {
+            sn: round(float(np.mean(mx_scores["p8_q8_jni"][sn])) - float(np.mean(mx_scores["p8_q8_server"][sn])), 4)
+            for sn in suites
+        },
+        "comet_suites": {
+            sn: round(float(np.mean(comet_scores["p8_q8_jni"][sn])) - float(np.mean(comet_scores["p8_q8_server"][sn])), 5)
+            for sn in suites
+        },
+        "holdout_noleak_chrf_diff": round(
+            baseline_results["p8_q8_jni"]["metrics"]["holdout_noleak_chrf"]
+            - baseline_results["p8_q8_server"]["metrics"]["holdout_noleak_chrf"],
+            4,
+        ),
+        "glossary_strict_rate_diff": round(
+            baseline_results["p8_q8_jni"]["metrics"]["glossary_strict_rate"]
+            - baseline_results["p8_q8_server"]["metrics"]["glossary_strict_rate"],
+            6,
+        ),
+        "glossary_lenient_rate_diff": round(
+            baseline_results["p8_q8_jni"]["metrics"]["glossary_lenient_rate"]
+            - baseline_results["p8_q8_server"]["metrics"]["glossary_lenient_rate"],
+            6,
+        ),
+    }
+
+    noleak_idx = [
+        i for i, c in enumerate(clean_holdout)
+        if p82.norm_key(c.get("src", "")) not in seen_keys and not (c.get("track") == "glossary" and len(c.get("glossary") or []) == 1)
+    ]
 
     # Evaluate gates against base_p82 (alpha_0.00) and p8_q8_jni
     alpha_results: Dict[str, Any] = {}
@@ -1303,46 +1832,13 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     for a in p18c.ALPHA_GRID:
         tag = f"alpha_{a:.2f}"
         blk = all_hyps[tag]
-        h160_sc = p82.score_p8_holdout_160(clean_holdout, blk["holdout_160"], tag, p8_seen_keys=seen_keys)
-        gl_preds = [p for c, p in zip(clean_holdout, blk["holdout_160"]) if c.get("track") == "glossary"]
-        gl_res = mtf.score_glossary_track(gl_items, gl_preds, gate_threshold=p18c.GLOSSARY_LENIENT_GATE)
-        mtf.dump_per_item_jsonl(gl_res, str(preds_dir / f"glossary_per_item_{tag}.jsonl"))
-
-        noleak_idx = [
-            i for i, c in enumerate(clean_holdout)
-            if p82.norm_key(c.get("src", "")) not in seen_keys and not (c.get("track") == "glossary" and len(c.get("glossary") or []) == 1)
-        ]
+        metrics, h160_sc = _compute_tag_summary(tag)
         chrf_boot = p18c.paired_bootstrap_chrf_ci(
             [blk["holdout_160"][i] for i in noleak_idx],
             [all_hyps[base82]["holdout_160"][i] for i in noleak_idx],
             [clean_holdout[i]["target"] for i in noleak_idx],
             chrf_fn=p82.compute_chrf_pp,
         )
-        wild_sd = suites["p16_wild_real_150"]
-        wild_hyps = blk["suites"]["p16_wild_real_150"]
-        r_flags = [
-            p18c.p18_rule_pass(p82.validate_danish_rules, cs, h, tl)
-            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
-        ]
-        r_flags_legacy = [
-            p82.validate_danish_rules(cs, h, tl)
-            for cs, h, tl in zip(wild_sd["clean_srcs"], wild_hyps, wild_sd["tlangs"])
-        ]
-        metrics = {
-            "clean_pure_mx": round(float(np.mean(mx_scores[tag]["clean_pure"])), 4),
-            "p11_aligned_mx": round(float(np.mean(mx_scores[tag]["p11_aligned"])), 4),
-            "p11_aligned_clean_src_mx": round(float(np.mean(mx_scores[tag]["p11_aligned_clean_src"])), 4),
-            "p16_wild_real_150_mx": round(float(np.mean(mx_scores[tag]["p16_wild_real_150"])), 4),
-            "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
-            "p16_wild_real_150_rule_pass_rate_legacy": round(sum(1 for f in r_flags_legacy if f) / max(1, len(r_flags_legacy)), 4),
-            "holdout_noleak_chrf": float(h160_sc["NOLEAK_BLIND"]["chrf_pp"]),
-            "glossary_strict_rate": float(gl_res["strict_rate"]),
-            "glossary_strict_hits": int(gl_res["strict_hits"]),
-            "glossary_lenient_rate": float(gl_res["lenient_rate"]),
-            "zero_chatter_pct": float(h160_sc["ALL_160"]["zero_chatter_pct"]),
-            "comet_clean_pure": round(float(np.mean(comet_scores[tag]["clean_pure"])), 5),
-            "comet_p16_wild_real_150": round(float(np.mean(comet_scores[tag]["p16_wild_real_150"])), 5),
-        }
         boot82 = {
             "clean_pure": p18c.paired_bootstrap_ci(mx_scores[tag]["clean_pure"], mx_scores[base82]["clean_pure"]),
             "p11_aligned": p18c.paired_bootstrap_ci(mx_scores[tag]["p11_aligned"], mx_scores[base82]["p11_aligned"]),
@@ -1357,17 +1853,80 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
         alpha_results[tag] = {"metrics": metrics, "boot_vs_p82": boot82, "boot_vs_p8": boot8, "gates": gates, "holdout_160": h160_sc}
 
     winner = p18c.select_winning_alpha(alpha_results)
+    conflicts: List[Dict[str, Any]] = []
+    if winner is not None:
+        w_m = alpha_results[winner]["metrics"]
+        comp_targets = [
+            ("P8.2", alpha_results[base82]["metrics"]),
+            ("P8(p8_q8_jni)", baseline_results[base8]["metrics"]),
+        ]
+        for ref_name, ref_m in comp_targets:
+            for suite_key, mx_key, cm_key in (
+                ("p16_wild_real_150", "p16_wild_real_150_mx", "comet_p16_wild_real_150"),
+                ("clean_pure", "clean_pure_mx", "comet_clean_pure"),
+            ):
+                mx_d = round(float(w_m[mx_key]) - float(ref_m[mx_key]), 4)
+                cm_d = round(float(w_m[cm_key]) - float(ref_m[cm_key]), 5)
+                is_conf = p18c.detect_comet_metricx_direction_conflict(mx_d, cm_d)
+                conflicts.append({
+                    "comparison": f"{winner} vs {ref_name}",
+                    "suite": suite_key,
+                    "metricx_delta": mx_d,
+                    "comet_delta": cm_d,
+                    "conflict": is_conf,
+                    "is_halt_pair": bool(ref_name == "P8.2" and suite_key == "p16_wild_real_150"),
+                })
+
     report_4a = {
         "p8_leak_note": p18c.P8_LEAK_ANNOTATION,
-        "p8_q8_dual_decode_diff": {
-            sn: round(float(np.mean(mx_scores["p8_q8_jni"][sn])) - float(np.mean(mx_scores["p8_q8_server"][sn])), 4)
-            for sn in suites
-        },
+        "left_pad_check": all_hyps.get("_left_pad_check"),
+        "baseline_results": baseline_results,
+        "p8_q8_dual_decode_diff": p8_dual_diff,
         "alpha_results": alpha_results,
         "winner": winner,
+        "comet_metricx_conflicts": conflicts,
     }
     _atomic_write_json(work_dir / "p18_phase4a_report.json", report_4a)
     _atomic_copy_to_drive(work_dir / "p18_phase4a_report.json", save_dir / "p18_phase4a_report.json")
+
+    def _build_4a_md(title: str, status_line: str) -> str:
+        lines = [
+            f"# {title}",
+            "",
+            f"- **Note:** {p18c.P8_LEAK_ANNOTATION}",
+            f"- **Status:** {status_line}",
+            f"- **P8 Q8_0 Dual-Decode Diff (`p8_q8_jni - p8_q8_server`):** "
+            f"`clean_pure={p8_dual_diff['metricx_suites']['clean_pure']:+.4f}`, "
+            f"`p16_wild_real_150={p8_dual_diff['metricx_suites']['p16_wild_real_150']:+.4f}`, "
+            f"`holdout_noleak_chrf={p8_dual_diff['holdout_noleak_chrf_diff']:+.4f}`",
+            "",
+            "| Candidate | `clean_pure` MX | `p11_aligned` MX (ASR-MT gap) | `p16_wild_real_150` MX | COMET `clean` / `wild` | `NOLEAK` chrF++ | Glossary Lenient | Glossary Strict | Failed Checks |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for btag in ("p8_q8_jni", "p8_q8_server"):
+            m = baseline_results[btag]["metrics"]
+            lines.append(
+                f"| `{btag}` (P8 leak caveat) | {m['clean_pure_mx']:.4f} | {m['p11_aligned_mx']:.4f} ({m['p11_asr_vs_mt_gap']:+.4f}) | "
+                f"{m['p16_wild_real_150_mx']:.4f} | {m['comet_clean_pure']:.5f} / {m['comet_p16_wild_real_150']:.5f} | "
+                f"{m['holdout_noleak_chrf']:.2f} | {m['glossary_lenient_rate']*100:.1f}% | {m['glossary_strict_rate']*100:.1f}% | baseline |"
+            )
+        for tag_k, blk_v in alpha_results.items():
+            m = blk_v["metrics"]
+            failed = [ck for ck, ok in blk_v["gates"]["checks"].items() if not ok]
+            lines.append(
+                f"| `{tag_k}` | {m['clean_pure_mx']:.4f} | {m['p11_aligned_mx']:.4f} ({m['p11_asr_vs_mt_gap']:+.4f}) | "
+                f"{m['p16_wild_real_150_mx']:.4f} | {m['comet_clean_pure']:.5f} / {m['comet_p16_wild_real_150']:.5f} | "
+                f"{m['holdout_noleak_chrf']:.2f} | {m['glossary_lenient_rate']*100:.1f}% | {m['glossary_strict_rate']*100:.1f}% | {', '.join(failed) or 'PASS'} |"
+            )
+        if conflicts:
+            lines.extend(["", "## COMET vs MetricX Direction Checks", ""])
+            for c in conflicts:
+                role = "HALT PAIR" if c.get("is_halt_pair") else "REPORT ONLY"
+                lines.append(
+                    f"- [{role}] `{c['comparison']}` on `{c['suite']}`: MetricX={c['metricx_delta']:+.4f}, "
+                    f"COMET={c['comet_delta']:+.5f}, conflict=`{c['conflict']}`"
+                )
+        return "\n".join(lines) + "\n"
 
     if winner is None:
         pareto_txt = p18c.build_pareto_report_md(alpha_results, p18c.P8_LEAK_ANNOTATION)
@@ -1376,16 +1935,17 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
         _log("[CIRCUIT BREAKER] 0/7 alphas passed all 4 gates; halting before GGUF export.")
         return None
 
-    # Revision #4 COMET vs MetricX direction conflict check on winner vs P8.2 & P8
-    w_m = alpha_results[winner]["metrics"]
-    b82_m = alpha_results[base82]["metrics"]
-    mx_d = w_m["p16_wild_real_150_mx"] - b82_m["p16_wild_real_150_mx"]
-    cm_d = w_m["comet_p16_wild_real_150"] - b82_m["comet_p16_wild_real_150"]
-    if p18c.detect_comet_metricx_direction_conflict(mx_d, cm_d) and not args.ignore_comet_conflict:
-        raise RuntimeError(
-            f"[COMET vs MetricX CONFLICT] On {winner} vs P8.2 (p16_wild_real_150): "
-            f"MetricX delta={mx_d:+.4f}, COMET delta={cm_d:+.5f}. Halting for user adjudication."
+    summary_txt = _build_4a_md("DKApp P18 Phase 4a Sweep Summary", f"Selected winner `{winner}`.")
+    _atomic_write_bytes(work_dir / "p18_phase4a_summary.md", summary_txt.encode("utf-8"))
+    _atomic_copy_to_drive(work_dir / "p18_phase4a_summary.md", save_dir / "p18_phase4a_summary.md")
+
+    active_halt_conflicts = [c for c in conflicts if c["conflict"] and c.get("is_halt_pair")]
+    if active_halt_conflicts and not args.ignore_comet_conflict:
+        msg = "; ".join(
+            f"{c['comparison']} ({c['suite']}): MX={c['metricx_delta']:+.4f}, COMET={c['comet_delta']:+.5f}"
+            for c in active_halt_conflicts
         )
+        raise RuntimeError(f"[COMET vs MetricX CONFLICT] {msg}. Halting for user adjudication.")
     return winner
 
 
@@ -1487,25 +2047,73 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     for t in p18c.EXPORT_PROMOTION_TIERS:
         eval_models[f"p8_{t}"] = staged[f"p8_{t}"]
 
-    gguf_hyps: Dict[str, Dict[str, Any]] = {}
+    gguf_hyps_cache = save_dir / "p18_phase4b_gguf_hyps.json"
+    gguf_hyps: Dict[str, Dict[str, Any]] = (
+        json.loads(gguf_hyps_cache.read_text(encoding="utf-8"))
+        if (gguf_hyps_cache.is_file() and not args.force)
+        else {}
+    )
     for mtag, gpath in eval_models.items():
+        if mtag in gguf_hyps:
+            _log(f"[PHASE4B CACHE] Reusing JNI predictions for {mtag}")
+            continue
+        _log(f"[PHASE4B JNI] Running p18_jni_batch_eval for {mtag} ...")
         gguf_hyps[mtag] = {
             "holdout_160": _run_jni_batch_eval(jni_exe, gpath, h160_prompts, work_dir, f"4b_{mtag}_h160"),
-            "suites": {sn: _run_jni_batch_eval(jni_exe, gpath, sd["prompts"], work_dir, f"4b_{mtag}_{sn}") for sn, sd in suites.items()},
+            "suites": {
+                sn: p18c.translate_with_empty_ocr_mask(
+                    sd["prompts"],
+                    sd["empty_input_mask"],
+                    lambda ps, _sn=sn, _mt=mtag, _gp=gpath: _run_jni_batch_eval(jni_exe, _gp, ps, work_dir, f"4b_{_mt}_{_sn}"),
+                )
+                for sn, sd in suites.items()
+            },
         }
+        _atomic_write_json(gguf_hyps_cache, gguf_hyps)
+    if not gguf_hyps_cache.is_file():
+        _atomic_write_json(gguf_hyps_cache, gguf_hyps)
 
-    mx_4b: Dict[str, Dict[str, List[float]]] = {m: {} for m in eval_models}
-    scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
-    try:
-        for mtag in eval_models:
-            for sn, sd in suites.items():
-                mx_4b[mtag][sn] = scorer.score_batch(list(zip(sd["clean_srcs"], gguf_hyps[mtag]["suites"][sn], sd["refs"])))
-    finally:
-        scorer.unload()
-    comet_4b = {mtag: _score_comet_suites(suites, gguf_hyps[mtag]["suites"]) for mtag in eval_models}
+    gguf_hyps_sha = p18c.compute_file_sha256(gguf_hyps_cache)
+    mx_4b_cache_local = work_dir / "p18_phase4b_scores_per_item.json"
+    mx_4b_cache_drive = save_dir / "p18_phase4b_scores_per_item.json"
+    reused_4b_scores = False
+    if mx_4b_cache_drive.is_file() and not args.force:
+        try:
+            sc_4b = json.loads(mx_4b_cache_drive.read_text(encoding="utf-8"))
+            if p18c.is_score_cache_valid(
+                sc_4b,
+                gguf_hyps_sha,
+                list(eval_models.keys()),
+                list(suites.keys()),
+                mx_key="mx_4b",
+                comet_key="comet_4b",
+            ):
+                mx_4b = sc_4b["mx_4b"]
+                comet_4b = sc_4b["comet_4b"]
+                reused_4b_scores = True
+                _log(f"[PHASE4B SCORES] Reused hash-verified 4b scores from {mx_4b_cache_drive}")
+        except Exception as exc:
+            _log(f"[PHASE4B SCORES WARN] Cache invalid ({exc}); recomputing ...")
+
+    if not reused_4b_scores:
+        mx_4b = {m: {} for m in eval_models}
+        scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
+        try:
+            for mtag in eval_models:
+                for sn, sd in suites.items():
+                    mx_4b[mtag][sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], gguf_hyps[mtag]["suites"][sn], sd["refs"])))]
+        finally:
+            scorer.unload()
+        comet_4b = _score_comet_all_tags(suites, gguf_hyps, list(eval_models.keys()))
+        _atomic_write_json(
+            mx_4b_cache_local,
+            {"hyps_sha256": gguf_hyps_sha, "mx_4b": mx_4b, "comet_4b": comet_4b},
+        )
+        _atomic_copy_to_drive(mx_4b_cache_local, mx_4b_cache_drive)
 
     # Check Q8_0 vs BF16 parity on holdout_160 (<= 0.30 chrF++) & compute same-tier gates
-    bf16_hyps = json.loads((save_dir / "p18_alpha_sweep_hyps.json").read_text(encoding="utf-8"))
+    bf16_hyps_path = save_dir / "p18_alpha_sweep_hyps.json"
+    bf16_hyps = json.loads(bf16_hyps_path.read_text(encoding="utf-8"))
     bf16_phase4a = json.loads((save_dir / "p18_phase4a_report.json").read_text(encoding="utf-8"))
     bf16_h160_chrf = float(bf16_phase4a["alpha_results"][winner_tag]["holdout_160"]["NOLEAK_BLIND"]["chrf_pp"])
     q8_h160_sc = p82.score_p8_holdout_160(clean_holdout, gguf_hyps["cand_Q8_0"]["holdout_160"], "cand_Q8_0", p8_seen_keys=seen_keys)
@@ -1513,27 +2121,33 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     if q8_bf16_diff > 0.30:
         raise RuntimeError(f"Q8_0 vs BF16 NOLEAK_BLIND chrF++ parity failed: |diff|={q8_bf16_diff:.3f} > 0.30")
 
-    # Save phase 4b summary
-    out_4b = {"winner": winner_tag, "q8_vs_bf16_chrf_diff": round(q8_bf16_diff, 4), "p8_leak_note": p18c.P8_LEAK_ANNOTATION, "tiers": {}}
-    # Note: BF16 per-item mx_vals for quant loss should also be scored once if needed; score winner BF16 clean_pure & p16_wild_real_150
-    bf16_mx_ref: Dict[str, List[float]] = {}
-    scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
-    try:
-        for sn in ("clean_pure", "p16_wild_real_150", "p11_aligned"):
-            sd = suites[sn]
-            bf16_mx_ref[sn] = scorer.score_batch(list(zip(sd["clean_srcs"], bf16_hyps[winner_tag]["suites"][sn], sd["refs"])))
-    finally:
-        scorer.unload()
+    # Reuse hash-verified Phase 4a per-item MetricX scores for winner BF16 and alpha_0.00
+    scores_4a_p = save_dir / "p18_phase4a_scores_per_item.json"
+    alpha_hyps_sha = p18c.compute_file_sha256(bf16_hyps_path)
+    reused_4a_ref = False
+    if scores_4a_p.is_file() and not args.force:
+        try:
+            scores_4a = json.loads(scores_4a_p.read_text(encoding="utf-8"))
+            if p18c.is_score_cache_valid(
+                scores_4a, alpha_hyps_sha, [winner_tag, "alpha_0.00"], list(suites.keys())
+            ):
+                bf16_mx_ref = scores_4a["mx_scores"][winner_tag]
+                p82_mx_ref = scores_4a["mx_scores"]["alpha_0.00"]
+                reused_4a_ref = True
+                _log("[PHASE4B] Reused hash-verified winner BF16 & alpha_0.00 per-item MetricX scores from Phase 4a.")
+        except Exception:
+            reused_4a_ref = False
+    if not reused_4a_ref:
+        bf16_mx_ref = {}
+        p82_mx_ref = {}
+        scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
+        try:
+            for sn, sd in suites.items():
+                bf16_mx_ref[sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], bf16_hyps[winner_tag]["suites"][sn], sd["refs"])))]
+                p82_mx_ref[sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], bf16_hyps["alpha_0.00"]["suites"][sn], sd["refs"])))]
+        finally:
+            scorer.unload()
     bf16_gl = mtf.score_glossary_track(gl_items, [p for c, p in zip(clean_holdout, bf16_hyps[winner_tag]["holdout_160"]) if c.get("track") == "glossary"])
-
-    p82_mx_ref: Dict[str, List[float]] = {}
-    scorer = p82.StandaloneMetricX24Scorer(model_name=METRICX_MODEL_ID, batch_size=12)
-    try:
-        for sn in ("clean_pure", "p16_wild_real_150", "p11_aligned"):
-            sd = suites[sn]
-            p82_mx_ref[sn] = scorer.score_batch(list(zip(sd["clean_srcs"], bf16_hyps["alpha_0.00"]["suites"][sn], sd["refs"])))
-    finally:
-        scorer.unload()
 
     noleak_idx = [
         i for i, c in enumerate(clean_holdout)
@@ -1547,14 +2161,16 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     )
     p82_strict_hits_4b = int(p82_gl_4b["strict_hits"])
 
-    for tier in all_export_tiers:
-        cm = f"cand_{tier}"
-        pm = f"p8_{tier}" if tier in p18c.EXPORT_PROMOTION_TIERS else "p8_IQ4_XS"
-        h_sc = p82.score_p8_holdout_160(clean_holdout, gguf_hyps[cm]["holdout_160"], cm, p8_seen_keys=seen_keys)
-        gl_res = mtf.score_glossary_track(gl_items, [p for c, p in zip(clean_holdout, gguf_hyps[cm]["holdout_160"]) if c.get("track") == "glossary"], gate_threshold=p18c.GLOSSARY_LENIENT_GATE)
-        mtf.dump_per_item_jsonl(gl_res, str(save_dir / "p18_eval_preds" / f"glossary_per_item_{cm}.jsonl"))
+    def _compute_gguf_metrics(mtag: str) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        h_sc = p82.score_p8_holdout_160(clean_holdout, gguf_hyps[mtag]["holdout_160"], mtag, p8_seen_keys=seen_keys)
+        gl_res = mtf.score_glossary_track(
+            gl_items,
+            [p for c, p in zip(clean_holdout, gguf_hyps[mtag]["holdout_160"]) if c.get("track") == "glossary"],
+            gate_threshold=p18c.GLOSSARY_LENIENT_GATE,
+        )
+        mtf.dump_per_item_jsonl(gl_res, str(save_dir / "p18_eval_preds" / f"glossary_per_item_{mtag}.jsonl"))
         wild_sd_4b = suites["p16_wild_real_150"]
-        wild_hyps_4b = gguf_hyps[cm]["suites"]["p16_wild_real_150"]
+        wild_hyps_4b = gguf_hyps[mtag]["suites"]["p16_wild_real_150"]
         r_flags = [
             p18c.p18_rule_pass(p82.validate_danish_rules, cs, h, tl)
             for cs, h, tl in zip(wild_sd_4b["clean_srcs"], wild_hyps_4b, wild_sd_4b["tlangs"])
@@ -1563,20 +2179,48 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
             p82.validate_danish_rules(cs, h, tl)
             for cs, h, tl in zip(wild_sd_4b["clean_srcs"], wild_hyps_4b, wild_sd_4b["tlangs"])
         ]
+        p11_n = float(np.mean(mx_4b[mtag]["p11_aligned"]))
+        p11_c = float(np.mean(mx_4b[mtag]["p11_aligned_clean_src"]))
         metrics = {
-            "clean_pure_mx": round(float(np.mean(mx_4b[cm]["clean_pure"])), 4),
-            "p11_aligned_mx": round(float(np.mean(mx_4b[cm]["p11_aligned"])), 4),
-            "p16_wild_real_150_mx": round(float(np.mean(mx_4b[cm]["p16_wild_real_150"])), 4),
+            "clean_pure_mx": round(float(np.mean(mx_4b[mtag]["clean_pure"])), 4),
+            "p11_aligned_mx": round(p11_n, 4),
+            "p11_aligned_clean_src_mx": round(p11_c, 4),
+            "p11_asr_vs_mt_gap": round(p11_n - p11_c, 4),
+            "p16_wild_real_150_mx": round(float(np.mean(mx_4b[mtag]["p16_wild_real_150"])), 4),
+            "p16_wild_dev_17_mx": round(float(np.mean(mx_4b[mtag]["p16_wild_dev_17"])), 4),
+            "p12_wild_mx": round(float(np.mean(mx_4b[mtag]["p12_wild"])), 4),
             "p16_wild_real_150_rule_pass_rate": round(sum(1 for f in r_flags if f) / max(1, len(r_flags)), 4),
             "p16_wild_real_150_rule_pass_rate_legacy": round(sum(1 for f in r_flags_legacy if f) / max(1, len(r_flags_legacy)), 4),
             "holdout_noleak_chrf": float(h_sc["NOLEAK_BLIND"]["chrf_pp"]),
+            "holdout_all160_chrf": float(h_sc["ALL_160"]["chrf_pp"]),
             "glossary_strict_rate": float(gl_res["strict_rate"]),
             "glossary_strict_hits": int(gl_res["strict_hits"]),
             "glossary_lenient_rate": float(gl_res["lenient_rate"]),
             "zero_chatter_pct": float(h_sc["ALL_160"]["zero_chatter_pct"]),
-            "comet_clean_pure": round(float(np.mean(comet_4b[cm]["clean_pure"])), 5),
-            "comet_p16_wild_real_150": round(float(np.mean(comet_4b[cm]["p16_wild_real_150"])), 5),
+            "comet_clean_pure": round(float(np.mean(comet_4b[mtag]["clean_pure"])), 5),
+            "comet_p11_aligned": round(float(np.mean(comet_4b[mtag]["p11_aligned"])), 5),
+            "comet_p16_wild_real_150": round(float(np.mean(comet_4b[mtag]["p16_wild_real_150"])), 5),
+            "comet_p16_wild_dev_17": round(float(np.mean(comet_4b[mtag]["p16_wild_dev_17"])), 5),
+            "comet_p12_wild": round(float(np.mean(comet_4b[mtag]["p12_wild"])), 5),
         }
+        return metrics, h_sc, gl_res
+
+    out_4b: Dict[str, Any] = {
+        "winner": winner_tag,
+        "q8_vs_bf16_chrf_diff": round(q8_bf16_diff, 4),
+        "p8_leak_note": p18c.P8_LEAK_ANNOTATION,
+        "p8_baselines": {},
+        "tiers": {},
+    }
+    for p8t in p18c.EXPORT_PROMOTION_TIERS:
+        pm = f"p8_{p8t}"
+        pm_metrics, pm_h160, _ = _compute_gguf_metrics(pm)
+        out_4b["p8_baselines"][p8t] = {"p8_leak_note": p18c.P8_LEAK_ANNOTATION, "metrics": pm_metrics, "holdout_160": pm_h160}
+
+    for tier in all_export_tiers:
+        cm = f"cand_{tier}"
+        pm = f"p8_{tier}" if tier in p18c.EXPORT_PROMOTION_TIERS else "p8_IQ4_XS"
+        metrics, h_sc, gl_res = _compute_gguf_metrics(cm)
         boot82 = {
             "clean_pure": p18c.paired_bootstrap_ci(mx_4b[cm]["clean_pure"], p82_mx_ref["clean_pure"]),
             "p11_aligned": p18c.paired_bootstrap_ci(mx_4b[cm]["p11_aligned"], p82_mx_ref["p11_aligned"]),
@@ -1596,11 +2240,36 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
             gates = p18c.evaluate_alpha_gates(metrics, boot82, boot8, p82_strict_hits=p82_strict_hits_4b)
             qloss = p18c.evaluate_quant_loss(tier, mx_4b[cm], bf16_mx_ref, gl_res["strict_hits"], bf16_gl["strict_hits"])
             tier_pass = bool(gates["all_pass"] and qloss["quant_loss_ok"])
+            boot8_extra = {}
         else:
+            # IQ4_NL: full Paired Bootstrap CI vs both P8 IQ4_XS & P8 Q4_K_M + quant loss vs winner BF16, strictly observation_only
+            boot8_extra = {
+                "vs_p8_Q4_K_M": {
+                    "clean_pure": p18c.paired_bootstrap_ci(mx_4b[cm]["clean_pure"], mx_4b["p8_Q4_K_M"]["clean_pure"]),
+                    "p16_wild_real_150": p18c.paired_bootstrap_ci(mx_4b[cm]["p16_wild_real_150"], mx_4b["p8_Q4_K_M"]["p16_wild_real_150"]),
+                }
+            }
+            qloss = {
+                "observation_only": True,
+                "suites": {
+                    sname: p18c.paired_bootstrap_ci(mx_4b[cm][sname], bf16_mx_ref[sname])
+                    for sname in ("clean_pure", "p16_wild_real_150")
+                },
+                "strict_glossary_hits": int(gl_res["strict_hits"]),
+                "bf16_strict_glossary_hits": int(bf16_gl["strict_hits"]),
+                "strict_glossary_drop": int(bf16_gl["strict_hits"]) - int(gl_res["strict_hits"]),
+            }
             gates = {"observation_only": True}
-            qloss = {"observation_only": True}
             tier_pass = False
-        out_4b["tiers"][tier] = {"metrics": metrics, "boot_vs_p8": boot8, "gates": gates, "quant_loss": qloss, "tier_pass": tier_pass}
+        out_4b["tiers"][tier] = {
+            "observation_only": tier not in p18c.EXPORT_PROMOTION_TIERS,
+            "metrics": metrics,
+            "boot_vs_p8": boot8,
+            **({"boot_vs_p8_extra": boot8_extra} if boot8_extra else {}),
+            "gates": gates,
+            "quant_loss": qloss,
+            "tier_pass": tier_pass,
+        }
 
     promo = p18c.evaluate_three_tier_promotion(out_4b["tiers"], winner_tag=winner_tag)
     out_4b["promotion"] = promo
@@ -1628,17 +2297,29 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
         md_lines.append(f"| `{tier_name}` | `{ver_name}` |")
     md_lines.extend([
         "",
-        "## Exported GGUF Verification (`p18_jni_batch_eval`)",
+        "## 7-GGUF Same-Harness Verification (`p18_jni_batch_eval`)",
         "",
-        "| Tier | `clean_pure` MX | `p16_wild_real_150` MX | Glossary Lenient | Glossary Strict | COMET `clean_pure` | COMET `wild_150` | `tier_pass` |",
+        "| Model / Tier | `clean_pure` MX (Δ vs BF16) | `p16_wild_real_150` MX (Δ vs BF16) | `NOLEAK` chrF++ | Glossary Lenient | Glossary Strict (drop vs BF16) | COMET `clean` / `wild` | `tier_pass` |",
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ])
+    for p8t, p8b in out_4b["p8_baselines"].items():
+        m = p8b["metrics"]
+        md_lines.append(
+            f"| `p8_{p8t}` (P8 leak caveat) | {m['clean_pure_mx']:.4f} | {m['p16_wild_real_150_mx']:.4f} | "
+            f"{m['holdout_noleak_chrf']:.2f} | {m['glossary_lenient_rate']*100:.1f}% | {m['glossary_strict_rate']*100:.1f}% | "
+            f"{m['comet_clean_pure']:.5f} / {m['comet_p16_wild_real_150']:.5f} | baseline |"
+        )
     for tier_name, blk in out_4b["tiers"].items():
         m = blk["metrics"]
+        ql = blk["quant_loss"]
+        d_clean = ql["suites"]["clean_pure"]["mean_delta"]
+        d_wild = ql["suites"]["p16_wild_real_150"]["mean_delta"]
+        g_drop = ql["strict_glossary_drop"]
+        pass_lbl = "`OBSERVATION_ONLY`" if blk["observation_only"] else f"`{blk['tier_pass']}`"
         md_lines.append(
-            f"| `{tier_name}` | {m['clean_pure_mx']:.4f} | {m['p16_wild_real_150_mx']:.4f} | "
-            f"{m['glossary_lenient_rate']*100:.1f}% | {m['glossary_strict_rate']*100:.1f}% | "
-            f"{m['comet_clean_pure']:.5f} | {m['comet_p16_wild_real_150']:.5f} | `{blk['tier_pass']}` |"
+            f"| `cand_{tier_name}` | {m['clean_pure_mx']:.4f} ({d_clean:+.4f}) | {m['p16_wild_real_150_mx']:.4f} ({d_wild:+.4f}) | "
+            f"{m['holdout_noleak_chrf']:.2f} | {m['glossary_lenient_rate']*100:.1f}% | {m['glossary_strict_rate']*100:.1f}% ({g_drop:+d}) | "
+            f"{m['comet_clean_pure']:.5f} / {m['comet_p16_wild_real_150']:.5f} | {pass_lbl} |"
         )
     _atomic_write_bytes(work_dir / "p18_surgical_and_p16_wild_report.md", ("\n".join(md_lines) + "\n").encode("utf-8"))
     _atomic_copy_to_drive(work_dir / "p18_surgical_and_p16_wild_report.md", save_dir / "p18_surgical_and_p16_wild_report.md")
@@ -1678,7 +2359,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if "phase3_fetch" in stages:
         run_phase3_fetch(args, p16, p16_prep)
     if "phase3_vision_gt" in stages:
-        run_phase3_vision_gt(args, p16)
+        run_phase3_vision_gt(args, p16, staged)
     if "phase3_freeze_ocr_and_refs" in stages:
         run_phase3_freeze_ocr_and_refs(args, p16, p82, staged)
     if "phase3_lock_dataset" in stages:

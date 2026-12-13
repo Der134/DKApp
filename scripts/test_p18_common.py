@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -507,6 +508,89 @@ class P18CommonTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             p18.evaluate_metricx_ordering([1.0, 2.0], [3.0], [2.0, 3.0])
+
+    def test_extract_dk_section_text_rejects_foreign_only_headers(self) -> None:
+        foreign_only = (
+            "SE Ingredienser: Vetemjöl, vatten, salt.\n"
+            "FI Ainesosat: Vehnäjauho, vesi, suola.\n"
+            "DE Zutaten: Weizenmehl, Wasser, Salz."
+        )
+        self.assertEqual(p18.extract_dk_section_text(foreign_only), "")
+
+        with_dk = (
+            "SE Ingredienser: Vetemjöl.\n"
+            "DK/NO Ingredienser: Rugmel, vand og salt.\n"
+            "DE Zutaten: Roggenmehl."
+        )
+        self.assertEqual(p18.extract_dk_section_text(with_dk), "Ingredienser: Rugmel, vand og salt.")
+
+        plain_no_headers = "Rugbrød med kerner og salt, opbevares tørt."
+        self.assertEqual(p18.extract_dk_section_text(plain_no_headers), plain_no_headers)
+
+    def test_danish_lexicon_ratio_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "lex.db"
+            con = sqlite3.connect(str(db_p))
+            try:
+                con.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, lang TEXT, lemma_lower TEXT)")
+                con.execute("CREATE TABLE inflections (id INTEGER PRIMARY KEY, entry_id INTEGER, form_lower TEXT)")
+                da_lemmas = ["rugbrød", "vand", "salt", "opbevare", "tør", "spise", "mælk", "og", "med"]
+                for i, w in enumerate(da_lemmas, 1):
+                    con.execute("INSERT INTO entries VALUES (?, 'da', ?)", (i, w))
+                con.execute("INSERT INTO inflections VALUES (1, 4, 'opbevares')")
+                con.execute("INSERT INTO inflections VALUES (2, 5, 'tørt')")
+                con.execute("INSERT INTO entries VALUES (100, 'en', 'ingredients')")
+                con.commit()
+            finally:
+                con.close()
+
+            vocab = p18.load_danish_vocab_from_db(db_p)
+            self.assertIn("opbevares", vocab)
+            self.assertIn("rugbrød", vocab)
+            self.assertNotIn("ingredients", vocab)
+
+            da_res = p18.is_danish_text_by_lexicon("Rugbrød med vand og salt, opbevares tørt", vocab)
+            self.assertTrue(da_res["ok"])
+            self.assertGreaterEqual(da_res["ratio"], 0.50)
+
+            sv_res = p18.is_danish_text_by_lexicon("Vetemjöl, vatten, socker, jäst, mjölk, smör", vocab)
+            self.assertFalse(sv_res["ok"])
+            de_res = p18.is_danish_text_by_lexicon("Zutaten: Weizenmehl, Wasser, Zucker, Hefe", vocab)
+            self.assertFalse(de_res["ok"])
+            en_res = p18.is_danish_text_by_lexicon("Ingredients: wheat flour, water, sugar, yeast", vocab)
+            self.assertFalse(en_res["ok"])
+            short_res = p18.is_danish_text_by_lexicon("Rugbrød og salt", vocab)
+            self.assertFalse(short_res["ok"])
+
+    def test_empty_ocr_mask_and_score_cache_binding(self) -> None:
+        called_prompts: List[List[str]] = []
+
+        def _fake_translate(ps: List[str]) -> List[str]:
+            called_prompts.append(list(ps))
+            return [f"tr:{p}" for p in ps]
+
+        out = p18.translate_with_empty_ocr_mask(
+            ["p0", "", "p2", ""],
+            [False, True, False, True],
+            _fake_translate,
+        )
+        self.assertEqual(called_prompts, [["p0", "p2"]])
+        self.assertEqual(out, ["tr:p0", "", "tr:p2", ""])
+
+        called_prompts.clear()
+        all_empty = p18.translate_with_empty_ocr_mask(["", ""], [True, True], _fake_translate)
+        self.assertEqual(called_prompts, [])
+        self.assertEqual(all_empty, ["", ""])
+
+        valid_cache = {
+            "hyps_sha256": "abc123",
+            "mx_scores": {"t1": {"s1": [1.0], "s2": [2.0]}},
+            "comet_scores": {"t1": {"s1": [0.8], "s2": [0.7]}},
+        }
+        self.assertTrue(p18.is_score_cache_valid(valid_cache, "ABC123", ["t1"], ["s1", "s2"]))
+        self.assertFalse(p18.is_score_cache_valid(valid_cache, "def456", ["t1"], ["s1", "s2"]))
+        self.assertFalse(p18.is_score_cache_valid(valid_cache, "abc123", ["t1", "t2"], ["s1", "s2"]))
+        self.assertFalse(p18.is_score_cache_valid(valid_cache, "abc123", ["t1"], ["s1", "s3"]))
 
 
 if __name__ == "__main__":
