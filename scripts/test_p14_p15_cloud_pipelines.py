@@ -1504,6 +1504,483 @@ class TestP15PipelineEndToEnd(unittest.TestCase):
             self.assertEqual(outs, ["你好"])
             self.assertFalse(os.path.exists(healthy_logs[0]))
 
+    def test_p15_1_cer_clean_decontamination_lexdb_70_20_10_mix_and_imatrix_calib(self) -> None:
+        # 1. compute_normalized_cer checks
+        cer_exact, ratio_exact = p15.compute_normalized_cer("Hej, verden!", "hej verden?")
+        self.assertEqual(cer_exact, 0.0)
+        self.assertEqual(ratio_exact, 1.0)
+
+        cer_minor, ratio_minor = p15.compute_normalized_cer("Vi modes i dag", "Vi mødes i dag")
+        self.assertLess(cer_minor, 0.15)
+        self.assertGreaterEqual(ratio_minor, 0.68)
+        self.assertLessEqual(ratio_minor, 1.42)
+
+        cer_bad, ratio_bad = p15.compute_normalized_cer("Lad nu være.", "Gå ned")
+        self.assertGreater(cer_bad, 0.35)
+        self.assertGreater(ratio_bad, 1.42)
+
+        long_a = "det er en meget lang dansk sætning " * 15
+        long_b = "det er en meget lang dansk saetning " * 15
+        cer_long, ratio_long = p15.compute_normalized_cer(long_a, long_b)
+        self.assertGreater(cer_long, 0.0)
+        self.assertLess(cer_long, 0.15)
+        self.assertGreater(ratio_long, 0.9)
+
+        # 2. is_clean_parallel_pair_well_aligned checks (a)-(d)
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "", "target_lang": "中文", "gold_translation": "你好"}))
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "Godmorgen i dag", "target_lang": "英语", "gold_translation": "Godmorgen i dag"}))
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "Ikke så godt heller", "target_lang": "英语", "gold_translation": "Sleeping bags? Not so good either. Why?"}))
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "Vi skal købe mælk og brød i supermarkedet", "target_lang": "中文", "gold_translation": "今天天气不错 我们去超市买牛奶吧"}))
+        self.assertTrue(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "Vi skal købe mælk og brød i supermarkedet", "target_lang": "中文", "gold_translation": "今天天气不错，我们去超市买牛奶吧。"}))
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "da", "clean_src": "Det er en meget lang sætning på dansk", "target_lang": "中文", "gold_translation": "好"}))
+        self.assertFalse(p15.is_clean_parallel_pair_well_aligned({"src_lang": "zh", "clean_src": "我们今天下午一起去图书馆看书学习吧", "target_lang": "丹麦语", "gold_translation": "Vi læser."}))
+
+        # 3. Full stage_a100_build_mix decontamination, LexDB bilingual supplement, 70/20/10 split & imatrix format
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "lex.db")
+            con = sqlite3.connect(db_path)
+            con.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, lang TEXT, senses_json TEXT)")
+            lex_senses_good = json.dumps(
+                [
+                    {
+                        "pos": "noun",
+                        "examples": [
+                            {"src": "Husk dit sundhedskort når du besøger lægen.", "tr": "去看医生时记得带上你的医保黄卡。"},
+                            {"src": "Kort", "tr": "短"},
+                            {"src": "Eval leak sentence skal ikke med i mixen.", "tr": "这条评测集句子不能混入训练集。"},
+                        ],
+                    }
+                ],
+                ensure_ascii=False,
+            )
+            con.execute("INSERT INTO entries VALUES (1, 'da', ?)", (lex_senses_good,))
+            con.commit()
+            con.close()
+
+            eval_clean_p = os.path.join(tmp, "a100_p15_eval_clean.jsonl")
+            with open(eval_clean_p, "w", encoding="utf-8") as wf:
+                wf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "ev_c0",
+                            "clean_src": "Eval leak sentence skal ikke med i mixen.",
+                            "target_lang": "中文",
+                            "gold_translation": "这条评测集句子不能混入训练集。",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            clean_p = os.path.join(tmp, "clean.jsonl")
+            with open(clean_p, "w", encoding="utf-8") as wf:
+                for i in range(210):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"c_{i}",
+                                "kind": "clean_parallel",
+                                "src_lang": "da",
+                                "clean_src": f"Vi har en aftale på rådhuset i dag nummer {i}.",
+                                "target_lang": "中文",
+                                "gold_translation": f"我们今天在市政厅有第{i}号预约。",
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                for bad_idx, bad_row in enumerate(
+                    [
+                        {
+                            "sample_id": "bad_q",
+                            "kind": "clean_parallel",
+                            "src_lang": "da",
+                            "clean_src": "Ikke så godt heller",
+                            "target_lang": "英语",
+                            "gold_translation": "Sleeping bags? Not so good either. Why?",
+                        },
+                        {
+                            "sample_id": "bad_zh_space",
+                            "kind": "clean_parallel",
+                            "src_lang": "da",
+                            "clean_src": "Vi tager bussen til stationen nu.",
+                            "target_lang": "中文",
+                            "gold_translation": "今天天气不错 我们去超市买牛奶吧",
+                        },
+                        {
+                            "sample_id": "bad_ratio",
+                            "kind": "clean_parallel",
+                            "src_lang": "da",
+                            "clean_src": "Dette er en lang dansk sætning om vejret i Danmark.",
+                            "target_lang": "中文",
+                            "gold_translation": "好",
+                        },
+                    ]
+                ):
+                    wf.write(json.dumps(bad_row, ensure_ascii=False) + "\n")
+
+            mbr_p = os.path.join(tmp, "mbr.jsonl")
+            with open(mbr_p, "w", encoding="utf-8") as wf:
+                for i in range(110):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"asr_ok_{i}",
+                                "kind": "p11_asr_real",
+                                "src_lang": "da",
+                                "noisy_src": f"Vi modes ved banegarden nummer {i}",
+                                "clean_src": f"Vi mødes ved banegården nummer {i}",
+                                "target_lang": "中文",
+                                "gold_translation": f"我们在火车站第{i}号见面。",
+                                "metricx_err": 1.6,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                wf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "asr_bad_cer",
+                            "kind": "p11_asr_real",
+                            "src_lang": "da",
+                            "noisy_src": "Lad nu være.",
+                            "clean_src": "Gå ned",
+                            "target_lang": "中文",
+                            "gold_translation": "DIRTY_ASR_CER_LEAK",
+                            "metricx_err": 1.0,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                wf.write(
+                    json.dumps(
+                        {
+                            "sample_id": "asr_bad_mx",
+                            "kind": "p11_asr_real",
+                            "src_lang": "da",
+                            "noisy_src": "Vi mødes ved apoteket i dag",
+                            "clean_src": "Vi mødes ved apoteket i dag",
+                            "target_lang": "中文",
+                            "gold_translation": "DIRTY_ASR_METRICX_LEAK",
+                            "metricx_err": 2.8,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                for i in range(20):
+                    wf.write(
+                        json.dumps(
+                            {
+                                "sample_id": f"ocr_{i}",
+                                "kind": "p12_ocr_noise",
+                                "src_lang": "da",
+                                "noisy_src": f"Aarhus Krummune {i}",
+                                "clean_src": f"Aarhus Kommune {i}",
+                                "target_lang": "英语",
+                                "gold_translation": f"Aarhus Municipality {i}",
+                                "metricx_err": 2.0,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+
+            mix_p = os.path.join(tmp, "mix.jsonl")
+            calib_p = os.path.join(tmp, "calib.txt")
+            mix_args = p15.build_arg_parser().parse_args(
+                [
+                    "--stage",
+                    "a100_build_mix",
+                    "--sync-root",
+                    tmp,
+                    "--db-path",
+                    db_path,
+                    "--clean-parallel-jsonl",
+                    clean_p,
+                    "--mbr-gold-jsonl",
+                    mbr_p,
+                    "--eval-clean-jsonl",
+                    eval_clean_p,
+                    "--mix-jsonl",
+                    mix_p,
+                    "--imatrix-calib-txt",
+                    calib_p,
+                    "--total-samples",
+                    "100",
+                    "--clean-ratio",
+                    "0.70",
+                    "--asr-ratio",
+                    "0.20",
+                    "--max-asr-cer",
+                    "0.35",
+                    "--max-asr-mix-metricx",
+                    "2.2",
+                    "--max-ocr-repeat",
+                    "3",
+                ]
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rep = p15.stage_a100_build_mix(mix_args)
+
+            self.assertIn("[P15 A100 build_mix FILTER]", buf.getvalue())
+            self.assertEqual(rep["clean"], 70)
+            self.assertEqual(rep["p11_asr"], 20)
+            self.assertEqual(rep["p12_ocr"], 10)
+            self.assertEqual(rep["total"], 100)
+            self.assertEqual(rep["filter_stats"]["clean_raw"], 213)
+            self.assertEqual(rep["filter_stats"]["clean_filtered"], 210)
+            self.assertEqual(rep["filter_stats"]["lexdb_rows_added"], 2)
+            self.assertEqual(rep["filter_stats"]["asr_raw"], 112)
+            self.assertEqual(rep["filter_stats"]["asr_final"], 110)
+
+            with open(mix_p, "r", encoding="utf-8") as rf:
+                mix_text = rf.read()
+            for forbidden in (
+                "Lad nu være.",
+                "DIRTY_ASR_CER_LEAK",
+                "DIRTY_ASR_METRICX_LEAK",
+                "Sleeping bags? Not so good either. Why?",
+                "今天天气不错 我们去超市买牛奶吧",
+                "Eval leak sentence skal ikke med i mixen.",
+                "<｜hy_End｜>",
+            ):
+                self.assertNotIn(forbidden, mix_text)
+
+            with open(calib_p, "r", encoding="utf-8") as cf:
+                calib_raw = cf.read()
+            self.assertNotIn("<｜hy_End｜>", calib_raw)
+            self.assertTrue(calib_raw.endswith(p15.HY_EOS_TOKEN))
+            calib_entries = [
+                seg if seg.endswith(p15.HY_EOS_TOKEN) else seg + p15.HY_EOS_TOKEN
+                for seg in calib_raw.split(p15.HY_EOS_TOKEN + "\n")
+                if seg
+            ]
+            self.assertEqual(len(calib_entries), 100)
+            for entry in calib_entries:
+                self.assertTrue(entry.startswith(p15.HY_BOS_TOKEN + p15.HY_USER_TOKEN))
+                self.assertIn(p15.HY_ASSISTANT_TOKEN, entry)
+                self.assertTrue(entry.endswith(p15.HY_EOS_TOKEN))
+
+    def test_p15_1_hymt_eog_120020_config_patch_tokenization_imatrix_and_eval_strip(self) -> None:
+        # 1. No <｜hy_End｜> in stage_a100_train_and_export or encode_hymt_sft_example
+        self.assertNotIn("<｜hy_End｜>", inspect.getsource(p15.stage_a100_train_and_export))
+        self.assertNotIn("<｜hy_End｜>", inspect.getsource(p15.encode_hymt_sft_example))
+
+        # 2. finalize_merged_hymt_hf_dir copies missing metadata & patches Hunyuan config.json EOG -> 120020
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = os.path.join(tmp, "base_hf")
+            merged_dir = os.path.join(tmp, "merged_hf")
+            os.makedirs(base_dir, exist_ok=True)
+            os.makedirs(merged_dir, exist_ok=True)
+
+            with open(os.path.join(base_dir, "chat_template.jinja"), "w", encoding="utf-8") as wf:
+                wf.write("{{ bos_token }}")
+            with open(os.path.join(base_dir, "generation_config.json"), "w", encoding="utf-8") as wf:
+                json.dump({"eos_token_id": 120020}, wf)
+            with open(os.path.join(base_dir, "config.json"), "w", encoding="utf-8") as wf:
+                json.dump({"source": "base"}, wf)
+            with open(os.path.join(base_dir, "model.safetensors"), "wb") as bf:
+                bf.write(b"BASE_WEIGHTS")
+
+            with open(os.path.join(merged_dir, "config.json"), "w", encoding="utf-8") as wf:
+                json.dump(
+                    {
+                        "model_type": "hunyuan_v1_dense",
+                        "architectures": ["HunYuanDenseV1ForCausalLM"],
+                        "eos_token_id": 2,
+                        "eod_token_id": 3,
+                    },
+                    wf,
+                )
+
+            patch_rep = p15.finalize_merged_hymt_hf_dir(base_dir, merged_dir)
+            self.assertTrue(patch_rep["eog_patched"])
+            self.assertEqual(patch_rep["eos_token_id"], 120020)
+            self.assertEqual(patch_rep["eod_token_id"], 120020)
+            self.assertTrue(os.path.isfile(os.path.join(merged_dir, "chat_template.jinja")))
+            self.assertTrue(os.path.isfile(os.path.join(merged_dir, "generation_config.json")))
+            self.assertFalse(os.path.exists(os.path.join(merged_dir, "model.safetensors")))
+            with open(os.path.join(merged_dir, "config.json"), "r", encoding="utf-8") as rf:
+                patched_cfg = json.load(rf)
+            self.assertEqual(patched_cfg["model_type"], "hunyuan_v1_dense")
+            self.assertEqual(patched_cfg["eos_token_id"], 120020)
+            self.assertEqual(patched_cfg["eod_token_id"], 120020)
+
+        # 3. Hy-MT3 tokenizer pad_token_id=120002 + exact SFT token IDs & truncation preserving 120020
+        class _FakeHunyuanTok:
+            unk_token_id = 3
+            bos_token_id = 120000
+            eos_token_id = 120020
+            eos_token = p15.HY_EOS_TOKEN
+            pad_token_id = None
+            pad_token = None
+            _special_map = {
+                p15.HY_BOS_TOKEN: 120000,
+                p15.HY_USER_TOKEN: 120006,
+                p15.HY_ASSISTANT_TOKEN: 120007,
+                p15.HY_EOS_TOKEN: 120020,
+            }
+
+            def __len__(self) -> int:
+                return 120500
+
+            def convert_tokens_to_ids(self, tok_str: str) -> int:
+                return self._special_map.get(tok_str, self.unk_token_id)
+
+            def convert_ids_to_tokens(self, tid: int) -> str:
+                return "<｜hy_pad｜>" if tid == 120002 else "<unk>"
+
+            def encode(self, txt: str, add_special_tokens: bool = True) -> List[int]:
+                return [100 + (i % 50) for i in range(max(1, len(txt.split())))]
+
+        hy_tok = _FakeHunyuanTok()
+        p15.configure_hymt_tokenizer_pad_token(hy_tok)
+        self.assertEqual(hy_tok.pad_token_id, 120002)
+        self.assertEqual(hy_tok.pad_token, "<｜hy_pad｜>")
+
+        ex = p15.encode_hymt_sft_example(hy_tok, "a b c", "x y", max_length=512)
+        self.assertEqual(ex["input_ids"][:2], [120000, 120006])
+        self.assertEqual(ex["input_ids"][5], 120007)
+        self.assertEqual(ex["input_ids"][-1], 120020)
+        self.assertEqual(ex["labels"][:6], [-100] * 6)
+        self.assertEqual(ex["labels"][6:], ex["input_ids"][6:])
+
+        long_ex = p15.encode_hymt_sft_example(hy_tok, "u " * 10, "t " * 600, max_length=512)
+        self.assertEqual(len(long_ex["input_ids"]), 512)
+        self.assertEqual(long_ex["input_ids"][-1], 120020)
+        self.assertEqual(long_ex["labels"][-1], 120020)
+
+        # Mock fallback tokenizer without Hy-MT3 special tokens still uses HY_EOS_TOKEN, never <｜hy_End｜>
+        seen_mock_texts: List[str] = []
+
+        class _FakePlainTok:
+            unk_token_id = 0
+            eos_token_id = 2
+            eos_token = "</s>"
+            pad_token_id = None
+            pad_token = None
+            vocab_size = 1000
+
+            def convert_tokens_to_ids(self, _s: str) -> int:
+                return 0
+
+            def encode(self, _s: str, add_special_tokens: bool = False) -> List[int]:
+                return [10, 11]
+
+            def __call__(self, txt: str, truncation: bool = True, max_length: int = 512) -> Dict[str, List[int]]:
+                seen_mock_texts.append(txt)
+                return {"input_ids": [1, 2, 3, 4, 5][:max_length]}
+
+        plain_tok = _FakePlainTok()
+        p15.configure_hymt_tokenizer_pad_token(plain_tok)
+        self.assertEqual(plain_tok.pad_token, "</s>")
+        p15.encode_hymt_sft_example(plain_tok, "hello", "world", max_length=512)
+        self.assertTrue(seen_mock_texts[0].endswith(p15.HY_EOS_TOKEN))
+        self.assertNotIn("<｜hy_End｜>", seen_mock_texts[0])
+
+        # 4. TrainingArguments warmup_steps (never warmup_ratio) + lr_scheduler_type
+        targs = p15.build_1p8b_training_arguments(
+            "ckpts",
+            epochs=1,
+            lr=5e-5,
+            lr_scheduler_type="cosine",
+            warmup_steps=75,
+            weight_decay=0.01,
+        )
+        self.assertEqual(targs["lr_scheduler_type"], "cosine")
+        self.assertEqual(targs["warmup_steps"], 75)
+        self.assertEqual(targs["weight_decay"], 0.01)
+        self.assertNotIn("warmup_ratio", targs)
+
+        # 5. llama-imatrix flags + _default_gguf_translate_batch repeat_penalty & special token strip
+        with tempfile.TemporaryDirectory() as tmp:
+            calib_txt = os.path.join(tmp, "calib.txt")
+            with open(calib_txt, "w", encoding="utf-8") as wf:
+                wf.write("line\n")
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            cmds_seen: List[List[str]] = []
+
+            def cap_runner(cmd: List[str]) -> None:
+                cmds_seen.append(list(cmd))
+                target = (
+                    cmd[cmd.index("--outfile") + 1]
+                    if "--outfile" in cmd
+                    else (cmd[cmd.index("-o") + 1] if "-o" in cmd else cmd[-2])
+                )
+                with open(target, "wb") as bf:
+                    bf.write(b"BIN")
+
+            p15.export_p15_gguf_tiers_atomic(
+                "merged",
+                os.path.join(tmp, "out"),
+                bin_dir,
+                calib_txt,
+                tiers=("Q8_0",),
+                runner_fn=cap_runner,
+            )
+            im_cmd = next(c for c in cmds_seen if "llama-imatrix" in c[0])
+            for flag in ("--parse-special", "--process-output", "--no-ppl", "-c", "512", "--chunks", "40"):
+                self.assertIn(flag, im_cmd)
+
+            fake_gguf = os.path.join(tmp, "m.gguf")
+            with open(fake_gguf, "wb") as wf:
+                wf.write(b"GGUF")
+            posted_payloads: List[Dict[str, Any]] = []
+
+            class _HealthyProc:
+                returncode = None
+
+                def poll(self) -> Optional[int]:
+                    return None
+
+                def terminate(self) -> None:
+                    self.returncode = 0
+
+                def wait(self, timeout: float = 10) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            class _FakeResp:
+                def __init__(self, status: int, body: bytes) -> None:
+                    self.status = status
+                    self._body = body
+
+                def read(self) -> bytes:
+                    return self._body
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+            def fake_urlopen(req_or_url: Any, timeout: float = 2.0) -> _FakeResp:
+                url = req_or_url if isinstance(req_or_url, str) else req_or_url.full_url
+                if url.endswith("/health"):
+                    return _FakeResp(200, b'{"status":"ok"}')
+                posted_payloads.append(json.loads(req_or_url.data.decode("utf-8")))
+                return _FakeResp(
+                    200,
+                    json.dumps(
+                        {"content": f"  {p15.HY_ASSISTANT_TOKEN}你好世界<｜hy_End｜>{p15.HY_EOS_TOKEN} "}
+                    ).encode("utf-8"),
+                )
+
+            with (
+                mock.patch("subprocess.Popen", side_effect=lambda *_a, **kw: _HealthyProc()),
+                mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                outs = p15._default_gguf_translate_batch(["hi"], fake_gguf, bin_dir)
+            self.assertEqual(outs, ["你好世界"])
+            self.assertEqual(posted_payloads[0]["repeat_penalty"], 1.05)
+
 
 class TestColabLaunchersAudit(unittest.TestCase):
     def test_launcher_static_fixes_torch_guard_drive_check_and_dry_run(self) -> None:
@@ -2957,6 +3434,71 @@ class TestColabLaunchersAudit(unittest.TestCase):
             '"12.0"',
             '"--min-ocr-mbr-unique-ids"',
             '"2200"',
+        ):
+            self.assertIn(expected, a100_src)
+
+    def test_a100_launcher_p15_run_tag_isolation_and_dry_run(self) -> None:
+        parsed = colab_launch_a100.parse_args(["--p15-run-tag", "p15_1", "--dry-run"])
+        self.assertEqual(parsed.p15_run_tag, "p15_1")
+        self.assertTrue(parsed.dry_run)
+        self.assertEqual(colab_launch_a100.main(["--p15-run-tag", "p15_1", "--dry-run"]), 0)
+
+        default_paths = colab_launch_a100.resolve_p15_run_paths("/sync", "")
+        self.assertEqual(default_paths["p15_done_flag_name"], "a100_p15_done.json")
+        self.assertEqual(default_paths["mix_jsonl"], os.path.join("/sync", "a100_p15_train_mix.jsonl"))
+        self.assertEqual(default_paths["calib_txt"], os.path.join("/sync", "a100_p15_imatrix_calib.txt"))
+        self.assertEqual(default_paths["checkpoint_dir"], os.path.join("/sync", "a100_p15_lora_ckpts"))
+        self.assertEqual(default_paths["gguf_out_dir"], os.path.join("/sync", "a100_p15_gguf_out"))
+        self.assertEqual(default_paths["eval_report_json"], os.path.join("/sync", "a100_p15_eval_ab_report.json"))
+        self.assertEqual(default_paths["hf_out_dir"], "/content/p15_1p8b_out")
+        self.assertEqual(default_paths["gguf_work_dir"], "/content/p15_gguf_work")
+
+        tag_paths = colab_launch_a100.resolve_p15_run_paths("/sync", "p15_1")
+        self.assertEqual(tag_paths["p15_done_flag_name"], "a100_p15_1_done.json")
+        self.assertEqual(tag_paths["p15_done_flag"], os.path.join("/sync", "a100_p15_1_done.json"))
+        self.assertEqual(tag_paths["mix_jsonl"], os.path.join("/sync", "a100_p15_1_train_mix.jsonl"))
+        self.assertEqual(tag_paths["calib_txt"], os.path.join("/sync", "a100_p15_1_imatrix_calib.txt"))
+        self.assertEqual(tag_paths["checkpoint_dir"], os.path.join("/sync", "a100_p15_1_lora_ckpts"))
+        self.assertEqual(tag_paths["gguf_out_dir"], os.path.join("/sync", "a100_p15_1_gguf_out"))
+        self.assertEqual(tag_paths["eval_report_json"], os.path.join("/sync", "a100_p15_1_eval_ab_report.json"))
+        self.assertEqual(tag_paths["hf_out_dir"], "/content/p15_1_1p8b_out")
+        self.assertEqual(tag_paths["gguf_work_dir"], "/content/p15_1_gguf_work")
+
+        with self.assertRaises(ValueError):
+            colab_launch_a100.resolve_p15_run_paths("/sync", "../escape")
+
+        with open(os.path.join(SCRIPT_DIR, "colab_launch_a100.py"), encoding="utf-8") as af:
+            a100_src = af.read()
+        for expected in (
+            '"--p15-run-tag"',
+            "resolve_p15_run_paths",
+            "a100_p15_harvest_done.json",
+            "a100_p14_done.json",
+            "g4_p15_done.json",
+            "a100_p15_mbr_done.json",
+            "a100_p15_mbr_gold.jsonl",
+            "a100_p15_clean_parallel.jsonl",
+            '"--db-path"',
+            '"--total-samples"',
+            '"40000"',
+            '"--clean-ratio"',
+            '"0.70"',
+            '"--asr-ratio"',
+            '"0.20"',
+            '"--max-asr-cer"',
+            '"0.35"',
+            '"--max-asr-mix-metricx"',
+            '"2.2"',
+            '"--epochs"',
+            '"1"',
+            '"--lr"',
+            '"5e-5"',
+            '"--lora-r"',
+            '"16"',
+            '"--lora-alpha"',
+            '"32"',
+            '"--warmup-steps"',
+            '"75"',
         ):
             self.assertIn(expected, a100_src)
 

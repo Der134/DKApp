@@ -158,9 +158,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--workers", type=int, default=20)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--skip-p15", action="store_true")
+    ap.add_argument("--p15-run-tag", default="")
     ap.add_argument("--allow-no-hf-token", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     return ap.parse_args(argv)
+
+
+def resolve_p15_run_paths(sync_root: str, p15_run_tag: str = "") -> Dict[str, str]:
+    raw_tag = (p15_run_tag or "").strip()
+    if any(bad in raw_tag for bad in ("/", "\\", "..")):
+        raise ValueError(f"Invalid --p15-run-tag {raw_tag!r}: must be a single path-safe identifier")
+    tag = raw_tag if raw_tag else "p15"
+    done_name = f"a100_{tag}_done.json"
+    return {
+        "tag": tag,
+        "p15_done_flag_name": done_name,
+        "p15_done_flag": os.path.join(sync_root, done_name),
+        "mix_jsonl": os.path.join(sync_root, f"a100_{tag}_train_mix.jsonl"),
+        "calib_txt": os.path.join(sync_root, f"a100_{tag}_imatrix_calib.txt"),
+        "checkpoint_dir": os.path.join(sync_root, f"a100_{tag}_lora_ckpts"),
+        "gguf_out_dir": os.path.join(sync_root, f"a100_{tag}_gguf_out"),
+        "eval_report_json": os.path.join(sync_root, f"a100_{tag}_eval_ab_report.json"),
+        "hf_out_dir": f"/content/{tag}_1p8b_out",
+        "gguf_work_dir": f"/content/{tag}_gguf_work",
+    }
 
 
 def is_prepare_corpora_ready(
@@ -236,8 +257,10 @@ def _is_mbr_gold_ready(
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     ds = _ensure_sync_mod_importable()
+    p15_run_tag = (args.p15_run_tag or "").strip()
+    p15_paths = resolve_p15_run_paths(args.sync_root, p15_run_tag)
     if args.dry_run:
-        print("[A100 DRY-RUN] Orchestrator syntax & args OK:", vars(args))
+        print("[A100 DRY-RUN] Orchestrator syntax & args OK:", vars(args), "p15_paths:", p15_paths)
         return 0
     ds.ensure_drive_mounted(args.sync_root)
     os.makedirs(args.sync_root, exist_ok=True)
@@ -628,8 +651,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("[A100 SKIP STEP 3] a100_p14_done.json already present.")
 
-    # Step 4: Wait for G4 P15 teachers -> MetricX-24 QE+MBR -> 60k Mix -> 1.8B LoRA + GGUF -> Blind Gate
-    p15_done_flag = os.path.join(args.sync_root, "a100_p15_done.json")
+    # Step 4: Wait for G4 P15 teachers -> MetricX-24 QE+MBR -> Mix -> 1.8B LoRA + GGUF -> Blind Gate
+    p15_done_flag = p15_paths["p15_done_flag"]
     if (not args.skip_p15) and (args.limit > 0 or not os.path.exists(p15_done_flag)):
         ds.wait_for_peer_file(
             os.path.join(args.sync_root, "g4_p15_done.json"),
@@ -645,7 +668,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "P8 GGUF",
             ds,
         )
-        gguf_out_dir = os.path.join(args.sync_root, "a100_p15_gguf_out")
+        gguf_out_dir = p15_paths["gguf_out_dir"]
         mbr_flag = os.path.join(args.sync_root, "a100_p15_mbr_done.json")
         mbr_jsonl = os.path.join(args.sync_root, "a100_p15_mbr_gold.jsonl")
 
@@ -683,60 +706,90 @@ def main(argv: Optional[List[str]] = None) -> int:
                 limit=args.limit,
             )
 
-        mix_jsonl = os.path.join(args.sync_root, "a100_p15_train_mix.jsonl")
-        calib_txt = os.path.join(args.sync_root, "a100_p15_imatrix_calib.txt")
-        ds.run_logged_subprocess(
-            [
-                sys.executable,
-                p15_script,
-                "--stage",
-                "a100_build_mix",
-                "--sync-root",
-                args.sync_root,
-                "--writer-id",
-                "a100",
-                "--clean-parallel-jsonl",
-                clean_parallel_jsonl,
-                "--mbr-gold-jsonl",
-                mbr_jsonl,
-                "--mix-jsonl",
-                mix_jsonl,
-                "--imatrix-calib-txt",
-                calib_txt,
-            ],
-            env=child_env,
-        )
+        mix_jsonl = p15_paths["mix_jsonl"]
+        calib_txt = p15_paths["calib_txt"]
+        build_mix_cmd = [
+            sys.executable,
+            p15_script,
+            "--stage",
+            "a100_build_mix",
+            "--sync-root",
+            args.sync_root,
+            "--writer-id",
+            "a100",
+            "--clean-parallel-jsonl",
+            clean_parallel_jsonl,
+            "--mbr-gold-jsonl",
+            mbr_jsonl,
+            "--mix-jsonl",
+            mix_jsonl,
+            "--imatrix-calib-txt",
+            calib_txt,
+        ]
+        if p15_run_tag:
+            build_mix_cmd.extend(
+                [
+                    "--db-path",
+                    local_db,
+                    "--total-samples",
+                    "40000",
+                    "--clean-ratio",
+                    "0.70",
+                    "--asr-ratio",
+                    "0.20",
+                    "--max-asr-cer",
+                    "0.35",
+                    "--max-asr-mix-metricx",
+                    "2.2",
+                ]
+            )
+        ds.run_logged_subprocess(build_mix_cmd, env=child_env)
 
-        ds.run_logged_subprocess(
-            [
-                sys.executable,
-                p15_script,
-                "--stage",
-                "a100_train_1p8b",
-                "--sync-root",
-                args.sync_root,
-                "--writer-id",
-                "a100",
-                "--mix-jsonl",
-                mix_jsonl,
-                "--checkpoint-dir",
-                os.path.join(args.sync_root, "a100_p15_lora_ckpts"),
-                "--hf-out-dir",
-                "/content/p15_1p8b_out",
-                "--gguf-out-dir",
-                gguf_out_dir,
-                "--gguf-work-dir",
-                "/content/p15_gguf_work",
-                "--llama-cpp-bin-dir",
-                llama_bin_dir,
-                "--imatrix-calib-txt",
-                calib_txt,
-            ],
-            env=child_env,
-        )
+        hf_out_dir = p15_paths["hf_out_dir"]
+        gguf_work_dir = p15_paths["gguf_work_dir"]
+        train_cmd = [
+            sys.executable,
+            p15_script,
+            "--stage",
+            "a100_train_1p8b",
+            "--sync-root",
+            args.sync_root,
+            "--writer-id",
+            "a100",
+            "--mix-jsonl",
+            mix_jsonl,
+            "--checkpoint-dir",
+            p15_paths["checkpoint_dir"],
+            "--hf-out-dir",
+            hf_out_dir,
+            "--gguf-out-dir",
+            gguf_out_dir,
+            "--gguf-work-dir",
+            gguf_work_dir,
+            "--llama-cpp-bin-dir",
+            llama_bin_dir,
+            "--imatrix-calib-txt",
+            calib_txt,
+        ]
+        if p15_run_tag:
+            train_cmd.extend(
+                [
+                    "--epochs",
+                    "1",
+                    "--lr",
+                    "5e-5",
+                    "--lora-r",
+                    "16",
+                    "--lora-alpha",
+                    "32",
+                    "--warmup-steps",
+                    "75",
+                ]
+            )
+        ds.run_logged_subprocess(train_cmd, env=child_env)
         ds.evict_hf_model_cache("tencent/Hy-MT3-1.8B")
-        ds.evict_local_path("/content/p15_1p8b_out", "P15 MERGED HF")
-        ds.evict_local_path("/content/p15_gguf_work", "P15 GGUF WORK")
+        ds.evict_local_path(hf_out_dir, f"{p15_paths['tag'].upper()} MERGED HF")
+        ds.evict_local_path(gguf_work_dir, f"{p15_paths['tag'].upper()} GGUF WORK")
 
         ds.run_logged_subprocess(
             [
@@ -763,7 +816,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "--eval-p12-jsonl",
                 eval_p12_jsonl,
                 "--eval-report-json",
-                os.path.join(args.sync_root, "a100_p15_eval_ab_report.json"),
+                p15_paths["eval_report_json"],
             ],
             env=child_env,
         )
@@ -771,12 +824,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         ds.write_done_flag(
             args.sync_root,
             "a100",
-            "a100_p15_done.json",
-            {"commit": commit, "ts": time.time()},
+            p15_paths["p15_done_flag_name"],
+            {"commit": commit, "ts": time.time(), "run_tag": p15_paths["tag"]},
             limit=args.limit,
         )
     elif not args.skip_p15:
-        print("[A100 SKIP STEP 4] a100_p15_done.json already present.")
+        print(f"[A100 SKIP STEP 4] {p15_paths['p15_done_flag_name']} already present.")
 
     print("[A100 ALL DONE] P14 + P15 deliverables & A/B reports verified in", args.sync_root)
     return 0

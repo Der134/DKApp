@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import difflib
 import hashlib
 import io
 import json
@@ -91,6 +92,14 @@ except ImportError:
 PROMPT_STATIC_PREFIX_ZH = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 PROMPT_STATIC_PREFIX_EN = "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n"
 PROMPT_STATIC_PREFIX_DA = "将以下文本翻译为丹麦语，注意只需要输出翻译后的结果，不要额外解释：\n\n"
+
+HY_BOS_TOKEN = "<｜hy_begin▁of▁sentence｜>"
+HY_BOS_ID = 120000
+HY_PAD_ID = 120002
+HY_USER_TOKEN = "<｜hy_User｜>"
+HY_ASSISTANT_TOKEN = "<｜hy_Assistant｜>"
+HY_EOS_TOKEN = "<｜hy_place▁holder▁no▁2｜>"
+HY_EOS_ID = 120020
 
 METRICX_MODEL_ID = "google/metricx-24-hybrid-xxl-v2p6-bfloat16"
 METRICX_TOKENIZER_ID = "google/mt5-xl"
@@ -2460,11 +2469,165 @@ def stage_qe_mbr_filter(
 # ---------------------------------------------------------------------------
 # Stage 7: a100_build_mix (60% Clean + 30% P11 ASR + 10% Diverse P12 OCR, OCR Repeat <= 3)
 # ---------------------------------------------------------------------------
+def _normalize_cer_text(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s]", "", (text or "").lower(), flags=re.UNICODE)
+    return " ".join(cleaned.split())
+
+
+def compute_normalized_cer(noisy_src: str, clean_src: str) -> Tuple[float, float]:
+    """Returns `(cer, len_ratio)` after lowercasing, stripping punctuation, and collapsing whitespace."""
+    n_norm = _normalize_cer_text(noisy_src)
+    c_norm = _normalize_cer_text(clean_src)
+    denom = max(1, len(c_norm))
+    len_ratio = len(n_norm) / denom
+    if n_norm == c_norm:
+        return 0.0, float(len_ratio)
+    if len(n_norm) > 400 or len(c_norm) > 400:
+        cer = 1.0 - difflib.SequenceMatcher(None, n_norm, c_norm, autojunk=False).ratio()
+        return float(cer), float(len_ratio)
+    a, b = (n_norm, c_norm) if len(n_norm) >= len(c_norm) else (c_norm, n_norm)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
+        prev = curr
+    return float(prev[-1]) / denom, float(len_ratio)
+
+
+def is_clean_parallel_pair_well_aligned(row: Dict[str, Any]) -> bool:
+    """Filters OpenSubtitles line-drift, merged unpunctuated Chinese subtitles, and length-ratio outliers."""
+    src = str(row.get("clean_src") or "").strip()
+    tgt = str(row.get("gold_translation") or row.get("candidate") or "").strip()
+    if not src or not tgt:
+        return False
+    if len(src) > 4 and src == tgt:
+        return False
+    if (tgt.count("?") + tgt.count("？")) > (src.count("?") + src.count("？") + 1):
+        return False
+
+    raw_src_lang = str(row.get("src_lang") or "").strip().lower()
+    if raw_src_lang in ("zh", "中文", "chinese"):
+        slang = "zh"
+    elif raw_src_lang in ("en", "英语", "english"):
+        slang = "en"
+    elif raw_src_lang in ("da", "丹麦语", "danish"):
+        slang = "da"
+    else:
+        slang = raw_src_lang
+    tlang = normalize_target_lang(str(row.get("target_lang") or ""))
+
+    if (
+        tlang == "中文"
+        and len(tgt) >= 12
+        and re.search(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]", tgt)
+        and not any(p in tgt for p in ("，", "。", "！", "？", "；", "：", "、"))
+    ):
+        return False
+
+    if len(src) >= 10:
+        ratio = len(tgt) / len(src)
+        if slang in ("da", "en") and tlang == "中文":
+            if not (0.16 <= ratio <= 0.85):
+                return False
+        elif slang == "zh" and tlang in ("英语", "丹麦语"):
+            if not (1.20 <= ratio <= 6.00):
+                return False
+        elif (slang == "da" and tlang == "英语") or (slang == "en" and tlang == "丹麦语"):
+            if not (0.55 <= ratio <= 1.75):
+                return False
+    return True
+
+
+def _extract_lexicon_bilingual_examples(
+    db_path: str,
+    *,
+    max_pairs: int = 3000,
+    exclude_srcs: Optional[Set[str]] = None,
+) -> List[Dict[str, Any]]:
+    if not db_path or not os.path.isfile(db_path):
+        return []
+    excluded = exclude_srcs or set()
+    out: List[Dict[str, Any]] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    con: Optional[sqlite3.Connection] = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        has_entries = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'"
+        ).fetchone()
+        if not has_entries:
+            return []
+        pair_idx = 0
+        for (senses_raw,) in con.execute(
+            "SELECT senses_json FROM entries WHERE lang='da' AND senses_json IS NOT NULL"
+        ):
+            if pair_idx >= max_pairs:
+                break
+            if not senses_raw:
+                continue
+            try:
+                senses = json.loads(senses_raw)
+            except Exception:
+                continue
+            if not isinstance(senses, list):
+                continue
+            for s_item in senses:
+                if not isinstance(s_item, dict):
+                    continue
+                for ex in s_item.get("examples") or []:
+                    if pair_idx >= max_pairs:
+                        break
+                    if not isinstance(ex, dict):
+                        continue
+                    da_ex = str(ex.get("src") or ex.get("da") or "").strip()
+                    zh_ex = str(ex.get("tr") or ex.get("zh") or "").strip()
+                    if not (12 <= len(da_ex) <= 200 and 4 <= len(zh_ex) <= 200):
+                        continue
+                    if not re.search(r"[\u4e00-\u9fff]", zh_ex):
+                        continue
+                    if da_ex in excluded or zh_ex in excluded or (da_ex, zh_ex) in seen_pairs:
+                        continue
+                    row_da_zh = {
+                        "sample_id": make_sample_id("lexdb_da_zh", pair_idx, da_ex),
+                        "kind": "clean_parallel",
+                        "src_lang": "da",
+                        "clean_src": da_ex,
+                        "target_lang": "中文",
+                        "gold_translation": zh_ex,
+                    }
+                    row_zh_da = {
+                        "sample_id": make_sample_id("lexdb_zh_da", pair_idx, zh_ex),
+                        "kind": "clean_parallel",
+                        "src_lang": "zh",
+                        "clean_src": zh_ex,
+                        "target_lang": "丹麦语",
+                        "gold_translation": da_ex,
+                    }
+                    if is_clean_parallel_pair_well_aligned(row_da_zh) and is_clean_parallel_pair_well_aligned(
+                        row_zh_da
+                    ):
+                        seen_pairs.add((da_ex, zh_ex))
+                        out.append(row_da_zh)
+                        out.append(row_zh_da)
+                        pair_idx += 1
+    except Exception as exc:
+        print(f"[P15 WARN] Lexicon clean mix supplement skipped: {exc}", file=sys.stderr)
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return out
+
+
 def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
     _populate_default_paths(args)
     """
-    Combines 60% clean parallel (DA<->ZH, DA<->EN, ZH<->EN anti-forgetting) + 30% P11 real ASR
-    (`noisy_src -> gold_translation`) + 10% P12 diverse OCR (`noisy_src -> gold_translation`)
+    Combines clean parallel (DA<->ZH, DA<->EN, ZH<->EN anti-forgetting) + P11 real ASR
+    (`noisy_src -> gold_translation`) + P12 diverse OCR (`noisy_src -> gold_translation`)
     across BOTH ZH and EN/DA targets, capping every unique OCR item at `max_ocr_repeat <= 3`.
     """
     rng = random.Random(args.seed)
@@ -2486,9 +2649,101 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
     asr_pool = [x for x in gold_noisy if x.get("kind") == "p11_asr_real" and x.get("gold_translation")]
     ocr_pool = [x for x in gold_noisy if x.get("kind") == "p12_ocr_noise" and x.get("gold_translation")]
 
+    raw_clean_count = len(clean_pool)
+    raw_asr_count = len(asr_pool)
+
+    if raw_clean_count >= 200:
+        clean_pool = [r for r in clean_pool if is_clean_parallel_pair_well_aligned(r)]
+    clean_filtered_count = len(clean_pool)
+
+    eval_clean_srcs: Set[str] = set()
+    for ev_cand_path in (
+        getattr(args, "eval_clean_jsonl", None),
+        os.path.join(args.sync_root, "a100_p15_eval_clean.jsonl") if getattr(args, "sync_root", None) else None,
+    ):
+        if ev_cand_path and os.path.isfile(ev_cand_path):
+            ev_rows, _ = load_resumable_jsonl(ev_cand_path, repair_primary=False)
+            for er in ev_rows:
+                cs = str(er.get("clean_src") or "").strip()
+                if cs:
+                    eval_clean_srcs.add(cs)
+
+    lexdb_rows = _extract_lexicon_bilingual_examples(
+        getattr(args, "db_path", ""),
+        max_pairs=3000,
+        exclude_srcs=eval_clean_srcs,
+    )
+    lexdb_rows_added = 0
+    if lexdb_rows:
+        existing_clean_keys = {
+            (
+                str(r.get("src_lang") or "").strip().lower(),
+                normalize_target_lang(str(r.get("target_lang") or "")),
+                str(r.get("clean_src") or "").strip(),
+            )
+            for r in clean_pool
+        }
+        for lr in lexdb_rows:
+            lkey = (
+                str(lr.get("src_lang") or "").strip().lower(),
+                normalize_target_lang(str(lr.get("target_lang") or "")),
+                str(lr.get("clean_src") or "").strip(),
+            )
+            if lkey not in existing_clean_keys:
+                existing_clean_keys.add(lkey)
+                clean_pool.append(lr)
+                lexdb_rows_added += 1
+
+    asr_metricx_relaxed = False
+    if raw_asr_count >= 100:
+        max_asr_cer = float(getattr(args, "max_asr_cer", 0.35))
+        min_asr_len_ratio = float(getattr(args, "min_asr_len_ratio", 0.68))
+        max_asr_len_ratio = float(getattr(args, "max_asr_len_ratio", 1.42))
+        max_asr_mix_metricx = float(getattr(args, "max_asr_mix_metricx", 2.2))
+
+        def _filter_asr(mx_limit: float) -> List[Dict[str, Any]]:
+            kept_rows: List[Dict[str, Any]] = []
+            for r in asr_pool:
+                clean_s = str(r.get("clean_src") or "").strip()
+                noisy_s = str(r.get("noisy_src") or clean_s).strip()
+                if len(_normalize_cer_text(clean_s)) < 6:
+                    continue
+                cer, len_ratio = compute_normalized_cer(noisy_s, clean_s)
+                if not (min_asr_len_ratio <= len_ratio <= max_asr_len_ratio and cer <= max_asr_cer):
+                    continue
+                mx_val = r.get("metricx_err")
+                if mx_val is not None and mx_val != "" and float(mx_val) > mx_limit:
+                    continue
+                kept_rows.append(r)
+            return kept_rows
+
+        filtered_asr = _filter_asr(max_asr_mix_metricx)
+        if (
+            len(filtered_asr) == 0 or (raw_asr_count >= 500 and len(filtered_asr) < 500)
+        ) and max_asr_mix_metricx < 3.0:
+            relaxed_asr = _filter_asr(3.0)
+            if len(relaxed_asr) > len(filtered_asr):
+                filtered_asr = relaxed_asr
+                asr_metricx_relaxed = True
+        asr_pool = filtered_asr
+
+    filter_summary = {
+        "clean_raw": raw_clean_count,
+        "clean_filtered": clean_filtered_count,
+        "lexdb_rows_added": lexdb_rows_added,
+        "clean_final": len(clean_pool),
+        "asr_raw": raw_asr_count,
+        "asr_final": len(asr_pool),
+        "asr_metricx_relaxed": asr_metricx_relaxed,
+        "ocr_raw": len(ocr_pool),
+    }
+    print("[P15 A100 build_mix FILTER]", json.dumps(filter_summary, ensure_ascii=False), flush=True)
+
     total = int(args.total_samples)
-    n_clean = int(round(total * 0.60))
-    n_asr = int(round(total * 0.30))
+    clean_ratio = float(getattr(args, "clean_ratio", 0.60))
+    asr_ratio = float(getattr(args, "asr_ratio", 0.30))
+    n_clean = int(round(total * clean_ratio))
+    n_asr = int(round(total * asr_ratio))
     n_ocr = max(0, total - n_clean - n_asr)
 
     using_mbr = bool(args.mbr_gold_jsonl and os.path.exists(args.mbr_gold_jsonl))
@@ -2609,12 +2864,15 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
         write_sha256=True,
     )
 
-    # Also write imatrix calibration corpus from real mixed prompts
+    # Also write imatrix calibration corpus in full Hy-MT3 special-token wrapper format matching Android JNI
     calib_path = args.imatrix_calib_txt or os.path.join(
         os.path.dirname(os.path.abspath(out_mix)), "a100_p15_imatrix_calib.txt"
     )
-    calib_lines = [m["messages"][0]["content"] + "\n" + m["messages"][1]["content"] for m in mixed[:512]]
-    atomic_write_bytes(calib_path, ("\n\n".join(calib_lines)).encode("utf-8"), write_sha256=False)
+    calib_lines = [
+        f"{HY_BOS_TOKEN}{HY_USER_TOKEN}{m['messages'][0]['content']}{HY_ASSISTANT_TOKEN}{m['messages'][1]['content']}{HY_EOS_TOKEN}"
+        for m in mixed[:512]
+    ]
+    atomic_write_bytes(calib_path, ("\n".join(calib_lines)).encode("utf-8"), write_sha256=False)
 
     summary = {
         "clean": len(clean_chosen),
@@ -2624,6 +2882,7 @@ def stage_a100_build_mix(args: argparse.Namespace) -> Dict[str, Any]:
         "max_ocr_item_repeat": max(ocr_item_use_counts.values()) if ocr_item_use_counts else 0,
         "target_lang_counts": dict(target_counts),
         "buckets": dict(bucket_counts),
+        "filter_stats": filter_summary,
         "mix_jsonl": out_mix,
         "imatrix_calib_txt": calib_path,
     }
@@ -2641,6 +2900,9 @@ def build_1p8b_training_arguments(
     lr: float = 1.5e-4,
     save_steps: int = 100,
     save_total_limit: int = 2,
+    lr_scheduler_type: str = "cosine",
+    warmup_steps: int = 0,
+    weight_decay: float = 0.01,
 ) -> Dict[str, Any]:
     return {
         "output_dir": output_dir,
@@ -2648,6 +2910,9 @@ def build_1p8b_training_arguments(
         "gradient_accumulation_steps": 4,
         "num_train_epochs": epochs,
         "learning_rate": lr,
+        "lr_scheduler_type": lr_scheduler_type,
+        "warmup_steps": int(warmup_steps),
+        "weight_decay": float(weight_decay),
         "bf16": True,
         "logging_steps": 25,
         "save_strategy": "steps",
@@ -2721,7 +2986,26 @@ def export_p15_gguf_tiers_atomic(
             atomic_copy_file(drive_imatrix, imatrix_dat, write_sha256=True)
         if force or not verify_artifact_sha256(imatrix_dat):
             part_im = os.path.join(work_dir, "p15_imatrix.part.gguf")
-            exec_fn([resolve_bin("llama-imatrix"), "-m", f16_gguf, "-f", imatrix_calib_txt, "-o", part_im, "-ngl", "99"])
+            exec_fn(
+                [
+                    resolve_bin("llama-imatrix"),
+                    "-m",
+                    f16_gguf,
+                    "-f",
+                    imatrix_calib_txt,
+                    "-o",
+                    part_im,
+                    "-ngl",
+                    "99",
+                    "--parse-special",
+                    "--process-output",
+                    "--no-ppl",
+                    "-c",
+                    "512",
+                    "--chunks",
+                    "40",
+                ]
+            )
             if not os.path.exists(part_im) and os.path.exists(part_im + ".gguf"):
                 part_im = part_im + ".gguf"
             with open(part_im, "r+b") as rwf:
@@ -2773,6 +3057,205 @@ def export_p15_gguf_tiers_atomic(
     return exported
 
 
+def _resolve_single_special_token_id(tok: Any, token_str: str) -> Optional[int]:
+    unk_id = getattr(tok, "unk_token_id", None)
+    convert_fn = getattr(tok, "convert_tokens_to_ids", None)
+    if callable(convert_fn):
+        try:
+            tid = convert_fn(token_str)
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                return tid
+        except Exception:
+            pass
+    encode_fn = getattr(tok, "encode", None)
+    if callable(encode_fn):
+        try:
+            ids = encode_fn(token_str, add_special_tokens=False)
+        except TypeError:
+            ids = encode_fn(token_str)
+        if isinstance(ids, (list, tuple)) and len(ids) == 1:
+            tid = ids[0]
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                return tid
+    return None
+
+
+def _encode_text_no_special(tok: Any, text: str) -> List[int]:
+    encode_fn = getattr(tok, "encode", None)
+    if callable(encode_fn):
+        try:
+            return list(encode_fn(text, add_special_tokens=False))
+        except TypeError:
+            return list(encode_fn(text))
+    return list(tok(text, add_special_tokens=False)["input_ids"])
+
+
+def configure_hymt_tokenizer_pad_token(tok: Any) -> None:
+    if getattr(tok, "pad_token_id", None) is None:
+        vocab_len = 0
+        try:
+            vocab_len = len(tok)
+        except Exception:
+            vocab_len = int(getattr(tok, "vocab_size", 0) or 0)
+        if vocab_len > HY_PAD_ID:
+            tok.pad_token_id = HY_PAD_ID
+            conv_back = getattr(tok, "convert_ids_to_tokens", None)
+            if callable(conv_back):
+                try:
+                    piece = conv_back(HY_PAD_ID)
+                    if isinstance(piece, str) and piece:
+                        tok.pad_token = piece
+                except Exception:
+                    pass
+        elif getattr(tok, "pad_token", None) is None:
+            tok.pad_token = getattr(tok, "eos_token", None)
+            if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
+                tok.pad_token_id = tok.eos_token_id
+
+
+def encode_hymt_sft_example(
+    tok: Any,
+    user_msg: str,
+    asst_msg: str,
+    *,
+    max_length: int = 512,
+) -> Dict[str, Any]:
+    """Encodes a single SFT sample aligned with Hy-MT3-1.8B special tokens (`120000/120006/120007/120020`)."""
+    user_id = _resolve_single_special_token_id(tok, HY_USER_TOKEN)
+    asst_id = _resolve_single_special_token_id(tok, HY_ASSISTANT_TOKEN)
+    eos_id = _resolve_single_special_token_id(tok, HY_EOS_TOKEN)
+    bos_id = _resolve_single_special_token_id(tok, HY_BOS_TOKEN)
+    if bos_id is None:
+        bos_id = getattr(tok, "bos_token_id", None)
+
+    if user_id is not None and asst_id is not None and eos_id is not None:
+        bos_prefix = [bos_id] if isinstance(bos_id, int) and bos_id >= 0 else []
+        p_ids = bos_prefix + [user_id] + _encode_text_no_special(tok, user_msg) + [asst_id]
+        t_ids = _encode_text_no_special(tok, asst_msg) + [eos_id]
+        if len(p_ids) + len(t_ids) > max_length:
+            if len(p_ids) >= max_length:
+                p_ids = (p_ids[: max_length - 2] + [asst_id]) if max_length >= 2 else []
+                t_ids = [eos_id]
+            else:
+                avail = max_length - len(p_ids)
+                t_ids = t_ids[: max(0, avail - 1)] + [eos_id]
+        input_ids = p_ids + t_ids
+        labels = [-100] * len(p_ids) + t_ids
+        return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
+
+    full_prompt = f"{HY_BOS_TOKEN}{HY_USER_TOKEN}{user_msg}{HY_ASSISTANT_TOKEN}{asst_msg}{HY_EOS_TOKEN}"
+    prefix_only = f"{HY_BOS_TOKEN}{HY_USER_TOKEN}{user_msg}{HY_ASSISTANT_TOKEN}"
+    full_ids = tok(full_prompt, truncation=True, max_length=max_length)["input_ids"]
+    pref_len = len(tok(prefix_only, truncation=True, max_length=max_length)["input_ids"])
+    labels = [-100] * min(pref_len, len(full_ids)) + full_ids[min(pref_len, len(full_ids)) :]
+    return {"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels}
+
+
+def finalize_merged_hymt_hf_dir(
+    base_model: str,
+    merged_dir: str,
+    *,
+    tok: Any = None,
+) -> Dict[str, Any]:
+    """
+    Backfills missing non-weight metadata (e.g. `chat_template.jinja`) from `base_model` into
+    `merged_dir` and explicitly forces `eos_token_id=120020` & `eod_token_id=120020` in Hunyuan
+    `config.json` so `convert_hf_to_gguf.py` never writes EOG=3 (`"$"`).
+    """
+    os.makedirs(merged_dir, exist_ok=True)
+    src_dir: Optional[str] = base_model if base_model and os.path.isdir(base_model) else None
+    if src_dir is None and base_model:
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
+
+            cand_dir = snapshot_download(base_model, local_files_only=True)
+            if cand_dir and os.path.isdir(cand_dir):
+                src_dir = cand_dir
+        except Exception:
+            src_dir = None
+
+    copied_files: List[str] = []
+    if src_dir:
+        weight_suffixes = (
+            ".safetensors",
+            ".bin",
+            ".pt",
+            ".pth",
+            ".ckpt",
+            ".gguf",
+            ".onnx",
+            ".msgpack",
+            ".h5",
+            ".ot",
+            ".tar",
+            ".gz",
+            ".zip",
+            ".index.json",
+        )
+        allowed_meta_suffixes = (
+            ".json",
+            ".jinja",
+            ".txt",
+            ".model",
+            ".vocab",
+            ".bpe",
+            ".tiktoken",
+            ".py",
+        )
+        for fname in sorted(os.listdir(src_dir)):
+            sf = os.path.join(src_dir, fname)
+            if not os.path.isfile(sf):
+                continue
+            lower = fname.lower()
+            if fname.startswith(".") or lower.endswith(".md") or lower in {"license", "license.txt", "notice"}:
+                continue
+            if lower == "config.json" or lower.endswith(weight_suffixes) or "safetensors" in lower:
+                continue
+            if not lower.endswith(allowed_meta_suffixes):
+                continue
+            dst = os.path.join(merged_dir, fname)
+            if not os.path.exists(dst):
+                shutil.copy2(sf, dst)
+                copied_files.append(fname)
+
+    cfg_path = os.path.join(merged_dir, "config.json")
+    eog_patched = False
+    eos_val: Any = None
+    eod_val: Any = None
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as rf:
+            cfg = json.load(rf)
+        if isinstance(cfg, dict):
+            model_type = str(cfg.get("model_type") or "").lower()
+            archs = cfg.get("architectures") or []
+            arch_str = " ".join(str(a).lower() for a in archs) if isinstance(archs, list) else str(archs).lower()
+            tok_eos = getattr(tok, "eos_token_id", None) if tok is not None else None
+            is_hunyuan = (
+                ("hunyuan" in model_type)
+                or ("hunyuan" in arch_str)
+                or (cfg.get("eod_token_id") == 3)
+                or (tok_eos == HY_EOS_ID)
+            )
+            if is_hunyuan:
+                cfg["eos_token_id"] = HY_EOS_ID
+                cfg["eod_token_id"] = HY_EOS_ID
+                atomic_write_json(cfg_path, cfg, write_sha256=False)
+                eog_patched = True
+                print(
+                    f"[P15 HY-MT3 EOG PATCH] Forced eos_token_id={HY_EOS_ID} & "
+                    f"eod_token_id={HY_EOS_ID} in {cfg_path}",
+                    flush=True,
+                )
+            eos_val = cfg.get("eos_token_id")
+            eod_val = cfg.get("eod_token_id")
+    return {
+        "copied_files": copied_files,
+        "eog_patched": eog_patched,
+        "eos_token_id": eos_val,
+        "eod_token_id": eod_val,
+    }
+
+
 def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     tiers = ("Q8_0", "Q4_K_M", "IQ4_XS")
     if (
@@ -2809,6 +3292,8 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
             f"[P15 TRAIN RESUME-GGUF] Verified artifacts exist "
             f"(has_f16={has_verified_f16}, has_merged_hf={has_merged_hf}); resuming GGUF export only."
         )
+        if has_merged_hf:
+            finalize_merged_hymt_hf_dir(args.base_model, merged_dir)
         if gguf_work_dir and not has_merged_hf and not (work_f16 and verify_artifact_sha256(work_f16)) and drive_f16 and verify_artifact_sha256(drive_f16):
             os.makedirs(gguf_work_dir, exist_ok=True)
             atomic_copy_file(drive_f16, work_f16, write_sha256=True)
@@ -2837,8 +3322,7 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     resume_ckpt = find_latest_hf_checkpoint(ckpt_dir)
 
     tok = AutoTokenizer.from_pretrained(args.base_model, trust_remote_code=True)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
+    configure_hymt_tokenizer_pad_token(tok)
     model = _from_pretrained_with_dtype(
         AutoModelForCausalLM,
         args.base_model,
@@ -2848,8 +3332,8 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     )
     lora = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
-        r=32,
-        lora_alpha=64,
+        r=int(getattr(args, "lora_r", 32)),
+        lora_alpha=int(getattr(args, "lora_alpha", 64)),
         lora_dropout=0.05,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
@@ -2858,14 +3342,12 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     ds = load_dataset("json", data_files=mix_path, split="train")
 
     def tok_fn(ex: Dict[str, Any]) -> Dict[str, Any]:
-        user_msg = ex["messages"][0]["content"]
-        asst_msg = ex["messages"][1]["content"]
-        full_prompt = f"<｜hy_User｜>{user_msg}<｜hy_Assistant｜>{asst_msg}<｜hy_End｜>"
-        prefix_only = f"<｜hy_User｜>{user_msg}<｜hy_Assistant｜>"
-        full_ids = tok(full_prompt, truncation=True, max_length=768)["input_ids"]
-        pref_len = len(tok(prefix_only, truncation=True, max_length=768)["input_ids"])
-        labels = [-100] * min(pref_len, len(full_ids)) + full_ids[min(pref_len, len(full_ids)) :]
-        return {"input_ids": full_ids, "attention_mask": [1] * len(full_ids), "labels": labels}
+        return encode_hymt_sft_example(
+            tok,
+            ex["messages"][0]["content"],
+            ex["messages"][1]["content"],
+            max_length=512,
+        )
 
     tok_ds = ds.map(tok_fn, remove_columns=ds.column_names)
     targs_dict = build_1p8b_training_arguments(
@@ -2874,6 +3356,9 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
         lr=args.lr,
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
+        lr_scheduler_type=str(getattr(args, "lr_scheduler_type", "cosine")),
+        warmup_steps=int(getattr(args, "warmup_steps", 60)),
+        weight_decay=0.01,
     )
     targs = TrainingArguments(**targs_dict)
     trainer = Trainer(
@@ -2891,6 +3376,7 @@ def stage_a100_train_and_export(args: argparse.Namespace) -> Dict[str, Any]:
     merged = model.merge_and_unload()
     merged.save_pretrained(merged_dir)
     tok.save_pretrained(merged_dir)
+    finalize_merged_hymt_hf_dir(args.base_model, merged_dir, tok=tok)
     print(f"[P15 TRAIN] Merged HF saved to {merged_dir}")
 
     exported: Dict[str, str] = {}
@@ -3026,7 +3512,7 @@ def _default_gguf_translate_batch(
         outs: List[str] = []
         comp_url = f"http://127.0.0.1:{port}/completion"
         for user_msg in prompts:
-            full_p = f"<｜hy_User｜>{user_msg}<｜hy_Assistant｜>"
+            full_p = f"{HY_USER_TOKEN}{user_msg}{HY_ASSISTANT_TOKEN}"
             req = urllib.request.Request(
                 comp_url,
                 data=json.dumps(
@@ -3034,7 +3520,8 @@ def _default_gguf_translate_batch(
                         "prompt": full_p,
                         "n_predict": 256,
                         "temperature": 0.0,
-                        "stop": ["<｜hy_End｜>", "<｜hy_place▁holder▁no▁2｜>"],
+                        "repeat_penalty": 1.05,
+                        "stop": ["<｜hy_End｜>", HY_EOS_TOKEN],
                     }
                 ).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
@@ -3042,6 +3529,8 @@ def _default_gguf_translate_batch(
             )
             with urllib.request.urlopen(req, timeout=60.0) as resp:
                 txt = json.loads(resp.read().decode("utf-8")).get("content", "")
+            for tok_sp in (HY_EOS_TOKEN, "<｜hy_End｜>", HY_ASSISTANT_TOKEN):
+                txt = txt.replace(tok_sp, "")
             outs.append(txt.strip())
         return outs
     finally:
@@ -3260,6 +3749,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clean-parallel-jsonl", default="p15_clean_parallel.jsonl")
     parser.add_argument("--mix-jsonl", default=None)
     parser.add_argument("--total-samples", type=int, default=60000)
+    parser.add_argument("--clean-ratio", type=float, default=0.60)
+    parser.add_argument("--asr-ratio", type=float, default=0.30)
+    parser.add_argument("--max-asr-cer", type=float, default=0.35)
+    parser.add_argument("--min-asr-len-ratio", type=float, default=0.68)
+    parser.add_argument("--max-asr-len-ratio", type=float, default=1.42)
+    parser.add_argument("--max-asr-mix-metricx", type=float, default=2.2)
     parser.add_argument("--max-ocr-repeat", type=int, default=3)
     parser.add_argument("--allow-empty-noisy", action="store_true")
 
@@ -3284,6 +3779,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--imatrix-calib-txt", default="")
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1.5e-4)
+    parser.add_argument("--lora-r", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--warmup-steps", type=int, default=60)
+    parser.add_argument("--lr-scheduler-type", default="cosine")
     parser.add_argument("--save-steps", type=int, default=100)
     parser.add_argument("--save-total-limit", type=int, default=2)
 
