@@ -624,34 +624,40 @@ def phash_restore_ok(orig_phash: str, new_phash: str, max_dist: int = 4) -> bool
 
 class OffIdleStopper:
     """
-    Early-stop tracker for the OpenFoodFacts tail scan. Row groups are only counted as idle AFTER the
-    scan has met at least one unseen Danish barcode (the already-harvested tail prefix never counts);
-    any new keep resets the counter. `max_idle_rgs <= 0` disables early stopping.
+    Early-stop tracker for the OpenFoodFacts tail scan.
+
+    Idle row groups are only counted once the tracker is ARMED. By default (`arm_on_first_keep=True`) it arms
+    on the first new keep of this run, so neither the already-harvested tail prefix nor a long stretch of
+    unseen-but-unusable rows (no image / near-duplicates) before the first keep can trigger an early stop.
+    With `arm_on_first_keep=False` it arms as soon as a row group had any fresh (unseen) candidate.
+    Any new keep resets the counter. `max_idle_rgs <= 0` disables early stopping.
     """
 
-    def __init__(self, max_idle_rgs: int) -> None:
+    def __init__(self, max_idle_rgs: int, *, arm_on_first_keep: bool = True) -> None:
         self.max_idle_rgs = int(max_idle_rgs)
+        self.arm_on_first_keep = bool(arm_on_first_keep)
         self.seen_any_fresh = False
+        self.armed = False
         self.idle_rgs_since_last_keep = 0
 
     def step(self, *, had_fresh: bool, kept_delta: int) -> bool:
         if had_fresh:
             self.seen_any_fresh = True
+            if not self.arm_on_first_keep:
+                self.armed = True
         if kept_delta > 0:
+            self.armed = True
             self.idle_rgs_since_last_keep = 0
-        elif self.seen_any_fresh:
+        elif self.armed:
             self.idle_rgs_since_last_keep += 1
         return self.should_stop()
 
     def note_keep(self) -> None:
+        self.armed = True
         self.idle_rgs_since_last_keep = 0
 
     def should_stop(self) -> bool:
-        return (
-            self.max_idle_rgs > 0
-            and self.seen_any_fresh
-            and self.idle_rgs_since_last_keep >= self.max_idle_rgs
-        )
+        return self.max_idle_rgs > 0 and self.armed and self.idle_rgs_since_last_keep >= self.max_idle_rgs
 
 
 GEMMA_PREFILTER_MIN_DK_CHARS = 30

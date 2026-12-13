@@ -1126,6 +1126,7 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
             fetch_meta["interrupted"] = True
             break
         kept_before_rg = off_kept
+        enq_before_rg = len(pending)
         fetch_meta["off_scan_last_rg"] = rg_idx
         probe_tbl = off_pf.read_row_group(rg_idx, columns=["countries_tags", "code"])
         ctags_col = probe_tbl.column("countries_tags").to_pylist()
@@ -1160,9 +1161,10 @@ def run_phase3_fetch(args: argparse.Namespace, p16: Any, p16_prep: Any) -> Path:
                 seen_barcodes.add(bc)
                 seen_urls.add(url)
                 pending.append({"bc": bc, "url": url, "hint": hint, "raw": r.get("image_bytes")})
+        had_fresh_rg = len(pending) > enq_before_rg
         if len(pending) >= OFF_DOWNLOAD_BATCH:
             _flush_pending()
-        if stopper.step(had_fresh=bool(fresh_indices), kept_delta=off_kept - kept_before_rg):
+        if stopper.step(had_fresh=had_fresh_rg, kept_delta=off_kept - kept_before_rg):
             if pending and _flush_pending() > 0:
                 stopper.note_keep()
             else:

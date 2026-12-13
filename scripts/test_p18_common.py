@@ -680,9 +680,20 @@ class P18OffIdleAndFetchTests(unittest.TestCase):
             self.assertFalse(st.step(had_fresh=False, kept_delta=0))
         self.assertFalse(st.seen_any_fresh)
         self.assertEqual(st.idle_rgs_since_last_keep, 0)
+        for _ in range(400):  # unseen-but-unusable rows before the first keep must not arm the stopper
+            self.assertFalse(st.step(had_fresh=True, kept_delta=0))
+        self.assertTrue(st.seen_any_fresh)
+        self.assertFalse(st.armed)
+        self.assertEqual(st.idle_rgs_since_last_keep, 0)
+        legacy = p18.OffIdleStopper(5, arm_on_first_keep=False)
+        for _ in range(400):
+            self.assertFalse(legacy.step(had_fresh=False, kept_delta=0))
+        self.assertFalse(legacy.step(had_fresh=True, kept_delta=0))
+        self.assertTrue(legacy.armed)
 
     def test_off_idle_stopper_triggers_on_exhaustion_and_resets(self) -> None:
         st = p18.OffIdleStopper(3)
+        self.assertFalse(st.step(had_fresh=True, kept_delta=1))   # first keep arms
         self.assertFalse(st.step(had_fresh=True, kept_delta=0))   # idle 1
         self.assertFalse(st.step(had_fresh=False, kept_delta=0))  # idle 2
         self.assertFalse(st.step(had_fresh=True, kept_delta=2))   # reset
@@ -694,7 +705,7 @@ class P18OffIdleAndFetchTests(unittest.TestCase):
         self.assertFalse(st.should_stop())
         off = p18.OffIdleStopper(0)
         for _ in range(1000):
-            self.assertFalse(off.step(had_fresh=True, kept_delta=0))
+            self.assertFalse(off.step(had_fresh=True, kept_delta=1 if _ == 0 else 0))
 
     def test_incremental_fetch_checkpoints_preserve_prefix_and_early_stop(self) -> None:
         import argparse
@@ -822,9 +833,8 @@ class P18OffIdleAndFetchTests(unittest.TestCase):
                 self.assertTrue(b["fetch_complete"])
                 self.assertEqual(len(set(ids)), len(ids))
                 self.assertEqual(p18.compute_file_sha256(save / ev.CANDS_AUDIT_V1_BACKUP_NAME), orig_sha)
-                # idle limit is first hit at rg31 with 15 pending -> forced flush (keeps) resets; the 3 rows of rg30 stay
-                # pending until the next idle hit (rg26) flushes them; then rg25..21 are truly idle -> stop at rg21.
-                self.assertEqual(b["off_scan_last_rg"], 21)
+                # stopper arms on the first keep (rg30 flush of 18 rows); rg29..25 are idle -> stop at rg25.
+                self.assertEqual(b["off_scan_last_rg"], 25)
         finally:
             ev.OFF_CHECKPOINT_EVERY = old_ckpt
             for k, v in saved_mods.items():
