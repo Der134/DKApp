@@ -1300,9 +1300,20 @@ class P18HybridAndQeSuitesTests(unittest.TestCase):
                 "target": "因此就是这样。",
                 "glossary": [["hvorfor", "因此"]],
             },
+            {
+                "id": "g2_superset",
+                "track": "glossary",
+                "src": "Engelsk er et lingua franca.",
+                "must_contain": ["通用语"],
+                "target": "英语是一种通用语。",
+                "glossary": [["lingua franca", "通用语"]],
+            },
         ]
         res = p18.run_rule_and_glossary_self_check(suites, legacy_validate, gl_items, mtf.score_glossary_track)
         self.assertTrue(res["ok"], msg=f"Unexpected failures: {res['failures']}")
+        self.assertEqual(res["glossary"]["synonym_probe_count"], 1)  # superset "通用语"->"通用语言" skipped
+        self.assertEqual(res["glossary"]["synonym_strict_hits"], 0)
+        self.assertEqual(res["glossary"]["synonym_lenient_hits"], 1)
         self.assertEqual(res["suites"]["p11_aligned"]["n"], 3)
         self.assertEqual(res["suites"]["p11_aligned"]["ref_n"], 2)
         self.assertEqual(res["suites"]["p11_aligned"]["gold_pass_rate"], 1.0)

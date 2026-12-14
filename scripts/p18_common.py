@@ -1136,7 +1136,7 @@ def run_rule_and_glossary_self_check(
             t = str(it.get("target") or "")
             for mc in (it.get("must_contain") or ()):
                 mc_s = str(mc)
-                alts = [v for v in FROZEN_LENIENT_SYNONYMS.get(mc_s, ()) if v != mc_s]
+                alts = [v for v in FROZEN_LENIENT_SYNONYMS.get(mc_s, ()) if v != mc_s and mc_s not in v]
                 if alts and mc_s in t:
                     syn_items.append(it)
                     syn_preds.append(t.replace(mc_s, alts[0]))
