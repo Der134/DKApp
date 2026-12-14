@@ -790,6 +790,12 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 eff_gl = [list(x) for x in eff]
                 # Ensure all injected exonyms/glossary actually hold in target for Module B; for non-B, keep only if target holds
                 if module == "B_glossary_aligned":
+                    if user_gl:
+                        kept_u = [tuple(x) for x in user_gl if str(x[1]) in target]
+                        eff = p19c.select_glossary_and_exonyms(
+                            src, kept_u, "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup
+                        )
+                        eff_gl = [list(x) for x in eff]
                     if not eff_gl or not all(z in target for _, z in eff_gl):
                         return None
                 elif eff_gl:
