@@ -124,7 +124,11 @@ def _generate_bf16_with_leftpad_gate(
     *,
     batch_size: int = 16,
     max_new_tokens: int = 384,
+    use_llamacpp_penalty: bool = True,
+    skip_probe_if_known_drift: bool = False,
 ) -> Tuple[List[str], bool]:
+    from transformers import LogitsProcessorList
+
     device = next(model.parameters()).device
     seqs = [[HY_BOS_ID, HY_USER_ID] + tokenizer.encode(p, add_special_tokens=False) + [HY_ASSISTANT_ID] for p in prompts]
     stop_set = {HY_EOS_ID, HY_PAD_ID, HY_BOS_ID}
@@ -138,16 +142,23 @@ def _generate_bf16_with_leftpad_gate(
             pad_l = max_l - len(s)
             in_ids[ri, pad_l:] = torch.tensor(s, dtype=torch.long, device=device)
             attn_m[ri, pad_l:] = 1
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            gen = model.generate(
-                input_ids=in_ids,
-                attention_mask=attn_m,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                repetition_penalty=1.05,
-                pad_token_id=HY_PAD_ID,
-                eos_token_id=[HY_EOS_ID],
+        gen_kwargs: Dict[str, Any] = {
+            "input_ids": in_ids,
+            "attention_mask": attn_m,
+            "max_new_tokens": max_new_tokens,
+            "do_sample": False,
+            "pad_token_id": HY_PAD_ID,
+            "eos_token_id": [HY_EOS_ID],
+        }
+        if use_llamacpp_penalty:
+            gen_kwargs["repetition_penalty"] = 1.0
+            gen_kwargs["logits_processor"] = LogitsProcessorList(
+                [mtf.LlamaCppRepeatPenaltyProcessor(prompt_len=max_l, last_n=64, penalty=1.05)]
             )
+        else:
+            gen_kwargs["repetition_penalty"] = 1.05
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            gen = model.generate(**gen_kwargs)
         gen_cpu = gen[:, max_l:].cpu().tolist()
         res: List[str] = []
         for ri in range(len(b_seqs)):
@@ -162,28 +173,51 @@ def _generate_bf16_with_leftpad_gate(
             res.append(txt.strip())
         return res
 
-    # 32-sample left-pad consistency gate
-    probe_n = min(32, len(seqs))
-    bs1_probe = [_run_batch([i])[0] for i in range(probe_n)]
-    bsn_probe = []
-    for b0 in range(0, probe_n, batch_size):
-        bsn_probe.extend(_run_batch(list(range(b0, min(probe_n, b0 + batch_size)))))
-    leftpad_ok = (bs1_probe == bsn_probe)
-    eff_bs = batch_size if leftpad_ok else 1
-    if not leftpad_ok:
-        print("[C3 GATE WARN] Left-pad drift detected on 32-sample gate; falling back to bs=1!", flush=True)
+    if skip_probe_if_known_drift:
+        leftpad_ok = False
+        bs1_probe: List[str] = []
+        probe_n = 0
+    else:
+        # 32-sample left-pad consistency gate
+        probe_n = min(32, len(seqs))
+        bs1_probe = [_run_batch([i])[0] for i in range(probe_n)]
+        bsn_probe = []
+        for b0 in range(0, probe_n, batch_size):
+            bsn_probe.extend(_run_batch(list(range(b0, min(probe_n, b0 + batch_size)))))
+        leftpad_ok = (bs1_probe == bsn_probe)
+        if not leftpad_ok:
+            print("[C3 GATE WARN] Left-pad drift detected on 32-sample gate; falling back to exact-len/bs=1!", flush=True)
 
     outs = [""] * len(seqs)
-    if eff_bs == 1:
-        for i in range(len(seqs)):
-            outs[i] = bs1_probe[i] if i < probe_n else _run_batch([i])[0]
-    else:
+    if leftpad_ok:
         order = sorted(range(len(seqs)), key=lambda i: len(seqs[i]))
-        for b0 in range(0, len(order), eff_bs):
-            b_idx = order[b0 : b0 + eff_bs]
+        for b0 in range(0, len(order), batch_size):
+            b_idx = order[b0 : b0 + batch_size]
             b_out = _run_batch(b_idx)
             for oi, txt in zip(b_idx, b_out):
                 outs[oi] = txt
+    else:
+        for i in range(probe_n):
+            outs[i] = bs1_probe[i]
+        rem = [i for i in range(probe_n, len(seqs))]
+        by_len: Dict[int, List[int]] = {}
+        for i in rem:
+            by_len.setdefault(len(seqs[i]), []).append(i)
+        eq_len_verified: Optional[bool] = None
+        for _, grp in by_len.items():
+            if len(grp) == 1 or eq_len_verified is False:
+                for i in grp:
+                    outs[i] = _run_batch([i])[0]
+            else:
+                for b0 in range(0, len(grp), batch_size):
+                    b_idx = grp[b0 : b0 + batch_size]
+                    b_out = _run_batch(b_idx)
+                    if eq_len_verified is None and len(b_idx) >= 2:
+                        eq_len_verified = (b_out == [_run_batch([i])[0] for i in b_idx])
+                        if not eq_len_verified:
+                            print("[C3 GATE WARN] Equal-len batching drifted vs bs=1; using strict bs=1!", flush=True)
+                    for oi, txt in zip(b_idx, b_out):
+                        outs[oi] = txt
     return outs, leftpad_ok
 
 
@@ -278,9 +312,20 @@ def _train_and_eval_one_run(
 
     preds_by_suite: Dict[str, List[str]] = {}
     leftpad_gates: Dict[str, bool] = {}
+    known_drift = False
     for s_name, s_items in eval_suites.items():
         prompts = [str(it["prompt"]) for it in s_items]
-        preds, lp_ok = _generate_bf16_with_leftpad_gate(model, tokenizer, prompts, batch_size=16, max_new_tokens=384)
+        preds, lp_ok = _generate_bf16_with_leftpad_gate(
+            model,
+            tokenizer,
+            prompts,
+            batch_size=16,
+            max_new_tokens=384,
+            use_llamacpp_penalty=True,
+            skip_probe_if_known_drift=known_drift,
+        )
+        if not lp_ok:
+            known_drift = True
         preds_by_suite[s_name] = preds
         leftpad_gates[s_name] = lp_ok
         print(f"[C3 EVAL {tag}] {s_name}: n={len(preds)} leftpad_ok={lp_ok}", flush=True)
@@ -507,23 +552,50 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
 
     ab_dir = p19_dir / "ablation_2x2"
     ab_dir.mkdir(parents=True, exist_ok=True)
-    runs = (
-        ("treat_s42", True, 42),
-        ("treat_s2026", True, 2026),
-        ("ctrl_s42", False, 42),
-        ("ctrl_s2026", False, 2026),
-    )
-    run_payloads: Dict[str, Dict[str, Any]] = {}
-    for tag, is_treat, seed in runs:
-        sub_rows = _sample_4000_ablation_rows(all_train, is_treatment=is_treat, seed=seed, budget=4000)
-        run_payloads[tag] = _train_and_eval_one_run(
-            tag=tag,
-            train_rows=sub_rows,
-            seed=seed,
-            base_model_dir=base_dir,
-            eval_suites=eval_suites,
-            out_path=ab_dir / f"preds_{tag}.json",
+    mode = str(getattr(args, "mode", "full") or "full")
+    if mode == "treatment_v2":
+        t42_tag, t26_tag = "treat_v2_s42", "treat_v2_s2026"
+        runs = (
+            (t42_tag, True, 42),
+            (t26_tag, True, 2026),
+            ("ctrl_s42", False, 42),
+            ("ctrl_s2026", False, 2026),
         )
+        run_payloads: Dict[str, Dict[str, Any]] = {}
+        for tag, is_treat, seed in runs[:2]:
+            sub_rows = _sample_4000_ablation_rows(all_train, is_treatment=is_treat, seed=seed, budget=4000)
+            run_payloads[tag] = _train_and_eval_one_run(
+                tag=tag,
+                train_rows=sub_rows,
+                seed=seed,
+                base_model_dir=base_dir,
+                eval_suites=eval_suites,
+                out_path=ab_dir / f"preds_{tag}.json",
+            )
+        for c_tag in ("ctrl_s42", "ctrl_s2026"):
+            c_path = ab_dir / f"preds_{c_tag}.json"
+            if not m2.verify_sha256_sidecar(c_path, min_bytes=512):
+                raise RuntimeError(f"Missing verified Control predictions for treatment_v2 mode: {c_path}")
+            run_payloads[c_tag] = json.loads(c_path.read_text(encoding="utf-8"))
+    else:
+        t42_tag, t26_tag = "treat_s42", "treat_s2026"
+        runs = (
+            (t42_tag, True, 42),
+            (t26_tag, True, 2026),
+            ("ctrl_s42", False, 42),
+            ("ctrl_s2026", False, 2026),
+        )
+        run_payloads = {}
+        for tag, is_treat, seed in runs:
+            sub_rows = _sample_4000_ablation_rows(all_train, is_treatment=is_treat, seed=seed, budget=4000)
+            run_payloads[tag] = _train_and_eval_one_run(
+                tag=tag,
+                train_rows=sub_rows,
+                seed=seed,
+                base_model_dir=base_dir,
+                eval_suites=eval_suites,
+                out_path=ab_dir / f"preds_{tag}.json",
+            )
 
     mx_scores = _score_metricx_all(eval_suites, run_payloads)
     comet_scores = _score_comet_all(eval_suites, run_payloads, work_dir)
@@ -575,9 +647,9 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
     for s_name in eval_suites:
         comp: Dict[str, Any] = {}
         for label, t_tags, c_tags in (
-            ("seed_42", ["treat_s42"], ["ctrl_s42"]),
-            ("seed_2026", ["treat_s2026"], ["ctrl_s2026"]),
-            ("pooled_2seeds", ["treat_s42", "treat_s2026"], ["ctrl_s42", "ctrl_s2026"]),
+            ("seed_42", [t42_tag], ["ctrl_s42"]),
+            ("seed_2026", [t26_tag], ["ctrl_s2026"]),
+            ("pooled_2seeds", [t42_tag, t26_tag], ["ctrl_s42", "ctrl_s2026"]),
         ):
             mx_t = [v for t in t_tags for v in mx_scores[t][s_name]]
             mx_c = [v for c in c_tags for v in mx_scores[c][s_name]]
@@ -588,24 +660,34 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                 comp[label]["comet_delta_treat_minus_ctrl"] = p18c.paired_bootstrap_ci(cm_t, cm_c, higher_is_better=True)
         bootstrap_comparisons[s_name] = comp
 
+    decoding_note = (
+        "treat_v2 uses LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05); "
+        "reused ctrl_s42/ctrl_s2026 keep M2 repetition_penalty=1.05 decoding baseline."
+        if mode == "treatment_v2"
+        else "All 4 runs use LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05)."
+    )
     report = {
+        "mode": mode,
+        "decoding_note": decoding_note,
         "p16_wild_real_150_accessed": False,
         "leftpad_gates_all_true": all(all(run_payloads[t]["leftpad_gates"].values()) for t in run_payloads),
         "summary_by_run_and_suite": summary_table,
         "paired_bootstrap_treat_vs_ctrl": bootstrap_comparisons,
     }
-    m2.atomic_write_json(ab_dir / "p19_m2_ablation_2x2_report.json", report, write_sha256=True)
+    rep_stem = "p19_m2_1_ablation_v2_report" if mode == "treatment_v2" else "p19_m2_ablation_2x2_report"
+    m2.atomic_write_json(ab_dir / f"{rep_stem}.json", report, write_sha256=True)
 
     md = [
-        "# DKApp P19 M2 2×2 双种子小消融报告 (`seed=42, 2026`)\n",
-        "- **`p16_wild_real_150_accessed`**: `false`（100% 封存未读/未评）",
+        f"# DKApp P19 {'M2.1 Treatment-v2 快速复验报告' if mode == 'treatment_v2' else 'M2 2×2 双种子小消融报告'} (`seed=42, 2026`)\n",
+        f"- **`p16_wild_real_150_accessed`**: `false`（100% 封存未读/未评）",
+        f"- **解码口径说明**：`{decoding_note}`",
         f"- **32 样本左填充一致性门控全部通过**: `{report['leftpad_gates_all_true']}`\n",
         "## 各套件 Pooled 对比（Treatment [multiline + sample_weight=1.75] vs Control [single-line, w=1.0]）",
         "| 套件 | Treat MetricX (42/2026) | Ctrl MetricX (42/2026) | ΔMetricX (CI95, 负为优) | Treat 规则/专项 | Ctrl 规则/专项 |",
         "|---|---:|---:|---|---|---|",
     ]
     for s_name in eval_suites:
-        t42, t26 = summary_table["treat_s42"][s_name], summary_table["treat_s2026"][s_name]
+        t42, t26 = summary_table[t42_tag][s_name], summary_table[t26_tag][s_name]
         c42, c26 = summary_table["ctrl_s42"][s_name], summary_table["ctrl_s2026"][s_name]
         b_pool = bootstrap_comparisons[s_name]["pooled_2seeds"]["metricx_delta_treat_minus_ctrl"]
         extra_t = f"rule={t42['p19_rule_pass_rate']}/{t26['p19_rule_pass_rate']}"
@@ -623,7 +705,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
             f"| `{s_name}` | {t42['metricx_mean']}/{t26['metricx_mean']} | {c42['metricx_mean']}/{c26['metricx_mean']} "
             f"| {b_pool['mean_delta']:+.4f} [{b_pool['ci95_lo']:+.4f}, {b_pool['ci95_hi']:+.4f}] | {extra_t} | {extra_c} |"
         )
-    m2.atomic_write_bytes(ab_dir / "p19_m2_ablation_2x2_report.md", ("\n".join(md) + "\n").encode("utf-8"), write_sha256=True)
+    m2.atomic_write_bytes(ab_dir / f"{rep_stem}.md", ("\n".join(md) + "\n").encode("utf-8"), write_sha256=True)
     print("[C3 DONE] 2x2 Ablation complete!", flush=True)
     return report
 
@@ -635,6 +717,7 @@ def main(argv=None) -> int:
     ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
     ap.add_argument("--p82-dir", default="/content/drive/MyDrive/dkapp_p8_2_surgical")
     ap.add_argument("--work-dir", default="/content/p19_work")
+    ap.add_argument("--mode", choices=("full", "treatment_v2"), default="full")
     args = ap.parse_args(argv)
     run_stage_c3(args)
     return 0

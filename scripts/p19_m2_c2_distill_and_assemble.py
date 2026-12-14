@@ -52,6 +52,38 @@ GEMMA_MODEL_ID = "google/gemma-4-31B-it"
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _BAD_WIKT_RE = re.compile(r"(?:\b(?:19|20)\d{2}\b.*,\s*(?:19|20)\d{2}|in the expression|\bcf\.\b|->)", re.IGNORECASE)
+_BAD_WIKT_V2_RE = re.compile(
+    r"(?:^\s*(?:1[789]|20)\d{2}\s*,|\b(?:19|20)\d{2}\b.*,\s*(?:19|20)\d{2}|"
+    r"in the expression|\bcf\.\b|->|\u2192|quoted after|broadcast from|Den Danske Ordbog|"
+    r"Translated by|Publikationer|Beretning|\bISBN\b|https?://|www\.|"
+    r"\s/\s|\b(?:skjønt|vaatt|skulde|Mandinde|Oljehyr|kuns|veir)\b|"
+    r"\([^)]*[“\"][A-Za-z][^”\"]+[”\"][^)]*\))",
+    re.IGNORECASE,
+)
+_HTML_RESIDUAL_RE = re.compile(
+    r"</?(?:underline|b|i|u|sup|sub|strong|em)\b[^>]*>|\b(?:underline|strong|em)>",
+    re.IGNORECASE,
+)
+_REPEAT_ZH_SLASH_RE = re.compile(r"([\u4e00-\u9fff]{2,8})(?:\s*/\s*\1){2,}")
+_EXCLUDED_GENERIC_LEMMAS: Set[str] = {
+    "folk", "kort", "stille", "station", "ret", "skat", "plads", "forhold",
+    "komme", "vand", "blive", "tage", "give", "holde", "spille", "gøre",
+    "form", "side", "plan", "måde",
+}
+
+
+def strip_html_residuals(text: str) -> str:
+    s = _HTML_RESIDUAL_RE.sub("", str(text or ""))
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def is_clean_lexicon_pair(da_s: str, zh_s: str) -> bool:
+    if not da_s or not zh_s:
+        return False
+    if _BAD_WIKT_V2_RE.search(da_s) or _BAD_WIKT_V2_RE.search(zh_s):
+        return False
+    return p18c.p19_rule_pass(_val_rules_basic, da_s, zh_s, "中文")
 
 # Explicit Danish European Floor training templates (zero overlap with p19_floor_probe.jsonl)
 _FLOOR_TEMPLATES: Tuple[Tuple[str, str, str], ...] = (
@@ -73,31 +105,64 @@ _FLOOR_NAMES = ("Sønder Alle", "Vestergade", "Nørrebrogade", "Østerport", "Br
 _FLOOR_ORGS = ("Lægehus", "Tandklinik", "Borgerservice", "Fysioterapi", "Advokatkontor", "Boghandel", "Rådgivning", "Bibliotek")
 
 
-def _generate_floor_variants(rng: random.Random, decontam: m2.DecontaminationIndex, limit: int = 380) -> List[Dict[str, Any]]:
+def _generate_floor_variants_v2(decontam: m2.DecontaminationIndex, limit: int = 540) -> List[Dict[str, Any]]:
+    rng_f = random.Random(20261225)
     out: List[Dict[str, Any]] = []
     seen: Set[str] = set()
-    # Base templates + parameterized Danish street/org variants
-    for base_src, exp_re, forb_re in _FLOOR_TEMPLATES:
+
+    base_v2: Tuple[Tuple[str, str, str], ...] = _FLOOR_TEMPLATES + (
+        ("Stuen: Reception og indskrivning\n1. sal: Venteværelse\n2. sal: Røntgenafdeling", r"(?=.*1\s*(?:楼|层))(?=.*2\s*(?:楼|层))(?=.*3\s*(?:楼|层))", r"(?:客厅|4\s*(?:楼|层))"),
+        ("Stuen: Borgerservice\n1. sal: Pas og kørekort\n2. sal: Skat og folkeregister\n3. sal: Ledelse", r"(?=.*1\s*(?:楼|层))(?=.*2\s*(?:楼|层))(?=.*3\s*(?:楼|层))(?=.*4\s*(?:楼|层))", r"(?:客厅|5\s*(?:楼|层))"),
+        ("Kælder: Cykelparkering\nStuen: Information\n1. sal: Lægekonsultation\n2. sal: Blodprøver", r"(?=.*地下室)(?=.*1\s*(?:楼|层))(?=.*2\s*(?:楼|层))(?=.*3\s*(?:楼|层))", r"(?:客厅|4\s*(?:楼|层))"),
+        ("Opgang B, i st. mf. bor familien Jensen.", r"1\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|0\s*(?:楼|层)|客厅)"),
+        ("Pakken skal afleveres i st. tv. ved hoveddøren.", r"1\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|0\s*(?:楼|层)|客厅)"),
+        ("Klinikken i st. har indgang direkte fra gården.", r"1\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|0\s*(?:楼|层)|客厅)"),
+        ("Lejligheden på 2. sal mf. har udsigt over parken.", r"3\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|4\s*(?:楼|层))"),
+        ("Laboratoriet ligger på 3. sal th. i Opgang A.", r"4\s*(?:楼|层)", r"(?:3\s*(?:楼|层)|2\s*(?:楼|层))"),
+    )
+    for base_src, exp_re, forb_re in base_v2:
         nk = m2.norm_key(base_src)
         if nk not in seen and not decontam.has_text_leak(base_src):
             seen.add(nk)
             out.append({"src": base_src, "exp_re": exp_re, "forb_re": forb_re, "is_floor": True})
 
     patterns = [
-        ("{org} på {street} {num}\nIndgang i stuen.", r"(?:1|一)\s*(?:楼|层)", r"(?:2|二)\s*(?:楼|层)"),
-        ("{org} ligger på 1. sal i nummer {num}.\nTag trappen til venstre.", r"(?:2|二)\s*(?:楼|层)", r"(?:1|一)\s*(?:楼|层)"),
-        ("Vores afdeling ved {street} {num} findes på 2. sal tv.", r"(?:3|三)\s*(?:楼|层)", r"(?:2|二)\s*(?:楼|层)"),
-        ("Henvendelse i st. th. hos {org}, {street} {num}.", r"(?:1|一)\s*(?:楼|层)", r"(?:2|二)\s*(?:楼|层)"),
-        ("{org} ({street} {num}):\nKælder: Arkiv\n1. sal: Konsultation", r"(?=.*(?:地下室|地下))(?=.*(?:2|二)\s*(?:楼|层))", r"(?:3|三)\s*(?:楼|层)"),
-        ("{org} i {street} {num} har reception i stuen og mødelokaler på 3. sal.", r"(?=.*(?:1|一)\s*(?:楼|层))(?=.*(?:4|四)\s*(?:楼|层))", r"(?:3|三)\s*(?:楼|层)"),
+        ("Stuen: {org}\n1. sal: Venteværelse\n2. sal: Administration", r"(?=.*1\s*(?:楼|层))(?=.*2\s*(?:楼|层))(?=.*3\s*(?:楼|层))", r"(?:客厅|4\s*(?:楼|层))"),
+        ("Opgang {opg}:\nStuen: {org}\n2. sal: Mødelokaler\n3. sal: Kontorer", r"(?=.*1\s*(?:楼|层))(?=.*3\s*(?:楼|层))(?=.*4\s*(?:楼|层))", r"(?:客厅|2\s*(?:楼|层))"),
+        ("Kælder: Arkiv\nStuen: Modtagelse\n1. sal: {org}\n2. sal: Klinik", r"(?=.*地下室)(?=.*1\s*(?:楼|层))(?=.*2\s*(?:楼|层))(?=.*3\s*(?:楼|层))", r"(?:客厅|4\s*(?:楼|层))"),
+        ("{org} på {street} {num} ligger i st. {side}.", r"1\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|0\s*(?:楼|层)|客厅)"),
+        ("Henvendelse i st. hos {org}, {street} {num}, Opgang {opg}.", r"1\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|0\s*(?:楼|层)|客厅)"),
+        ("{org} på {street} {num} findes på 2. sal {side}.", r"3\s*(?:楼|层)", r"(?:2\s*(?:楼|层)|4\s*(?:楼|层))"),
+        ("Afdelingen ved {street} {num} ligger på 3. sal {side}, Opgang {opg}.", r"4\s*(?:楼|层)", r"(?:3\s*(?:楼|层)|2\s*(?:楼|层))"),
+        ("{org} ({street} {num}):\nIndgang i stuen.\nAfdeling på 2. sal {side}.", r"(?=.*1\s*(?:楼|层))(?=.*3\s*(?:楼|层))", r"(?:2\s*(?:楼|层)|客厅)"),
+        ("Hos {org} på {street} {num} er receptionen på 1. sal og laboratoriet på 3. sal.", r"(?=.*2\s*(?:楼|层))(?=.*4\s*(?:楼|层))", r"(?:3\s*(?:楼|层)|1\s*(?:楼|层))"),
+        ("Tandpleje og {org}\n3. sal {side}, {street} {num}\nCykelkælder i kælderen.", r"(?=.*4\s*(?:楼|层))(?=.*地下室)", r"(?:3\s*(?:楼|层)|2\s*(?:楼|层))"),
     ]
     nums = [12, 18, 24, 31, 45, 52, 64, 78, 86, 94]
-    combos = [(o, s, n, p, er, fr) for o in _FLOOR_ORGS for s in _FLOOR_NAMES for n in nums for p, er, fr in patterns]
-    rng.shuffle(combos)
-    for o, s, n, p, er, fr in combos:
+    sides = ["tv.", "th.", "mf."]
+    opgs = ["A", "B", "C"]
+    combos = [
+        (o, s, n, sd, op, p, er, fr)
+        for o in _FLOOR_ORGS
+        for s in _FLOOR_NAMES
+        for n in nums[:6]
+        for sd in sides
+        for op in opg_list
+        for p, er, fr in patterns
+    ] if False else [
+        (o, s, n, sd, op, p, er, fr)
+        for o in _FLOOR_ORGS
+        for s in _FLOOR_NAMES
+        for n in nums[:6]
+        for sd in sides
+        for op in opgs
+        for p, er, fr in patterns
+    ]
+    rng_f.shuffle(combos)
+    for o, s, n, sd, op, p, er, fr in combos:
         if len(out) >= limit:
             break
-        txt = p.format(org=o, street=s, num=n)
+        txt = p.format(org=o, street=s, num=n, side=sd, opg=op)
         nk = m2.norm_key(txt)
         if nk in seen or decontam.has_text_leak(txt):
             continue
@@ -236,8 +301,11 @@ def _teacher_prompt(src: str, tgt_lang: str, glossary: Sequence[Sequence[str]] =
     extra = ""
     if is_floor:
         extra = (
-            "IMPORTANT Danish European floor convention: "
-            "'stuen'/'st.' = 1楼, '1. sal' = 2楼, '2. sal' = 3楼, '3. sal' = 4楼, '4. sal' = 5楼, 'kælder'/'kælderen' = 地下室.\n"
+            "IMPORTANT Danish European floor & apartment address conventions:\n"
+            "- 'stuen' / 'st.' = 1楼; line-initial directory heading 'Stuen:' = '1楼：' (NEVER translate as '客厅').\n"
+            "- '1. sal' = 2楼, '2. sal' = 3楼, '3. sal' = 4楼, '4. sal' = 5楼, 'kælder'/'kælderen' = 地下室.\n"
+            "- 'tv.' (til venstre) = 左侧, 'th.' (til højre) = 右侧, 'mf.' (midt for) = 中间/中户, 'Opgang A/B/C' = A/B/C单元. "
+            "NEVER translate 'tv.'/'th.'/'mf.' as a floor number!\n"
         )
     if glossary:
         gl_lines = "\n".join(f"- {d} => {z}" for d, z in glossary)
@@ -280,15 +348,20 @@ def _extract_lexicon_pools(
             senses = json.loads(sj)
         except Exception:
             continue
-        if not isinstance(senses, list):
+        if not isinstance(senses, list) or not senses:
             continue
+        # Strict senses[0]-only extraction (never fall through to senses[1..N])
+        s0 = senses[0]
+        if isinstance(s0, dict) and pos != "name":
+            ll = str(lem_low).strip().lower()
+            if len(ll) >= 4 and ll not in _EXCLUDED_GENERIC_LEMMAS:
+                zh_def = str(s0.get("zh") or "").split("；")[0].split(";")[0].strip()
+                zh_def = re.sub(r"（.*?）|\(.*?\)", "", zh_def).strip()
+                if zh_def and 2 <= len(zh_def) <= 8 and re.fullmatch(r"[\u4e00-\u9fff]+", zh_def):
+                    lemma_terms.append((ll, zh_def))
         for s in senses:
             if not isinstance(s, dict):
                 continue
-            zh_def = str(s.get("zh") or "").split("；")[0].split(";")[0].strip()
-            zh_def = re.sub(r"（.*?）|\(.*?\)", "", zh_def).strip()
-            if pos != "name" and zh_def and 2 <= len(zh_def) <= 8 and re.fullmatch(r"[\u4e00-\u9fff]+", zh_def) and len(str(lem_low)) >= 4:
-                lemma_terms.append((str(lem_low), zh_def))
             for ex in s.get("examples") or []:
                 if not isinstance(ex, dict):
                     continue
@@ -408,8 +481,10 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
 
     # 2. Prepare Module A, B, C_multiline_clean, D1 inputs dynamically without hardcoded out-of-bounds slices
     a_lex_pairs, b_ml_lex_pairs, lemma_terms = _extract_lexicon_pools(lexicon_db, decontam, a_unique_count=2100)
-    floor_cands = _generate_floor_variants(rng, decontam, limit=380)
-    lemma_lookup = {d.lower(): (d, z) for d, z in lemma_terms}
+    floor_cands = _generate_floor_variants_v2(decontam, limit=540)
+    lemma_lookup: Dict[str, Tuple[str, str]] = {}
+    for d, z in lemma_terms:
+        lemma_lookup.setdefault(d.lower(), (d, z))
 
     # Dynamic 4-quarter partition of train_fleurs_da (~1,530 rows -> ~380 per quarter)
     q = max(1, len(train_fleurs_da) // 4)
@@ -503,9 +578,9 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     for r in train_asr_en:
         gemma_tasks.append({"id": f"tr_asr_en::{r['sample_id']}", "teacher_prompt": _teacher_prompt(r["noisy_src"], "英语")})
 
-    # Train C_multiline_clean: floor + general multiline blocks
+    # Train C_multiline_clean: floor v2 (~540) + general multiline blocks
     for idx, f in enumerate(floor_cands):
-        qwen_tasks.append({"id": f"tr_floor_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(f["src"], "中文", is_floor=True)})
+        qwen_tasks.append({"id": f"tr_floor_v2_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(f["src"], "中文", is_floor=True)})
     ml_fl_zh = fleurs_ml_blocks[:450]
     ml_fl_en = fleurs_ml_blocks[450:850]
     ml_fl_en2da = fleurs_ml_blocks[850:1050]
@@ -515,6 +590,24 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         gemma_tasks.append({"id": f"tr_ml_en::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "英语")})
     for idx, blk in enumerate(ml_fl_en2da):
         gemma_tasks.append({"id": f"tr_ml_en2da::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "英语")})
+
+    # Coherent multiline v2 blocks replacing abolished stitched dk_lexicon_multiline_blocks
+    used_ml_v2_coh = {m2.norm_key(x) for x in (ml_fl_zh + ml_fl_en + ml_fl_en2da)}
+    ml_v2_coh_blocks: List[str] = []
+    for coh_seed in (808, 909):
+        r_coh = random.Random(coh_seed)
+        fl_coh = list(train_fleurs_da)
+        r_coh.shuffle(fl_coh)
+        i_c = 0
+        while i_c + 1 < len(fl_coh) and len(ml_v2_coh_blocks) < 260:
+            blk = "\n".join(fl_coh[i_c : i_c + 2])
+            nk = m2.norm_key(blk)
+            if 35 <= len(blk) <= 255 and nk not in used_ml_v2_coh and not decontam.has_text_leak(blk):
+                used_ml_v2_coh.add(nk)
+                ml_v2_coh_blocks.append(blk)
+            i_c += 2
+    for idx, blk in enumerate(ml_v2_coh_blocks):
+        qwen_tasks.append({"id": f"tr_ml_v2_coh_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "中文")})
 
     # Train D1_clean_flores_multidir (4 balanced directions + b_ml_lex_pairs DA->EN / EN->DA)
     for idx, s in enumerate(d1_fl_zh):
@@ -531,54 +624,14 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     for idx, r in enumerate(d1_lex_supp[200:400]):
         gemma_tasks.append({"id": f"tr_d1_lex_en2da::{idx:04d}", "teacher_prompt": _teacher_prompt(r["src"], "英语")})
 
-    # Train B_glossary_aligned (verbatim single + custom-override single + exonyms + multiline)
+    # Train B_glossary_aligned (pure Phase 2 exonyms + clean v3 senses[0]-only glossary tasks)
     for idx, (esrc, egl) in enumerate(exo_synth_cands[:420]):
         qwen_tasks.append({"id": f"tr_exo_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(esrc, "中文", glossary=egl)})
 
-    # Single-line lexicon sentences distilled with glossary hints (~400)
-    b_single_distill: List[Tuple[str, List[List[str]]]] = []
-    for r in b_ml_lex_pairs[400:]:
-        toks = p19c.tokenize_lower(r["src"])
-        cands_gl: List[List[str]] = []
-        used_z: Set[str] = set()
-        for t in toks:
-            if t in lemma_lookup:
-                d_o, z_o = lemma_lookup[t]
-                if z_o not in used_z and not any(d_o.lower() in x[0].lower() or x[0].lower() in d_o.lower() for x in cands_gl):
-                    cands_gl.append([d_o, z_o])
-                    used_z.add(z_o)
-                    if len(cands_gl) >= 3:
-                        break
-        if cands_gl and len(b_single_distill) < 400:
-            b_single_distill.append((r["src"], cands_gl))
-    for idx, (ssrc, sgl) in enumerate(b_single_distill):
-        qwen_tasks.append({"id": f"tr_bgl_single::{idx:04d}", "teacher_prompt": _teacher_prompt(ssrc, "中文", glossary=sgl)})
-
-    # Multiline glossary blocks (~560)
-    ml_gl_cands: List[Tuple[str, List[List[str]]]] = []
-    for blk in fleurs_ml_blocks[1050:]:
-        toks = p19c.tokenize_lower(blk)
-        found_gl: List[List[str]] = []
-        used_z = set()
-        for t in toks:
-            if t in lemma_lookup:
-                d_orig, z_orig = lemma_lookup[t]
-                if z_orig not in used_z and not any(d_orig.lower() in x[0].lower() or x[0].lower() in d_orig.lower() for x in found_gl):
-                    found_gl.append([d_orig, z_orig])
-                    used_z.add(z_orig)
-                    if len(found_gl) >= 3:
-                        break
-        if found_gl:
-            ml_gl_cands.append((blk, found_gl))
-        if len(ml_gl_cands) >= 560:
-            break
-    for idx, (msrc, mgl) in enumerate(ml_gl_cands):
-        qwen_tasks.append({"id": f"tr_mlgl_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(msrc, "中文", glossary=mgl)})
-
-    # Incremental v2 B_glossary_aligned candidates (preserves all 5,475 cached Qwen & 2,443 cached Gemma IDs)
-    b_v2_ml_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
-    b_v2_fleurs_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
-    b_v2_exo_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v3_single_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v3_ml_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v3_fleurs_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v3_exo_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
 
     lex_conn_pre = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
     try:
@@ -618,35 +671,47 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     return [list(x) for x in eff], user_gl
                 return [], []
 
-            # 1) b_v2_ml_cands (~560 multiline glossary blocks)
-            used_ml_keys = {m2.norm_key(x) for x in (ml_fl_zh + ml_fl_en + ml_fl_en2da)}
-            fl_v2_pool = list(train_fleurs_da)
-            exo_v2_sents = []
+            # 0) b_v3_single_cands (up to 380 clean single-line lexicon sentences)
+            for r in b_ml_lex_pairs[400:]:
+                if len(b_v3_single_cands) >= 380:
+                    break
+                if not is_clean_lexicon_pair(r["src"], r["target"]):
+                    continue
+                eff, u_gl = _pick_verified_glossary(r["src"], max_terms=3, min_terms=1)
+                if eff:
+                    b_v3_single_cands.append((r["src"], eff, u_gl))
+            for idx, (ssrc, eff, _) in enumerate(b_v3_single_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v3_single::{idx:04d}", "teacher_prompt": _teacher_prompt(ssrc, "中文", glossary=eff)})
+
+            # 1) b_v3_ml_cands (up to 560 multiline glossary blocks)
+            used_ml_keys = set(used_ml_v2_coh)
+            fl_v3_pool = list(train_fleurs_da)
+            exo_v3_sents: List[str] = []
             for _, disp, _ in exo_rows:
                 for tmpl in exo_templates[2:4]:
                     s_ex = tmpl.format(name=disp)
                     if not decontam.has_text_leak(s_ex):
-                        exo_v2_sents.append(s_ex)
-            random.Random(20261221).shuffle(exo_v2_sents)
+                        exo_v3_sents.append(s_ex)
+            random.Random(20261226).shuffle(exo_v3_sents)
 
-            ml_v2_raw_blocks: List[str] = []
+            ml_v3_raw_blocks: List[str] = []
             for s_seed in (303, 404, 505, 606, 707):
-                r_v2 = random.Random(s_seed)
-                r_v2.shuffle(fl_v2_pool)
+                r_v3 = random.Random(s_seed)
+                r_v3.shuffle(fl_v3_pool)
                 i_f = 0
-                while i_f + 1 < len(fl_v2_pool):
-                    blk = "\n".join(fl_v2_pool[i_f : i_f + 2])
+                while i_f + 1 < len(fl_v3_pool):
+                    blk = "\n".join(fl_v3_pool[i_f : i_f + 2])
                     if 35 <= len(blk) <= 255:
-                        ml_v2_raw_blocks.append(blk)
+                        ml_v3_raw_blocks.append(blk)
                     i_f += 2
-            for idx_h, s_ex in enumerate(exo_v2_sents):
-                s_fl = fl_v2_pool[idx_h % max(1, len(fl_v2_pool))]
+            for idx_h, s_ex in enumerate(exo_v3_sents):
+                s_fl = fl_v3_pool[idx_h % max(1, len(fl_v3_pool))]
                 blk = f"{s_fl}\n{s_ex}" if idx_h % 2 == 0 else f"{s_ex}\n{s_fl}"
                 if 35 <= len(blk) <= 255:
-                    ml_v2_raw_blocks.append(blk)
+                    ml_v3_raw_blocks.append(blk)
 
-            for blk in ml_v2_raw_blocks:
-                if len(b_v2_ml_cands) >= 560:
+            for blk in ml_v3_raw_blocks:
+                if len(b_v3_ml_cands) >= 560:
                     break
                 nk = m2.norm_key(blk)
                 if nk in used_ml_keys or decontam.has_text_leak(blk):
@@ -654,49 +719,50 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 eff, u_gl = _pick_verified_glossary(blk, max_terms=3, min_terms=1)
                 if eff:
                     used_ml_keys.add(nk)
-                    b_v2_ml_cands.append((blk, eff, u_gl))
+                    b_v3_ml_cands.append((blk, eff, u_gl))
+            for idx, (msrc, eff, _) in enumerate(b_v3_ml_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v3_ml::{idx:04d}", "teacher_prompt": _teacher_prompt(msrc, "中文", glossary=eff)})
 
-            for idx, (msrc, eff, _) in enumerate(b_v2_ml_cands):
-                qwen_tasks.append({"id": f"tr_bgl_v2_ml::{idx:04d}", "teacher_prompt": _teacher_prompt(msrc, "中文", glossary=eff)})
-
-            # 2) b_v2_fleurs_cands (~850 single-line rich glossary sentences, multi-term first)
+            # 2) b_v3_fleurs_cands (up to 750 single-line rich glossary sentences, multi-term first)
             blocked_single = {m2.norm_key(s) for s in d1_fl_zh}
             blocked_single.update(m2.norm_key(r["src"]) for r in a_lex_pairs)
             blocked_single.update(m2.norm_key(r["src"]) for r in b_ml_lex_pairs)
-            fleurs_v2_single_pool = list(train_fleurs_da[q:]) + [
+            fleurs_v3_single_pool = list(train_fleurs_da[q:]) + [
                 str(r["clean_src"]).strip()
                 for r in train_asr_pool
                 if r.get("clean_src") and 20 <= len(str(r["clean_src"]).strip()) <= 220
             ]
-            fleurs_v2_scored: List[Tuple[int, str, List[List[str]], List[List[str]]]] = []
-            seen_v2_single: Set[str] = set()
-            for s in fleurs_v2_single_pool:
+            fleurs_v3_scored: List[Tuple[int, str, List[List[str]], List[List[str]]]] = []
+            seen_v3_single: Set[str] = set()
+            for s in fleurs_v3_single_pool:
                 nk = m2.norm_key(s)
-                if not nk or nk in blocked_single or nk in seen_v2_single or decontam.has_text_leak(s):
+                if not nk or nk in blocked_single or nk in seen_v3_single or decontam.has_text_leak(s):
                     continue
                 eff, u_gl = _pick_verified_glossary(s, max_terms=3, min_terms=1)
                 if eff:
-                    seen_v2_single.add(nk)
-                    fleurs_v2_scored.append((len(eff), s, eff, u_gl))
-            fleurs_v2_scored.sort(key=lambda x: (-x[0], x[1]))
-            b_v2_fleurs_cands = [(s, eff, u_gl) for _, s, eff, u_gl in fleurs_v2_scored[:850]]
-            for idx, (fsrc, eff, _) in enumerate(b_v2_fleurs_cands):
-                qwen_tasks.append({"id": f"tr_bgl_v2_fleurs::{idx:04d}", "teacher_prompt": _teacher_prompt(fsrc, "中文", glossary=eff)})
+                    seen_v3_single.add(nk)
+                    fleurs_v3_scored.append((len(eff), s, eff, u_gl))
+            fleurs_v3_scored.sort(key=lambda x: (-x[0], x[1]))
+            b_v3_fleurs_cands = [(s, eff, u_gl) for _, s, eff, u_gl in fleurs_v3_scored[:750]]
+            for idx, (fsrc, eff, _) in enumerate(b_v3_fleurs_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v3_fleurs::{idx:04d}", "teacher_prompt": _teacher_prompt(fsrc, "中文", glossary=eff)})
 
-            # 3) b_v2_exo_cands (~380 exonym-hit sentences from templates[2:4])
-            seen_v2_exo: Set[str] = set()
-            for sent in exo_v2_sents:
-                if len(b_v2_exo_cands) >= 380:
+            # 3) b_v3_exo_cands (up to 380 pure Phase 2 exonym sentences, user_gl=[] HARD-LOCKED)
+            seen_v3_exo: Set[str] = set()
+            for sent in exo_v3_sents:
+                if len(b_v3_exo_cands) >= 380:
                     break
                 nk = m2.norm_key(sent)
-                if nk in seen_v2_exo or decontam.has_text_leak(sent):
+                if nk in seen_v3_exo or decontam.has_text_leak(sent):
                     continue
-                eff, u_gl = _pick_verified_glossary(sent, max_terms=3, min_terms=1)
-                if eff:
-                    seen_v2_exo.add(nk)
-                    b_v2_exo_cands.append((sent, eff, u_gl))
-            for idx, (esrc, eff, _) in enumerate(b_v2_exo_cands):
-                qwen_tasks.append({"id": f"tr_bgl_v2_exo::{idx:04d}", "teacher_prompt": _teacher_prompt(esrc, "中文", glossary=eff)})
+                eff_p2 = p19c.select_glossary_and_exonyms(
+                    sent, [], "中文", exonym_lookup_fn=exo_lookup_pre
+                )
+                if eff_p2:
+                    seen_v3_exo.add(nk)
+                    b_v3_exo_cands.append((sent, [list(x) for x in eff_p2], []))
+            for idx, (esrc, eff, _) in enumerate(b_v3_exo_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v3_exo::{idx:04d}", "teacher_prompt": _teacher_prompt(esrc, "中文", glossary=eff)})
     finally:
         lex_conn_pre.close()
 
@@ -708,22 +774,24 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
         val_ml_rows: List[Dict[str, Any]] = []
         for idx, r in enumerate(val_ocr_zh):
-            tgt = qwen_out.get(f"val_ocr_zh_{idx:03d}", "")
-            if p18c.p19_rule_pass(_val_rules_basic, r["noisy_src"], tgt, "中文"):
-                eff = p19c.select_glossary_and_exonyms(r["noisy_src"], [], "中文", exonym_lookup_fn=exo_lookup)
+            nsrc = strip_html_residuals(r["noisy_src"])
+            tgt = strip_html_residuals(qwen_out.get(f"val_ocr_zh_{idx:03d}", ""))
+            if p18c.p19_rule_pass(_val_rules_basic, nsrc, tgt, "中文"):
+                eff = p19c.select_glossary_and_exonyms(nsrc, [], "中文", exonym_lookup_fn=exo_lookup)
                 val_ml_rows.append({
                     "sample_id": r["sample_id"], "kind": "p19_ocr_multiline", "src_lang": "da", "target_lang": "中文",
-                    "clean_src": r["noisy_src"], "noisy_src": r["noisy_src"],
-                    "prompt": mtf.build_hymt3_prompt(r["noisy_src"], "中文", [list(x) for x in eff]),
+                    "clean_src": nsrc, "noisy_src": nsrc,
+                    "prompt": mtf.build_hymt3_prompt(nsrc, "中文", [list(x) for x in eff]),
                     "gold_translation": tgt, "source": r["source"], "generator_model": QWEN_MODEL_ID, "created_at": created_at,
                 })
         for idx, r in enumerate(val_ocr_en):
-            tgt = gemma_out.get(f"val_ocr_en_{idx:03d}", "")
-            if p18c.p19_rule_pass(_val_rules_basic, r["noisy_src"], tgt, "英语"):
+            nsrc = strip_html_residuals(r["noisy_src"])
+            tgt = strip_html_residuals(gemma_out.get(f"val_ocr_en_{idx:03d}", ""))
+            if p18c.p19_rule_pass(_val_rules_basic, nsrc, tgt, "英语"):
                 val_ml_rows.append({
                     "sample_id": r["sample_id"], "kind": "p19_ocr_multiline", "src_lang": "da", "target_lang": "英语",
-                    "clean_src": r["noisy_src"], "noisy_src": r["noisy_src"],
-                    "prompt": mtf.build_hymt3_prompt(r["noisy_src"], "英语", []),
+                    "clean_src": nsrc, "noisy_src": nsrc,
+                    "prompt": mtf.build_hymt3_prompt(nsrc, "英语", []),
                     "gold_translation": tgt, "source": r["source"], "generator_model": GEMMA_MODEL_ID, "created_at": created_at,
                 })
         for idx, r in enumerate(val_asr_zh):
@@ -781,6 +849,15 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         ) -> Optional[Dict[str, Any]]:
             if decontam.has_text_leak(src) or decontam.has_text_leak(target):
                 return None
+            # Mandatory p19_rule_pass gate (only reverse ZH->DA floor rows exempt from directional number recall)
+            if target_lang == "丹麦语" and has_floor:
+                if not p18c.p18_rule_pass(_val_rules_basic, src, target, target_lang, check_multiline=True, check_numbers=False):
+                    return None
+                if not re.search(r"\b(?:stuen|st\.|kælder\w*|\d+\.\s*sal)\b", target, re.IGNORECASE):
+                    return None
+            else:
+                if not p18c.p19_rule_pass(_val_rules_basic, src, target, target_lang):
+                    return None
             eff_gl: List[List[str]] = []
             if target_lang == "中文":
                 lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(src))
@@ -823,30 +900,39 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
             }
 
         try:
-            # Module A (2,100 DA->ZH + ~1,500 ZH->DA = ~3,600 bilingual rows)
+            # Module A (clean DA->ZH + ZH->DA bilingual rows, topped up from clean tail if needed)
+            a_clean_pool = [r for r in a_lex_pairs if is_clean_lexicon_pair(r["src"], r["target"])]
+            if len(a_clean_pool) < 2050:
+                for r_extra in b_ml_lex_pairs[400:]:
+                    if len(a_clean_pool) >= 2100:
+                        break
+                    if is_clean_lexicon_pair(r_extra["src"], r_extra["target"]):
+                        a_clean_pool.append(r_extra)
             mod_a: List[Dict[str, Any]] = []
-            for idx_a, r in enumerate(a_lex_pairs):
+            for idx_a, r in enumerate(a_clean_pool):
                 rec = _make_record(
                     module="A_lexicon_bilingual", src=r["src"], target=r["target"], target_lang="中文",
                     user_gl=[], source="dk_lexicon_full_p14", gen_model="dk_lexicon_full_p14_curated",
-                    channel="clean", filter_trace="wikt_clean+p19_rule_pass+decontam",
+                    channel="clean", filter_trace="wikt_v2_clean+p19_rule_pass+decontam",
                 )
                 if rec:
                     mod_a.append(rec)
-                if idx_a < 1500 and len(r["src"]) <= 135 and not r["src"].endswith(":"):
+                if idx_a < 1650 and len(r["src"]) <= 135 and not r["src"].endswith(":"):
                     rec_rev = _make_record(
                         module="A_lexicon_bilingual", src=r["target"], target=r["src"], target_lang="丹麦语",
                         user_gl=[], source="dk_lexicon_full_p14", gen_model="dk_lexicon_full_p14_curated",
-                        channel="clean", filter_trace="wikt_clean+p19_rule_pass+decontam",
+                        channel="clean", filter_trace="wikt_v2_clean+p19_rule_pass+decontam",
                     )
                     if rec_rev:
                         mod_a.append(rec_rev)
-            retention_log["A_lexicon_bilingual"] = {"raw": len(a_lex_pairs) + 1500, "kept": len(mod_a)}
+            retention_log["A_lexicon_bilingual"] = {"raw": len(a_lex_pairs) + 1650, "kept": len(mod_a)}
 
-            # Module B (single verbatim + single Qwen glossary + exonyms + multiline Qwen glossary)
+            # Module B (clean verbatim + pure Phase 2 exonyms + clean v3 senses[0] tasks)
             mod_b: List[Dict[str, Any]] = []
             b_raw_cnt = 0
             for r in b_ml_lex_pairs:
+                if not is_clean_lexicon_pair(r["src"], r["target"]):
+                    continue
                 toks = p19c.tokenize_lower(r["src"])
                 cands_gl: List[List[str]] = []
                 used_z: Set[str] = set()
@@ -864,22 +950,11 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 rec = _make_record(
                     module="B_glossary_aligned", src=r["src"], target=r["target"], target_lang="中文",
                     user_gl=cands_gl, source="dk_lexicon_full_p14_gl", gen_model="dk_lexicon_full_p14_curated",
-                    channel="clean", filter_trace="glossary_hit_filter+verbatim+decontam",
+                    channel="clean", filter_trace="glossary_hit_filter+verbatim+senses0+decontam",
                 )
                 if rec:
                     mod_b.append(rec)
-            for idx, (ssrc, sgl) in enumerate(b_single_distill):
-                b_raw_cnt += 1
-                tgt = qwen_out.get(f"tr_bgl_single::{idx:04d}", "")
-                if p18c.p19_rule_pass(_val_rules_basic, ssrc, tgt, "中文"):
-                    rec = _make_record(
-                        module="B_glossary_aligned", src=ssrc, target=tgt, target_lang="中文",
-                        user_gl=sgl, source="dk_lexicon_qwen_gl", gen_model=QWEN_MODEL_ID,
-                        channel="clean", filter_trace="p19_rule_pass+single_gl+decontam",
-                    )
-                    if rec:
-                        mod_b.append(rec)
-            for idx, (esrc, egl) in enumerate(exo_synth_cands[:420]):
+            for idx, (esrc, _) in enumerate(exo_synth_cands[:420]):
                 b_raw_cnt += 1
                 tgt = qwen_out.get(f"tr_exo_zh::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, esrc, tgt, "中文"):
@@ -890,82 +965,90 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_b.append(rec)
-            for idx, (msrc, mgl) in enumerate(ml_gl_cands):
+            for idx, (ssrc, _, u_gl) in enumerate(b_v3_single_cands):
                 b_raw_cnt += 1
-                tgt = qwen_out.get(f"tr_mlgl_zh::{idx:04d}", "")
-                if p18c.p19_rule_pass(_val_rules_basic, msrc, tgt, "中文"):
+                tgt = qwen_out.get(f"tr_bgl_v3_single::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, ssrc, tgt, "中文"):
                     rec = _make_record(
-                        module="B_glossary_aligned", src=msrc, target=tgt, target_lang="中文",
-                        user_gl=mgl, source="fleurs_multiline_gl", gen_model=QWEN_MODEL_ID,
-                        channel="clean", filter_trace="p19_rule_pass+multiline_gl+decontam",
+                        module="B_glossary_aligned", src=ssrc, target=tgt, target_lang="中文",
+                        user_gl=u_gl, source="dk_lexicon_qwen_gl_v3", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v3_single_gl+senses0+decontam",
                     )
                     if rec:
                         mod_b.append(rec)
-            for idx, (msrc, _, u_gl) in enumerate(b_v2_ml_cands):
+            for idx, (msrc, _, u_gl) in enumerate(b_v3_ml_cands):
                 b_raw_cnt += 1
-                tgt = qwen_out.get(f"tr_bgl_v2_ml::{idx:04d}", "")
+                tgt = qwen_out.get(f"tr_bgl_v3_ml::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, msrc, tgt, "中文"):
                     rec = _make_record(
                         module="B_glossary_aligned", src=msrc, target=tgt, target_lang="中文",
-                        user_gl=u_gl, source="fleurs_v2_multiline_gl", gen_model=QWEN_MODEL_ID,
-                        channel="clean", filter_trace="p19_rule_pass+v2_multiline_gl+decontam",
+                        user_gl=u_gl, source="fleurs_v3_multiline_gl", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v3_multiline_gl+senses0+decontam",
                     )
                     if rec:
                         mod_b.append(rec)
-            for idx, (fsrc, _, u_gl) in enumerate(b_v2_fleurs_cands):
+            for idx, (fsrc, _, u_gl) in enumerate(b_v3_fleurs_cands):
                 b_raw_cnt += 1
-                tgt = qwen_out.get(f"tr_bgl_v2_fleurs::{idx:04d}", "")
+                tgt = qwen_out.get(f"tr_bgl_v3_fleurs::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, fsrc, tgt, "中文"):
                     rec = _make_record(
                         module="B_glossary_aligned", src=fsrc, target=tgt, target_lang="中文",
-                        user_gl=u_gl, source="fleurs_v2_single_gl", gen_model=QWEN_MODEL_ID,
-                        channel="clean", filter_trace="p19_rule_pass+v2_single_gl+decontam",
+                        user_gl=u_gl, source="fleurs_v3_single_gl", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v3_single_gl+senses0+decontam",
                     )
                     if rec:
                         mod_b.append(rec)
-            for idx, (esrc, _, u_gl) in enumerate(b_v2_exo_cands):
+            for idx, (esrc, _, _) in enumerate(b_v3_exo_cands):
                 b_raw_cnt += 1
-                tgt = qwen_out.get(f"tr_bgl_v2_exo::{idx:04d}", "")
+                tgt = qwen_out.get(f"tr_bgl_v3_exo::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, esrc, tgt, "中文"):
                     rec = _make_record(
                         module="B_glossary_aligned", src=esrc, target=tgt, target_lang="中文",
-                        user_gl=u_gl, source="p19_core_exonyms_v2", gen_model=QWEN_MODEL_ID,
-                        channel="clean", filter_trace="p19_rule_pass+v2_exonym_hit+decontam",
+                        user_gl=[], source="p19_core_exonyms_v3", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v3_exonym_only+decontam",
                     )
                     if rec:
                         mod_b.append(rec)
             retention_log["B_glossary_aligned"] = {"raw": b_raw_cnt, "kept": len(mod_b)}
 
-            # Module C_real_ocr_onpolicy
+            # Module C_real_ocr_onpolicy (strip pseudo-HTML, down-weight >=4 slash, drop 3x repeated zh slash)
             mod_c_ocr: List[Dict[str, Any]] = []
             for r in train_ocr_zh:
-                tgt = qwen_out.get(f"tr_ocr_zh::{r['sample_id']}", "")
-                if p18c.p19_rule_pass(_val_rules_basic, r["noisy_src"], tgt, "中文"):
+                c_src = strip_html_residuals(r["noisy_src"])
+                c_tgt = strip_html_residuals(qwen_out.get(f"tr_ocr_zh::{r['sample_id']}", ""))
+                if not c_src or not c_tgt or _REPEAT_ZH_SLASH_RE.search(c_tgt):
+                    continue
+                sw = 1.0 if c_src.count("/") >= 4 else float(r["sample_weight"])
+                if p18c.p19_rule_pass(_val_rules_basic, c_src, c_tgt, "中文"):
                     rec = _make_record(
-                        module="C_real_ocr_onpolicy", src=r["noisy_src"], target=tgt, target_lang="中文",
+                        module="C_real_ocr_onpolicy", src=c_src, target=c_tgt, target_lang="中文",
                         user_gl=[], source=r["source"], gen_model=QWEN_MODEL_ID, channel="ocr",
-                        filter_trace=f"mode4+p19_rule_pass+{r['onpolicy_bucket']}",
-                        sample_weight=r["sample_weight"],
+                        filter_trace=f"mode4+html_clean+p19_rule_pass+{r['onpolicy_bucket']}",
+                        sample_weight=sw,
                     )
                     if rec:
                         mod_c_ocr.append(rec)
             for r in train_ocr_en:
-                tgt = gemma_out.get(f"tr_ocr_en::{r['sample_id']}", "")
-                if p18c.p19_rule_pass(_val_rules_basic, r["noisy_src"], tgt, "英语"):
+                c_src = strip_html_residuals(r["noisy_src"])
+                c_tgt = strip_html_residuals(gemma_out.get(f"tr_ocr_en::{r['sample_id']}", ""))
+                if not c_src or not c_tgt:
+                    continue
+                sw = 1.0 if c_src.count("/") >= 4 else float(r["sample_weight"])
+                if p18c.p19_rule_pass(_val_rules_basic, c_src, c_tgt, "英语"):
                     rec = _make_record(
-                        module="C_real_ocr_onpolicy", src=r["noisy_src"], target=tgt, target_lang="英语",
+                        module="C_real_ocr_onpolicy", src=c_src, target=c_tgt, target_lang="英语",
                         user_gl=[], source=r["source"], gen_model=GEMMA_MODEL_ID, channel="ocr",
-                        filter_trace=f"mode4+p19_rule_pass+{r['onpolicy_bucket']}",
-                        sample_weight=r["sample_weight"],
+                        filter_trace=f"mode4+html_clean+p19_rule_pass+{r['onpolicy_bucket']}",
+                        sample_weight=sw,
                     )
                     if rec:
                         mod_c_ocr.append(rec)
             retention_log["C_real_ocr_onpolicy"] = {"raw": len(train_ocr_pool), "kept": len(mod_c_ocr)}
 
-            # Module C_multiline_clean (floors + general multiline)
+            # Module C_multiline_clean (floors v2 + coherent FLEURS multiline, NO stitched dk_lexicon_multiline_blocks)
             mod_c_ml: List[Dict[str, Any]] = []
             for idx, f in enumerate(floor_cands):
-                tgt = qwen_out.get(f"tr_floor_zh::{idx:04d}", "")
+                tgt = qwen_out.get(f"tr_floor_v2_zh::{idx:04d}", "")
                 if (
                     p18c.p19_rule_pass(_val_rules_basic, f["src"], tgt, "中文")
                     and re.search(f["exp_re"], tgt, re.DOTALL)
@@ -973,29 +1056,29 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 ):
                     rec = _make_record(
                         module="C_multiline_clean", src=f["src"], target=tgt, target_lang="中文",
-                        user_gl=[], source="p19_euro_floor_curated", gen_model=QWEN_MODEL_ID, channel="clean",
-                        filter_trace="p19_rule_pass+floor_regex+decontam", has_floor=True,
+                        user_gl=[], source="p19_euro_floor_curated_v2", gen_model=QWEN_MODEL_ID, channel="clean",
+                        filter_trace="p19_rule_pass+floor_v2_regex+decontam", has_floor=True,
                     )
                     if rec:
                         mod_c_ml.append(rec)
-                    if idx < 80:
+                    if idx < 100:
                         rec_rev = _make_record(
                             module="C_multiline_clean", src=tgt, target=f["src"], target_lang="丹麦语",
-                            user_gl=[], source="p19_euro_floor_curated", gen_model=QWEN_MODEL_ID, channel="clean",
-                            filter_trace="p19_rule_pass+floor_regex+rev_zh2da", has_floor=True,
+                            user_gl=[], source="p19_euro_floor_curated_v2", gen_model=QWEN_MODEL_ID, channel="clean",
+                            filter_trace="p19_rule_pass+floor_v2_regex+rev_zh2da", has_floor=True,
                         )
                         if rec_rev:
                             mod_c_ml.append(rec_rev)
-            for idx_b, (da_blk, zh_blk) in enumerate(b_ml_pairs_da2zh_blocks):
-                tgt_l = "中文" if idx_b < 240 else "丹麦语"
-                s_txt, t_txt = (da_blk, zh_blk) if tgt_l == "中文" else (zh_blk, da_blk)
-                rec = _make_record(
-                    module="C_multiline_clean", src=s_txt, target=t_txt, target_lang=tgt_l,
-                    user_gl=[], source="dk_lexicon_multiline_blocks", gen_model="dk_lexicon_full_p14_curated",
-                    channel="clean", filter_trace="chunk260+p19_rule_pass+decontam",
-                )
-                if rec:
-                    mod_c_ml.append(rec)
+            for idx, blk in enumerate(ml_v2_coh_blocks):
+                tgt = qwen_out.get(f"tr_ml_v2_coh_zh::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, blk, tgt, "中文"):
+                    rec = _make_record(
+                        module="C_multiline_clean", src=blk, target=tgt, target_lang="中文",
+                        user_gl=[], source="google/fleurs/da_dk", gen_model=QWEN_MODEL_ID, channel="clean",
+                        filter_trace="chunk260+coh_v2+p19_rule_pass+decontam",
+                    )
+                    if rec:
+                        mod_c_ml.append(rec)
             for idx, blk in enumerate(ml_fl_zh):
                 tgt = qwen_out.get(f"tr_ml_zh::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, blk, tgt, "中文"):
@@ -1027,7 +1110,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     if rec:
                         mod_c_ml.append(rec)
             retention_log["C_multiline_clean"] = {
-                "raw": len(floor_cands) + min(80, len(floor_cands)) + len(b_ml_pairs_da2zh_blocks) + len(ml_fl_zh) + len(ml_fl_en) + len(ml_fl_en2da),
+                "raw": len(floor_cands) + min(100, len(floor_cands)) + len(ml_v2_coh_blocks) + len(ml_fl_zh) + len(ml_fl_en) + len(ml_fl_en2da),
                 "kept": len(mod_c_ml),
             }
 
@@ -1074,6 +1157,8 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     if rec:
                         mod_d1.append(rec)
             for idx, r in enumerate(d1_lex_supp[:200]):
+                if not is_clean_lexicon_pair(r["src"], r["target"]):
+                    continue
                 tgt = gemma_out.get(f"tr_d1_lex_en::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, r["src"], tgt, "英语"):
                     rec = _make_record(
@@ -1084,6 +1169,8 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     if rec:
                         mod_d1.append(rec)
             for idx, r in enumerate(d1_lex_supp[200:400]):
+                if not is_clean_lexicon_pair(r["src"], r["target"]):
+                    continue
                 en_s = gemma_out.get(f"tr_d1_lex_en2da::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, r["src"], en_s, "英语"):
                     rec = _make_record(
@@ -1228,6 +1315,14 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     assert 0.15 <= c_ocr_ratio <= 0.20, f"C_real_ocr_onpolicy ratio {c_ocr_ratio:.4f} outside [0.15, 0.20]"
     assert 0.145 <= b_ratio <= 0.21, f"B_glossary_aligned ratio {b_ratio:.4f} outside [0.145, 0.21]"
     assert 0.15 <= b_ml_ratio <= 0.28, f"B_glossary_aligned multiline ratio {b_ml_ratio:.4f} outside [0.15, 0.28]"
+
+    non_rev = [r for r in selected if not (r["target_lang"] == "丹麦语" and "euro_floor" in r["seed_cell"])]
+    rule_ok_n = sum(1 for r in non_rev if p18c.p19_rule_pass(_val_rules_basic, r["src"], r["target"], r["target_lang"]))
+    assert rule_ok_n == len(non_rev), f"p19_rule_pass failed on {len(non_rev) - rule_ok_n} rows!"
+    assert sum(1 for r in selected if r["source"] == "dk_lexicon_multiline_blocks") == 0
+    assert not any(_HTML_RESIDUAL_RE.search(r["src"]) or _HTML_RESIDUAL_RE.search(r["target"]) for r in selected)
+    assert not any(r["src"].count("/") >= 4 and r["sample_weight"] > 1.0 for r in selected)
+
     for r in selected:
         for fld in m2.REQUIRED_PROVENANCE_FIELDS:
             assert r.get(fld), f"Missing provenance field {fld}"
@@ -1284,6 +1379,10 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         "seed_grid_4d_summary": grid_summary,
         "zero_eval_leakage_verified": True,
         "zero_gemini_or_hymt3_verified": True,
+        "non_rev_floor_p19_rule_pass_rate": 1.0,
+        "non_rev_floor_p19_rule_pass_counts": f"{rule_ok_n}/{len(non_rev)}",
+        "b_glossary_senses0_only": True,
+        "dk_lexicon_multiline_blocks_count": 0,
     }
     m2.atomic_write_json(p19_dir / "p19_m2_retention_and_grid_audit.json", audit_report, write_sha256=True)
 
@@ -1293,6 +1392,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         f"- **多行样本占比**：`{audit_report['multiline_rows']} / {n_tot} ({final_ml_ratio*100:.2f}%)`（硬门禁 `25%–35%`）",
         f"- **B_glossary 多行占比**：`{b_ml_rows} / {mod_counts['B_glossary_aligned']} ({b_ml_ratio*100:.2f}%)`（目标 `~20%`）",
         f"- **A_lexicon 占比**：`{a_ratio*100:.2f}%`（硬上限 `<= 40%`）",
+        f"- **全库非反向楼层 `p19_rule_pass`**：`{rule_ok_n}/{len(non_rev)} (100.00%)`；`senses[0]`-only=`True`；`dk_lexicon_multiline_blocks=0`",
         f"- **On-Policy 加权样本数（sample_weight=1.75）**：`{weighted_cnt}`\n",
         "## 各模块留存与最终配比",
         "| 模块 | 原始候选 | 过滤+去污染+1024分词后 | 最终入库 | 占比 |",

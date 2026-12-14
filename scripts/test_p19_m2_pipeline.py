@@ -123,6 +123,49 @@ class P19M2PipelineTests(unittest.TestCase):
         self.assertIn("accuracy", fl_res)
         self.assertEqual(fl_res["accuracy"], 1.0)
 
+    def test_m2_1_senses0_wikt_v2_html_slash_floor_v2_and_penalty(self) -> None:
+        # 1. _BAD_WIKT_V2_RE blocks single-year bibliographic, unicode arrow, slash poetry, archaic Norwegian
+        for bad in (
+            "1992, radio broadcast from Danmarks Radio, quoted after Den Danske Ordbog",
+            "sær- + skrivning → særskrivning",
+            "Det stod et vaatt Drev / skjønt Solen skinnet",
+            'skal ("shall")',
+        ):
+            self.assertIsNotNone(c2._BAD_WIKT_V2_RE.search(bad), f"Failed to block: {bad}")
+        self.assertTrue(c2.is_clean_lexicon_pair("Han spiste et æble.", "他吃了一个苹果。"))
+
+        # 2. HTML residual stripping & 3x Chinese slash repetition
+        self.assertEqual(c2.strip_html_residuals("underline>Ingrediensliste</underline>\n<b>Salt</b>"), "Ingrediensliste\nSalt")
+        self.assertIsNotNone(c2._REPEAT_ZH_SLASH_RE.search("其中糖/总糖/其中糖/其中糖/其中糖"))
+        self.assertIsNone(c2._REPEAT_ZH_SLASH_RE.search("水/盐/糖"))
+
+        # 3. strict senses[0]-only + _EXCLUDED_GENERIC_LEMMAS
+        lex_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
+        if lex_db.is_file():
+            _, _, terms = c2._extract_lexicon_pools(lex_db, m2.DecontaminationIndex(), a_unique_count=2100)
+            lkp: dict = {}
+            for d, z in terms:
+                lkp.setdefault(d.lower(), (d, z))
+            for g in ("vand", "folk", "tage", "station"):
+                self.assertNotIn(g, lkp)
+            self.assertEqual(lkp.get("helligdom"), ("helligdom", "神殿"))
+
+        # 4. _generate_floor_variants_v2 diversity & zero overlap with p19_floor_probe.jsonl
+        fp_path = REPO_ROOT / "p19_eval_sets" / "p19_floor_probe.jsonl"
+        dec = m2.DecontaminationIndex(jaccard_max=0.50, phash_max_dist=10)
+        if fp_path.is_file():
+            for r in m2.load_jsonl_safe(fp_path):
+                dec.add_text(str(r.get("src") or ""))
+        fl_v2 = c2._generate_floor_variants_v2(dec, limit=540)
+        self.assertGreaterEqual(len(fl_v2), 500)
+        joined = "\n".join(x["src"] for x in fl_v2)
+        for marker in ("Stuen:", "i st.", "2. sal", "3. sal", "tv.", "th.", "mf.", "Opgang"):
+            self.assertIn(marker, joined)
+
+        # 5. LlamaCppRepeatPenaltyProcessor instantiation
+        proc = mtf.LlamaCppRepeatPenaltyProcessor(prompt_len=10, last_n=64, penalty=1.05)
+        self.assertEqual(proc.last_n, 64)
+
 
 if __name__ == "__main__":
     unittest.main()
