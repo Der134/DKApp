@@ -2223,13 +2223,26 @@ def _build_jni_batch_eval_bin(repo_dir: str, work_dir: Path) -> Path:
     src_dir = Path(repo_dir) / "tools" / "p18_jni_batch_eval"
     bld_dir = work_dir / "p18_jni_batch_eval_build"
     exe = bld_dir / "p18_jni_batch_eval"
-    if exe.is_file():
-        return exe
-    _log("[BUILD] Compiling tools/p18_jni_batch_eval with GGML_CUDA=ON ...")
-    subprocess.run(
-        ["cmake", "-S", str(src_dir), "-B", str(bld_dir), "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native"],
-        check=True,
+    latest_src_mtime = max(
+        (p.stat().st_mtime for p in (src_dir / "main.cpp", src_dir / "CMakeLists.txt") if p.is_file()),
+        default=0.0,
     )
+    if exe.is_file() and exe.stat().st_mtime >= latest_src_mtime:
+        return exe
+    cmake_cache = bld_dir / "CMakeCache.txt"
+    cmake_lists = src_dir / "CMakeLists.txt"
+    need_configure = (
+        not cmake_cache.is_file()
+        or (cmake_lists.is_file() and cmake_lists.stat().st_mtime > cmake_cache.stat().st_mtime)
+    )
+    if need_configure:
+        _log("[BUILD] Configuring tools/p18_jni_batch_eval with GGML_CUDA=ON ...")
+        subprocess.run(
+            ["cmake", "-S", str(src_dir), "-B", str(bld_dir), "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native"],
+            check=True,
+        )
+    else:
+        _log("[BUILD] Incremental rebuild of tools/p18_jni_batch_eval ...")
     n_jobs = str(max(4, os.cpu_count() or 8))
     subprocess.run(["cmake", "--build", str(bld_dir), "--config", "Release", "-j", n_jobs, "--target", "p18_jni_batch_eval"], check=True)
     if not exe.is_file():

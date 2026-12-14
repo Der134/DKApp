@@ -14,6 +14,8 @@
 namespace {
 
 constexpr llama_token HY_BOS_ID = 120000;
+constexpr llama_token HY_USER_ID = 120006;
+constexpr llama_token HY_ASSISTANT_ID = 120007;
 constexpr llama_token HY_EOS_ID = 120020;
 
 static void append_utf8(std::string & out, uint32_t cp) {
@@ -363,17 +365,25 @@ int main(int argc, char ** argv) {
         }
 
         llama_memory_clear(llama_get_memory(ctx), false);
-        const std::string wrapped = std::string("<｜hy_User｜>") + prompt + std::string("<｜hy_Assistant｜>");
+        const std::string wrapped = std::string("<｜hy_begin▁of▁sentence｜><｜hy_User｜>") + prompt + std::string("<｜hy_Assistant｜>");
         std::vector<llama_token> tokens;
-        if (!tokenize_text(vocab, wrapped, true, true, tokens) || tokens.empty()) {
+        if (!tokenize_text(vocab, wrapped, /*add_special=*/false, /*parse_special=*/true, tokens) || tokens.empty()) {
             std::fprintf(stderr, "Prompt tokenization failed at row %s\n", id_raw_json.c_str());
             llama_batch_ext_free(batch);
             llama_free(ctx);
             llama_model_free(model);
             return 10;
         }
-        if (tokens[0] != HY_BOS_ID) {
-            std::fprintf(stderr, "BOS assertion failed at row %s: tokens[0]=%d (expected 120000)\n", id_raw_json.c_str(), tokens[0]);
+        if (tokens.size() < 3 || tokens[0] != HY_BOS_ID || tokens[1] != HY_USER_ID || tokens.back() != HY_ASSISTANT_ID) {
+            std::fprintf(
+                stderr,
+                "BOS/role assertion failed at row %s: len=%zu t0=%d t1=%d back=%d (expected 120000, 120006, ..., 120007)\n",
+                id_raw_json.c_str(),
+                tokens.size(),
+                tokens.size() > 0 ? tokens[0] : -1,
+                tokens.size() > 1 ? tokens[1] : -1,
+                tokens.empty() ? -1 : tokens.back()
+            );
             llama_batch_ext_free(batch);
             llama_free(ctx);
             llama_model_free(model);

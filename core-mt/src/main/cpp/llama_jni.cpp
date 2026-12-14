@@ -120,7 +120,7 @@ static bool eval_tokens_chunked(
 
 static std::string wrap_user_prefix(const LlamaSession * s, const std::string & prefix) {
     if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_USER_ASSISTANT) {
-        return std::string("<｜hy_User｜>") + prefix;
+        return std::string("<｜hy_begin▁of▁sentence｜><｜hy_User｜>") + prefix;
     }
     if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_EXTRA0) {
         return std::string("<|startoftext|>") + prefix;
@@ -140,7 +140,7 @@ static std::string wrap_user_suffix(const LlamaSession * s, const std::string & 
 
 static std::string wrap_full_user_prompt(const LlamaSession * s, const std::string & prompt) {
     if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_USER_ASSISTANT) {
-        return std::string("<｜hy_User｜>") + prompt + std::string("<｜hy_Assistant｜>");
+        return std::string("<｜hy_begin▁of▁sentence｜><｜hy_User｜>") + prompt + std::string("<｜hy_Assistant｜>");
     }
     if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_EXTRA0) {
         return std::string("<|startoftext|>") + prompt + std::string("<|extra_0|>");
@@ -328,7 +328,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeWarmupPrefix(
     env->ReleaseStringUTFChars(j_prefix, prefix_c);
 
     const std::string wrapped = wrap_user_prefix(s, prefix_raw);
-    const bool add_special = (s->chat_template_kind != ChatTemplateKind::HUNYUAN_EXTRA0);
+    const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
     std::vector<llama_token> tokens;
     if (!tokenize_text(s->vocab, wrapped, add_special, true, tokens) || tokens.empty()) {
         return -1.0;
@@ -395,7 +395,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         llama_memory_clear(llama_get_memory(s->ctx), false);
         s->prefix_tokens = 0;
         const std::string full_wrapped = wrap_full_user_prompt(s, input_text);
-        const bool add_special = (s->chat_template_kind != ChatTemplateKind::HUNYUAN_EXTRA0);
+        const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
         if (!tokenize_text(s->vocab, full_wrapped, add_special, true, tokens) || tokens.empty()) {
             report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "Prompt 分词失败");
             return;

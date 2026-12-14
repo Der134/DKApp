@@ -1421,6 +1421,90 @@ class P18HybridAndQeSuitesTests(unittest.TestCase):
             res = ev._score_comet_all_tags(suites, all_hyps, ["t1"], comet_python="/fake/comet_venv/bin/python")
         self.assertEqual(res, {"t1": {"p11_aligned": [0.84], "p12_wild": []}})
 
+    def test_jni_batch_eval_mtime_incremental_rebuild_and_bos_utf8_parity(self) -> None:
+        import os
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        # 1) Verify exact UTF-8 BOS + User token parity across llama_jni.cpp, main.cpp, and p18_common.py
+        expected_bos_user = "\u003c\uff5chy_begin\u2581of\u2581sentence\uff5c\u003e\u003c\uff5chy_User\uff5c\u003e"
+        expected_assistant = "\u003c\uff5chy_Assistant\uff5c\u003e"
+        repo_root = Path(__file__).resolve().parent.parent
+        jni_src = (repo_root / "core-mt" / "src" / "main" / "cpp" / "llama_jni.cpp").read_text(encoding="utf-8")
+        batch_src = (repo_root / "tools" / "p18_jni_batch_eval" / "main.cpp").read_text(encoding="utf-8")
+        common_src = (repo_root / "scripts" / "p18_common.py").read_text(encoding="utf-8")
+
+        self.assertIn(expected_bos_user, common_src)
+        self.assertIn(f'std::string("{expected_bos_user}") + prefix;', jni_src)
+        self.assertIn(f'std::string("{expected_bos_user}") + prompt + std::string("{expected_assistant}");', jni_src)
+        self.assertIn(f'std::string("{expected_bos_user}") + prompt + std::string("{expected_assistant}");', batch_src)
+        self.assertEqual(jni_src.count("const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);"), 2)
+        self.assertIn("/*add_special=*/false, /*parse_special=*/true", batch_src)
+        # Ensure wrap_user_suffix was NOT modified to include BOS
+        suffix_fn_start = jni_src.index("static std::string wrap_user_suffix(")
+        suffix_fn_end = jni_src.index("static std::string wrap_full_user_prompt(")
+        self.assertNotIn("hy_begin", jni_src[suffix_fn_start:suffix_fn_end])
+
+        # 2) Verify _build_jni_batch_eval_bin mtime-triggered incremental rebuild vs configure
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            src_dir = repo_dir / "tools" / "p18_jni_batch_eval"
+            src_dir.mkdir(parents=True)
+            work_dir = Path(td) / "work"
+            work_dir.mkdir()
+            main_cpp = src_dir / "main.cpp"
+            cmake_lists = src_dir / "CMakeLists.txt"
+            main_cpp.write_text("// v1\n", encoding="utf-8")
+            cmake_lists.write_text("cmake_minimum_required(VERSION 3.16)\n", encoding="utf-8")
+            os.utime(main_cpp, (1000.0, 1000.0))
+            os.utime(cmake_lists, (1000.0, 1000.0))
+
+            bld_dir = work_dir / "p18_jni_batch_eval_build"
+            exe = bld_dir / "p18_jni_batch_eval"
+            cache = bld_dir / "CMakeCache.txt"
+            calls: List[List[str]] = []
+
+            def _fake_cmake(cmd: List[str], check: bool = True) -> Any:
+                calls.append(list(cmd))
+                bld_dir.mkdir(parents=True, exist_ok=True)
+                if "-S" in cmd:
+                    cache.write_text("# cache\n", encoding="utf-8")
+                    os.utime(cache, (2000.0, 2000.0))
+                if "--build" in cmd:
+                    exe.write_text("bin", encoding="utf-8")
+                    os.utime(exe, (2000.0, 2000.0))
+                return mock.MagicMock(returncode=0)
+
+            with mock.patch("subprocess.run", side_effect=_fake_cmake):
+                # Fresh build -> configure + build
+                out1 = ev._build_jni_batch_eval_bin(str(repo_dir), work_dir)
+                self.assertEqual(out1, exe)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("-S", calls[0])
+                self.assertIn("--build", calls[1])
+
+                # Up-to-date exe -> skip completely
+                calls.clear()
+                ev._build_jni_batch_eval_bin(str(repo_dir), work_dir)
+                self.assertEqual(calls, [])
+
+                # Newer main.cpp, unchanged CMakeLists.txt -> incremental build only (no configure)
+                os.utime(main_cpp, (3000.0, 3000.0))
+                calls.clear()
+                ev._build_jni_batch_eval_bin(str(repo_dir), work_dir)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("--build", calls[0])
+                self.assertNotIn("-S", calls[0])
+
+                # Newer CMakeLists.txt than CMakeCache.txt -> reconfigure + build
+                os.utime(exe, (3000.0, 3000.0))
+                os.utime(cmake_lists, (4000.0, 4000.0))
+                calls.clear()
+                ev._build_jni_batch_eval_bin(str(repo_dir), work_dir)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("-S", calls[0])
+                self.assertIn("--build", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()
