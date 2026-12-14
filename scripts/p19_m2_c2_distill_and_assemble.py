@@ -575,6 +575,131 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     for idx, (msrc, mgl) in enumerate(ml_gl_cands):
         qwen_tasks.append({"id": f"tr_mlgl_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(msrc, "中文", glossary=mgl)})
 
+    # Incremental v2 B_glossary_aligned candidates (preserves all 5,475 cached Qwen & 2,443 cached Gemma IDs)
+    b_v2_ml_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v2_fleurs_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+    b_v2_exo_cands: List[Tuple[str, List[List[str]], List[List[str]]]] = []
+
+    lex_conn_pre = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
+    try:
+        with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup_pre:
+            exo_key_set = {str(k).lower() for k, _, _ in exo_rows}
+
+            def _pick_verified_glossary(
+                src_text: str, *, max_terms: int = 3, min_terms: int = 1
+            ) -> Tuple[List[List[str]], List[List[str]]]:
+                toks = p19c.tokenize_lower(src_text)
+                lm = p19c.load_sqlite_lemma_map(lex_conn_pre, toks)
+                raw_cands: List[Tuple[str, str]] = []
+                for t in toks:
+                    if t in lemma_lookup:
+                        raw_cands.append(lemma_lookup[t])
+                    for lem in lm.get(t, ()):
+                        if lem in lemma_lookup:
+                            raw_cands.append(lemma_lookup[lem])
+                raw_cands.sort(key=lambda dz: (0 if len(dz[0]) >= 6 else 1, -len(dz[0]), dz[0]))
+                cands: List[Tuple[str, str]] = []
+                used_z: Set[str] = set()
+                for d_o, z_o in raw_cands:
+                    dl = d_o.lower()
+                    if z_o in used_z:
+                        continue
+                    if any(dl in x[0].lower() or x[0].lower() in dl for x in cands):
+                        continue
+                    cands.append((d_o, z_o))
+                    used_z.add(z_o)
+                    if len(cands) >= 4:
+                        break
+                eff = p19c.select_glossary_and_exonyms(
+                    src_text, cands, "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup_pre
+                )
+                if min_terms <= len(eff) <= max_terms:
+                    user_gl = [list(x) for x in eff if str(x[0]).lower() not in exo_key_set]
+                    return [list(x) for x in eff], user_gl
+                return [], []
+
+            # 1) b_v2_ml_cands (~560 multiline glossary blocks)
+            used_ml_keys = {m2.norm_key(x) for x in (ml_fl_zh + ml_fl_en + ml_fl_en2da)}
+            fl_v2_pool = list(train_fleurs_da)
+            exo_v2_sents = []
+            for _, disp, _ in exo_rows:
+                for tmpl in exo_templates[2:4]:
+                    s_ex = tmpl.format(name=disp)
+                    if not decontam.has_text_leak(s_ex):
+                        exo_v2_sents.append(s_ex)
+            random.Random(20261221).shuffle(exo_v2_sents)
+
+            ml_v2_raw_blocks: List[str] = []
+            for s_seed in (303, 404, 505, 606, 707):
+                r_v2 = random.Random(s_seed)
+                r_v2.shuffle(fl_v2_pool)
+                i_f = 0
+                while i_f + 1 < len(fl_v2_pool):
+                    blk = "\n".join(fl_v2_pool[i_f : i_f + 2])
+                    if 35 <= len(blk) <= 255:
+                        ml_v2_raw_blocks.append(blk)
+                    i_f += 2
+            for idx_h, s_ex in enumerate(exo_v2_sents):
+                s_fl = fl_v2_pool[idx_h % max(1, len(fl_v2_pool))]
+                blk = f"{s_fl}\n{s_ex}" if idx_h % 2 == 0 else f"{s_ex}\n{s_fl}"
+                if 35 <= len(blk) <= 255:
+                    ml_v2_raw_blocks.append(blk)
+
+            for blk in ml_v2_raw_blocks:
+                if len(b_v2_ml_cands) >= 560:
+                    break
+                nk = m2.norm_key(blk)
+                if nk in used_ml_keys or decontam.has_text_leak(blk):
+                    continue
+                eff, u_gl = _pick_verified_glossary(blk, max_terms=3, min_terms=1)
+                if eff:
+                    used_ml_keys.add(nk)
+                    b_v2_ml_cands.append((blk, eff, u_gl))
+
+            for idx, (msrc, eff, _) in enumerate(b_v2_ml_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v2_ml::{idx:04d}", "teacher_prompt": _teacher_prompt(msrc, "中文", glossary=eff)})
+
+            # 2) b_v2_fleurs_cands (~850 single-line rich glossary sentences, multi-term first)
+            blocked_single = {m2.norm_key(s) for s in d1_fl_zh}
+            blocked_single.update(m2.norm_key(r["src"]) for r in a_lex_pairs)
+            blocked_single.update(m2.norm_key(r["src"]) for r in b_ml_lex_pairs)
+            fleurs_v2_single_pool = list(train_fleurs_da[q:]) + [
+                str(r["clean_src"]).strip()
+                for r in train_asr_pool
+                if r.get("clean_src") and 20 <= len(str(r["clean_src"]).strip()) <= 220
+            ]
+            fleurs_v2_scored: List[Tuple[int, str, List[List[str]], List[List[str]]]] = []
+            seen_v2_single: Set[str] = set()
+            for s in fleurs_v2_single_pool:
+                nk = m2.norm_key(s)
+                if not nk or nk in blocked_single or nk in seen_v2_single or decontam.has_text_leak(s):
+                    continue
+                eff, u_gl = _pick_verified_glossary(s, max_terms=3, min_terms=1)
+                if eff:
+                    seen_v2_single.add(nk)
+                    fleurs_v2_scored.append((len(eff), s, eff, u_gl))
+            fleurs_v2_scored.sort(key=lambda x: (-x[0], x[1]))
+            b_v2_fleurs_cands = [(s, eff, u_gl) for _, s, eff, u_gl in fleurs_v2_scored[:850]]
+            for idx, (fsrc, eff, _) in enumerate(b_v2_fleurs_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v2_fleurs::{idx:04d}", "teacher_prompt": _teacher_prompt(fsrc, "中文", glossary=eff)})
+
+            # 3) b_v2_exo_cands (~380 exonym-hit sentences from templates[2:4])
+            seen_v2_exo: Set[str] = set()
+            for sent in exo_v2_sents:
+                if len(b_v2_exo_cands) >= 380:
+                    break
+                nk = m2.norm_key(sent)
+                if nk in seen_v2_exo or decontam.has_text_leak(sent):
+                    continue
+                eff, u_gl = _pick_verified_glossary(sent, max_terms=3, min_terms=1)
+                if eff:
+                    seen_v2_exo.add(nk)
+                    b_v2_exo_cands.append((sent, eff, u_gl))
+            for idx, (esrc, eff, _) in enumerate(b_v2_exo_cands):
+                qwen_tasks.append({"id": f"tr_bgl_v2_exo::{idx:04d}", "teacher_prompt": _teacher_prompt(esrc, "中文", glossary=eff)})
+    finally:
+        lex_conn_pre.close()
+
     # 4. Run Serial Dual-Teacher Distillation (Qwen -> evict -> Gemma -> evict)
     qwen_out = _distill_via_vllm(model_id=QWEN_MODEL_ID, tasks=qwen_tasks, cache_path=stage_dir / "c2_teacher_qwen_zh.jsonl")
     gemma_out = _distill_via_vllm(model_id=GEMMA_MODEL_ID, tasks=gemma_tasks, cache_path=stage_dir / "c2_teacher_gemma_multi.jsonl")
@@ -770,6 +895,39 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_b.append(rec)
+            for idx, (msrc, _, u_gl) in enumerate(b_v2_ml_cands):
+                b_raw_cnt += 1
+                tgt = qwen_out.get(f"tr_bgl_v2_ml::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, msrc, tgt, "中文"):
+                    rec = _make_record(
+                        module="B_glossary_aligned", src=msrc, target=tgt, target_lang="中文",
+                        user_gl=u_gl, source="fleurs_v2_multiline_gl", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v2_multiline_gl+decontam",
+                    )
+                    if rec:
+                        mod_b.append(rec)
+            for idx, (fsrc, _, u_gl) in enumerate(b_v2_fleurs_cands):
+                b_raw_cnt += 1
+                tgt = qwen_out.get(f"tr_bgl_v2_fleurs::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, fsrc, tgt, "中文"):
+                    rec = _make_record(
+                        module="B_glossary_aligned", src=fsrc, target=tgt, target_lang="中文",
+                        user_gl=u_gl, source="fleurs_v2_single_gl", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v2_single_gl+decontam",
+                    )
+                    if rec:
+                        mod_b.append(rec)
+            for idx, (esrc, _, u_gl) in enumerate(b_v2_exo_cands):
+                b_raw_cnt += 1
+                tgt = qwen_out.get(f"tr_bgl_v2_exo::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, esrc, tgt, "中文"):
+                    rec = _make_record(
+                        module="B_glossary_aligned", src=esrc, target=tgt, target_lang="中文",
+                        user_gl=u_gl, source="p19_core_exonyms_v2", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+v2_exonym_hit+decontam",
+                    )
+                    if rec:
+                        mod_b.append(rec)
             retention_log["B_glossary_aligned"] = {"raw": b_raw_cnt, "kept": len(mod_b)}
 
             # Module C_real_ocr_onpolicy
@@ -863,7 +1021,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     if rec:
                         mod_c_ml.append(rec)
             retention_log["C_multiline_clean"] = {
-                "raw": len(floor_cands) + len(b_ml_pairs_da2zh_blocks) + len(ml_fl_zh) + len(ml_fl_en) + len(ml_fl_en2da),
+                "raw": len(floor_cands) + min(80, len(floor_cands)) + len(b_ml_pairs_da2zh_blocks) + len(ml_fl_zh) + len(ml_fl_en) + len(ml_fl_en2da),
                 "kept": len(mod_c_ml),
             }
 
@@ -1022,6 +1180,15 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         if m_name == "C_real_ocr_onpolicy":
             # Prefer multiline & weighted rows first so multiline OCR is preserved
             cand = sorted(cand, key=lambda r: (0 if r["is_multiline"] else 1, -r["sample_weight"]))
+        elif m_name == "B_glossary_aligned":
+            b_ml = [r for r in cand if r["is_multiline"]]
+            b_sl = [r for r in cand if not r["is_multiline"]]
+            take_n = min(quota, len(cand))
+            ml_take = min(len(b_ml), int(round(take_n * 0.21)))
+            sl_take = min(len(b_sl), take_n - ml_take)
+            if ml_take + sl_take < take_n:
+                ml_take = min(len(b_ml), take_n - sl_take)
+            cand = b_ml[:ml_take] + b_sl[:sl_take]
         selected.extend(cand[:quota])
 
     # Adjust single-line vs multiline balance if needed to stay strictly inside 25%..35%
@@ -1045,10 +1212,16 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     final_ml_ratio = sum(1 for r in selected if r["is_multiline"]) / float(max(1, n_tot))
     a_ratio = mod_counts["A_lexicon_bilingual"] / float(max(1, n_tot))
     c_ocr_ratio = mod_counts["C_real_ocr_onpolicy"] / float(max(1, n_tot))
+    b_ratio = mod_counts["B_glossary_aligned"] / float(max(1, n_tot))
+    b_ml_rows = sum(1 for r in selected if r["module"] == "B_glossary_aligned" and r["is_multiline"])
+    b_ml_ratio = b_ml_rows / float(max(1, mod_counts["B_glossary_aligned"]))
 
+    assert n_tot >= 12000, f"Total rows {n_tot} < 12000"
     assert 0.25 <= final_ml_ratio <= 0.35, f"Multiline ratio {final_ml_ratio:.4f} outside [0.25, 0.35]"
     assert a_ratio <= 0.40, f"A_lexicon_bilingual ratio {a_ratio:.4f} > 0.40"
-    assert 0.145 <= c_ocr_ratio <= 0.21, f"C_real_ocr_onpolicy ratio {c_ocr_ratio:.4f} out of range"
+    assert 0.15 <= c_ocr_ratio <= 0.20, f"C_real_ocr_onpolicy ratio {c_ocr_ratio:.4f} outside [0.15, 0.20]"
+    assert 0.145 <= b_ratio <= 0.21, f"B_glossary_aligned ratio {b_ratio:.4f} outside [0.145, 0.21]"
+    assert 0.15 <= b_ml_ratio <= 0.28, f"B_glossary_aligned multiline ratio {b_ml_ratio:.4f} outside [0.15, 0.28]"
     for r in selected:
         for fld in m2.REQUIRED_PROVENANCE_FIELDS:
             assert r.get(fld), f"Missing provenance field {fld}"
@@ -1098,6 +1271,8 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         "target_lang_counts": dict(lang_counts),
         "multiline_rows": sum(1 for r in selected if r["is_multiline"]),
         "multiline_share": round(final_ml_ratio, 4),
+        "b_glossary_multiline_rows": b_ml_rows,
+        "b_glossary_multiline_share": round(b_ml_ratio, 4),
         "onpolicy_weighted_rows": weighted_cnt,
         "retention_by_module": retention_log,
         "seed_grid_4d_summary": grid_summary,
@@ -1110,6 +1285,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         "# DKApp P19 M2 数据留存率与四维种子网格审计报告\n",
         f"- **总训练样本数**：`{n_tot}`（`max_seq_len=1024` 分词过滤后，零物理复制）",
         f"- **多行样本占比**：`{audit_report['multiline_rows']} / {n_tot} ({final_ml_ratio*100:.2f}%)`（硬门禁 `25%–35%`）",
+        f"- **B_glossary 多行占比**：`{b_ml_rows} / {mod_counts['B_glossary_aligned']} ({b_ml_ratio*100:.2f}%)`（目标 `~20%`）",
         f"- **A_lexicon 占比**：`{a_ratio*100:.2f}%`（硬上限 `<= 40%`）",
         f"- **On-Policy 加权样本数（sample_weight=1.75）**：`{weighted_cnt}`\n",
         "## 各模块留存与最终配比",

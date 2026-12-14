@@ -563,8 +563,8 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                 entry["multiline_early_eos_count"] = early_eos
             if s_name == "p19_glossary_eval_100":
                 gl_res = mtf.score_glossary_track(s_items, hyps, gate_threshold=0.95)
-                entry["strict_acc"] = gl_res["strict_acc"]
-                entry["lenient_acc"] = gl_res["lenient_acc"]
+                entry["strict_acc"] = gl_res["strict_rate"]
+                entry["lenient_acc"] = gl_res["lenient_rate"]
             if s_name == "p19_floor_probe":
                 fl_res = p19c.score_floor_probe(s_items, hyps)
                 entry["floor_acc"] = fl_res["accuracy"]

@@ -12,7 +12,9 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import p17_mt_eval_fixes as mtf  # noqa: E402
 import p18_common as p18c  # noqa: E402
+import p19_common as p19c  # noqa: E402
 import p19_m2_c2_distill_and_assemble as c2  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
 
@@ -105,6 +107,21 @@ class P19M2PipelineTests(unittest.TestCase):
             self.assertGreaterEqual(len(a_pairs), 1800)
             self.assertGreaterEqual(len(b_pairs), 500)
             self.assertGreaterEqual(len(terms), 1000)
+
+    def test_glossary_and_floor_scorer_keys(self) -> None:
+        gl_res = mtf.score_glossary_track(
+            [{"id": "t1", "src": "Hej", "glossary": [["Hej", "你好"]], "must_contain": ["你好"]}],
+            ["你好"],
+            gate_threshold=0.95,
+        )
+        self.assertIn("strict_rate", gl_res)
+        self.assertIn("lenient_rate", gl_res)
+        fl_res = p19c.score_floor_probe(
+            [{"id": "f1", "expected_floor_regex": "2楼", "forbidden_floor_regex": "1楼"}],
+            ["在2楼"],
+        )
+        self.assertIn("accuracy", fl_res)
+        self.assertEqual(fl_res["accuracy"], 1.0)
 
 
 if __name__ == "__main__":
