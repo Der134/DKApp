@@ -172,7 +172,7 @@ def _run_mode4_ocr_persistent_server(
     try:
         _wait_llama_server_ready(base_url, proc, timeout_sec=180)
         print("[C1 OCR] llama-server healthy; running 5-image smoke test...", flush=True)
-        user_prompt = p16.DEFAULT_PROMPT
+        user_prompt = p16.XIAOMI_OCR_USER_PROMPT
 
         def _ocr_one(it: Mapping[str, Any]) -> Dict[str, Any]:
             sid = str(it["sample_id"])
