@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""
+DKApp P19 Milestone 2 — Stage C3: 2×2 Dual-Seed Small Ablation (`seed=42, 2026`, `4,000 rows × 1 epoch`).
+  - Treatment (`treat_s42`, `treat_s2026`): Full P19 multiline + `token_normalized_weighted_ce_loss` (`sample_weight=1.75`).
+  - Control (`ctrl_s42`, `ctrl_s2026`): Single-line-only distribution, uniform `sample_weight=1.0`.
+  - Five-end BOS `120000` aligned + 32-sample left-pad consistency gate.
+  - Evaluates ONLY allowed suites (`p19_internal_val_multiline`, `p16_wild_dev_17`, `p19_glossary_eval_100`,
+    `p19_floor_probe`, `clean_pure`, `p19_eval_zh2da_flores`).
+  - ABSOLUTE SEAL: NEVER reads or scores `p16_wild_real_150`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import p17_mt_eval_fixes as mtf  # noqa: E402
+import p18_common as p18c  # noqa: E402
+import p19_common as p19c  # noqa: E402
+import p19_m2_common as m2  # noqa: E402
+
+HY_BOS_ID = 120000
+HY_PAD_ID = 120002
+HY_USER_ID = 120006
+HY_ASSISTANT_ID = 120007
+HY_EOS_ID = 120020
+
+TARGET_LINEAR_NAMES = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+METRICX_MODEL_ID = "google/metricx-24-hybrid-xxl-v2p6-bfloat16"
+METRICX_TOKENIZER_ID = "google/mt5-xl"
+METRICX_SENTINEL_ID = 250089
+
+
+class NativeLoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r: int = 64, alpha: float = 128.0, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.base = base
+        self.base.weight.requires_grad_(False)
+        if self.base.bias is not None:
+            self.base.bias.requires_grad_(False)
+        self.r = r
+        self.scale = float(alpha) / float(r)
+        self.drop = nn.Dropout(dropout)
+        dev = base.weight.device
+        self.lora_A = nn.Parameter(torch.empty((r, base.in_features), device=dev, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros((base.out_features, r), device=dev, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        dx = self.drop(x)
+        lora_out = F.linear(F.linear(dx, self.lora_A.to(dx.dtype)), self.lora_B.to(dx.dtype))
+        return out + lora_out * self.scale
+
+
+def _inject_lora(model: nn.Module, r: int = 64, alpha: float = 128.0) -> List[nn.Parameter]:
+    for p in model.parameters():
+        p.requires_grad_(False)
+    params: List[nn.Parameter] = []
+    for _, module in model.named_modules():
+        for cname, child in list(module.named_children()):
+            if cname in TARGET_LINEAR_NAMES and isinstance(child, nn.Linear):
+                w = NativeLoRALinear(child, r=r, alpha=alpha, dropout=0.05)
+                setattr(module, cname, w)
+                params.extend([w.lora_A, w.lora_B])
+    return params
+
+
+def _sample_4000_ablation_rows(
+    all_rows: Sequence[Mapping[str, Any]],
+    *,
+    is_treatment: bool,
+    seed: int,
+    budget: int = 4000,
+) -> List[Dict[str, Any]]:
+    rng = random.Random(seed)
+    if is_treatment:
+        by_mod: Dict[str, List[Dict[str, Any]]] = {}
+        for r in all_rows:
+            by_mod.setdefault(str(r["module"]), []).append(dict(r))
+        total_n = len(all_rows)
+        out: List[Dict[str, Any]] = []
+        for m_name, m_list in sorted(by_mod.items()):
+            rng.shuffle(m_list)
+            k = max(1, int(round(budget * (len(m_list) / float(total_n)))))
+            out.extend(m_list[:k])
+        rng.shuffle(out)
+        return out[:budget]
+    else:
+        single_rows = [dict(r, sample_weight=1.0) for r in all_rows if not r.get("is_multiline")]
+        rng.shuffle(single_rows)
+        if len(single_rows) < budget:
+            raise RuntimeError(f"Not enough single-line rows ({len(single_rows)}) for Control {budget}")
+        return single_rows[:budget]
+
+
+@torch.no_grad()
+def _generate_bf16_with_leftpad_gate(
+    model: nn.Module,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    batch_size: int = 16,
+    max_new_tokens: int = 384,
+) -> Tuple[List[str], bool]:
+    device = next(model.parameters()).device
+    seqs = [[HY_BOS_ID, HY_USER_ID] + tokenizer.encode(p, add_special_tokens=False) + [HY_ASSISTANT_ID] for p in prompts]
+    stop_set = {HY_EOS_ID, HY_PAD_ID, HY_BOS_ID}
+
+    def _run_batch(idxs: Sequence[int]) -> List[str]:
+        b_seqs = [seqs[i] for i in idxs]
+        max_l = max(len(s) for s in b_seqs)
+        in_ids = torch.full((len(b_seqs), max_l), HY_PAD_ID, dtype=torch.long, device=device)
+        attn_m = torch.zeros((len(b_seqs), max_l), dtype=torch.long, device=device)
+        for ri, s in enumerate(b_seqs):
+            pad_l = max_l - len(s)
+            in_ids[ri, pad_l:] = torch.tensor(s, dtype=torch.long, device=device)
+            attn_m[ri, pad_l:] = 1
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            gen = model.generate(
+                input_ids=in_ids,
+                attention_mask=attn_m,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                repetition_penalty=1.05,
+                pad_token_id=HY_PAD_ID,
+                eos_token_id=[HY_EOS_ID],
+            )
+        gen_cpu = gen[:, max_l:].cpu().tolist()
+        res: List[str] = []
+        for ri in range(len(b_seqs)):
+            toks: List[int] = []
+            for tid in gen_cpu[ri]:
+                if tid in stop_set:
+                    break
+                toks.append(tid)
+            txt = tokenizer.decode(toks, skip_special_tokens=True, clean_up_tokenization_spaces=False).strip()
+            for sp in ("<｜hy_place▁holder▁no▁2｜>", "<｜hy_Assistant｜>", "<｜hy_End｜>"):
+                txt = txt.replace(sp, "")
+            res.append(txt.strip())
+        return res
+
+    # 32-sample left-pad consistency gate
+    probe_n = min(32, len(seqs))
+    bs1_probe = [_run_batch([i])[0] for i in range(probe_n)]
+    bsn_probe = []
+    for b0 in range(0, probe_n, batch_size):
+        bsn_probe.extend(_run_batch(list(range(b0, min(probe_n, b0 + batch_size)))))
+    leftpad_ok = (bs1_probe == bsn_probe)
+    eff_bs = batch_size if leftpad_ok else 1
+    if not leftpad_ok:
+        print("[C3 GATE WARN] Left-pad drift detected on 32-sample gate; falling back to bs=1!", flush=True)
+
+    outs = [""] * len(seqs)
+    if eff_bs == 1:
+        for i in range(len(seqs)):
+            outs[i] = bs1_probe[i] if i < probe_n else _run_batch([i])[0]
+    else:
+        order = sorted(range(len(seqs)), key=lambda i: len(seqs[i]))
+        for b0 in range(0, len(order), eff_bs):
+            b_idx = order[b0 : b0 + eff_bs]
+            b_out = _run_batch(b_idx)
+            for oi, txt in zip(b_idx, b_out):
+                outs[oi] = txt
+    return outs, leftpad_ok
+
+
+def _train_and_eval_one_run(
+    *,
+    tag: str,
+    train_rows: Sequence[Mapping[str, Any]],
+    seed: int,
+    base_model_dir: Path,
+    eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
+    out_path: Path,
+) -> Dict[str, Any]:
+    if m2.verify_sha256_sidecar(out_path, min_bytes=512):
+        print(f"[C3 SKIP] Verified run output exists: {out_path.name}", flush=True)
+        return json.loads(out_path.read_text(encoding="utf-8"))
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    tokenizer = AutoTokenizer.from_pretrained(str(base_model_dir))
+    try:
+        model = AutoModelForCausalLM.from_pretrained(str(base_model_dir), dtype=torch.bfloat16, device_map="cuda")
+    except TypeError:
+        model = AutoModelForCausalLM.from_pretrained(str(base_model_dir), torch_dtype=torch.bfloat16, device_map="cuda")
+
+    encoded: List[Tuple[List[int], List[int], float]] = []
+    for r in train_rows:
+        p_ids = [HY_BOS_ID, HY_USER_ID] + tokenizer.encode(r["prompt"], add_special_tokens=False) + [HY_ASSISTANT_ID]
+        t_ids = tokenizer.encode(r["target"], add_special_tokens=False) + [HY_EOS_ID]
+        if len(p_ids) + len(t_ids) <= 1024 and len(t_ids) >= 2:
+            encoded.append((p_ids + t_ids, ([-100] * len(p_ids)) + t_ids, float(r.get("sample_weight", 1.0))))
+
+    lora_params = _inject_lora(model, r=64, alpha=128.0)
+    opt = torch.optim.AdamW(lora_params, lr=6.0e-5, weight_decay=0.02, betas=(0.9, 0.95))
+
+    micro_bs = 8
+    grad_accum = 4  # effective batch = 32
+    rng_ep = random.Random(seed + 100)
+    jittered = sorted(encoded, key=lambda x: len(x[0]) + rng_ep.randint(-8, 8))
+    micro_batches = [jittered[i : i + micro_bs] for i in range(0, len(jittered), micro_bs)]
+    rng_ep.shuffle(micro_batches)
+
+    total_steps = max(1, math.ceil(len(micro_batches) / grad_accum))
+    warmup_steps = max(5, int(total_steps * 0.10))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lambda st: (float(st + 1) / float(warmup_steps)) if st < warmup_steps else (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (st - warmup_steps) / float(max(1, total_steps - warmup_steps)))))),
+    )
+
+    device = next(model.parameters()).device
+    backbone = model.model
+    lm_head = model.lm_head
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    losses: List[float] = []
+    accum_loss = 0.0
+    t0 = time.time()
+
+    for m_idx, mb in enumerate(micro_batches):
+        max_l = max(len(x[0]) for x in mb)
+        in_ids = torch.full((len(mb), max_l), HY_PAD_ID, dtype=torch.long, device=device)
+        labels = torch.full((len(mb), max_l), -100, dtype=torch.long, device=device)
+        attn_m = torch.zeros((len(mb), max_l), dtype=torch.long, device=device)
+        weights = torch.tensor([x[2] for x in mb], dtype=torch.float32, device=device)
+        for ri, (ids, lbl, _) in enumerate(mb):
+            L = len(ids)
+            in_ids[ri, :L] = torch.tensor(ids, dtype=torch.long, device=device)
+            labels[ri, :L] = torch.tensor(lbl, dtype=torch.long, device=device)
+            attn_m[ri, :L] = 1
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            hidden = backbone(input_ids=in_ids, attention_mask=attn_m, use_cache=False).last_hidden_state
+            logits = lm_head(hidden)
+            loss = m2.token_normalized_weighted_ce_loss(logits, labels, weights) / float(grad_accum)
+        loss.backward()
+        accum_loss += float(loss.detach().cpu())
+
+        if (m_idx + 1) % grad_accum == 0 or (m_idx + 1) == len(micro_batches):
+            torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
+            opt.step()
+            sched.step()
+            opt.zero_grad(set_to_none=True)
+            losses.append(round(accum_loss, 4))
+            accum_loss = 0.0
+
+    train_sec = round(time.time() - t0, 1)
+    model.eval()
+
+    preds_by_suite: Dict[str, List[str]] = {}
+    leftpad_gates: Dict[str, bool] = {}
+    for s_name, s_items in eval_suites.items():
+        prompts = [str(it["prompt"]) for it in s_items]
+        preds, lp_ok = _generate_bf16_with_leftpad_gate(model, tokenizer, prompts, batch_size=16, max_new_tokens=384)
+        preds_by_suite[s_name] = preds
+        leftpad_gates[s_name] = lp_ok
+        print(f"[C3 EVAL {tag}] {s_name}: n={len(preds)} leftpad_ok={lp_ok}", flush=True)
+
+    payload = {
+        "tag": tag,
+        "seed": seed,
+        "n_train": len(encoded),
+        "multiline_train": sum(1 for r in train_rows if r.get("is_multiline")),
+        "train_sec": train_sec,
+        "loss_first5": losses[:5],
+        "loss_last5": losses[-5:],
+        "leftpad_gates": leftpad_gates,
+        "preds_by_suite": preds_by_suite,
+    }
+    m2.atomic_write_json(out_path, payload, write_sha256=True)
+
+    del model, opt, sched, lora_params
+    gc.collect()
+    torch.cuda.empty_cache()
+    return payload
+
+
+@torch.no_grad()
+def _score_metricx_all(
+    eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
+    run_payloads: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, Dict[str, List[float]]]:
+    from transformers import AutoTokenizer, MT5ForConditionalGeneration
+
+    print("[C3 METRICX] Loading MetricX-24 XXL...", flush=True)
+    tok = AutoTokenizer.from_pretrained(METRICX_TOKENIZER_ID)
+    model = MT5ForConditionalGeneration.from_pretrained(METRICX_MODEL_ID, torch_dtype=torch.bfloat16, device_map="cuda").eval()
+
+    scores: Dict[str, Dict[str, List[float]]] = {tag: {} for tag in run_payloads}
+    for s_name, s_items in eval_suites.items():
+        for tag, payload in run_payloads.items():
+            hyps = payload["preds_by_suite"][s_name]
+            prompts = [
+                f"source: {it.get('noisy_src') or it.get('clean_src') or it.get('src') or ''} "
+                f"candidate: {h} "
+                f"reference: {it.get('gold_translation') or it.get('target') or ''}"
+                for it, h in zip(s_items, hyps)
+            ]
+            s_vals: List[float] = []
+            for b0 in range(0, len(prompts), 32):
+                batch = prompts[b0 : b0 + 32]
+                enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=1536).to("cuda")
+                dec_in = torch.zeros((len(batch), 1), dtype=torch.long, device="cuda")
+                out = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], decoder_input_ids=dec_in)
+                vals = out.logits[:, 0, METRICX_SENTINEL_ID].float().clamp(0.0, 25.0).cpu().tolist()
+                s_vals.extend(round(float(v), 4) for v in vals)
+            scores[tag][s_name] = s_vals
+
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+    return scores
+
+
+def _score_comet_all(
+    eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
+    run_payloads: Mapping[str, Mapping[str, Any]],
+    work_dir: Path,
+) -> Dict[str, Dict[str, List[float]]]:
+    comet_py = "/content/comet_venv/bin/python"
+    if not Path(comet_py).is_file():
+        return {}
+    in_items: List[Dict[str, Any]] = []
+    keys: List[Tuple[str, str, int]] = []
+    for s_name, s_items in eval_suites.items():
+        for tag, payload in run_payloads.items():
+            for idx, (it, h) in enumerate(zip(s_items, payload["preds_by_suite"][s_name])):
+                in_items.append({
+                    "src": str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or ""),
+                    "mt": str(h),
+                    "ref": str(it.get("gold_translation") or it.get("target") or ""),
+                })
+                keys.append((tag, s_name, idx))
+    in_p = work_dir / "c3_comet_in.json"
+    out_p = work_dir / "c3_comet_out.json"
+    in_p.write_text(json.dumps(in_items, ensure_ascii=False), encoding="utf-8")
+    code = (
+        "import json; from comet import download_model, load_from_checkpoint; "
+        f"m = load_from_checkpoint(download_model('{p18c.COMET_MODEL_ID}')); "
+        f"data = json.load(open('{in_p}')); "
+        "res = m.predict(data, batch_size=64, gpus=1, progress_bar=False); "
+        f"json.dump([round(float(x), 4) for x in res['scores']], open('{out_p}', 'w'))"
+    )
+    subprocess.run([comet_py, "-c", code], check=True)
+    flat = json.loads(out_p.read_text(encoding="utf-8"))
+    scores: Dict[str, Dict[str, List[float]]] = {tag: {s: [] for s in eval_suites} for tag in run_payloads}
+    for (tag, s_name, _), val in zip(keys, flat):
+        scores[tag][s_name].append(float(val))
+    return scores
+
+
+def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
+    repo_root = Path(args.repo_root).resolve()
+    p19_dir = Path(args.p19_dir)
+    p18_dir = Path(args.p18_dir)
+    p82_dir = Path(args.p82_dir)
+    work_dir = Path(args.work_dir)
+    sidecar_dir = p19_dir / "sidecar_dbs"
+    lexicon_db = work_dir / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
+    ocr_aux_db = work_dir / "dkapp_p6_lexicon" / "dk_ocr_aux.db"
+    core_db = sidecar_dir / "dk_proper_nouns_core.db"
+
+    m2.verify_p19_m2_pinned_assets(
+        repo_root=repo_root,
+        sidecar_dir=sidecar_dir,
+        lexicon_db=lexicon_db,
+        ocr_aux_db=ocr_aux_db,
+    )
+
+    train_mix_path = p19_dir / "p19_train_mix.jsonl"
+    val_ml_path = p19_dir / "p19_internal_val_multiline.jsonl"
+    eval_zh2da_path = p19_dir / "p19_eval_zh2da_flores.jsonl"
+    for p in (train_mix_path, val_ml_path, eval_zh2da_path):
+        if not m2.verify_sha256_sidecar(p):
+            raise RuntimeError(f"Missing or invalid SHA-256 sidecar for {p}")
+
+    all_train = m2.load_jsonl_safe(train_mix_path)
+    base_dir = work_dir / "hy_mt3_1p8b_base"
+    if not base_dir.is_dir():
+        base_dir = Path("/content/dkapp_p18_work/hy_mt3_1p8b_base")
+
+    # Build ONLY the 6 allowed evaluation suites (NEVER p16_wild_real_150)
+    lex_conn = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
+    try:
+        with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
+            def _prompt_for_eval(src: str, tl: str) -> str:
+                if tl == "中文":
+                    lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(src))
+                    eff = p19c.select_glossary_and_exonyms(src, [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup)
+                    return mtf.build_hymt3_prompt(src, "中文", [list(x) for x in eff])
+                return mtf.build_hymt3_prompt(src, tl, [])
+
+            val_ml = m2.load_jsonl_safe(val_ml_path)
+            dev17 = m2.load_jsonl_safe(p18_dir / "p16_wild_dev_17.jsonl")
+            for it in dev17:
+                src = str(it.get("noisy_src") or it.get("clean_src") or "")
+                it["prompt"] = _prompt_for_eval(src, str(it.get("target_lang") or "中文"))
+            clean_pure = m2.load_jsonl_safe(p82_dir / "p8_2_eval_clean_pure.jsonl")
+            for it in clean_pure:
+                src = str(it.get("clean_src") or "")
+                it["prompt"] = _prompt_for_eval(src, str(it.get("target_lang") or "中文"))
+    finally:
+        lex_conn.close()
+
+    gl_100 = json.loads((repo_root / "p19_eval_sets" / "p19_glossary_eval_100.json").read_text(encoding="utf-8"))
+    floor_20 = m2.load_jsonl_safe(repo_root / "p19_eval_sets" / "p19_floor_probe.jsonl")
+    zh2da_40 = m2.load_jsonl_safe(eval_zh2da_path)
+
+    eval_suites: Dict[str, List[Dict[str, Any]]] = {
+        "p19_internal_val_multiline": val_ml,
+        "p16_wild_dev_17": dev17,
+        "p19_glossary_eval_100": gl_100,
+        "p19_floor_probe": floor_20,
+        "clean_pure": clean_pure,
+        "p19_eval_zh2da_flores": zh2da_40,
+    }
+
+    ab_dir = p19_dir / "ablation_2x2"
+    ab_dir.mkdir(parents=True, exist_ok=True)
+    runs = (
+        ("treat_s42", True, 42),
+        ("treat_s2026", True, 2026),
+        ("ctrl_s42", False, 42),
+        ("ctrl_s2026", False, 2026),
+    )
+    run_payloads: Dict[str, Dict[str, Any]] = {}
+    for tag, is_treat, seed in runs:
+        sub_rows = _sample_4000_ablation_rows(all_train, is_treatment=is_treat, seed=seed, budget=4000)
+        run_payloads[tag] = _train_and_eval_one_run(
+            tag=tag,
+            train_rows=sub_rows,
+            seed=seed,
+            base_model_dir=base_dir,
+            eval_suites=eval_suites,
+            out_path=ab_dir / f"preds_{tag}.json",
+        )
+
+    mx_scores = _score_metricx_all(eval_suites, run_payloads)
+    comet_scores = _score_comet_all(eval_suites, run_payloads, work_dir)
+
+    def _val_basic(s: str, h: str, tl: str) -> bool:
+        return bool(str(h or "").strip()) and not p18c.has_degenerate_repetition(h)
+
+    summary_table: Dict[str, Dict[str, Any]] = {tag: {} for tag, _, _ in runs}
+    for s_name, s_items in eval_suites.items():
+        for tag, _, _ in runs:
+            hyps = run_payloads[tag]["preds_by_suite"][s_name]
+            mx = mx_scores[tag][s_name]
+            cm = comet_scores.get(tag, {}).get(s_name, [])
+            rule_ok = sum(
+                1 for it, h in zip(s_items, hyps)
+                if p18c.p19_rule_pass(
+                    _val_basic,
+                    str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or ""),
+                    h,
+                    str(it.get("target_lang") or "中文"),
+                )
+            )
+            entry: Dict[str, Any] = {
+                "n": len(s_items),
+                "metricx_mean": round(float(np.mean(mx)), 4),
+                "comet_mean": round(float(np.mean(cm)), 4) if cm else None,
+                "p19_rule_pass_rate": round(rule_ok / float(len(s_items)), 4),
+            }
+            if s_name in ("p19_internal_val_multiline", "p16_wild_dev_17"):
+                early_eos = 0
+                for it, h in zip(s_items, hyps):
+                    src = str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or "")
+                    if "\n" in src:
+                        detail = p18c.evaluate_p19_rule_detail(_val_basic, src, h, str(it.get("target_lang") or "中文"))
+                        if "multiline_len_ratio" in detail.get("failures", []) or "multiline_single_line_collapse" in detail.get("failures", []):
+                            early_eos += 1
+                entry["multiline_early_eos_count"] = early_eos
+            if s_name == "p19_glossary_eval_100":
+                gl_res = mtf.score_glossary_track(s_items, hyps, gate_threshold=0.95)
+                entry["strict_acc"] = gl_res["strict_acc"]
+                entry["lenient_acc"] = gl_res["lenient_acc"]
+            if s_name == "p19_floor_probe":
+                fl_res = p19c.score_floor_probe(s_items, hyps)
+                entry["floor_acc"] = fl_res["accuracy"]
+            summary_table[tag][s_name] = entry
+
+    # Paired Bootstrap (Treatment vs Control) per seed and pooled
+    bootstrap_comparisons: Dict[str, Dict[str, Any]] = {}
+    for s_name in eval_suites:
+        comp: Dict[str, Any] = {}
+        for label, t_tags, c_tags in (
+            ("seed_42", ["treat_s42"], ["ctrl_s42"]),
+            ("seed_2026", ["treat_s2026"], ["ctrl_s2026"]),
+            ("pooled_2seeds", ["treat_s42", "treat_s2026"], ["ctrl_s42", "ctrl_s2026"]),
+        ):
+            mx_t = [v for t in t_tags for v in mx_scores[t][s_name]]
+            mx_c = [v for c in c_tags for v in mx_scores[c][s_name]]
+            comp[label] = {"metricx_delta_treat_minus_ctrl": p18c.paired_bootstrap_ci(mx_t, mx_c)}
+            if comet_scores:
+                cm_t = [v for t in t_tags for v in comet_scores[t][s_name]]
+                cm_c = [v for c in c_tags for v in comet_scores[c][s_name]]
+                comp[label]["comet_delta_treat_minus_ctrl"] = p18c.paired_bootstrap_ci(cm_t, cm_c)
+        bootstrap_comparisons[s_name] = comp
+
+    report = {
+        "p16_wild_real_150_accessed": False,
+        "leftpad_gates_all_true": all(all(run_payloads[t]["leftpad_gates"].values()) for t in run_payloads),
+        "summary_by_run_and_suite": summary_table,
+        "paired_bootstrap_treat_vs_ctrl": bootstrap_comparisons,
+    }
+    m2.atomic_write_json(ab_dir / "p19_m2_ablation_2x2_report.json", report, write_sha256=True)
+
+    md = [
+        "# DKApp P19 M2 2×2 双种子小消融报告 (`seed=42, 2026`)\n",
+        "- **`p16_wild_real_150_accessed`**: `false`（100% 封存未读/未评）",
+        f"- **32 样本左填充一致性门控全部通过**: `{report['leftpad_gates_all_true']}`\n",
+        "## 各套件 Pooled 对比（Treatment [multiline + sample_weight=1.75] vs Control [single-line, w=1.0]）",
+        "| 套件 | Treat MetricX (42/2026) | Ctrl MetricX (42/2026) | ΔMetricX (CI95, 负为优) | Treat 规则/专项 | Ctrl 规则/专项 |",
+        "|---|---:|---:|---|---|---|",
+    ]
+    for s_name in eval_suites:
+        t42, t26 = summary_table["treat_s42"][s_name], summary_table["treat_s2026"][s_name]
+        c42, c26 = summary_table["ctrl_s42"][s_name], summary_table["ctrl_s2026"][s_name]
+        b_pool = bootstrap_comparisons[s_name]["pooled_2seeds"]["metricx_delta_treat_minus_ctrl"]
+        extra_t = f"rule={t42['p19_rule_pass_rate']}/{t26['p19_rule_pass_rate']}"
+        extra_c = f"rule={c42['p19_rule_pass_rate']}/{c26['p19_rule_pass_rate']}"
+        if "multiline_early_eos_count" in t42:
+            extra_t += f", eos={t42['multiline_early_eos_count']}/{t26['multiline_early_eos_count']}"
+            extra_c += f", eos={c42['multiline_early_eos_count']}/{c26['multiline_early_eos_count']}"
+        if "strict_acc" in t42:
+            extra_t += f", strict={t42['strict_acc']}/{t26['strict_acc']}"
+            extra_c += f", strict={c42['strict_acc']}/{c26['strict_acc']}"
+        if "floor_acc" in t42:
+            extra_t += f", floor={t42['floor_acc']}/{t26['floor_acc']}"
+            extra_c += f", floor={c42['floor_acc']}/{c26['floor_acc']}"
+        md.append(
+            f"| `{s_name}` | {t42['metricx_mean']}/{t26['metricx_mean']} | {c42['metricx_mean']}/{c26['metricx_mean']} "
+            f"| {b_pool['mean_diff']:+.4f} [{b_pool['ci95_lo']:+.4f}, {b_pool['ci95_hi']:+.4f}] | {extra_t} | {extra_c} |"
+        )
+    m2.atomic_write_bytes(ab_dir / "p19_m2_ablation_2x2_report.md", ("\n".join(md) + "\n").encode("utf-8"), write_sha256=True)
+    print("[C3 DONE] 2x2 Ablation complete!", flush=True)
+    return report
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="P19 M2 Stage C3: 2x2 Dual-Seed Small Ablation")
+    ap.add_argument("--repo-root", default="/content/DKApp")
+    ap.add_argument("--p19-dir", default="/content/drive/MyDrive/dkapp_p19_surgical")
+    ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
+    ap.add_argument("--p82-dir", default="/content/drive/MyDrive/dkapp_p8_2_surgical")
+    ap.add_argument("--work-dir", default="/content/p19_work")
+    args = ap.parse_args(argv)
+    run_stage_c3(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

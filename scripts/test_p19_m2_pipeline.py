@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Unit tests for P19 M2 pipeline helpers (`p19_m2_common.py` & `p19_m2_c3_ablation_2x2.py` static guard)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import p19_m2_common as m2  # noqa: E402
+
+
+class P19M2PipelineTests(unittest.TestCase):
+    def test_split_into_translation_chunks_parity_with_kotlin(self) -> None:
+        text = "Linje 1 med tekst\n\nLinje 2 kort\n" + ("A" * 250) + "\nLinje 4 efter"
+        chunks = m2.split_into_translation_chunks(text, max_chunk_chars=260)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(chunks[0], "Linje 1 med tekst\nLinje 2 kort")
+        self.assertEqual(chunks[1], "A" * 250)
+        self.assertEqual(chunks[2], "Linje 4 efter")
+
+    def test_decontamination_index_blocks_exact_5gram_phash_and_barcode(self) -> None:
+        idx = m2.DecontaminationIndex(jaccard_max=0.50, phash_max_dist=10)
+        idx.add_text("Regionaltoget afgår fra København H mod Roskilde klokken 14.")
+        idx.add_phash("0f0f0f0f0f0f0f0f")
+        idx.add_barcode("off_5701410403355")
+
+        self.assertIsNotNone(idx.has_text_leak("regionaltoget afgår fra københavn h mod roskilde klokken 14."))
+        self.assertIsNotNone(idx.has_text_leak("Regionaltoget afgår fra København H mod Roskilde klokken 15."))
+        self.assertIsNone(idx.has_text_leak("Frisk økologisk sødmælk fra danske gårde."))
+        self.assertIsNotNone(idx.has_image_leak("0f0f0f0f0f0f0f0e", "wiki_999"))
+        self.assertIsNotNone(idx.has_image_leak("ffffffffffffffff", "off_5701410403355"))
+        self.assertIsNone(idx.has_image_leak("ffffffffffffffff", "off_9999999999999"))
+
+    def test_compute_dynamic_mix_targets_bounds(self) -> None:
+        for n_ocr in (1200, 1800, 2500, 3500):
+            t = m2.compute_dynamic_mix_targets(n_ocr)
+            tot = t["total"]
+            self.assertLessEqual(t["A_lexicon_bilingual"] / tot, 0.40)
+            self.assertGreaterEqual(t["C_real_ocr_onpolicy"] / tot, 0.149)
+            self.assertLessEqual(t["C_real_ocr_onpolicy"] / tot, 0.205)
+            self.assertGreaterEqual(tot, 6000)
+            self.assertLessEqual(tot, 16000)
+
+    def test_assign_seed_cell_and_grid_summary(self) -> None:
+        c1 = m2.assign_seed_cell(
+            module="C_multiline_clean",
+            src="Tandlægeklinikken ligger på 1. sal.",
+            target_lang="中文",
+            channel="clean",
+            has_floor=True,
+        )
+        self.assertEqual(c1, "medical|euro_floor|clean|da2zh")
+        summary = m2.build_seed_grid_summary([{"seed_cell": c1}])
+        self.assertEqual(summary["unique_4d_cells"], 1)
+        self.assertEqual(summary["by_domain"]["medical"], 1)
+        self.assertEqual(summary["by_phenomenon"]["euro_floor"], 1)
+
+    def test_token_normalized_weighted_ce_loss(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed locally")
+        logits = torch.randn(2, 5, 16, requires_grad=True)
+        labels = torch.tensor([[-100, -100, 3, 4, 5], [-100, 1, 2, -100, -100]])
+        w1 = torch.tensor([1.0, 1.0])
+        l1 = m2.token_normalized_weighted_ce_loss(logits, labels, w1)
+        w2 = torch.tensor([2.0, 2.0])
+        l2 = m2.token_normalized_weighted_ce_loss(logits, labels, w2)
+        # Uniform scaling cancels out in token-normalized weighted loss
+        self.assertAlmostEqual(float(l1), float(l2), places=5)
+
+    def test_c3_ablation_never_accesses_p16_wild_real_150(self) -> None:
+        src = (SCRIPT_DIR / "p19_m2_c3_ablation_2x2.py").read_text(encoding="utf-8")
+        # Only allowed in docstring / report key `p16_wild_real_150_accessed`
+        for line in src.splitlines():
+            if "p16_wild_real_150" in line:
+                self.assertTrue(
+                    "p16_wild_real_150_accessed" in line or "NEVER" in line,
+                    f"Forbidden p16_wild_real_150 reference in C3: {line}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
