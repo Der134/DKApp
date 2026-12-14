@@ -457,3 +457,35 @@ def token_normalized_weighted_ce_loss(logits: Any, labels: Any, sample_weights: 
     tok_weights = w * valid_mask.to(dtype=torch.float32)
     denom = tok_weights.sum().clamp_min(1.0)
     return (per_tok_ce.float() * tok_weights).sum() / denom
+
+
+_REP_CHAR_TAIL_RE = re.compile(r"(.{3,24})\1{3,}")
+
+
+def has_degenerate_repetition(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if _REP_CHAR_TAIL_RE.search(s):
+        return True
+    toks = s.split()
+    if len(toks) >= 12:
+        last4 = tuple(toks[-4:])
+        if tuple(toks[-8:-4]) == last4 and tuple(toks[-12:-8]) == last4:
+            return True
+    return False
+
+
+def val_rules_basic(src: str, hyp: str, tl: str) -> bool:
+    h = str(hyp or "").strip()
+    if not h or "<think>" in h.lower():
+        return False
+    if has_degenerate_repetition(h):
+        return False
+    if any(b in h for b in ("解释：", "注：", "Note:", "Translation:")):
+        return False
+    if tl == "中文" and not re.search(r"[\u4e00-\u9fff]", h):
+        return False
+    if tl in ("英语", "丹麦语") and not re.search(r"[A-Za-zÆØÅæøå]", h):
+        return False
+    return True

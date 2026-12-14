@@ -12,6 +12,8 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import p18_common as p18c  # noqa: E402
+import p19_m2_c2_distill_and_assemble as c2  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
 
 
@@ -84,6 +86,25 @@ class P19M2PipelineTests(unittest.TestCase):
                     "p16_wild_real_150_accessed" in line or "NEVER" in line,
                     f"Forbidden p16_wild_real_150 reference in C3: {line}",
                 )
+
+    def test_repetition_rule_detail_bootstrap_and_lexicon_pools(self) -> None:
+        self.assertTrue(m2.has_degenerate_repetition("Hej " + ("abc" * 5)))
+        self.assertFalse(m2.has_degenerate_repetition("God morgen i dag."))
+
+        det = p18c.evaluate_p19_rule_detail(m2.val_rules_basic, "Linje 1\nLinje 2\nLinje 3", "第一行", "中文")
+        self.assertIn("ok", det)
+        self.assertIn("reasons", det)
+        self.assertFalse(det["ok"])
+
+        ci = p18c.paired_bootstrap_ci([1.0, 2.0, 3.0], [2.0, 3.0, 4.0], n_resamples=50)
+        self.assertIn("mean_delta", ci)
+
+        lex_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
+        if lex_db.is_file():
+            a_pairs, b_pairs, terms = c2._extract_lexicon_pools(lex_db, m2.DecontaminationIndex(), a_unique_count=2100)
+            self.assertGreaterEqual(len(a_pairs), 1800)
+            self.assertGreaterEqual(len(b_pairs), 500)
+            self.assertGreaterEqual(len(terms), 1000)
 
 
 if __name__ == "__main__":

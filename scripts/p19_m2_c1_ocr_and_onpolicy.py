@@ -279,27 +279,56 @@ def _run_p8_onpolicy_jni(
         return []
     in_jsonl = work_dir / f"c1_jni_in_{tag}.jsonl"
     out_jsonl = work_dir / f"c1_jni_out_{tag}.jsonl"
-    with open(in_jsonl, "w", encoding="utf-8") as wf:
-        for idx, rec in enumerate(records):
-            wf.write(json.dumps({"id": str(idx), "prompt": rec["prompt"]}, ensure_ascii=False) + "\n")
-    cmd = [
-        str(jni_bin),
-        "--model", str(p8_q8_gguf),
-        "--in-jsonl", str(in_jsonl),
-        "--out-jsonl", str(out_jsonl),
-        "--ngl", "99",
-        "--n-ctx", "2048",
-        "--max-new-tokens", "384",
-        "--threads", "8",
-    ]
-    print(f"[C1 ONPOLICY] Running P8 Q8_0 on {len(records)} {tag} prompts...", flush=True)
-    subprocess.run(cmd, check=True)
-    hyps: List[str] = [""] * len(records)
+
+    # Resume safely from any already-completed rows (skips truncated last line if interrupted)
+    cached_hyps: Dict[int, str] = {}
     for row in m2.load_jsonl_safe(out_jsonl):
-        i = int(row.get("id", -1))
-        if 0 <= i < len(hyps):
-            hyps[i] = str(row.get("output") or row.get("text") or "").strip()
-    return hyps
+        try:
+            i = int(row.get("id", -1))
+        except Exception:
+            continue
+        pred = str(row.get("pred") or row.get("output") or row.get("text") or "").strip()
+        if 0 <= i < len(records) and pred:
+            cached_hyps[i] = pred
+
+    pending_idxs = [i for i in range(len(records)) if i not in cached_hyps]
+    print(f"[C1 ONPOLICY] {tag}: total={len(records)}, cached={len(cached_hyps)}, pending={len(pending_idxs)}", flush=True)
+
+    if pending_idxs:
+        pend_in = work_dir / f"c1_jni_in_{tag}_pending.jsonl"
+        pend_out = work_dir / f"c1_jni_out_{tag}_pending.jsonl"
+        if pend_out.exists():
+            pend_out.unlink()
+        with open(pend_in, "w", encoding="utf-8") as wf:
+            for idx in pending_idxs:
+                wf.write(json.dumps({"id": str(idx), "prompt": records[idx]["prompt"]}, ensure_ascii=False) + "\n")
+        cmd = [
+            str(jni_bin),
+            "--model", str(p8_q8_gguf),
+            "--in-jsonl", str(pend_in),
+            "--out-jsonl", str(pend_out),
+            "--ngl", "99",
+            "--n-ctx", "2048",
+            "--max-new-tokens", "384",
+            "--threads", "8",
+        ]
+        subprocess.run(cmd, check=True)
+        for row in m2.load_jsonl_safe(pend_out):
+            try:
+                i = int(row.get("id", -1))
+            except Exception:
+                continue
+            pred = str(row.get("pred") or row.get("output") or row.get("text") or "").strip()
+            if 0 <= i < len(records):
+                cached_hyps[i] = pred
+        with open(in_jsonl, "w", encoding="utf-8") as wf:
+            for idx, rec in enumerate(records):
+                wf.write(json.dumps({"id": str(idx), "prompt": rec["prompt"]}, ensure_ascii=False) + "\n")
+        with open(out_jsonl, "w", encoding="utf-8") as wf:
+            for idx in range(len(records)):
+                wf.write(json.dumps({"id": str(idx), "pred": cached_hyps.get(idx, "")}, ensure_ascii=False) + "\n")
+
+    return [cached_hyps.get(i, "") for i in range(len(records))]
 
 
 def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
@@ -505,18 +534,6 @@ def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
             rec["glossary"] = [list(x) for x in eff]
             rec["prompt"] = mtf.build_hymt3_prompt(rec["noisy_src"], "中文", rec["glossary"])
 
-    # Load P18 validate_danish_rules purely from AST of dkapp_p8_2_g4_surgical.py or p18_common
-    # Use p18c.validate_danish_rules if exported, else load via minimal validator
-    def _val_rules(s: str, h: str, tl: str) -> bool:
-        h_s = str(h or "").strip()
-        if not h_s or "<think>" in h_s:
-            return False
-        if p18c.has_degenerate_repetition(h_s):
-            return False
-        if tl == "中文" and not re.search(r"[\u4e00-\u9fff]", h_s):
-            return False
-        return True
-
     jni_bin = Path(args.jni_bin)
     p8_q8 = Path(args.p8_q8_gguf)
     ocr_hyps = _run_p8_onpolicy_jni(records=ocr_candidates, jni_bin=jni_bin, p8_q8_gguf=p8_q8, work_dir=work_dir, tag="ocr")
@@ -524,13 +541,13 @@ def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
 
     ocr_buckets: Counter[str] = Counter()
     for rec, hyp in zip(ocr_candidates, ocr_hyps):
-        detail = p18c.evaluate_p19_rule_detail(_val_rules, rec["noisy_src"], hyp, "中文")
+        detail = p18c.evaluate_p19_rule_detail(m2.val_rules_basic, rec["noisy_src"], hyp, "中文")
         rec["p8_hyp"] = hyp
         rec["p19_rule_detail"] = detail
         if rec["ocr_cer"] > 0.35:
             rec["onpolicy_bucket"] = "noisy_cer_0.35_0.45_unweighted"
             rec["sample_weight"] = 1.0
-        elif not detail["passed"]:
+        elif not detail["ok"]:
             rec["onpolicy_bucket"] = "medium_hard_rule_fail"
             rec["sample_weight"] = 1.75
         else:
@@ -540,13 +557,13 @@ def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
 
     asr_buckets: Counter[str] = Counter()
     for rec, hyp in zip(asr_candidates, asr_hyps):
-        detail = p18c.evaluate_p19_rule_detail(_val_rules, rec["noisy_src"], hyp, "中文")
+        detail = p18c.evaluate_p19_rule_detail(m2.val_rules_basic, rec["noisy_src"], hyp, "中文")
         rec["p8_hyp"] = hyp
         rec["p19_rule_detail"] = detail
         if rec["asr_cer"] > 0.22:
             rec["onpolicy_bucket"] = "noisy_cer_0.22_0.25_unweighted"
             rec["sample_weight"] = 1.0
-        elif not detail["passed"]:
+        elif not detail["ok"]:
             rec["onpolicy_bucket"] = "medium_hard_rule_fail"
             rec["sample_weight"] = 1.75
         else:

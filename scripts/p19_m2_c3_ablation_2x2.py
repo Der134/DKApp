@@ -308,31 +308,92 @@ def _score_metricx_all(
     eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
     run_payloads: Mapping[str, Mapping[str, Any]],
 ) -> Dict[str, Dict[str, List[float]]]:
-    from transformers import AutoTokenizer, MT5ForConditionalGeneration
+    import sentencepiece as spm
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+    from transformers import MT5Config, MT5ForConditionalGeneration
 
-    print("[C3 METRICX] Loading MetricX-24 XXL...", flush=True)
-    tok = AutoTokenizer.from_pretrained(METRICX_TOKENIZER_ID)
-    model = MT5ForConditionalGeneration.from_pretrained(METRICX_MODEL_ID, torch_dtype=torch.bfloat16, device_map="cuda").eval()
+    print("[C3 METRICX] Loading untied MetricX-24 XXL...", flush=True)
+    sp_path = hf_hub_download(repo_id=METRICX_TOKENIZER_ID, filename="spiece.model")
+    sp = spm.SentencePieceProcessor(model_file=sp_path)
+
+    class _UntiedMT5ForRegression(MT5ForConditionalGeneration):
+        _tied_weights_keys = []
+
+        def tie_weights(self, *args: Any, **kwargs: Any) -> None:
+            if hasattr(self, "encoder") and hasattr(self, "shared"):
+                self.encoder.embed_tokens.weight = self.shared.weight
+            if hasattr(self, "decoder") and hasattr(self, "shared"):
+                self.decoder.embed_tokens.weight = self.shared.weight
+
+    cfg = MT5Config.from_pretrained(METRICX_MODEL_ID)
+    cfg.tie_word_embeddings = False
+    try:
+        model = _UntiedMT5ForRegression.from_pretrained(
+            METRICX_MODEL_ID, config=cfg, dtype=torch.bfloat16, device_map="auto", attn_implementation="eager"
+        )
+    except TypeError:
+        model = _UntiedMT5ForRegression.from_pretrained(
+            METRICX_MODEL_ID, config=cfg, torch_dtype=torch.bfloat16, device_map="auto"
+        )
+
+    lm_w = model.lm_head.weight
+    sh_w = model.shared.weight
+    if lm_w.data_ptr() == sh_w.data_ptr() or torch.equal(lm_w[METRICX_SENTINEL_ID].cpu(), sh_w[METRICX_SENTINEL_ID].cpu()):
+        print("[C3 METRICX] Recovering independent lm_head.weight from safetensors...", flush=True)
+        from huggingface_hub import snapshot_download
+        snap_dir = Path(snapshot_download(repo_id=METRICX_MODEL_ID, allow_patterns=["*.safetensors", "*.json"]))
+        idx_json = snap_dir / "model.safetensors.index.json"
+        if idx_json.is_file():
+            wmap = json.loads(idx_json.read_text(encoding="utf-8")).get("weight_map", {})
+            shard_file = snap_dir / wmap["lm_head.weight"]
+        else:
+            shard_file = snap_dir / "model.safetensors"
+        with safe_open(str(shard_file), framework="pt", device="cpu") as sf:
+            raw_lm = sf.get_tensor("lm_head.weight").to(dtype=torch.bfloat16).clone()
+        dev = lm_w.device
+        new_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False, device=dev, dtype=torch.bfloat16)
+        new_head.weight.copy_(raw_lm.to(dev))
+        model.lm_head = new_head
+    model.eval()
+    dev = model.shared.weight.device
+
+    def _score_prompts(prompts: Sequence[str]) -> List[float]:
+        s_vals: List[float] = []
+        for b0 in range(0, len(prompts), 32):
+            chunk = prompts[b0 : b0 + 32]
+            seqs = [list(sp.encode(p, out_type=int))[:1536] for p in chunk]
+            seqs = [s[:-1] if (len(s) > 1 and s[-1] == 1) else (s or [0]) for s in seqs]
+            max_l = max(len(s) for s in seqs)
+            padded = [s + [0] * (max_l - len(s)) for s in seqs]
+            masks = [[1] * len(s) + [0] * (max_l - len(s)) for s in seqs]
+            enc_ids = torch.tensor(padded, dtype=torch.long, device=dev)
+            att_m = torch.tensor(masks, dtype=torch.long, device=dev)
+            dec_in = torch.zeros((len(chunk), 1), dtype=torch.long, device=dev)
+            out = model(input_ids=enc_ids, attention_mask=att_m, decoder_input_ids=dec_in, use_cache=False)
+            vals = out.logits[:, 0, METRICX_SENTINEL_ID].float().clamp(0.0, 25.0).cpu().tolist()
+            s_vals.extend(round(float(v), 4) for v in vals)
+        return s_vals
+
+    cal = _score_prompts([
+        "source: Vi ses klokken halv fire i morgen. candidate: 我们明天三点半见。",
+        "source: Vi ses klokken halv fire i morgen. candidate: banana toaster purple 99999",
+    ])
+    print(f"[C3 METRICX CALIB] good={cal[0]:.4f} bad={cal[1]:.4f}", flush=True)
+    if not (cal[0] < 5.0 and cal[1] > 5.0 and cal[0] < cal[1]):
+        raise RuntimeError(f"MetricX-24 calibration failed: good={cal[0]:.4f}, bad={cal[1]:.4f}")
 
     scores: Dict[str, Dict[str, List[float]]] = {tag: {} for tag in run_payloads}
     for s_name, s_items in eval_suites.items():
         for tag, payload in run_payloads.items():
             hyps = payload["preds_by_suite"][s_name]
             prompts = [
-                f"source: {it.get('noisy_src') or it.get('clean_src') or it.get('src') or ''} "
-                f"candidate: {h} "
-                f"reference: {it.get('gold_translation') or it.get('target') or ''}"
+                f"source: {str(it.get('noisy_src') or it.get('clean_src') or it.get('src') or '').strip()} "
+                f"candidate: {str(h).strip()} "
+                f"reference: {str(it.get('gold_translation') or it.get('target') or '').strip()}"
                 for it, h in zip(s_items, hyps)
             ]
-            s_vals: List[float] = []
-            for b0 in range(0, len(prompts), 32):
-                batch = prompts[b0 : b0 + 32]
-                enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=1536).to("cuda")
-                dec_in = torch.zeros((len(batch), 1), dtype=torch.long, device="cuda")
-                out = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], decoder_input_ids=dec_in)
-                vals = out.logits[:, 0, METRICX_SENTINEL_ID].float().clamp(0.0, 25.0).cpu().tolist()
-                s_vals.extend(round(float(v), 4) for v in vals)
-            scores[tag][s_name] = s_vals
+            scores[tag][s_name] = _score_prompts(prompts)
 
     del model
     gc.collect()
@@ -467,7 +528,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
     comet_scores = _score_comet_all(eval_suites, run_payloads, work_dir)
 
     def _val_basic(s: str, h: str, tl: str) -> bool:
-        return bool(str(h or "").strip()) and not p18c.has_degenerate_repetition(h)
+        return bool(str(h or "").strip()) and not m2.has_degenerate_repetition(h)
 
     summary_table: Dict[str, Dict[str, Any]] = {tag: {} for tag, _, _ in runs}
     for s_name, s_items in eval_suites.items():
@@ -496,7 +557,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                     src = str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or "")
                     if "\n" in src:
                         detail = p18c.evaluate_p19_rule_detail(_val_basic, src, h, str(it.get("target_lang") or "中文"))
-                        if "multiline_len_ratio" in detail.get("failures", []) or "multiline_single_line_collapse" in detail.get("failures", []):
+                        if any(r.startswith("multiline_") for r in detail["reasons"]):
                             early_eos += 1
                 entry["multiline_early_eos_count"] = early_eos
             if s_name == "p19_glossary_eval_100":
@@ -519,11 +580,11 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
         ):
             mx_t = [v for t in t_tags for v in mx_scores[t][s_name]]
             mx_c = [v for c in c_tags for v in mx_scores[c][s_name]]
-            comp[label] = {"metricx_delta_treat_minus_ctrl": p18c.paired_bootstrap_ci(mx_t, mx_c)}
+            comp[label] = {"metricx_delta_treat_minus_ctrl": p18c.paired_bootstrap_ci(mx_t, mx_c, higher_is_better=False)}
             if comet_scores:
                 cm_t = [v for t in t_tags for v in comet_scores[t][s_name]]
                 cm_c = [v for c in c_tags for v in comet_scores[c][s_name]]
-                comp[label]["comet_delta_treat_minus_ctrl"] = p18c.paired_bootstrap_ci(cm_t, cm_c)
+                comp[label]["comet_delta_treat_minus_ctrl"] = p18c.paired_bootstrap_ci(cm_t, cm_c, higher_is_better=True)
         bootstrap_comparisons[s_name] = comp
 
     report = {
@@ -559,7 +620,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
             extra_c += f", floor={c42['floor_acc']}/{c26['floor_acc']}"
         md.append(
             f"| `{s_name}` | {t42['metricx_mean']}/{t26['metricx_mean']} | {c42['metricx_mean']}/{c26['metricx_mean']} "
-            f"| {b_pool['mean_diff']:+.4f} [{b_pool['ci95_lo']:+.4f}, {b_pool['ci95_hi']:+.4f}] | {extra_t} | {extra_c} |"
+            f"| {b_pool['mean_delta']:+.4f} [{b_pool['ci95_lo']:+.4f}, {b_pool['ci95_hi']:+.4f}] | {extra_t} | {extra_c} |"
         )
     m2.atomic_write_bytes(ab_dir / "p19_m2_ablation_2x2_report.md", ("\n".join(md) + "\n").encode("utf-8"), write_sha256=True)
     print("[C3 DONE] 2x2 Ablation complete!", flush=True)

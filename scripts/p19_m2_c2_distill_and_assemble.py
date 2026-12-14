@@ -107,18 +107,7 @@ def _generate_floor_variants(rng: random.Random, decontam: m2.DecontaminationInd
 
 
 def _val_rules_basic(src: str, hyp: str, tl: str) -> bool:
-    h = str(hyp or "").strip()
-    if not h or "<think>" in h.lower():
-        return False
-    if p18c.has_degenerate_repetition(h):
-        return False
-    if any(b in h for b in ("解释：", "注：", "Note:", "Translation:")):
-        return False
-    if tl == "中文" and not re.search(r"[\u4e00-\u9fff]", h):
-        return False
-    if tl in ("英语", "丹麦语") and not re.search(r"[A-Za-zÆØÅæøå]", h):
-        return False
-    return True
+    return m2.val_rules_basic(src, hyp, tl)
 
 
 def _clean_teacher_output(raw: str) -> str:
@@ -271,8 +260,7 @@ def _extract_lexicon_pools(
     lexicon_db: Path,
     decontam: m2.DecontaminationIndex,
     *,
-    max_a_rows: int = 4400,
-    max_b_src_rows: int = 1500,
+    a_unique_count: int = 2100,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[str, str]]]:
     con = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
     try:
@@ -283,8 +271,7 @@ def _extract_lexicon_pools(
         con.close()
 
     rng = random.Random(20261220)
-    a_cands: List[Dict[str, Any]] = []
-    b_sents: List[Dict[str, Any]] = []
+    all_pairs: List[Dict[str, Any]] = []
     lemma_terms: List[Tuple[str, str]] = []
     seen_pairs: Set[str] = set()
 
@@ -298,15 +285,16 @@ def _extract_lexicon_pools(
         for s in senses:
             if not isinstance(s, dict):
                 continue
-            zh_def = str(s.get("zh") or "").strip()
+            zh_def = str(s.get("zh") or "").split("；")[0].split(";")[0].strip()
+            zh_def = re.sub(r"（.*?）|\(.*?\)", "", zh_def).strip()
             if pos != "name" and zh_def and 2 <= len(zh_def) <= 8 and re.fullmatch(r"[\u4e00-\u9fff]+", zh_def) and len(str(lem_low)) >= 4:
                 lemma_terms.append((str(lem_low), zh_def))
             for ex in s.get("examples") or []:
                 if not isinstance(ex, dict):
                     continue
-                da_s = str(ex.get("da") or "").strip()
-                zh_s = str(ex.get("zh") or "").strip()
-                if not da_s or not zh_s or len(da_s) < 15 or len(da_s) > 220:
+                da_s = str(ex.get("src") or ex.get("da") or "").strip()
+                zh_s = str(ex.get("tr") or ex.get("zh") or "").strip()
+                if not da_s or not zh_s or len(da_s) < 10 or len(da_s) > 220 or len(zh_s) < 4:
                     continue
                 if _BAD_WIKT_RE.search(da_s) or _BAD_WIKT_RE.search(zh_s):
                     continue
@@ -316,16 +304,12 @@ def _extract_lexicon_pools(
                 if nk in seen_pairs or decontam.has_text_leak(da_s) or decontam.has_text_leak(zh_s):
                     continue
                 seen_pairs.add(nk)
-                a_cands.append({"src": da_s, "target": zh_s})
-                if len(da_s) >= 24:
-                    b_sents.append({"src": da_s, "target": zh_s})
+                all_pairs.append({"src": da_s, "target": zh_s})
 
-    rng.shuffle(a_cands)
-    rng.shuffle(b_sents)
-    a_out = a_cands[:max_a_rows]
-    used_a = {m2.norm_key(x["src"]) for x in a_out}
-    b_out = [x for x in b_sents if m2.norm_key(x["src"]) not in used_a][:max_b_src_rows]
-    return a_out, b_out, lemma_terms
+    rng.shuffle(all_pairs)
+    a_lex_pairs = all_pairs[:a_unique_count]
+    b_ml_lex_pairs = all_pairs[a_unique_count:]
+    return a_lex_pairs, b_ml_lex_pairs, lemma_terms
 
 
 def _load_pure_fleurs_clean_sentences(
@@ -422,23 +406,43 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     for s in zh2da_eval_src_da + val_clean50_da:
         decontam.add_text(s)
 
-    # 2. Prepare Module A, B, C_multiline_clean, D1 inputs
-    a_lex_raw, b_lex_raw, lemma_terms = _extract_lexicon_pools(lexicon_db, decontam, max_a_rows=4300, max_b_src_rows=1400)
+    # 2. Prepare Module A, B, C_multiline_clean, D1 inputs dynamically without hardcoded out-of-bounds slices
+    a_lex_pairs, b_ml_lex_pairs, lemma_terms = _extract_lexicon_pools(lexicon_db, decontam, a_unique_count=2100)
     floor_cands = _generate_floor_variants(rng, decontam, limit=380)
+    lemma_lookup = {d.lower(): (d, z) for d, z in lemma_terms}
 
-    # Group clean FLEURS sentences into coherent 2-4 line multiline blocks (<= 260 chars) for C_multiline_clean & B_multiline
-    fleurs_ml_blocks: List[str] = []
-    i = 0
-    while i + 2 < len(train_fleurs_da):
-        block = "\n".join(train_fleurs_da[i : i + 3])
-        if 40 <= len(block) <= 255 and not decontam.has_text_leak(block):
-            fleurs_ml_blocks.append(block)
-            i += 3
+    # Dynamic 4-quarter partition of train_fleurs_da (~1,530 rows -> ~380 per quarter)
+    q = max(1, len(train_fleurs_da) // 4)
+    d1_fl_zh = train_fleurs_da[:q]
+    d1_fl_en = train_fleurs_da[q : 2 * q]
+    d1_fl_en2da = train_fleurs_da[2 * q : 3 * q]
+    d1_fl_zh2da = train_fleurs_da[3 * q :]
+
+    # Group disjoint b_ml_lex_pairs + train_fleurs_da into 2-4 line blocks (<= 260 chars)
+    b_ml_pairs_da2zh_blocks: List[Tuple[str, str]] = []
+    i_b = 0
+    while i_b + 1 < len(b_ml_lex_pairs) and len(b_ml_pairs_da2zh_blocks) < 420:
+        take = 3 if i_b + 2 < len(b_ml_lex_pairs) else 2
+        da_blk = "\n".join(x["src"] for x in b_ml_lex_pairs[i_b : i_b + take])
+        zh_blk = "\n".join(x["target"] for x in b_ml_lex_pairs[i_b : i_b + take])
+        if 35 <= len(da_blk) <= 255 and not decontam.has_text_leak(da_blk) and not decontam.has_text_leak(zh_blk):
+            b_ml_pairs_da2zh_blocks.append((da_blk, zh_blk))
+            i_b += take
         else:
-            block2 = "\n".join(train_fleurs_da[i : i + 2])
-            if 40 <= len(block2) <= 255 and not decontam.has_text_leak(block2):
-                fleurs_ml_blocks.append(block2)
-            i += 2
+            i_b += 1
+
+    # Also build FLEURS multiline blocks (<= 255 chars) using 2-pass grouping (all disjoint from eval/val)
+    fleurs_ml_blocks: List[str] = []
+    fl_shuf = list(train_fleurs_da)
+    for pass_seed in (101, 202):
+        rng_blk = random.Random(pass_seed)
+        rng_blk.shuffle(fl_shuf)
+        idx_f = 0
+        while idx_f + 1 < len(fl_shuf):
+            blk = "\n".join(fl_shuf[idx_f : idx_f + 2])
+            if 35 <= len(blk) <= 255 and not decontam.has_text_leak(blk):
+                fleurs_ml_blocks.append(blk)
+            idx_f += 2
 
     # Build exonym-hit sentences from core.db (use_in_mt_glossary=1)
     con_core = sqlite3.connect(f"file:{core_db.resolve()}?mode=ro", uri=True)
@@ -453,7 +457,6 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
         "Kommunen har åbnet et nyt borgercenter i {name} i denne uge.",
         "Vejret omkring {name} bliver blæsende med spredte byger i aften.",
         "Besøgende ved {name} bedes benytte den østlige indgang.",
-        "Der er planlagt sporarbejde mellem {name} og den nærmeste station.",
     ]
     exo_synth_cands: List[Tuple[str, List[List[str]]]] = []
     for _, disp, zh in exo_rows:
@@ -463,7 +466,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 exo_synth_cands.append((sent, [[disp, zh]]))
     rng.shuffle(exo_synth_cands)
 
-    # 3. Collect ALL Qwen/Qwen3.8-27B (DA->ZH) and Gemma-4-31B-it (DA->EN) distillation tasks
+    # 3. Collect ALL Qwen/Qwen3.8-27B (DA->ZH) and Gemma-4-31B-it (DA->EN / EN->DA) distillation tasks
     qwen_tasks: List[Dict[str, Any]] = []
     gemma_tasks: List[Dict[str, Any]] = []
 
@@ -492,10 +495,9 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     for r in train_ocr_en:
         gemma_tasks.append({"id": f"tr_ocr_en::{r['sample_id']}", "teacher_prompt": _teacher_prompt(r["noisy_src"], "英语")})
 
-    # Train ASR (75% DA->ZH, 25% DA->EN)
-    n_asr_en = int(len(train_asr_pool) * 0.25)
-    train_asr_en = train_asr_pool[:n_asr_en]
-    train_asr_zh = train_asr_pool[n_asr_en:]
+    # Train ASR (allow both DA->ZH on all + DA->EN on 420 distinct pairs)
+    train_asr_zh = train_asr_pool
+    train_asr_en = train_asr_pool[: min(420, len(train_asr_pool))]
     for r in train_asr_zh:
         qwen_tasks.append({"id": f"tr_asr_zh::{r['sample_id']}", "teacher_prompt": _teacher_prompt(r["noisy_src"], "中文")})
     for r in train_asr_en:
@@ -504,36 +506,60 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     # Train C_multiline_clean: floor + general multiline blocks
     for idx, f in enumerate(floor_cands):
         qwen_tasks.append({"id": f"tr_floor_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(f["src"], "中文", is_floor=True)})
-    ml_blocks_train = fleurs_ml_blocks[:1350]
-    for idx, blk in enumerate(ml_blocks_train[:800]):
+    ml_fl_zh = fleurs_ml_blocks[:450]
+    ml_fl_en = fleurs_ml_blocks[450:850]
+    ml_fl_en2da = fleurs_ml_blocks[850:1050]
+    for idx, blk in enumerate(ml_fl_zh):
         qwen_tasks.append({"id": f"tr_ml_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "中文")})
-    for idx, blk in enumerate(ml_blocks_train[800:1150]):
+    for idx, blk in enumerate(ml_fl_en):
         gemma_tasks.append({"id": f"tr_ml_en::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "英语")})
-    for idx, blk in enumerate(ml_blocks_train[1150:1350]):
-        qwen_tasks.append({"id": f"tr_ml_zh2da::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "中文")})
+    for idx, blk in enumerate(ml_fl_en2da):
+        gemma_tasks.append({"id": f"tr_ml_en2da::{idx:04d}", "teacher_prompt": _teacher_prompt(blk, "英语")})
 
-    # Train D1_clean_flores_multidir (DA->ZH, DA->EN, EN->DA, ZH->DA)
-    d1_pool = train_fleurs_da[:2600]
-    for idx, s in enumerate(d1_pool[:700]):
+    # Train D1_clean_flores_multidir (4 balanced directions + b_ml_lex_pairs DA->EN / EN->DA)
+    for idx, s in enumerate(d1_fl_zh):
         qwen_tasks.append({"id": f"tr_d1_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(s, "中文")})
-    for idx, s in enumerate(d1_pool[700:1400]):
+    for idx, s in enumerate(d1_fl_en):
         gemma_tasks.append({"id": f"tr_d1_en::{idx:04d}", "teacher_prompt": _teacher_prompt(s, "英语")})
-    for idx, s in enumerate(d1_pool[1400:1850]):
+    for idx, s in enumerate(d1_fl_en2da):
         gemma_tasks.append({"id": f"tr_d1_en2da::{idx:04d}", "teacher_prompt": _teacher_prompt(s, "英语")})
-    for idx, s in enumerate(d1_pool[1850:2550]):
+    for idx, s in enumerate(d1_fl_zh2da):
         qwen_tasks.append({"id": f"tr_d1_zh2da::{idx:04d}", "teacher_prompt": _teacher_prompt(s, "中文")})
+    d1_lex_supp = b_ml_lex_pairs[:400]
+    for idx, r in enumerate(d1_lex_supp[:200]):
+        gemma_tasks.append({"id": f"tr_d1_lex_en::{idx:04d}", "teacher_prompt": _teacher_prompt(r["src"], "英语")})
+    for idx, r in enumerate(d1_lex_supp[200:400]):
+        gemma_tasks.append({"id": f"tr_d1_lex_en2da::{idx:04d}", "teacher_prompt": _teacher_prompt(r["src"], "英语")})
 
-    # Train B_glossary_aligned (clean single + multiline + exonyms)
+    # Train B_glossary_aligned (verbatim single + custom-override single + exonyms + multiline)
     for idx, (esrc, egl) in enumerate(exo_synth_cands[:420]):
         qwen_tasks.append({"id": f"tr_exo_zh::{idx:04d}", "teacher_prompt": _teacher_prompt(esrc, "中文", glossary=egl)})
 
-    # Multiline glossary blocks (~520) using curated Danish-Chinese term pairs
-    lemma_lookup = {d.lower(): (d, z) for d, z in lemma_terms}
+    # Single-line lexicon sentences distilled with glossary hints (~400)
+    b_single_distill: List[Tuple[str, List[List[str]]]] = []
+    for r in b_ml_lex_pairs[400:]:
+        toks = p19c.tokenize_lower(r["src"])
+        cands_gl: List[List[str]] = []
+        used_z: Set[str] = set()
+        for t in toks:
+            if t in lemma_lookup:
+                d_o, z_o = lemma_lookup[t]
+                if z_o not in used_z and not any(d_o.lower() in x[0].lower() or x[0].lower() in d_o.lower() for x in cands_gl):
+                    cands_gl.append([d_o, z_o])
+                    used_z.add(z_o)
+                    if len(cands_gl) >= 3:
+                        break
+        if cands_gl and len(b_single_distill) < 400:
+            b_single_distill.append((r["src"], cands_gl))
+    for idx, (ssrc, sgl) in enumerate(b_single_distill):
+        qwen_tasks.append({"id": f"tr_bgl_single::{idx:04d}", "teacher_prompt": _teacher_prompt(ssrc, "中文", glossary=sgl)})
+
+    # Multiline glossary blocks (~560)
     ml_gl_cands: List[Tuple[str, List[List[str]]]] = []
-    for blk in fleurs_ml_blocks[1350:]:
+    for blk in fleurs_ml_blocks[1050:]:
         toks = p19c.tokenize_lower(blk)
         found_gl: List[List[str]] = []
-        used_z: Set[str] = set()
+        used_z = set()
         for t in toks:
             if t in lemma_lookup:
                 d_orig, z_orig = lemma_lookup[t]
@@ -666,9 +692,9 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
             }
 
         try:
-            # Module A
+            # Module A (2,100 DA->ZH + ~1,500 ZH->DA = ~3,600 bilingual rows)
             mod_a: List[Dict[str, Any]] = []
-            for r in a_lex_raw:
+            for idx_a, r in enumerate(a_lex_pairs):
                 rec = _make_record(
                     module="A_lexicon_bilingual", src=r["src"], target=r["target"], target_lang="中文",
                     user_gl=[], source="dk_lexicon_full_p14", gen_model="dk_lexicon_full_p14_curated",
@@ -676,12 +702,20 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 if rec:
                     mod_a.append(rec)
-            retention_log["A_lexicon_bilingual"] = {"raw": len(a_lex_raw), "kept": len(mod_a)}
+                if idx_a < 1500 and len(r["src"]) <= 135 and not r["src"].endswith(":"):
+                    rec_rev = _make_record(
+                        module="A_lexicon_bilingual", src=r["target"], target=r["src"], target_lang="丹麦语",
+                        user_gl=[], source="dk_lexicon_full_p14", gen_model="dk_lexicon_full_p14_curated",
+                        channel="clean", filter_trace="wikt_clean+p19_rule_pass+decontam",
+                    )
+                    if rec_rev:
+                        mod_a.append(rec_rev)
+            retention_log["A_lexicon_bilingual"] = {"raw": len(a_lex_pairs) + 1500, "kept": len(mod_a)}
 
-            # Module B (single + multiline + exonyms)
+            # Module B (single verbatim + single Qwen glossary + exonyms + multiline Qwen glossary)
             mod_b: List[Dict[str, Any]] = []
             b_raw_cnt = 0
-            for r in b_lex_raw:
+            for r in b_ml_lex_pairs:
                 toks = p19c.tokenize_lower(r["src"])
                 cands_gl: List[List[str]] = []
                 used_z: Set[str] = set()
@@ -703,6 +737,17 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 if rec:
                     mod_b.append(rec)
+            for idx, (ssrc, sgl) in enumerate(b_single_distill):
+                b_raw_cnt += 1
+                tgt = qwen_out.get(f"tr_bgl_single::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, ssrc, tgt, "中文"):
+                    rec = _make_record(
+                        module="B_glossary_aligned", src=ssrc, target=tgt, target_lang="中文",
+                        user_gl=sgl, source="dk_lexicon_qwen_gl", gen_model=QWEN_MODEL_ID,
+                        channel="clean", filter_trace="p19_rule_pass+single_gl+decontam",
+                    )
+                    if rec:
+                        mod_b.append(rec)
             for idx, (esrc, egl) in enumerate(exo_synth_cands[:420]):
                 b_raw_cnt += 1
                 tgt = qwen_out.get(f"tr_exo_zh::{idx:04d}", "")
@@ -769,7 +814,25 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_c_ml.append(rec)
-            for idx, blk in enumerate(ml_blocks_train[:800]):
+                    if idx < 80:
+                        rec_rev = _make_record(
+                            module="C_multiline_clean", src=tgt, target=f["src"], target_lang="丹麦语",
+                            user_gl=[], source="p19_euro_floor_curated", gen_model=QWEN_MODEL_ID, channel="clean",
+                            filter_trace="p19_rule_pass+floor_regex+rev_zh2da", has_floor=True,
+                        )
+                        if rec_rev:
+                            mod_c_ml.append(rec_rev)
+            for idx_b, (da_blk, zh_blk) in enumerate(b_ml_pairs_da2zh_blocks):
+                tgt_l = "中文" if idx_b < 240 else "丹麦语"
+                s_txt, t_txt = (da_blk, zh_blk) if tgt_l == "中文" else (zh_blk, da_blk)
+                rec = _make_record(
+                    module="C_multiline_clean", src=s_txt, target=t_txt, target_lang=tgt_l,
+                    user_gl=[], source="dk_lexicon_multiline_blocks", gen_model="dk_lexicon_full_p14_curated",
+                    channel="clean", filter_trace="chunk260+p19_rule_pass+decontam",
+                )
+                if rec:
+                    mod_c_ml.append(rec)
+            for idx, blk in enumerate(ml_fl_zh):
                 tgt = qwen_out.get(f"tr_ml_zh::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, blk, tgt, "中文"):
                     rec = _make_record(
@@ -779,7 +842,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_c_ml.append(rec)
-            for idx, blk in enumerate(ml_blocks_train[800:1150]):
+            for idx, blk in enumerate(ml_fl_en):
                 tgt = gemma_out.get(f"tr_ml_en::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, blk, tgt, "英语"):
                     rec = _make_record(
@@ -789,21 +852,24 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_c_ml.append(rec)
-            for idx, blk in enumerate(ml_blocks_train[1150:1350]):
-                zh_s = qwen_out.get(f"tr_ml_zh2da::{idx:04d}", "")
-                if p18c.p19_rule_pass(_val_rules_basic, blk, zh_s, "中文"):
+            for idx, blk in enumerate(ml_fl_en2da):
+                en_s = gemma_out.get(f"tr_ml_en2da::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, blk, en_s, "英语"):
                     rec = _make_record(
-                        module="C_multiline_clean", src=zh_s, target=blk, target_lang="丹麦语",
-                        user_gl=[], source="google/fleurs/da_dk", gen_model=QWEN_MODEL_ID, channel="clean",
+                        module="C_multiline_clean", src=en_s, target=blk, target_lang="丹麦语",
+                        user_gl=[], source="google/fleurs/da_dk", gen_model=GEMMA_MODEL_ID, channel="clean",
                         filter_trace="chunk260+p19_rule_pass+decontam",
                     )
                     if rec:
                         mod_c_ml.append(rec)
-            retention_log["C_multiline_clean"] = {"raw": len(floor_cands) + len(ml_blocks_train), "kept": len(mod_c_ml)}
+            retention_log["C_multiline_clean"] = {
+                "raw": len(floor_cands) + len(b_ml_pairs_da2zh_blocks) + len(ml_fl_zh) + len(ml_fl_en) + len(ml_fl_en2da),
+                "kept": len(mod_c_ml),
+            }
 
             # Module D1_clean_flores_multidir
             mod_d1: List[Dict[str, Any]] = []
-            for idx, s in enumerate(d1_pool[:700]):
+            for idx, s in enumerate(d1_fl_zh):
                 tgt = qwen_out.get(f"tr_d1_zh::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, s, tgt, "中文"):
                     rec = _make_record(
@@ -813,7 +879,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_d1.append(rec)
-            for idx, s in enumerate(d1_pool[700:1400]):
+            for idx, s in enumerate(d1_fl_en):
                 tgt = gemma_out.get(f"tr_d1_en::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, s, tgt, "英语"):
                     rec = _make_record(
@@ -823,7 +889,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_d1.append(rec)
-            for idx, s in enumerate(d1_pool[1400:1850]):
+            for idx, s in enumerate(d1_fl_en2da):
                 en_s = gemma_out.get(f"tr_d1_en2da::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, s, en_s, "英语"):
                     rec = _make_record(
@@ -833,7 +899,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_d1.append(rec)
-            for idx, s in enumerate(d1_pool[1850:2550]):
+            for idx, s in enumerate(d1_fl_zh2da):
                 zh_s = qwen_out.get(f"tr_d1_zh2da::{idx:04d}", "")
                 if p18c.p19_rule_pass(_val_rules_basic, s, zh_s, "中文"):
                     rec = _make_record(
@@ -843,7 +909,30 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_d1.append(rec)
-            retention_log["D1_clean_flores_multidir"] = {"raw": len(d1_pool), "kept": len(mod_d1)}
+            for idx, r in enumerate(d1_lex_supp[:200]):
+                tgt = gemma_out.get(f"tr_d1_lex_en::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, r["src"], tgt, "英语"):
+                    rec = _make_record(
+                        module="D1_clean_flores_multidir", src=r["src"], target=tgt, target_lang="英语",
+                        user_gl=[], source="dk_lexicon_clean_en", gen_model=GEMMA_MODEL_ID, channel="clean",
+                        filter_trace="p19_rule_pass+decontam",
+                    )
+                    if rec:
+                        mod_d1.append(rec)
+            for idx, r in enumerate(d1_lex_supp[200:400]):
+                en_s = gemma_out.get(f"tr_d1_lex_en2da::{idx:04d}", "")
+                if p18c.p19_rule_pass(_val_rules_basic, r["src"], en_s, "英语"):
+                    rec = _make_record(
+                        module="D1_clean_flores_multidir", src=en_s, target=r["src"], target_lang="丹麦语",
+                        user_gl=[], source="dk_lexicon_clean_en2da", gen_model=GEMMA_MODEL_ID, channel="clean",
+                        filter_trace="p19_rule_pass+decontam",
+                    )
+                    if rec:
+                        mod_d1.append(rec)
+            retention_log["D1_clean_flores_multidir"] = {
+                "raw": len(train_fleurs_da) + len(d1_lex_supp),
+                "kept": len(mod_d1),
+            }
 
             # Module D2_real_asr_onpolicy
             mod_d2: List[Dict[str, Any]] = []
@@ -869,7 +958,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     if rec:
                         mod_d2.append(rec)
-            retention_log["D2_real_asr_onpolicy"] = {"raw": len(train_asr_pool), "kept": len(mod_d2)}
+            retention_log["D2_real_asr_onpolicy"] = {"raw": len(train_asr_zh) + len(train_asr_en), "kept": len(mod_d2)}
         finally:
             lex_conn.close()
 
@@ -884,10 +973,10 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     def _filter_tok_1024(rows: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         kept: List[Dict[str, Any]] = []
         dropped = 0
-        seen_src: Set[str] = set()
+        seen_src_lang: Set[Tuple[str, str]] = set()
         for r in rows:
-            nk = m2.norm_key(r["src"])
-            if nk in seen_src:
+            nk = (m2.norm_key(r["src"]), str(r["target_lang"]))
+            if nk in seen_src_lang:
                 dropped += 1
                 continue
             p_ids = [HY_BOS_ID, HY_USER_ID] + tokenizer.encode(r["prompt"], add_special_tokens=False) + [HY_ASSISTANT_ID]
@@ -895,7 +984,7 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
             if len(p_ids) + len(t_ids) > 1024 or len(t_ids) < 2:
                 dropped += 1
                 continue
-            seen_src.add(nk)
+            seen_src_lang.add(nk)
             r["seq_len_tokens"] = len(p_ids) + len(t_ids)
             kept.append(r)
         return kept, dropped
