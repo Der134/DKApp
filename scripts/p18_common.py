@@ -697,12 +697,34 @@ def should_run_gemma_given_qwen(
     return True, "ok"
 
 
-def assign_target_langs_120zh_30en(sample_ids: Sequence[str], seed: int = BOOTSTRAP_SEED) -> Dict[str, str]:
-    """Deterministically assign 120 `中文` and 30 `英语` targets across 150 sample IDs."""
-    if len(sample_ids) != 150:
-        raise ValueError(f"Expected 150 sample_ids for 120/30 split, got {len(sample_ids)}")
+def strip_to_alnum_for_cer(text: str) -> str:
+    """Keep Unicode letters/digits only (drops arrows, pipes, punctuation, underscores); join word chunks by single spaces."""
+    return " ".join(re.findall(r"[^\W_]+", str(text or ""), flags=re.UNICODE))
+
+
+def alnum_normalized_cer(a: str, b: str, cer_fn: Callable[[str, str], float]) -> float:
+    """CER on symbol-stripped texts; returns 1.0 if either side is empty after stripping."""
+    sa, sb = strip_to_alnum_for_cer(a), strip_to_alnum_for_cer(b)
+    if not sa or not sb:
+        return 1.0
+    return float(cer_fn(sa, sb))
+
+
+def assign_target_langs_120zh_30en(
+    sample_ids: Sequence[str],
+    seed: int = BOOTSTRAP_SEED,
+    *,
+    min_count: int = 90,
+    en_ratio: float = 0.20,
+) -> Dict[str, str]:
+    """Deterministically assign `中文`/`英语` targets (n_en = round(n*en_ratio); n=150 -> exactly 120/30)."""
+    n = len(sample_ids)
+    if n < int(min_count):
+        raise ValueError(f"Expected at least {min_count} sample_ids for zh/en split, got {n}")
+    n_en = int(round(n * float(en_ratio)))
+    n_zh = n - n_en
     ordered = sorted(str(s) for s in sample_ids)
-    langs = ["中文"] * 120 + ["英语"] * 30
+    langs = ["中文"] * n_zh + ["英语"] * n_en
     rng = random.Random(seed)
     rng.shuffle(langs)
     return dict(zip(ordered, langs))

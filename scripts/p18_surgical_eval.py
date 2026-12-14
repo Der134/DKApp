@@ -595,6 +595,9 @@ RESTORE_DOWNLOAD_WORKERS = 8
 OFF_DOWNLOAD_WORKERS = 8
 OFF_DOWNLOAD_BATCH = 16
 OFF_CHECKPOINT_EVERY = 50
+ADJUDICATION_BAND_MAX_CER = 0.15
+ADJUDICATION_BAND_NAME = "human_gate1_adjudicate_008_015.json"
+ADJUDICATION_DECISIONS_NAME = "gate1_adjudication_decisions.json"
 VISION_PARALLEL_CHUNK = 24
 
 
@@ -1219,6 +1222,9 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         it["local_path"] = str(imgs_dir / it["rel_path"])
     max_dk_chars = int(getattr(args, "max_dk_chars", 240))
     vllm_workers = int(getattr(args, "vllm_workers", 1) or 1)
+    cer_mode = str(getattr(args, "cer_mode", "raw") or "raw")
+    export_band = bool(getattr(args, "export_adjudication_band", False))
+    band_pending: List[Tuple[Dict[str, Any], str, str, float, float]] = []
 
     restore_failed_ids: Set[str] = set()
     rep_path = work_dir / RESTORE_REPORT_NAME
@@ -1395,9 +1401,17 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
             _reject_filter(it, "empty_or_loop")
             continue
         cer_eval_cnt += 1
-        cer_qg = p16.normalized_cer(q_txt, g_txt, collapse_ws=True)
+        raw_cer_qg = p16.normalized_cer(q_txt, g_txt, collapse_ws=True)
+        if cer_mode == "alnum":
+            cer_qg = p18c.alnum_normalized_cer(
+                q_txt, g_txt, lambda a, b: p16.normalized_cer(a, b, collapse_ws=True)
+            )
+        else:
+            cer_qg = raw_cer_qg
         if cer_qg > 0.08:
-            _reject_filter(it, "cer_gt_0.08", cer_qg=round(cer_qg, 5))
+            _reject_filter(it, "cer_gt_0.08", cer_qg=round(cer_qg, 5), raw_cer_qg=round(raw_cer_qg, 5))
+            if export_band and cer_qg <= ADJUDICATION_BAND_MAX_CER:
+                band_pending.append((it, q_txt, g_txt, cer_qg, raw_cer_qg))
             continue
         cer_pass_cnt += 1
         chosen = g_txt if len(g_txt) >= len(q_txt) else q_txt
@@ -1427,7 +1441,10 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
             **it,
             "clean_src": dk_txt,
             "teacher_cer_qg": round(cer_qg, 5),
+            "raw_cer_qg": round(raw_cer_qg, 5),
+            "cer_mode": cer_mode,
             "danish_lex_ratio": da_chk["ratio"],
+            "gt_source": "dual_teacher_consensus",
         }
         if it["source"] == "wikimedia_da":
             wiki_keep.append(rec)
@@ -1435,9 +1452,46 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
             off_keep.append(rec)
 
     selected_wiki = wiki_keep[:50]
-    need_off = 150 - len(selected_wiki)
+    need_off = max(0, 150 - len(selected_wiki))
     selected_off = off_keep[:need_off]
     selected = selected_wiki + selected_off
+    min_selected = int(getattr(args, "min_selected", 150))
+
+    # Adjudication band (0.08 < cer <= 0.15): export for human review; dedup against ALL consensus texts.
+    band_items: List[Dict[str, Any]] = []
+    band_texts: List[str] = []
+    band_skip: Dict[str, int] = {}
+    for it, q_txt, g_txt, cer_v, raw_v in band_pending:
+        q_dk = p18c.extract_dk_section_text(q_txt)
+        g_dk = p18c.extract_dk_section_text(g_txt)
+        q_lex = p18c.is_danish_text_by_lexicon(q_dk, da_vocab) if q_dk else {"ok": False, "ratio": 0.0}
+        g_lex = p18c.is_danish_text_by_lexicon(g_dk, da_vocab) if g_dk else {"ok": False, "ratio": 0.0}
+        eligible = [t for t, lx in ((q_dk, q_lex), (g_dk, g_lex)) if t and 40 <= len(t) <= max_dk_chars and lx["ok"]]
+        if not eligible:
+            band_skip["no_side_passes_len_lex"] = band_skip.get("no_side_passes_len_lex", 0) + 1
+            continue
+        if any(p18c.char_5gram_jaccard(t, st) > 0.5 for t in eligible for st in seen_texts + band_texts):
+            band_skip["dup_5gram"] = band_skip.get("dup_5gram", 0) + 1
+            continue
+        band_texts.extend(eligible)
+        band_items.append({
+            "sample_id": it["sample_id"],
+            "source": it["source"],
+            "url": it.get("url"),
+            "local_path": it.get("local_path"),
+            "rel_path": it.get("rel_path"),
+            "alnum_cer_qg": round(float(cer_v), 5) if cer_mode == "alnum" else round(
+                p18c.alnum_normalized_cer(q_txt, g_txt, lambda a, b: p16.normalized_cer(a, b, collapse_ws=True)), 5),
+            "raw_cer_qg": round(float(raw_v), 5),
+            "qwen_dk_text": q_dk,
+            "gemma_dk_text": g_dk,
+            "qwen_lex": q_lex.get("ratio"),
+            "gemma_lex": g_lex.get("ratio"),
+        })
+    if export_band:
+        _atomic_write_json(save_dir / ADJUDICATION_BAND_NAME, band_items)
+        _log(f"[VISION ADJUDICATION] Exported {len(band_items)} band items (0.08<cer<={ADJUDICATION_BAND_MAX_CER}) "
+             f"-> {ADJUDICATION_BAND_NAME} (skipped={band_skip})")
 
     filter_audit = {
         "total_candidates": len(candidates),
@@ -1446,6 +1500,16 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
         "consensus_pass_rate": round(cer_pass_cnt / float(max(1, cer_eval_cnt)), 4),
         "da_vocab_size": len(da_vocab),
         "max_dk_chars": max_dk_chars,
+        "cer_mode": cer_mode,
+        "min_selected": min_selected,
+        "adjudication_band_exported": {
+            "enabled": export_band,
+            "band": [0.08, ADJUDICATION_BAND_MAX_CER],
+            "band_candidates": len(band_pending),
+            "exported": len(band_items),
+            "by_source": dict(Counter(b["source"] for b in band_items)),
+            "skipped": band_skip,
+        },
         "restore_failed_excluded": {"count": len(excluded_ids), "restore_failed": sorted(restore_failed_ids), "image_missing": sorted(missing_img_ids - restore_failed_ids)},
         "gemma_pruned_by_qwen_hard_fail": {
             "enabled": bool(getattr(args, "gemma_prefilter_by_qwen", False)),
@@ -1463,20 +1527,26 @@ def run_phase3_vision_gt(args: argparse.Namespace, p16: Any, staged: Mapping[str
     _atomic_write_json(audit_local, filter_audit)
     _atomic_copy_to_drive(audit_local, save_dir / "p18_vision_filter_audit.json")
 
-    if len(selected) < 150:
+    if len(selected) < min_selected:
         raise RuntimeError(
-            f"Only {len(selected)} Danish consensus (CER<=0.08, DK lex>={p18c.DANISH_LEXICON_RATIO_MIN}, 40..{max_dk_chars} chars) "
-            f"fresh images available (<150)! wiki={len(selected_wiki)}, off={len(selected_off)}, reasons={filter_reasons}"
+            f"Only {len(selected)} Danish consensus (CER<=0.08 [{cer_mode}], DK lex>={p18c.DANISH_LEXICON_RATIO_MIN}, 40..{max_dk_chars} chars) "
+            f"fresh images available (<{min_selected})! wiki={len(selected_wiki)}, off={len(selected_off)}, reasons={filter_reasons}"
         )
 
     rng = random.Random(p18c.BOOTSTRAP_SEED)
-    review_10 = rng.sample(selected, 10)
+    review_10 = rng.sample(selected, min(10, len(selected)))
     out_obj = {
         "consensus_pass_rate": filter_audit["consensus_pass_rate"],
         "actual_counts": {"wikimedia_da": len(selected_wiki), "openfoodfacts_da": len(selected_off)},
+        "n_selected": len(selected),
+        "cer_mode": cer_mode,
+        "max_dk_chars": max_dk_chars,
+        "adjudication_band_exported": len(band_items),
+        "adjudication_merged": False,
         "records": selected,
     }
     _atomic_write_json(out_raw150, out_obj)
+    _atomic_copy_to_drive(out_raw150, save_dir / out_raw150.name)
     _atomic_write_json(
         gate1_path,
         [
@@ -1604,15 +1674,116 @@ class _CalibratedMtmdRunnerCompat:
         return self.p16.clean_vlm_ocr_text(s)
 
 
+def _merge_adjudication_decisions(
+    args: argparse.Namespace, pending_obj: Dict[str, Any], pending_path: Path, da_vocab: Set[str]
+) -> Dict[str, Any]:
+    """Merge Gate #1 human adjudication decisions (0.08<cer<=0.15 band + gt_override) into pending records once."""
+    save_dir = Path(args.save_dir)
+    if pending_obj.get("adjudication_merged"):
+        return pending_obj
+    dec_path = Path(args.adjudication_decisions) if getattr(args, "adjudication_decisions", "") else save_dir / ADJUDICATION_DECISIONS_NAME
+    if not dec_path.is_file():
+        _log(f"[ADJUDICATION] No decisions file ({dec_path}); keeping {len(pending_obj['records'])} consensus records")
+        return pending_obj
+    raw = json.loads(dec_path.read_text(encoding="utf-8"))
+    decisions = raw.get("decisions", []) if isinstance(raw, dict) else list(raw)
+    band_path = save_dir / ADJUDICATION_BAND_NAME
+    band = {b["sample_id"]: b for b in (json.loads(band_path.read_text(encoding="utf-8")) if band_path.is_file() else [])}
+    manifest = _ensure_local_candidates_manifest(args)
+    cand_by_id = {c["sample_id"]: c for c in json.loads(manifest.read_text(encoding="utf-8"))["candidates"]} if manifest else {}
+    imgs_dir = Path(args.work_dir) / IMGS_DIR_NAME
+    max_dk_chars = int(getattr(args, "max_dk_chars", 240))
+    records: List[Dict[str, Any]] = list(pending_obj["records"])
+    by_id = {r["sample_id"]: r for r in records}
+    summary: Dict[str, Any] = {"decisions_file": str(dec_path), "accepted": 0, "dropped": 0, "rejected": {}, "gt_overrides": 0}
+
+    def _rej(reason: str) -> None:
+        summary["rejected"][reason] = summary["rejected"].get(reason, 0) + 1
+
+    for d in decisions:
+        sid = str(d.get("sample_id") or "")
+        if sid in by_id and d.get("gt_override") is not None:
+            r = by_id[sid]
+            r.setdefault("clean_src_before_override", r["clean_src"])
+            r["clean_src"] = str(d["gt_override"]).strip()
+            r["gt_override_applied"] = True
+            summary["gt_overrides"] += 1
+            continue
+        action = str(d.get("action") or "").strip()
+        if action == "drop":
+            summary["dropped"] += 1
+            continue
+        if sid not in band:
+            _rej("not_in_band_export")
+            continue
+        b = band[sid]
+        if action == "use_qwen":
+            text = str(b.get("qwen_dk_text") or "")
+        elif action == "use_gemma":
+            text = str(b.get("gemma_dk_text") or "")
+        elif action == "custom":
+            text = str(d.get("text") or d.get("custom_text") or "")
+        else:
+            _rej(f"unknown_action:{action}")
+            continue
+        text = text.strip()
+        if len(records) >= 150:
+            _rej("cap_150")
+            continue
+        if not (40 <= len(text) <= max_dk_chars):
+            _rej("len_out_of_range")
+            continue
+        chk = p18c.is_danish_text_by_lexicon(text, da_vocab)
+        if not chk["ok"]:
+            _rej("non_danish_lexicon_ratio")
+            continue
+        if any(p18c.char_5gram_jaccard(text, r["clean_src"]) > 0.5 for r in records):
+            _rej("dup_5gram")
+            continue
+        cand = dict(cand_by_id.get(sid) or {k: b.get(k) for k in ("sample_id", "source", "url", "local_path", "rel_path")})
+        if cand.get("rel_path"):
+            cand["local_path"] = str(imgs_dir / cand["rel_path"])
+        rec = {
+            **cand,
+            "clean_src": text,
+            "teacher_cer_qg": b.get("alnum_cer_qg"),
+            "raw_cer_qg": b.get("raw_cer_qg"),
+            "danish_lex_ratio": chk["ratio"],
+            "gt_source": "human_adjudicated_008_015",
+            "adjudication_action": action,
+        }
+        records.append(rec)
+        by_id[sid] = rec
+        summary["accepted"] += 1
+    pending_obj["records"] = records
+    pending_obj["adjudication_merged"] = True
+    pending_obj["adjudication_summary"] = summary
+    pending_obj["n_selected"] = len(records)
+    pending_obj["actual_counts"] = dict(Counter(r["source"] for r in records))
+    _atomic_write_json(pending_path, pending_obj)
+    _atomic_copy_to_drive(pending_path, save_dir / pending_path.name)
+    _log(f"[ADJUDICATION] Merged decisions: {summary}; records now {len(records)}")
+    return pending_obj
+
+
 def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any, staged: Mapping[str, Path]) -> None:
     import tarfile
 
     work_dir = Path(args.work_dir)
     nvme = work_dir / "staged_inputs"
     save_dir = Path(args.save_dir)
-    pending_obj = json.loads((work_dir / "p16_wild_real_150_gt_pending.json").read_text(encoding="utf-8"))
+    pending_path = work_dir / "p16_wild_real_150_gt_pending.json"
+    if not pending_path.is_file() and (save_dir / pending_path.name).is_file():
+        shutil.copy2(save_dir / pending_path.name, pending_path)
+        _log(f"[PHASE3 FREEZE] Restored {pending_path.name} from Drive")
+    pending_obj = json.loads(pending_path.read_text(encoding="utf-8"))
+    pending_obj = _merge_adjudication_decisions(args, pending_obj, pending_path, p18c.load_danish_vocab_from_db(staged["lex_db"]))
     records = list(pending_obj["records"])
-    assert len(records) == 150
+    imgs_dir = work_dir / IMGS_DIR_NAME
+    for r in records:
+        if r.get("rel_path"):
+            r["local_path"] = str(imgs_dir / r["rel_path"])
+    assert int(getattr(args, "min_selected", 150)) <= len(records) <= 150, f"unexpected record count {len(records)}"
 
     # 1) Freeze raw photos into tar
     local_tar = work_dir / "p16_wild_real_150.tar"
@@ -1726,7 +1897,7 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
     if refs_ckpt_p.is_file():
         for row in _load_jsonl(refs_ckpt_p):
             refs_by_id[str(row["sample_id"])] = row
-        _log(f"[GEMINI RESUME] Loaded {len(refs_by_id)}/150 cached refs from {refs_ckpt_p.name}")
+        _log(f"[GEMINI RESUME] Loaded {len(refs_by_id)}/{len(records)} cached refs from {refs_ckpt_p.name}")
 
     tlang_map = p18c.assign_target_langs_120zh_30en([r["sample_id"] for r in records], seed=p18c.BOOTSTRAP_SEED)
     refs_raw: List[Dict[str, Any]] = []
@@ -1812,7 +1983,7 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
     _atomic_write_json(work_dir / "p16_wild_real_150_pending_lock.json", {
         "ocr_empty_count": ocr_empty,
         "mean_ocr_cer": round(float(np.mean(cers)), 5),
-        "noisy_ne_clean_pct": round(100.0 * sum(1 for r in records if r["noisy_src"] != r["clean_src"]) / 150.0, 2),
+        "noisy_ne_clean_pct": round(100.0 * sum(1 for r in records if r["noisy_src"] != r["clean_src"]) / float(len(records)), 2),
         "consensus_pass_rate": pending_obj["consensus_pass_rate"],
         "actual_counts": pending_obj["actual_counts"],
         "pinned_gemini_model": pinned_model,
@@ -1843,17 +2014,29 @@ def run_phase3_lock_dataset(args: argparse.Namespace) -> None:
             if r["sample_id"] in fixes:
                 r["gold_translation"] = str(fixes[r["sample_id"]]).strip()
 
-    assert len(records) == 150
+    assert int(getattr(args, "min_selected", 150)) <= len(records) <= 150, f"unexpected record count {len(records)}"
     assert all(str(r.get("clean_src") or "").strip() for r in records)
     assert all(str(r.get("gold_translation") or "").strip() for r in records)
 
+    n_rec = len(records)
     local_150 = work_dir / "p16_wild_real_150.jsonl"
     local_dev17 = work_dir / "p16_wild_dev_17.jsonl"
     _atomic_write_jsonl(local_150, records)
     _atomic_write_jsonl(local_dev17, pending["dev_17"])
     _atomic_copy_to_drive(local_150, save_dir / "p16_wild_real_150.jsonl")
+    _atomic_copy_to_drive(local_150, save_dir / f"p16_wild_real_n{n_rec}.jsonl")
     _atomic_copy_to_drive(local_dev17, save_dir / "p16_wild_dev_17.jsonl")
-    _log(f"[PHASE3 LOCKED] p16_wild_real_150.jsonl (n=150, mean_ocr_cer={pending['mean_ocr_cer']}, ocr_empty={pending['ocr_empty_count']})")
+    count_summary = {
+        "n_records": n_rec,
+        "by_source": dict(Counter(str(r.get("source")) for r in records)),
+        "by_gt_source": dict(Counter(str(r.get("gt_source") or "dual_teacher_consensus") for r in records)),
+        "canonical_file": "p16_wild_real_150.jsonl",
+        "n_named_file": f"p16_wild_real_n{n_rec}.jsonl",
+    }
+    _atomic_write_json(work_dir / "p16_wild_real_count_summary.json", count_summary)
+    _atomic_copy_to_drive(work_dir / "p16_wild_real_count_summary.json", save_dir / "p16_wild_real_count_summary.json")
+    _log(f"[PHASE3 LOCKED] p16_wild_real_150.jsonl (n={n_rec}, {count_summary['by_gt_source']}, "
+         f"mean_ocr_cer={pending['mean_ocr_cer']}, ocr_empty={pending['ocr_empty_count']})")
 
 
 # ---------------------------------------------------------------------------
@@ -2743,6 +2926,11 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     _atomic_write_json(work_dir / "p18_phase4b_report.json", out_4b)
     _atomic_copy_to_drive(work_dir / "p18_phase4b_report.json", save_dir / "p18_phase4b_report.json")
 
+    _p16w_path = save_dir / "p16_wild_real_150.jsonl"
+    _p16w_rows = _load_jsonl(_p16w_path) if _p16w_path.is_file() else []
+    actual_n = len(_p16w_rows)
+    human_adjudicated_n = sum(1 for r in _p16w_rows if r.get("gt_source") == "human_adjudicated_008_015")
+    mde_inflation = math.sqrt(150.0 / float(max(1, actual_n)))
     md_lines = [
         "# DKApp P18 Phase 1-4 Evaluation & GGUF Signoff Report",
         "",
@@ -2751,7 +2939,14 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
         f"- **PROMOTE_IQ4 (`IQ4_XS`):** `{promo['PROMOTE_IQ4']}`",
         f"- **Q8_0 vs BF16 Holdout-160 NOLEAK_BLIND |ΔchrF++|:** `{q8_bf16_diff:.4f}` (<= 0.30)",
         f"- **Baseline Leak Caveat:** {p18c.P8_LEAK_ANNOTATION}",
-        "- **Distribution Caveat:** `p16_wild_real_150` measures translation quality on clear real-world photos passing dual-teacher consensus (`CER <= 0.08`); absolute `chrF++` reflects independent Gemini reference style while paired Bootstrap deltas isolate model differences.",
+        (
+            f"- **Distribution Caveat:** `p16_wild_real_150` (canonical file name) actually contains `n={actual_n}` real-world photos "
+            f"(`{actual_n - human_adjudicated_n}` dual-teacher consensus with `CER <= 0.08`, `{human_adjudicated_n}` human-adjudicated "
+            f"from the `0.08 < CER <= 0.15` band). The 95% paired-Bootstrap MDE scales ~`1/sqrt(n)`, i.e. about `x{mde_inflation:.2f}` "
+            "of the n=150 design. Selection bias: only clear, short (40..max_dk_chars) Danish texts that pass lexicon/dedup filters are "
+            "included, so results under-represent hard/blurred signage. Absolute `chrF++` reflects independent Gemini reference style "
+            "while paired Bootstrap deltas isolate model differences."
+        ),
         f"- **Future Training Recommendation:** {out_4b['future_recommendation']}",
         "",
         "## Tier -> Deployed Version Mapping",
@@ -2814,6 +3009,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--gemma-prefilter-by-qwen", action="store_true")
     ap.add_argument("--vllm-workers", type=int, default=8)
     ap.add_argument("--off-max-idle-rgs", type=int, default=250)
+    ap.add_argument("--min-selected", type=int, default=90)
+    ap.add_argument("--cer-mode", choices=("raw", "alnum"), default="alnum")
+    ap.add_argument("--export-adjudication-band", action="store_true")
+    ap.add_argument("--adjudication-decisions", default="")
     return ap.parse_args(argv)
 
 

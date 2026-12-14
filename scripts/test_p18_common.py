@@ -844,5 +844,48 @@ class P18OffIdleAndFetchTests(unittest.TestCase):
                     sys.modules[k] = v
 
 
+class P18DynamicCountAndAlnumTests(unittest.TestCase):
+    def test_strip_to_alnum_for_cer(self) -> None:
+        self.assertEqual(p18.strip_to_alnum_for_cer("Se efter tog | ← → | TRENO_IN!"), "Se efter tog TRENO IN")
+        self.assertEqual(p18.strip_to_alnum_for_cer("Grød, æble & ØKO: 120 g."), "Grød æble ØKO 120 g")
+        self.assertEqual(p18.strip_to_alnum_for_cer("Süß ß ä ö ü Å"), "Süß ß ä ö ü Å")
+        self.assertEqual(p18.strip_to_alnum_for_cer("  ← | → ...  "), "")
+        self.assertEqual(p18.strip_to_alnum_for_cer(None), "")  # type: ignore[arg-type]
+
+    def test_alnum_normalized_cer(self) -> None:
+        calls = []
+
+        def fake_cer(a: str, b: str) -> float:
+            calls.append((a, b))
+            return 0.0 if a == b else 0.5
+
+        self.assertEqual(p18.alnum_normalized_cer("Se efter tog | ← →", "Se efter tog", fake_cer), 0.0)
+        self.assertEqual(calls[-1], ("Se efter tog", "Se efter tog"))
+        self.assertEqual(p18.alnum_normalized_cer("", "abc", fake_cer), 1.0)
+        self.assertEqual(p18.alnum_normalized_cer("← →", "abc", fake_cer), 1.0)
+        self.assertEqual(p18.alnum_normalized_cer("abc", "abd", fake_cer), 0.5)
+
+    def test_assign_target_langs_dynamic_counts(self) -> None:
+        sids150 = [f"s_{i:03d}" for i in range(150)]
+        d150 = p18.assign_target_langs_120zh_30en(sids150, seed=20261218)
+        self.assertEqual(sum(1 for v in d150.values() if v == "中文"), 120)
+        self.assertEqual(sum(1 for v in d150.values() if v == "英语"), 30)
+        # identical to the legacy fixed 120/30 shuffle
+        import random as _r
+
+        legacy = ["中文"] * 120 + ["英语"] * 30
+        _r.Random(20261218).shuffle(legacy)
+        self.assertEqual(d150, dict(zip(sorted(sids150), legacy)))
+        sids112 = [f"s_{i:03d}" for i in range(112)]
+        d112 = p18.assign_target_langs_120zh_30en(sids112, seed=20261218)
+        self.assertEqual(len(d112), 112)
+        self.assertEqual(sum(1 for v in d112.values() if v == "英语"), 22)  # round(112*0.2)=22
+        self.assertEqual(sum(1 for v in d112.values() if v == "中文"), 90)
+        self.assertEqual(d112, p18.assign_target_langs_120zh_30en(list(reversed(sids112)), seed=20261218))
+        with self.assertRaises(ValueError):
+            p18.assign_target_langs_120zh_30en([f"s_{i}" for i in range(89)])
+        self.assertEqual(len(p18.assign_target_langs_120zh_30en([f"s_{i}" for i in range(90)])), 90)
+
+
 if __name__ == "__main__":
     unittest.main()
