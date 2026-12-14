@@ -1664,16 +1664,16 @@ class _CalibratedMtmdRunnerCompat:
         self.p16 = p16
         self.mtmd_cli_bin = mtmd_cli_bin
         os.makedirs(cfg_dir, exist_ok=True)
-        self.jinja_path = os.path.join(cfg_dir, "xiaomi_non_thinking.jinja")
-        Path(self.jinja_path).write_text(
+        self.jinja_template = (
             "{%- if messages %}{%- for message in messages %}{{- '<|im_start|>' + message['role'] + '\\n' }}"
             "{%- if message['content'] is string %}{{- message['content'] }}{%- elif message['content'] is iterable %}"
             "{%- for item in message['content'] %}{%- if item['type'] == 'image' or item['type'] == 'image_url' or 'image' in item %}"
             "{{- '<|vision_start|><|image_pad|><|vision_end|>' }}{%- elif item['type'] == 'text' %}{{- item['text'] }}{%- endif %}{%- endfor %}"
             "{%- endif %}{{- '<|im_end|>\\n' }}{%- endfor %}{%- endif %}"
-            "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n",
-            encoding="utf-8",
+            "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n"
         )
+        self.jinja_path = os.path.join(cfg_dir, "xiaomi_non_thinking.jinja")
+        Path(self.jinja_path).write_text(self.jinja_template, encoding="utf-8")
 
     def run_once(self, model_gguf: str, mmproj_gguf: str, image_path: str, *, max_predict_tokens: int, temp_dir: str) -> str:
         os.makedirs(temp_dir, exist_ok=True)
@@ -1687,7 +1687,7 @@ class _CalibratedMtmdRunnerCompat:
             "-p", prompt, "-c", str(self.p16.DEFAULT_N_CTX), "-n", str(int(max_predict_tokens)),
             "-t", "8", "-ngl", "99", "--temp", "0.0", "--repeat-penalty", "1.0",
             "--image-max-tokens", str(self.p16.DEFAULT_IMAGE_MAX_TOKENS),
-            "--jinja", "--chat-template-file", self.jinja_path, "--reasoning-budget", "0",
+            "--jinja", "--chat-template", self.jinja_template,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:

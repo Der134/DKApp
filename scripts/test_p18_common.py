@@ -1226,6 +1226,44 @@ class P18Commit9FixesTests(unittest.TestCase):
             self.assertEqual(len(dl_calls), 1)
             self.assertEqual(dl_calls[0][0], ev.STUDENT_REPO)
 
+    def test_calibrated_mtmd_runner_uses_inline_chat_template(self) -> None:
+        import types
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        class _FakeImg:
+            width = 280
+            height = 280
+
+            def save(self, path: str, format: str = "PNG") -> None:
+                Path(path).write_bytes(b"png")
+
+        fake_p16 = types.SimpleNamespace(
+            DEFAULT_FULL_MAX_EDGE=1008,
+            PATCH_ALIGN=28,
+            XIAOMI_OCR_USER_PROMPT="Transcribe text.",
+            DEFAULT_N_CTX=4096,
+            DEFAULT_IMAGE_MAX_TOKENS=1024,
+            resize_for_xiaomi_ocr=lambda *_a, **_kw: _FakeImg(),
+            clean_vlm_ocr_text=lambda s: s.strip(),
+        )
+        seen_cmds: List[List[str]] = []
+
+        def _fake_run(cmd: List[str], **_kw: Any) -> Any:
+            seen_cmds.append(list(cmd))
+            return mock.MagicMock(returncode=0, stdout="DANSK TEKST\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            runner = ev._CalibratedMtmdRunnerCompat(fake_p16, "/bin/llama-mtmd-cli", td)
+            with mock.patch("subprocess.run", side_effect=_fake_run):
+                out = runner.run_once("m.gguf", "mm.gguf", str(Path(td) / "a.jpg"), max_predict_tokens=256, temp_dir=td)
+            self.assertEqual(out, "DANSK TEKST")
+            cmd = seen_cmds[0]
+            self.assertIn("--jinja", cmd)
+            self.assertIn("--chat-template", cmd)
+            self.assertNotIn("--chat-template-file", cmd)
+            self.assertNotIn("--reasoning-budget", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
