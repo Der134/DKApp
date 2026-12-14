@@ -1581,11 +1581,18 @@ def _call_gemini_live_select_model(api_key: str) -> str:
 
 def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retries: int = 3) -> Tuple[str, str, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+    gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 2048}
+    low_model = str(model_id or "").lower()
+    if "2.5-pro" in low_model:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 128}
+    elif "2.5-flash" in low_model:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
+        "generationConfig": gen_cfg,
     }).encode("utf-8")
 
+    non_retryable_reasons = {"MAX_TOKENS", "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}
     last_exc: Optional[Exception] = None
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(
@@ -1594,10 +1601,27 @@ def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retr
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             model_ver = str(raw.get("modelVersion") or model_id)
-            text = raw["candidates"][0]["content"]["parts"][0]["text"].strip()
+            cands = raw.get("candidates") or []
+            if not cands:
+                raise ValueError(f"Gemini API returned no candidates (model={model_ver}): {str(raw)[:400]}")
+            cand = cands[0]
+            finish_reason = str(cand.get("finishReason") or "")
+            if finish_reason != "STOP":
+                msg = f"Gemini API non-STOP finishReason={finish_reason!r} (model={model_ver}): {str(raw)[:400]}"
+                if finish_reason in non_retryable_reasons:
+                    raise RuntimeError(msg)
+                raise ValueError(msg)
+            parts = cand.get("content", {}).get("parts", []) or []
+            text = "".join(
+                str(p.get("text") or "") for p in parts if isinstance(p, Mapping) and not p.get("thought")
+            ).strip()
+            if not text:
+                raise ValueError(
+                    f"Gemini API returned empty non-thought text (model={model_ver}): {str(raw)[:400]}"
+                )
             return text, model_ver, json.dumps(raw, ensure_ascii=False)
         except urllib.error.HTTPError as exc:
             err_body = ""
@@ -1610,9 +1634,9 @@ def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retr
             if exc.code not in (429, 500, 503) or attempt >= max_retries:
                 raise RuntimeError(f"Gemini API HTTP {exc.code} after {attempt} retries: {err_body}") from exc
             last_exc = exc
-        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, ValueError) as exc:
             if attempt >= max_retries:
-                raise RuntimeError(f"Gemini API transport failure after {attempt} retries: {exc}") from exc
+                raise RuntimeError(f"Gemini API failure after {attempt} retries: {exc}") from exc
             last_exc = exc
         time.sleep(2.0 * (2 ** attempt) + random.uniform(0.2, 0.8))
     raise RuntimeError(f"Gemini API failed: {last_exc}")
@@ -1677,7 +1701,7 @@ class _CalibratedMtmdRunnerCompat:
 def _merge_adjudication_decisions(
     args: argparse.Namespace, pending_obj: Dict[str, Any], pending_path: Path, da_vocab: Set[str]
 ) -> Dict[str, Any]:
-    """Merge Gate #1 human adjudication decisions (0.08<cer<=0.15 band + gt_override) into pending records once."""
+    """Merge Gate #1 human adjudication decisions (0.08<cer<=0.15 band + consensus drop + gt_override) once."""
     save_dir = Path(args.save_dir)
     if pending_obj.get("adjudication_merged"):
         return pending_obj
@@ -1692,16 +1716,27 @@ def _merge_adjudication_decisions(
     manifest = _ensure_local_candidates_manifest(args)
     cand_by_id = {c["sample_id"]: c for c in json.loads(manifest.read_text(encoding="utf-8"))["candidates"]} if manifest else {}
     imgs_dir = Path(args.work_dir) / IMGS_DIR_NAME
-    max_dk_chars = int(getattr(args, "max_dk_chars", 240))
+    max_dk_chars = max(
+        int(getattr(args, "max_dk_chars", 240) or 240),
+        int(pending_obj.get("max_dk_chars") or 240),
+    )
     records: List[Dict[str, Any]] = list(pending_obj["records"])
     by_id = {r["sample_id"]: r for r in records}
-    summary: Dict[str, Any] = {"decisions_file": str(dec_path), "accepted": 0, "dropped": 0, "rejected": {}, "gt_overrides": 0}
+    summary: Dict[str, Any] = {
+        "decisions_file": str(dec_path),
+        "accepted": 0,
+        "dropped": 0,
+        "consensus_dropped": 0,
+        "rejected": {},
+        "gt_overrides": 0,
+    }
 
     def _rej(reason: str) -> None:
         summary["rejected"][reason] = summary["rejected"].get(reason, 0) + 1
 
     for d in decisions:
         sid = str(d.get("sample_id") or "")
+        action = str(d.get("action") or "").strip()
         if sid in by_id and d.get("gt_override") is not None:
             r = by_id[sid]
             r.setdefault("clean_src_before_override", r["clean_src"])
@@ -1709,7 +1744,11 @@ def _merge_adjudication_decisions(
             r["gt_override_applied"] = True
             summary["gt_overrides"] += 1
             continue
-        action = str(d.get("action") or "").strip()
+        if sid in by_id and action == "drop":
+            records = [r for r in records if r["sample_id"] != sid]
+            del by_id[sid]
+            summary["consensus_dropped"] += 1
+            continue
         if action == "drop":
             summary["dropped"] += 1
             continue
@@ -1755,15 +1794,60 @@ def _merge_adjudication_decisions(
         records.append(rec)
         by_id[sid] = rec
         summary["accepted"] += 1
+
+    min_selected = int(getattr(args, "min_selected", 90))
+    if not (min_selected <= len(records) <= 150):
+        raise RuntimeError(
+            f"[ADJUDICATION] Post-merge record count {len(records)} outside [{min_selected}, 150] (summary={summary})"
+        )
     pending_obj["records"] = records
     pending_obj["adjudication_merged"] = True
     pending_obj["adjudication_summary"] = summary
+    pending_obj["max_dk_chars"] = max_dk_chars
     pending_obj["n_selected"] = len(records)
     pending_obj["actual_counts"] = dict(Counter(r["source"] for r in records))
     _atomic_write_json(pending_path, pending_obj)
     _atomic_copy_to_drive(pending_path, save_dir / pending_path.name)
     _log(f"[ADJUDICATION] Merged decisions: {summary}; records now {len(records)}")
     return pending_obj
+
+
+def _build_gold_rule_self_check_preview(
+    records: Sequence[Mapping[str, Any]],
+    validate_fn: Any,
+) -> Dict[str, Any]:
+    """Run full-dataset `p18_rule_pass` preview on gold references before Gate #2."""
+    n = len(records)
+    gold_pass_count = 0
+    failed_items: List[Dict[str, Any]] = []
+    for r in records:
+        src = str(r.get("clean_src") or "")
+        hyp = str(r.get("gold_translation") or "")
+        tl = str(r.get("target_lang") or "")
+        legacy_ok = bool(validate_fn(src, hyp, tl))
+        script_ok = bool(p18c.target_script_ok(src, hyp, tl))
+        en_copy = bool(p18c.is_en_source_copy(src, hyp, tl))
+        passed = bool(p18c.p18_rule_pass(validate_fn, src, hyp, tl))
+        if passed:
+            gold_pass_count += 1
+        else:
+            failed_items.append({
+                "sample_id": r.get("sample_id"),
+                "target_lang": tl,
+                "clean_src": src,
+                "gold_translation": hyp,
+                "legacy_ok": legacy_ok,
+                "target_script_ok": script_ok,
+                "en_copy": en_copy,
+            })
+    pass_rate = (gold_pass_count / float(n)) if n > 0 else 0.0
+    return {
+        "n": n,
+        "gold_pass_count": gold_pass_count,
+        "gold_pass_rate": round(pass_rate, 4),
+        "meets_098_gate": bool(n > 0 and pass_rate >= p18c.VERIFIER_GOLD_RULE_PASS_MIN),
+        "failed_items": failed_items,
+    }
 
 
 def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any, staged: Mapping[str, Path]) -> None:
@@ -1813,6 +1897,10 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
     mmproj_gguf = str(nvme / "p16_exports" / "Xiaomi-OCR-0-DKApp-P16.mmproj-q8_0.gguf")
 
     ocr_ckpt_path = work_dir / "p18_mode4_ocr_ckpt.json"
+    ocr_ckpt_drive = save_dir / "p18_mode4_ocr_ckpt.json"
+    if not args.force and not ocr_ckpt_path.is_file() and ocr_ckpt_drive.is_file():
+        shutil.copy2(ocr_ckpt_drive, ocr_ckpt_path)
+        _log(f"[PHASE3 FREEZE] Restored {ocr_ckpt_path.name} from Drive")
     ocr_ckpt: Dict[str, Any] = (
         json.loads(ocr_ckpt_path.read_text(encoding="utf-8"))
         if (ocr_ckpt_path.is_file() and not args.force)
@@ -1836,8 +1924,9 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
     ocr_empty = 0
     cers: List[float] = []
     dev_meta_rows: List[Dict[str, Any]] = []
+    new_ocr_done = 0
     try:
-        for r in records:
+        for idx_r, r in enumerate(records, 1):
             sid = r["sample_id"]
             if sid in ocr_ckpt["real_150"]:
                 noisy = str(ocr_ckpt["real_150"][sid]["noisy_src"])
@@ -1846,6 +1935,12 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
                 noisy, meta = p18c.run_mode4_ocr_exact(p16, runner, model_gguf, mmproj_gguf, r["local_path"], snapper, ocr_tmp)
                 ocr_ckpt["real_150"][sid] = {"noisy_src": noisy, "mode4_meta": meta}
                 _atomic_write_json(ocr_ckpt_path, ocr_ckpt, write_sha256=False)
+                new_ocr_done += 1
+                if new_ocr_done % 10 == 0 or idx_r == len(records):
+                    _log(f"[PHASE3 MODE4] real {idx_r}/{len(records)} (new={new_ocr_done}, sid={sid})")
+                if new_ocr_done % 25 == 0:
+                    _atomic_copy_to_drive(ocr_ckpt_path, ocr_ckpt_drive, write_sha256=False)
+                    _log(f"[PHASE3 MODE4] Synced OCR ckpt to Drive (real={len(ocr_ckpt['real_150'])}/{len(records)})")
             if meta["is_empty"]:
                 ocr_empty += 1
             cer = float(p16.normalized_cer(noisy, r["clean_src"], collapse_ws=True))
@@ -1871,12 +1966,19 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
                 noisy_seg = p18c.extract_dk_section_text(noisy_full)[:220].strip()
                 ocr_ckpt["dev_17"][sid] = {"noisy_src": noisy_seg, "mode4_meta": meta_d}
                 _atomic_write_json(ocr_ckpt_path, ocr_ckpt, write_sha256=False)
+                new_ocr_done += 1
+                if new_ocr_done % 25 == 0:
+                    _atomic_copy_to_drive(ocr_ckpt_path, ocr_ckpt_drive, write_sha256=False)
+                    _log(f"[PHASE3 MODE4] Synced OCR ckpt to Drive (real={len(ocr_ckpt['real_150'])}, dev={len(ocr_ckpt['dev_17'])})")
             dev_meta_rows.append({
                 "sample_id": sid,
                 "clean_src": dk_seg,
                 "noisy_src": noisy_seg,
                 "mode4_meta": meta_d,
             })
+        if ocr_ckpt_path.is_file() and (new_ocr_done > 0 or not ocr_ckpt_drive.is_file()):
+            _atomic_copy_to_drive(ocr_ckpt_path, ocr_ckpt_drive, write_sha256=False)
+            _log(f"[PHASE3 MODE4] Final OCR ckpt synced to Drive (real={len(ocr_ckpt['real_150'])}, dev={len(ocr_ckpt['dev_17'])})")
     finally:
         snapper.close()
 
@@ -1976,11 +2078,13 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
 
     worst10 = sorted(records, key=lambda x: x["ref_qe_score"], reverse=True)[:10]
     rng = random.Random(p18c.BOOTSTRAP_SEED + 1)
-    rand10 = rng.sample(records, 10)
+    rand10 = rng.sample(records, min(10, len(records)))
+    gold_rule_preview = _build_gold_rule_self_check_preview(records, p82.validate_danish_rules)
 
     _atomic_write_jsonl(work_dir / "p16_wild_real_150_refs_raw.jsonl", refs_raw)
     _atomic_copy_to_drive(work_dir / "p16_wild_real_150_refs_raw.jsonl", save_dir / "p16_wild_real_150_refs_raw.jsonl")
-    _atomic_write_json(work_dir / "p16_wild_real_150_pending_lock.json", {
+    pending_lock_local = work_dir / "p16_wild_real_150_pending_lock.json"
+    _atomic_write_json(pending_lock_local, {
         "ocr_empty_count": ocr_empty,
         "mean_ocr_cer": round(float(np.mean(cers)), 5),
         "noisy_ne_clean_pct": round(100.0 * sum(1 for r in records if r["noisy_src"] != r["clean_src"]) / float(len(records)), 2),
@@ -1990,10 +2094,37 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
         "records": records,
         "dev_17": dev_rows,
     })
+    _atomic_copy_to_drive(pending_lock_local, save_dir / pending_lock_local.name)
     _atomic_write_json(save_dir / "human_gate2_refs_20.json", {
-        "worst10_qe": [{"sample_id": r["sample_id"], "clean_src": r["clean_src"], "gold_translation": r["gold_translation"], "qe": r["ref_qe_score"], "qc": r["ref_rule_qc"]} for r in worst10],
-        "random10": [{"sample_id": r["sample_id"], "clean_src": r["clean_src"], "gold_translation": r["gold_translation"], "qe": r["ref_qe_score"], "qc": r["ref_rule_qc"]} for r in rand10],
+        "worst10_qe": [
+            {
+                "sample_id": r["sample_id"],
+                "target_lang": r["target_lang"],
+                "clean_src": r["clean_src"],
+                "gold_translation": r["gold_translation"],
+                "qe": r["ref_qe_score"],
+                "qc": r["ref_rule_qc"],
+            }
+            for r in worst10
+        ],
+        "random10": [
+            {
+                "sample_id": r["sample_id"],
+                "target_lang": r["target_lang"],
+                "clean_src": r["clean_src"],
+                "gold_translation": r["gold_translation"],
+                "qe": r["ref_qe_score"],
+                "qc": r["ref_rule_qc"],
+            }
+            for r in rand10
+        ],
+        "gold_rule_self_check_preview": gold_rule_preview,
     })
+    _log(
+        f"[PHASE3 GATE2 PREVIEW] gold_rule_self_check={gold_rule_preview['gold_pass_count']}/{gold_rule_preview['n']} "
+        f"({gold_rule_preview['gold_pass_rate']:.4f}, meets_098_gate={gold_rule_preview['meets_098_gate']}), "
+        f"mean_ocr_cer={round(float(np.mean(cers)), 5)}, ocr_empty={ocr_empty}"
+    )
     if not args.approve_gate2:
         raise RuntimeError(
             f"[HUMAN GATE #2] Exported worst-10 QE + random-10 refs -> {save_dir / 'human_gate2_refs_20.json'}. "
@@ -2004,7 +2135,18 @@ def run_phase3_freeze_ocr_and_refs(args: argparse.Namespace, p16: Any, p82: Any,
 def run_phase3_lock_dataset(args: argparse.Namespace) -> None:
     work_dir = Path(args.work_dir)
     save_dir = Path(args.save_dir)
-    pending = json.loads((work_dir / "p16_wild_real_150_pending_lock.json").read_text(encoding="utf-8"))
+    pending_lock_local = work_dir / "p16_wild_real_150_pending_lock.json"
+    pending_lock_drive = save_dir / pending_lock_local.name
+    if not pending_lock_local.is_file() and pending_lock_drive.is_file():
+        exp_sha = _read_sha256_sidecar(pending_lock_drive)
+        pending_lock_local.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(pending_lock_local) + ".part")
+        shutil.copyfile(pending_lock_drive, tmp)
+        if exp_sha:
+            p18c.verify_file_sha256(tmp, exp_sha)
+        os.replace(tmp, pending_lock_local)
+        _log(f"[PHASE3 LOCK] Restored {pending_lock_local.name} from Drive")
+    pending = json.loads(pending_lock_local.read_text(encoding="utf-8"))
     records = list(pending["records"])
 
     fix_log_path = save_dir / "ref_fix_log.json"
@@ -2043,6 +2185,40 @@ def run_phase3_lock_dataset(args: argparse.Namespace) -> None:
 # Phase 4: C++ JNI Evaluator, Left-Pad Gate, Alpha-Sweep, COMET & 4-Tier Export
 # ---------------------------------------------------------------------------
 
+def _ensure_phase4_model_and_ckpts(args: argparse.Namespace) -> Tuple[Path, Path, Path]:
+    """Ensure final P8.1/P8.2 LoRA checkpoints and base HF model exist locally on NVMe."""
+    work_dir = Path(args.work_dir)
+    save_dir = Path(args.save_dir)
+    local_ckpts: List[Path] = []
+    for cname in ("p8_1_final_step_00312.pt", "p8_2_final_step_00250.pt"):
+        loc = work_dir / "final_ckpts" / cname
+        drv = save_dir / "final_ckpts" / cname
+        if not loc.is_file():
+            if not drv.is_file():
+                raise RuntimeError(f"Missing final checkpoint locally ({loc}) and on Drive ({drv})")
+            exp_sha = _read_sha256_sidecar(drv)
+            if not exp_sha:
+                raise RuntimeError(f"Missing/empty SHA-256 sidecar for {drv}; refusing to restore checkpoint")
+            _stage_file_once(drv, loc, expected_sha=exp_sha)
+            Path(str(loc) + ".sha256").write_text(f"{exp_sha}  {loc.name}\n", encoding="utf-8")
+            _log(f"[PHASE4 RESTORE] Restored {cname} from Drive (sha256={exp_sha[:12]}...)")
+        else:
+            exp_sha = _read_sha256_sidecar(loc) or _read_sha256_sidecar(drv)
+            if exp_sha:
+                p18c.verify_file_sha256(loc, exp_sha)
+        local_ckpts.append(loc)
+
+    orig_hf_dir = work_dir / "hy_mt3_1p8b_base"
+    if not (orig_hf_dir / "model.safetensors").is_file():
+        from huggingface_hub import snapshot_download
+
+        _log(f"[PHASE4 RESTORE] Downloading {STUDENT_REPO} -> {orig_hf_dir} ...")
+        snapshot_download(repo_id=STUDENT_REPO, local_dir=str(orig_hf_dir))
+    if not (orig_hf_dir / "model.safetensors").is_file():
+        raise RuntimeError(f"Base model safetensors missing after snapshot_download: {orig_hf_dir}")
+    return orig_hf_dir, local_ckpts[0], local_ckpts[1]
+
+
 def _build_jni_batch_eval_bin(repo_dir: str, work_dir: Path) -> Path:
     src_dir = Path(repo_dir) / "tools" / "p18_jni_batch_eval"
     bld_dir = work_dir / "p18_jni_batch_eval_build"
@@ -2050,7 +2226,10 @@ def _build_jni_batch_eval_bin(repo_dir: str, work_dir: Path) -> Path:
     if exe.is_file():
         return exe
     _log("[BUILD] Compiling tools/p18_jni_batch_eval with GGML_CUDA=ON ...")
-    subprocess.run(["cmake", "-S", str(src_dir), "-B", str(bld_dir), "-DGGML_CUDA=ON"], check=True)
+    subprocess.run(
+        ["cmake", "-S", str(src_dir), "-B", str(bld_dir), "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native"],
+        check=True,
+    )
     n_jobs = str(max(4, os.cpu_count() or 8))
     subprocess.run(["cmake", "--build", str(bld_dir), "--config", "Release", "-j", n_jobs, "--target", "p18_jni_batch_eval"], check=True)
     if not exe.is_file():
@@ -2193,22 +2372,88 @@ def _verify_left_padding_consistency(mtf: Any, model: Any, tokenizer: Any, clean
     return 1, False
 
 
+_COMET_SUBPROCESS_SCRIPT = """
+import gc, json, sys, torch
+from comet import download_model, load_from_checkpoint
+
+in_path, out_path, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(in_path, "r", encoding="utf-8") as rf:
+    payload = json.load(rf)
+ckpt_path = download_model(model_id)
+comet_model = load_from_checkpoint(ckpt_path)
+gpus = 1 if torch.cuda.is_available() else 0
+out = {}
+try:
+    for tag, suite_map in payload.items():
+        out[tag] = {}
+        for sn, rows in suite_map.items():
+            res = comet_model.predict(rows, batch_size=32, gpus=gpus)
+            out[tag][sn] = [float(x) for x in res.scores]
+finally:
+    del comet_model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+with open(out_path, "w", encoding="utf-8") as wf:
+    json.dump(out, wf, ensure_ascii=False)
+"""
+
+
 def _score_comet_all_tags(
     suites: Mapping[str, Mapping[str, Any]],
     all_hyps: Mapping[str, Mapping[str, Any]],
     tags: Sequence[str],
+    *,
+    comet_python: str = "",
 ) -> Dict[str, Dict[str, List[float]]]:
+    comet_py = str(comet_python or "").strip()
+    if comet_py:
+        import tempfile
+
+        payload: Dict[str, Dict[str, List[Dict[str, str]]]] = {
+            t: {
+                sn: [
+                    {"src": s, "mt": h, "ref": r}
+                    for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])
+                ]
+                for sn, sd in suites.items()
+            }
+            for t in tags
+        }
+        with tempfile.TemporaryDirectory(prefix="p18_comet_") as td:
+            in_p = Path(td) / "comet_in.json"
+            out_p = Path(td) / "comet_out.json"
+            in_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            _log(f"[COMET] Scoring {len(tags)} tags x {len(suites)} suites via isolated python: {comet_py}")
+            subprocess.run(
+                [comet_py, "-c", _COMET_SUBPROCESS_SCRIPT, str(in_p), str(out_p), p18c.COMET_MODEL_ID],
+                check=True,
+            )
+            raw_out = json.loads(out_p.read_text(encoding="utf-8"))
+        out_sub: Dict[str, Dict[str, List[float]]] = {}
+        for t in tags:
+            out_sub[t] = {}
+            for sn, sd in suites.items():
+                vals = [float(x) for x in raw_out[t][sn]]
+                if len(vals) != len(sd["clean_srcs"]):
+                    raise RuntimeError(
+                        f"COMET subprocess count mismatch on {t}/{sn}: {len(vals)} != {len(sd['clean_srcs'])}"
+                    )
+                out_sub[t][sn] = vals
+        return out_sub
+
     import torch
     from comet import download_model, load_from_checkpoint
 
     ckpt_path = download_model(p18c.COMET_MODEL_ID)
     comet_model = load_from_checkpoint(ckpt_path)
+    gpus = 1 if torch.cuda.is_available() else 0
     out: Dict[str, Dict[str, List[float]]] = {t: {} for t in tags}
     try:
         for t in tags:
             for sn, sd in suites.items():
                 data = [{"src": s, "mt": h, "ref": r} for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])]
-                res = comet_model.predict(data, batch_size=32, gpus=1)
+                res = comet_model.predict(data, batch_size=32, gpus=gpus)
                 out[t][sn] = [float(x) for x in res.scores]
     finally:
         del comet_model
@@ -2227,6 +2472,7 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     save_dir = Path(args.save_dir)
     preds_dir = save_dir / "p18_eval_preds"
     preds_dir.mkdir(parents=True, exist_ok=True)
+    orig_hf_dir, ck1, ck2 = _ensure_phase4_model_and_ckpts(args)
 
     raw_holdout = json.loads((nvme / "p82" / "p8_2_holdout_160.json").read_text(encoding="utf-8"))
     clean_holdout = mtf.fix_holdout_glossary_track(raw_holdout)
@@ -2281,10 +2527,7 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
         _atomic_write_json(hyps_cache_path, all_hyps)
 
     # 7-point BF16 alpha-sweep on single in-memory model
-    orig_hf_dir = work_dir / "hy_mt3_1p8b_base"
     tokenizer = AutoTokenizer.from_pretrained(str(orig_hf_dir))
-    ck1 = work_dir / "final_ckpts" / "p8_1_final_step_00312.pt"
-    ck2 = work_dir / "final_ckpts" / "p8_2_final_step_00250.pt"
     lora_p81 = p18c.load_lora_ab_fp32(ck1, expected_r=64)
     lora_p82 = p18c.load_lora_ab_fp32(ck2, expected_r=64)
 
@@ -2378,7 +2621,9 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
                     mx_scores[t][sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])))]
         finally:
             scorer.unload()
-        comet_scores = _score_comet_all_tags(suites, all_hyps, tags)
+        comet_scores = _score_comet_all_tags(
+            suites, all_hyps, tags, comet_python=getattr(args, "comet_python", "")
+        )
         _atomic_write_json(
             scores_cache_local,
             {"hyps_sha256": hyps_sha, "mx_scores": mx_scores, "comet_scores": comet_scores},
@@ -2606,14 +2851,12 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     work_dir = Path(args.work_dir)
     nvme = work_dir / "staged_inputs"
     save_dir = Path(args.save_dir)
-    orig_hf_dir = work_dir / "hy_mt3_1p8b_base"
+    orig_hf_dir, ck1, ck2 = _ensure_phase4_model_and_ckpts(args)
     alpha_val = float(winner_tag.split("_", 1)[1])
 
     # 1) Save winning BF16 model on NVMe
     winner_dir = work_dir / f"Winner-{winner_tag}-BF16"
     if not (winner_dir / "model.safetensors").is_file() or args.force:
-        ck1 = work_dir / "final_ckpts" / "p8_1_final_step_00312.pt"
-        ck2 = work_dir / "final_ckpts" / "p8_2_final_step_00250.pt"
         lora_p81 = p18c.load_lora_ab_fp32(ck1, expected_r=64)
         lora_p82 = p18c.load_lora_ab_fp32(ck2, expected_r=64)
         model = p82.load_causal_lm_bf16(str(orig_hf_dir)).eval()
@@ -2753,7 +2996,9 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
                     mx_4b[mtag][sn] = [float(x) for x in scorer.score_batch(list(zip(sd["clean_srcs"], gguf_hyps[mtag]["suites"][sn], sd["refs"])))]
         finally:
             scorer.unload()
-        comet_4b = _score_comet_all_tags(suites, gguf_hyps, list(eval_models.keys()))
+        comet_4b = _score_comet_all_tags(
+            suites, gguf_hyps, list(eval_models.keys()), comet_python=getattr(args, "comet_python", "")
+        )
         _atomic_write_json(
             mx_4b_cache_local,
             {"hyps_sha256": gguf_hyps_sha, "mx_4b": mx_4b, "comet_4b": comet_4b},
@@ -3013,6 +3258,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--cer-mode", choices=("raw", "alnum"), default="alnum")
     ap.add_argument("--export-adjudication-band", action="store_true")
     ap.add_argument("--adjudication-decisions", default="")
+    ap.add_argument("--comet-python", default="")
     return ap.parse_args(argv)
 
 

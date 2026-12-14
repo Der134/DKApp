@@ -887,5 +887,329 @@ class P18DynamicCountAndAlnumTests(unittest.TestCase):
         self.assertEqual(len(p18.assign_target_langs_120zh_30en([f"s_{i}" for i in range(90)])), 90)
 
 
+class P18Commit9FixesTests(unittest.TestCase):
+    def _da_vocab(self) -> set[str]:
+        return {
+            "ingredienser", "rugmel", "vand", "salt", "gær", "sukker", "mælk",
+            "opbevaring", "tørt", "og", "med", "fra", "til", "kan", "af", "på",
+            "økologisk", "kaffe", "flasken", "er", "lavet", "dansk", "butik",
+            "åbningstider", "kartofler", "kog", "min", "ved", "fløde", "stivelse",
+        }
+
+    def test_merge_adjudication_consensus_drop_override_max_dk_chars_and_idempotency(self) -> None:
+        import argparse
+        import p18_surgical_eval as ev
+
+        vocab = self._da_vocab()
+        long_custom = (
+            "Ingredienser: Økologisk rugmel, vand, salt, gær, mælk og sukker fra dansk butik. "
+            "Opbevaring: Tørt og ikke for varmt. Kartofler og fløde med stivelse kog til 25 min ved 200 grader. "
+            "Flasken er lavet af økologisk vand med salt og rugmel fra dansk kaffe på åbningstider 279."
+        )
+        self.assertGreater(len(long_custom), 240)
+        self.assertLessEqual(len(long_custom), 320)
+
+        with tempfile.TemporaryDirectory() as td:
+            work, save = Path(td) / "work", Path(td) / "drive"
+            work.mkdir()
+            save.mkdir()
+            pending_path = work / "p16_wild_real_150_gt_pending.json"
+            pending_obj = {
+                "consensus_pass_rate": 0.9,
+                "max_dk_chars": 320,
+                "adjudication_merged": False,
+                "records": [
+                    {
+                        "sample_id": "c_keep",
+                        "source": "openfoodfacts_da",
+                        "clean_src": "Ingredienser: Rugmel, vand, salt, gær og mælk fra dansk butik.",
+                    },
+                    {
+                        "sample_id": "c_override",
+                        "source": "wikimedia_da",
+                        "clean_src": "Kaffe og mælk med vand og salt i dansk butik med åbningstider.",
+                    },
+                    {
+                        "sample_id": "c_drop",
+                        "source": "openfoodfacts_da",
+                        "clean_src": "Flasken er lavet af vand med salt og sukker fra dansk butik.",
+                    },
+                ],
+            }
+            band_items = [
+                {
+                    "sample_id": "b_qwen",
+                    "source": "openfoodfacts_da",
+                    "rel_path": "b_qwen.jpg",
+                    "alnum_cer_qg": 0.11,
+                    "raw_cer_qg": 0.12,
+                    "qwen_dk_text": "Opbevaring tørt med kartofler og fløde og stivelse til dansk butik.",
+                    "gemma_dk_text": "Other text",
+                },
+                {
+                    "sample_id": "b_custom_long",
+                    "source": "openfoodfacts_da",
+                    "rel_path": "b_custom_long.jpg",
+                    "alnum_cer_qg": 0.13,
+                    "raw_cer_qg": 0.14,
+                    "qwen_dk_text": "short",
+                    "gemma_dk_text": "short",
+                },
+                {
+                    "sample_id": "b_drop",
+                    "source": "wikimedia_da",
+                    "rel_path": "b_drop.jpg",
+                    "alnum_cer_qg": 0.14,
+                    "raw_cer_qg": 0.14,
+                    "qwen_dk_text": "drop me",
+                    "gemma_dk_text": "drop me",
+                },
+            ]
+            decisions = [
+                {"sample_id": "c_override", "gt_override": "Kaffe og mælk med vand og salt til åbningstider i dansk butik."},
+                {"sample_id": "c_drop", "action": "drop"},
+                {"sample_id": "b_qwen", "action": "use_qwen"},
+                {"sample_id": "b_custom_long", "action": "custom", "text": long_custom},
+                {"sample_id": "b_drop", "action": "drop"},
+            ]
+            ev._atomic_write_json(save / ev.ADJUDICATION_BAND_NAME, band_items)
+            ev._atomic_write_json(save / ev.ADJUDICATION_DECISIONS_NAME, decisions)
+
+            # Note: args.max_dk_chars deliberately left at 240; must inherit 320 from pending_obj!
+            args = argparse.Namespace(
+                work_dir=str(work),
+                save_dir=str(save),
+                max_dk_chars=240,
+                min_selected=3,
+                adjudication_decisions="",
+            )
+            merged = ev._merge_adjudication_decisions(args, pending_obj, pending_path, vocab)
+            self.assertTrue(merged["adjudication_merged"])
+            self.assertEqual(merged["max_dk_chars"], 320)
+            sids = [r["sample_id"] for r in merged["records"]]
+            self.assertEqual(sids, ["c_keep", "c_override", "b_qwen", "b_custom_long"])
+            self.assertNotIn("c_drop", sids)
+            summ = merged["adjudication_summary"]
+            self.assertEqual(summ["consensus_dropped"], 1)
+            self.assertEqual(summ["dropped"], 1)
+            self.assertEqual(summ["accepted"], 2)
+            self.assertEqual(summ["gt_overrides"], 1)
+            self.assertEqual(summ["rejected"], {})
+            overridden = next(r for r in merged["records"] if r["sample_id"] == "c_override")
+            self.assertTrue(overridden["gt_override_applied"])
+            self.assertIn("til åbningstider", overridden["clean_src"])
+
+            # Idempotency: second call returns unchanged object without re-dropping/re-adding
+            merged2 = ev._merge_adjudication_decisions(args, merged, pending_path, vocab)
+            self.assertEqual([r["sample_id"] for r in merged2["records"]], sids)
+
+            # Guard: dropping below min_selected must raise RuntimeError and NOT set adjudication_merged
+            pending_small = {
+                "consensus_pass_rate": 0.9,
+                "max_dk_chars": 320,
+                "adjudication_merged": False,
+                "records": [
+                    {"sample_id": "c_drop", "source": "openfoodfacts_da", "clean_src": "x" * 50},
+                    {"sample_id": "c_keep", "source": "openfoodfacts_da", "clean_src": "y" * 50},
+                ],
+            }
+            ev._atomic_write_json(save / ev.ADJUDICATION_DECISIONS_NAME, [{"sample_id": "c_drop", "action": "drop"}])
+            args_strict = argparse.Namespace(
+                work_dir=str(work), save_dir=str(save), max_dk_chars=240, min_selected=2, adjudication_decisions=""
+            )
+            with self.assertRaises(RuntimeError):
+                ev._merge_adjudication_decisions(args_strict, pending_small, work / "p_small.json", vocab)
+            self.assertFalse(pending_small["adjudication_merged"])
+
+    def test_gemini_translate_thinking_filter_and_non_stop_error(self) -> None:
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        captured_bodies: List[Dict[str, Any]] = []
+
+        class _FakeResp:
+            def __init__(self, payload: Dict[str, Any]) -> None:
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._data
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_a: Any) -> bool:
+                return False
+
+        def _make_urlopen(payload: Dict[str, Any]):
+            def _fake_open(req: Any, timeout: int = 60) -> _FakeResp:
+                captured_bodies.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp(payload)
+
+            return _fake_open
+
+        ok_payload = {
+            "modelVersion": "gemini-2.5-pro-001",
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"text": "Internal chain of thought...", "thought": True},
+                            {"text": "净重：400克。"},
+                        ]
+                    },
+                }
+            ],
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(ok_payload)):
+            txt, ver, _ = ev._call_gemini_translate("dummy_key", "gemini-2.5-pro", "translate this", max_retries=0)
+        self.assertEqual(txt, "净重：400克。")
+        self.assertEqual(ver, "gemini-2.5-pro-001")
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["maxOutputTokens"], 2048)
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 128})
+
+        with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(ok_payload)):
+            ev._call_gemini_translate("dummy_key", "gemini-2.5-flash", "translate this", max_retries=0)
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+
+        # Non-STOP (MAX_TOKENS) must raise RuntimeError immediately
+        trunc_payload = {
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [
+                {
+                    "finishReason": "MAX_TOKENS",
+                    "content": {"parts": [{"text": "截断的"}]},
+                }
+            ],
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(trunc_payload)):
+            with self.assertRaises(RuntimeError) as ctx:
+                ev._call_gemini_translate("dummy_key", "gemini-2.5-pro", "translate this", max_retries=2)
+        self.assertIn("MAX_TOKENS", str(ctx.exception))
+
+        # Only thought parts (empty non-thought output) must raise RuntimeError
+        thought_only = {
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "only thinking", "thought": True}]},
+                }
+            ],
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(thought_only)):
+            with self.assertRaises(RuntimeError):
+                ev._call_gemini_translate("dummy_key", "gemini-2.5-pro", "translate this", max_retries=0)
+
+    def test_comet_python_subprocess_mock_and_gold_rule_preview(self) -> None:
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        suites = {
+            "s1": {"clean_srcs": ["src1", "src2"], "refs": ["ref1", "ref2"]},
+        }
+        all_hyps = {
+            "t1": {"suites": {"s1": ["hyp1", "hyp2"]}},
+        }
+        seen_cmds: List[List[str]] = []
+
+        def _fake_subproc_run(cmd: List[str], check: bool = True) -> Any:
+            seen_cmds.append(list(cmd))
+            in_p, out_p, model_id = Path(cmd[3]), Path(cmd[4]), cmd[5]
+            self.assertEqual(model_id, p18.COMET_MODEL_ID)
+            payload = json.loads(in_p.read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["t1"]["s1"]), 2)
+            out_p.write_text(json.dumps({"t1": {"s1": [0.81, 0.92]}}), encoding="utf-8")
+            return mock.MagicMock(returncode=0)
+
+        with mock.patch("subprocess.run", side_effect=_fake_subproc_run):
+            res = ev._score_comet_all_tags(suites, all_hyps, ["t1"], comet_python="/fake/comet_venv/bin/python")
+        self.assertEqual(seen_cmds[0][0], "/fake/comet_venv/bin/python")
+        self.assertEqual(seen_cmds[0][1], "-c")
+        self.assertEqual(res, {"t1": {"s1": [0.81, 0.92]}})
+
+        # Gold rule preview checks breakdown fields
+        legacy = lambda _s, h, t: bool(str(h or "").strip())
+        recs = [
+            {
+                "sample_id": "ok_zh",
+                "target_lang": "中文",
+                "clean_src": "Bedst før 12.05.2027, opbevares tørt",
+                "gold_translation": "最佳食用期至2027年5月12日，请干燥保存",
+            },
+            {
+                "sample_id": "bad_en_copy",
+                "target_lang": "英语",
+                "clean_src": "Dette er en lang dansk meddelelse om åbningstider i butikken.",
+                "gold_translation": "Dette er en lang dansk meddelelse om åbningstider i butikken.",
+            },
+        ]
+        prev = ev._build_gold_rule_self_check_preview(recs, legacy)
+        self.assertEqual(prev["n"], 2)
+        self.assertEqual(prev["gold_pass_count"], 1)
+        self.assertEqual(prev["gold_pass_rate"], 0.5)
+        self.assertFalse(prev["meets_098_gate"])
+        self.assertEqual(len(prev["failed_items"]), 1)
+        fi = prev["failed_items"][0]
+        self.assertEqual(fi["sample_id"], "bad_en_copy")
+        self.assertTrue(fi["legacy_ok"])
+        self.assertTrue(fi["target_script_ok"])
+        self.assertTrue(fi["en_copy"])
+
+    def test_phase3_lock_and_phase4_restore_from_drive(self) -> None:
+        import argparse
+        import types
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        with tempfile.TemporaryDirectory() as td:
+            work, save = Path(td) / "work", Path(td) / "drive"
+            work.mkdir()
+            save.mkdir()
+            # 1) run_phase3_lock_dataset restores pending_lock from Drive
+            pending_payload = {
+                "mean_ocr_cer": 0.03,
+                "ocr_empty_count": 0,
+                "records": [
+                    {
+                        "sample_id": f"s_{i}",
+                        "source": "openfoodfacts_da",
+                        "clean_src": f"Dansk tekst {i}",
+                        "gold_translation": f"中文译文 {i}",
+                    }
+                    for i in range(3)
+                ],
+                "dev_17": [],
+            }
+            ev._atomic_write_json(save / "p16_wild_real_150_pending_lock.json", pending_payload)
+            args_lock = argparse.Namespace(work_dir=str(work), save_dir=str(save), min_selected=3)
+            ev.run_phase3_lock_dataset(args_lock)
+            self.assertTrue((work / "p16_wild_real_150_pending_lock.json").is_file())
+            self.assertTrue((save / "p16_wild_real_n3.jsonl").is_file())
+
+            # 2) _ensure_phase4_model_and_ckpts restores checkpoints + downloads base model
+            for cname in ("p8_1_final_step_00312.pt", "p8_2_final_step_00250.pt"):
+                ev._atomic_write_bytes(save / "final_ckpts" / cname, f"dummy-{cname}".encode("utf-8"))
+
+            dl_calls: List[Tuple[str, str]] = []
+
+            def _fake_snap(repo_id: str, local_dir: str) -> str:
+                dl_calls.append((repo_id, local_dir))
+                p = Path(local_dir)
+                p.mkdir(parents=True, exist_ok=True)
+                (p / "model.safetensors").write_bytes(b"safetensors")
+                return local_dir
+
+            hf_mod = types.ModuleType("huggingface_hub")
+            hf_mod.snapshot_download = _fake_snap  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, {"huggingface_hub": hf_mod}):
+                args_p4 = argparse.Namespace(work_dir=str(work), save_dir=str(save))
+                hf_dir, c1, c2 = ev._ensure_phase4_model_and_ckpts(args_p4)
+            self.assertTrue((hf_dir / "model.safetensors").is_file())
+            self.assertTrue(c1.is_file() and c2.is_file())
+            self.assertEqual(len(dl_calls), 1)
+            self.assertEqual(dl_calls[0][0], ev.STUDENT_REPO)
+
+
 if __name__ == "__main__":
     unittest.main()
