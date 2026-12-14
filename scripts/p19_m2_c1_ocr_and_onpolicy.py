@@ -146,15 +146,12 @@ def _run_mode4_ocr_persistent_server(
         if not p.is_file():
             raise FileNotFoundError(f"Missing llama-server OCR dependency: {p}")
 
-    # Load read-only snapper resources in memory once
-    lexicon_forms = p16.load_danish_lexicon_forms(str(lexicon_db))
-    aux_zipf = p16.load_aux_form_zipf(str(aux_db))
-    en_guard = p16.load_aux_en_guard(str(aux_db))
-    pn_allow, pn_block = p16.load_proper_noun_snapper_sets(str(core_db), str(off_db))
-    print(
-        f"[C1 SNAPPER] lexicon={len(lexicon_forms)} zipf={len(aux_zipf)} en_guard={len(en_guard)} "
-        f"pn_allow={len(pn_allow)} pn_block={len(pn_block)}",
-        flush=True,
+    snapper = p16.DanishOcrLexiconSnapperPy(
+        str(lexicon_db),
+        aux_db_path=str(aux_db),
+        enable_v2=True,
+        proper_noun_core_db=str(core_db),
+        proper_noun_off_db=str(off_db),
     )
 
     log_path = cache_path.parent / "llama_server_ocr.log"
@@ -177,11 +174,11 @@ def _run_mode4_ocr_persistent_server(
         print("[C1 OCR] llama-server healthy; running 5-image smoke test...", flush=True)
         user_prompt = p16.DEFAULT_PROMPT
 
-        def _process_one(it: Mapping[str, Any]) -> Dict[str, Any]:
+        def _ocr_one(it: Mapping[str, Any]) -> Dict[str, Any]:
             sid = str(it["sample_id"])
             img_path = img_root / str(it["rel_path"])
             if not img_path.is_file():
-                return {"sample_id": sid, "error": f"missing_image:{img_path}", "mode4_text": ""}
+                return {"sample_id": sid, "error": f"missing_image:{img_path}", "merged_text": ""}
             scaled = p16.resize_for_xiaomi_ocr(str(img_path), max_long_edge=p16.DEFAULT_FULL_MAX_EDGE, align=p16.PATCH_ALIGN)
             raw_full = _call_llama_server_ocr(
                 base_url=base_url,
@@ -195,9 +192,8 @@ def _run_mode4_ocr_persistent_server(
             if p16.should_run_roi_pass(full_clean):
                 roi_ran = True
                 w, h = scaled.size
-                # Center-focus crop (80% area) matching mobile ROI fallback
                 crop = scaled.crop((int(w * 0.1), int(h * 0.1), int(w * 0.9), int(h * 0.9)))
-                roi_scaled = p16.resize_for_pil_image(crop, max_long_edge=p16.DEFAULT_ROI_MAX_EDGE, align=p16.PATCH_ALIGN)
+                roi_scaled = p16.resize_for_xiaomi_ocr(crop, max_long_edge=p16.DEFAULT_ROI_MAX_EDGE, align=p16.PATCH_ALIGN)
                 raw_roi = _call_llama_server_ocr(
                     base_url=base_url,
                     img_b64=_encode_pil_jpeg_b64(roi_scaled),
@@ -205,16 +201,8 @@ def _run_mode4_ocr_persistent_server(
                     max_tokens=p16.DEFAULT_ROI_MAX_TOKENS,
                 )
                 roi_clean = p16.clean_vlm_ocr_text(raw_roi)
-                merged_text = p16.merge_full_and_roi_text(full_clean, roi_clean)
+                merged_text = p16.merge_full_and_roi_texts(full_clean, [("center_roi", roi_clean)])
 
-            snapped_text, snap_changes = p16.snap_danish_ocr_text(
-                merged_text,
-                lexicon_forms,
-                aux_form_zipf=aux_zipf,
-                en_guard=en_guard,
-                proper_noun_allow=pn_allow,
-                proper_noun_single_block=pn_block,
-            )
             return {
                 "sample_id": sid,
                 "source": it.get("source"),
@@ -223,18 +211,27 @@ def _run_mode4_ocr_persistent_server(
                 "gt_text": it.get("gt_text", ""),
                 "raw_full": raw_full,
                 "merged_text": merged_text,
-                "mode4_text": snapped_text,
                 "roi_ran": roi_ran,
-                "snap_count": len(snap_changes),
-                "has_loop": p16.detect_repetition_loop(snapped_text),
                 "error": "",
             }
+
+        def _finalize_with_snapper(res: Dict[str, Any]) -> Dict[str, Any]:
+            if res["error"]:
+                res["mode4_text"] = ""
+                res["snap_count"] = 0
+                res["has_loop"] = False
+                return res
+            snapped_text, snap_changes = snapper.snap_document(res["merged_text"])
+            res["mode4_text"] = snapped_text
+            res["snap_count"] = len(snap_changes)
+            res["has_loop"] = p16.detect_repetition_loop(snapped_text)
+            return res
 
         smoke_items = pending[: min(5, len(pending))]
         smoke_ok = 0
         with open(cache_path, "a", encoding="utf-8") as af:
             for sit in smoke_items:
-                res = _process_one(sit)
+                res = _finalize_with_snapper(_ocr_one(sit))
                 if not res["error"] and res["mode4_text"].strip():
                     smoke_ok += 1
                 by_id[res["sample_id"]] = res
@@ -248,7 +245,8 @@ def _run_mode4_ocr_persistent_server(
         if rest:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex, open(cache_path, "a", encoding="utf-8") as af:
                 done_cnt = 0
-                for res in ex.map(_process_one, rest):
+                for raw_res in ex.map(_ocr_one, rest):
+                    res = _finalize_with_snapper(raw_res)
                     by_id[res["sample_id"]] = res
                     af.write(json.dumps(res, ensure_ascii=False) + "\n")
                     done_cnt += 1
@@ -256,6 +254,7 @@ def _run_mode4_ocr_persistent_server(
                         af.flush()
                         print(f"[C1 OCR] progress={done_cnt}/{len(rest)} total_cached={len(by_id)}", flush=True)
     finally:
+        snapper.close()
         if proc.poll() is None:
             proc.terminate()
             try:
