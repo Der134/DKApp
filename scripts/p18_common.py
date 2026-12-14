@@ -107,6 +107,28 @@ _NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_RE = re.compile(r"[A-Za-zÆØÅæøåÄÖÜäöüß]")
+_OTSL_LOOP_TAIL_RE = re.compile(
+    r"(?:>?\s*(?:</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>|<nl>|><)){4,}(?:\s*<[^>]*>|\s*<[a-z]{0,6}|\s*>)?\s*$",
+    re.IGNORECASE,
+)
+_OTSL_CELL_TAG_RE = re.compile(r"</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>", re.IGNORECASE)
+_OTSL_NL_RE = re.compile(r"<nl>", re.IGNORECASE)
+_OTSL_GLUED_GT_BEFORE_LT_NUM_RE = re.compile(r"(?<=[A-Za-zÆØÅæøå])>(?=<\s*\d)")
+_OTSL_STRAY_GTLT_RE = re.compile(r"><(?!\s*\d)")
+_DANISH_FLOOR_SAL_RE = re.compile(r"\b(\d+)\.\s*sal\b", re.IGNORECASE)
+_DANISH_THOUSANDS_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{3})+)(?!\d|[.,]\d)")
+_SINGLE_DIGIT_ZH = {
+    "0": ("零", "0"),
+    "1": ("一", "1", "one"),
+    "2": ("二", "两", "2", "two"),
+    "3": ("三", "3", "three"),
+    "4": ("四", "4", "four"),
+    "5": ("五", "5", "five"),
+    "6": ("六", "6", "six"),
+    "7": ("七", "7", "seven"),
+    "8": ("八", "8", "eight"),
+    "9": ("九", "9", "nine"),
+}
 EN_COPY_JACCARD_MAX = 0.80
 EN_COPY_MIN_SRC_CHARS = 30
 VERIFIER_GOLD_RULE_PASS_MIN = 0.98
@@ -1018,17 +1040,177 @@ def is_en_source_copy(src: str, hyp: str, target_lang: str) -> bool:
     return char_5gram_jaccard(s, str(hyp or "")) >= EN_COPY_JACCARD_MAX
 
 
+def _strip_otsl_for_rule(text: str) -> str:
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _OTSL_LOOP_TAIL_RE.sub("", s)
+    s = _OTSL_NL_RE.sub("\n", s)
+    s = _OTSL_CELL_TAG_RE.sub(" ", s)
+    s = _OTSL_GLUED_GT_BEFORE_LT_NUM_RE.sub(" ", s)
+    s = _OTSL_STRAY_GTLT_RE.sub(" ", s)
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _normalize_number_tokens(text: str) -> Set[str]:
+    cleaned = _DANISH_THOUSANDS_RE.sub(lambda m: m.group(1).replace(".", ""), str(text or ""))
+    out: Set[str] = set()
+    for raw in _NUMBER_TOKEN_RE.findall(cleaned):
+        norm = raw.replace(",", ".")
+        if "." in norm:
+            int_p, frac_p = norm.split(".", 1)
+            int_p = int_p.lstrip("0") or "0"
+            out.add(f"{int_p}.{frac_p}")
+        else:
+            out.add(norm.lstrip("0") or "0")
+    return out
+
+
+def _multiline_truncation_reason(cleaned_src: str, hyp: str, target_lang: str) -> Optional[str]:
+    src_lines = [
+        ln.strip()
+        for ln in cleaned_src.splitlines()
+        if len(re.findall(r"[A-Za-zÆØÅæøå0-9]", ln)) >= 2
+    ]
+    if len(src_lines) < 2 or len(cleaned_src) < 40:
+        return None
+    hyp_s = str(hyp or "").strip()
+    hyp_lines = [ln.strip() for ln in hyp_s.splitlines() if ln.strip()]
+    ratio = len(hyp_s) / float(max(1, len(cleaned_src)))
+    if target_lang == "中文":
+        if ratio < 0.18:
+            return f"multiline_ratio_too_low({ratio:.3f}<0.18)"
+        if len(src_lines) >= 4 and len(cleaned_src) >= 80 and len(hyp_lines) <= 1 and ratio < 0.22:
+            return f"multiline_collapsed_single_line({ratio:.3f}<0.22)"
+    else:
+        if ratio < 0.40:
+            return f"multiline_ratio_too_low({ratio:.3f}<0.40)"
+        if len(src_lines) >= 4 and len(cleaned_src) >= 80 and len(hyp_lines) <= 1 and ratio < 0.45:
+            return f"multiline_collapsed_single_line({ratio:.3f}<0.45)"
+    return None
+
+
+def _number_recall_reason(cleaned_src: str, hyp: str) -> Optional[str]:
+    hyp_s = str(hyp or "")
+    hyp_low = hyp_s.lower()
+    hyp_nums = _normalize_number_tokens(hyp_s)
+    hyp_all_digits = set(re.findall(r"\d+", hyp_s))
+
+    floor_nums: Set[str] = set()
+    for m in _DANISH_FLOOR_SAL_RE.finditer(cleaned_src):
+        n_str = m.group(1).lstrip("0") or "0"
+        n_int = int(n_str)
+        floor_nums.add(n_str)
+        accepted_floor = {n_str, str(n_int + 1)}
+        zh_n1 = _SINGLE_DIGIT_ZH.get(str(n_int + 1), ())
+        if not (accepted_floor & hyp_nums) and not any(tok in hyp_low for tok in zh_n1):
+            return f"missing_floor_number({n_str}.sal->{n_int+1})"
+
+    # Collect 2-digit years from Danish DD.MM.YY dates so 26 -> 2026 localization passes
+    date_yy_map: Dict[str, str] = {}
+    for m in re.finditer(r"\b\d{1,2}\.\d{2}\.(\d{2})\b", cleaned_src):
+        yy_2 = m.group(1)
+        date_yy_map[yy_2.lstrip("0") or "0"] = yy_2
+
+    src_nums = _normalize_number_tokens(cleaned_src)
+    for num_s in sorted(src_nums):
+        if num_s in floor_nums:
+            continue
+        if num_s in hyp_nums:
+            continue
+        if num_s.endswith(".0") and num_s[:-2] in hyp_nums:
+            continue
+        if "." not in num_s and num_s in hyp_all_digits:
+            continue
+        if "." not in num_s and num_s in date_yy_map:
+            yy_2 = date_yy_map[num_s]
+            if f"20{yy_2}" in hyp_all_digits or f"19{yy_2}" in hyp_all_digits:
+                continue
+        # Match localized Danish DD.MM date (e.g. src "27.02" -> hyp "2月27日")
+        if "." in num_s:
+            d_part, m_part = num_s.split(".", 1)
+            d_norm = d_part.lstrip("0") or "0"
+            m_norm = m_part.lstrip("0") or "0"
+            if len(m_part) == 2 and 1 <= int(d_norm) <= 31 and 1 <= int(m_norm) <= 12:
+                if d_norm in hyp_all_digits and m_norm in hyp_all_digits:
+                    continue
+        if num_s in _SINGLE_DIGIT_ZH and any(tok in hyp_low for tok in _SINGLE_DIGIT_ZH[num_s]):
+            continue
+        return f"missing_number({num_s})"
+    return None
+
+
+def evaluate_p19_rule_detail(
+    validate_fn: Callable[[str, str, str], bool],
+    input_src: str,
+    hyp: str,
+    tl: str,
+    *,
+    check_multiline: bool = True,
+    check_numbers: bool = True,
+) -> Dict[str, Any]:
+    """
+    Evaluate P19 rule gate with detailed reasons:
+      - `input_src` MUST be actual MT input (`noisy_src` for OCR/ASR, `clean_src` for gold refs).
+      - Strips OTSL artifacts before measuring multiline ratio and number recall.
+      - Number check is one-way recall (src -> hyp) with Danish `<n>. sal -> n+1` floor exemption.
+    """
+    reasons: List[str] = []
+    if not bool(validate_fn(input_src, hyp, tl)):
+        reasons.append("legacy_validate_failed")
+    if not target_script_ok(input_src, hyp, tl):
+        reasons.append("target_script_failed")
+    if is_en_source_copy(input_src, hyp, tl):
+        reasons.append("en_source_copy")
+    cleaned_src = _strip_otsl_for_rule(input_src)
+    if check_multiline:
+        ml_err = _multiline_truncation_reason(cleaned_src, hyp, tl)
+        if ml_err:
+            reasons.append(ml_err)
+    if check_numbers:
+        num_err = _number_recall_reason(cleaned_src, hyp)
+        if num_err:
+            reasons.append(num_err)
+    return {"ok": len(reasons) == 0, "reasons": reasons}
+
+
 def p18_rule_pass(
     validate_fn: Callable[[str, str, str], bool],
     src: str,
     hyp: str,
     tl: str,
+    *,
+    check_multiline: bool = False,
+    check_numbers: bool = False,
 ) -> bool:
-    """Hardened rule gate wrapping legacy `validate_danish_rules` with script and copy checks."""
-    return (
-        bool(validate_fn(src, hyp, tl))
-        and target_script_ok(src, hyp, tl)
-        and not is_en_source_copy(src, hyp, tl)
+    """Hardened rule gate wrapping legacy `validate_danish_rules` (P18 defaults preserved)."""
+    return bool(
+        evaluate_p19_rule_detail(
+            validate_fn,
+            src,
+            hyp,
+            tl,
+            check_multiline=check_multiline,
+            check_numbers=check_numbers,
+        )["ok"]
+    )
+
+
+def p19_rule_pass(
+    validate_fn: Callable[[str, str, str], bool],
+    input_src: str,
+    hyp: str,
+    tl: str,
+) -> bool:
+    """P19 upgraded rule gate: enforces multiline truncation and one-way number recall checks."""
+    return p18_rule_pass(
+        validate_fn,
+        input_src,
+        hyp,
+        tl,
+        check_multiline=True,
+        check_numbers=True,
     )
 
 

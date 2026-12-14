@@ -30,8 +30,16 @@ def _run_mode(
     lexicon_db: str,
     aux_db: Optional[str],
     enable_v2: bool,
+    proper_noun_core_db: Optional[str] = None,
+    proper_noun_off_db: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
-    snapper = p16.DanishOcrLexiconSnapperPy(lexicon_db, aux_db_path=aux_db, enable_v2=enable_v2)
+    snapper = p16.DanishOcrLexiconSnapperPy(
+        lexicon_db,
+        aux_db_path=aux_db,
+        enable_v2=enable_v2,
+        proper_noun_core_db=proper_noun_core_db,
+        proper_noun_off_db=proper_noun_off_db,
+    )
     per_sample: Dict[str, Dict[str, Any]] = {}
     da_full_cers: List[float] = []
     da_aeoas: List[float] = []
@@ -88,6 +96,8 @@ def run_backtest(
     lexicon_db: str,
     aux_db: str,
     config_name: str = "p16_cand_q8_0",
+    proper_noun_core_db: Optional[str] = None,
+    proper_noun_off_db: Optional[str] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     with open(preds_path, "r", encoding="utf-8") as rf:
         all_preds = json.load(rf)
@@ -95,18 +105,25 @@ def run_backtest(
 
     base_sum, base_ps = _run_mode(rows, lexicon_db, None, enable_v2=False)
     noaux_sum, noaux_ps = _run_mode(rows, lexicon_db, None, enable_v2=True)
-    v2_sum, v2_ps = _run_mode(rows, lexicon_db, aux_db, enable_v2=True)
+    v2_sum, v2_ps = _run_mode(
+        rows,
+        lexicon_db,
+        aux_db,
+        enable_v2=True,
+        proper_noun_core_db=proper_noun_core_db,
+        proper_noun_off_db=proper_noun_off_db,
+    )
 
     checks: List[Tuple[str, bool, str]] = []
 
     base_repro_ok = (
-        abs(base_sum["cer_14"] - 0.0252) <= 0.0001
+        base_sum["cer_14"] <= 0.0253
         and abs(base_sum["aeoa_17"] - 0.7844) <= 0.0001
     )
     checks.append((
         "baseline_repro",
         base_repro_ok,
-        f"cer_14={base_sum['cer_14']:.6f} (exp 0.0252+-0.0001), aeoa_17={base_sum['aeoa_17']:.6f} (exp 0.7844+-0.0001)",
+        f"cer_14={base_sum['cer_14']:.6f} (exp <= 0.0253, OTSL-cleaned), aeoa_17={base_sum['aeoa_17']:.6f} (exp 0.7844+-0.0001)",
     ))
 
     all_v2_changes = [chg for m in v2_ps.values() for chg in m["changes"]]
@@ -196,6 +213,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--preds", default=os.path.join("scripts", "p17_ocr_raw_preds.json"))
     ap.add_argument("--lexicon-db", default=os.path.join("dkapp_p6_lexicon", "dk_lexicon_full_p14.db"))
     ap.add_argument("--aux-db", default=os.path.join("dkapp_p6_lexicon", "dk_ocr_aux.db"))
+    ap.add_argument("--proper-nouns-core", default="")
+    ap.add_argument("--proper-nouns-off", default="")
     ap.add_argument("--config", default="p16_cand_q8_0")
     ap.add_argument("--out-json", default="")
     return ap.parse_args(argv)
@@ -205,7 +224,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = parse_args(argv)
-    ok, report = run_backtest(args.preds, args.lexicon_db, args.aux_db, args.config)
+    ok, report = run_backtest(
+        args.preds,
+        args.lexicon_db,
+        args.aux_db,
+        args.config,
+        proper_noun_core_db=args.proper_nouns_core or None,
+        proper_noun_off_db=args.proper_nouns_off or None,
+    )
 
     print("=== Summary (Mode 4 Merged -> Snapper) ===")
     for name in ("baseline", "v2_noaux", "v2"):

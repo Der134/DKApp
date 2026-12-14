@@ -7,11 +7,13 @@ interface DanishLexiconLookup {
     fun findDiacriticCandidatesByAscii(asciiKeys: Set<String>): List<Pair<String, Int>>
     fun findFormZipf(wordsLower: Set<String>): Map<String, Double>? = null
     fun findEnGuardWords(wordsLower: Set<String>): Set<String>? = null
+    fun findProperNounHits(keysLower: Set<String>): Set<String>? = null
 }
 
 class SqliteDanishLexiconLookup(
     private val engine: SqliteLexiconEngine,
-    private val aux: DanishOcrAuxLexicon? = null
+    private val aux: DanishOcrAuxLexicon? = null,
+    private val properNouns: DanishProperNounSidecar? = null
 ) : DanishLexiconLookup {
     override fun findExactRanks(wordsLower: Set<String>): Map<String, Int> =
         engine.findDanishExactRanksSync(wordsLower)
@@ -24,6 +26,9 @@ class SqliteDanishLexiconLookup(
 
     override fun findEnGuardWords(wordsLower: Set<String>): Set<String>? =
         aux?.findEnGuardSync(wordsLower)
+
+    override fun findProperNounHits(keysLower: Set<String>): Set<String>? =
+        properNouns?.findWhitelistHitsSync(keysLower)
 }
 
 data class LexiconSnapResult(
@@ -88,6 +93,9 @@ class DanishOcrLexiconSnapper(
         val tokenOccs = ArrayList<TokenOcc>()
         val protectedTokenIndices = HashSet<Int>()
         val exactQueryWords = HashSet<String>()
+        val pnPhraseCands = LinkedHashSet<String>()
+        val pnSingleCands = LinkedHashSet<String>()
+        val lineTokenRanges = ArrayList<Triple<Int, List<TokenOcc>, Int>>() // (lineIdx, lineTokens, baseGlobalIdx)
 
         for (lineIdx in workingLines.indices) {
             if (foreignLineFlags[lineIdx]) continue
@@ -101,6 +109,23 @@ class DanishOcrLexiconSnapper(
                 val low = surf.lowercase()
                 val key = foldUmlautToDanish(low)
                 lineTokens.add(TokenOcc(lineIdx, s, e, surf, low, key))
+            }
+            val baseGlobalIdx = tokenOccs.size
+            lineTokenRanges.add(Triple(lineIdx, lineTokens, baseGlobalIdx))
+            // Collect 2..3-word capitalized proper noun phrases & single capitalized tokens for sidecar lookup
+            for (k in lineTokens.indices) {
+                val occ = lineTokens[k]
+                if (occ.surface.any { it.isUpperCase() }) {
+                    if (occ.lower.length >= 3) pnSingleCands.add(occ.lower)
+                    for (n in 2..3) {
+                        if (k + n <= lineTokens.size) {
+                            val span = lineTokens.subList(k, k + n)
+                            if (span.any { t -> t.surface.any { it.isUpperCase() } }) {
+                                pnPhraseCands.add(span.joinToString(" ") { it.lower })
+                            }
+                        }
+                    }
+                }
             }
             // P13 local English sliding-window protection on mixed DA/EN lines (prevents e.g. 'are' -> 'åre')
             for (k in lineTokens.indices) {
@@ -145,9 +170,39 @@ class DanishOcrLexiconSnapper(
             return LexiconSnapResult(workingLines.joinToString("\n"), changes)
         }
 
+        val allPnQuery = LinkedHashSet<String>(pnPhraseCands.size + pnSingleCands.size).apply {
+            addAll(pnPhraseCands)
+            addAll(pnSingleCands)
+        }
+        val pnHits = if (allPnQuery.isNotEmpty()) {
+            lookup.findProperNounHits(allPnQuery).orEmpty()
+        } else {
+            emptySet()
+        }
+        if (pnHits.isNotEmpty()) {
+            for ((_, lineTokens, baseGlobalIdx) in lineTokenRanges) {
+                for (k in lineTokens.indices) {
+                    for (n in 3 downTo 2) {
+                        if (k + n <= lineTokens.size) {
+                            val span = lineTokens.subList(k, k + n)
+                            if (span.any { t -> t.surface.any { it.isUpperCase() } }) {
+                                val phraseKey = span.joinToString(" ") { it.lower }
+                                if (phraseKey in pnHits) {
+                                    for (j in 0 until n) {
+                                        protectedTokenIndices.add(baseGlobalIdx + k + j)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         val exactRanks = lookup.findExactRanks(exactQueryWords)
         val replacementCache = HashMap<String, String?>()
         val oovKeyToOrigLows = LinkedHashMap<String, MutableSet<String>>()
+        val candidateZipfCache = HashMap<String, Double>()
 
         for (occIdx in tokenOccs.indices) {
             if (occIdx in protectedTokenIndices) continue
@@ -230,6 +285,7 @@ class DanishOcrLexiconSnapper(
                     allZipfWords.addAll(cset)
                 }
                 val zipfMap = lookup.findFormZipf(allZipfWords)
+                if (zipfMap != null) candidateZipfCache.putAll(zipfMap)
                 val enGuardHits = lookup.findEnGuardWords(tier12Cands.keys.toSet())
 
                 for ((w, cand) in tier12Cands) {
@@ -249,6 +305,10 @@ class DanishOcrLexiconSnapper(
             }
             for ((w, optCand) in tier3Repl) {
                 replKey[w] = optCand
+            }
+            val tier3Cands = tier3Repl.values.filterNotNull().toSet()
+            if (tier3Cands.isNotEmpty() && pnHits.isNotEmpty()) {
+                lookup.findFormZipf(tier3Cands)?.let { candidateZipfCache.putAll(it) }
             }
 
             for ((key, origLows) in oovKeyToOrigLows) {
@@ -275,7 +335,19 @@ class DanishOcrLexiconSnapper(
             var cursor = 0
             for ((globalIdx, occ) in lineOccs) {
                 sb.append(line, cursor, occ.start)
-                val replLower = if (globalIdx in protectedTokenIndices) null else replacementCache[occ.lower]
+                var replLower = if (globalIdx in protectedTokenIndices) null else replacementCache[occ.lower]
+                if (replLower != null && replLower != occ.lower && pnHits.isNotEmpty() &&
+                    occ.lower in pnHits && occ.surface.any { it.isUpperCase() }
+                ) {
+                    val candZipf = candidateZipfCache[replLower] ?: 0.0
+                    val isAllCaps = occ.surface.all { !it.isLetter() || it.isUpperCase() }
+                    val isLineInitial = occ.start == 0 || line.substring(0, occ.start).isBlank() ||
+                        line.substring(0, occ.start).trimEnd().let { it.endsWith('.') || it.endsWith('!') || it.endsWith('?') || it.endsWith(':') }
+                    val allowHighFreqRestore = candZipf >= 4.0 && (isAllCaps || isLineInitial)
+                    if (!allowHighFreqRestore) {
+                        replLower = null
+                    }
+                }
                 if (replLower != null && replLower != occ.lower) {
                     val styled = applyCaseStyle(occ.surface, replLower)
                     sb.append(styled)

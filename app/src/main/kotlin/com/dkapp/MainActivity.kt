@@ -793,6 +793,7 @@ class MainActivity : ComponentActivity() {
                                                     audioController = container.dictionaryAudioController,
                                                     aiHelper = container.dictionaryAiHelper,
                                                     sessionRepository = container.sessionRepository,
+                                                    properNounSidecar = container.danishProperNounSidecar,
                                                     onExpandToFullDict = { fullQuery ->
                                                         liveInlineLookupRequest = null
                                                         externalDictQueryState.value = fullQuery
@@ -827,6 +828,7 @@ class MainActivity : ComponentActivity() {
                                             sessionRepository = container.sessionRepository,
                                             embeddingEngine = container.gemmaEmbeddingEngine,
                                             vlmOcrPipeline = container.danishVlmOcrPipeline,
+                                            properNounSidecar = container.danishProperNounSidecar,
                                             isRecordingActiveProvider = {
                                                 val st = coordinator.uiState.value
                                                 st.isRecordingActive && !st.isPaused
@@ -1001,6 +1003,7 @@ class MainActivity : ComponentActivity() {
                                     audioController = container.dictionaryAudioController,
                                     aiHelper = container.dictionaryAiHelper,
                                     sessionRepository = container.sessionRepository,
+                                    properNounSidecar = container.danishProperNounSidecar,
                                     onExpandToFullDict = { fullQuery ->
                                         activeLookupRequest = null
                                         externalDictQueryState.value = fullQuery
@@ -1028,6 +1031,7 @@ class MainActivity : ComponentActivity() {
                                 audioController = container.dictionaryAudioController,
                                 aiHelper = container.dictionaryAiHelper,
                                 sessionRepository = container.sessionRepository,
+                                properNounSidecar = container.danishProperNounSidecar,
                                 onExpandToFullDict = { fullQuery ->
                                     activeLookupRequest = null
                                     externalDictQueryState.value = fullQuery

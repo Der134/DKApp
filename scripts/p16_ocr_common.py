@@ -145,12 +145,38 @@ def resize_for_xiaomi_ocr(
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _DANISH_HYPHEN_WRAP_RE = re.compile(r"([a-zæøåA-ZÆØÅ])-\s*\n\s*([a-zæøåA-ZÆØÅ])")
+_OTSL_LOOP_TAIL_RE = re.compile(
+    r"(?:>?\s*(?:</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>|<nl>|><)){4,}(?:\s*<[^>]*>|\s*<[a-z]{0,6}|\s*>)?\s*$",
+    re.IGNORECASE,
+)
+_OTSL_CELL_TAG_RE = re.compile(r"</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>", re.IGNORECASE)
+_OTSL_NL_RE = re.compile(r"<nl>", re.IGNORECASE)
+_OTSL_GLUED_GT_BEFORE_LT_NUM_RE = re.compile(r"(?<=[A-Za-zÆØÅæøå])>(?=<\s*\d)")
+_OTSL_STRAY_GTLT_RE = re.compile(r"><(?!\s*\d)")
+_MULTI_HSPACE_RE = re.compile(r"[ \t]{2,}")
 _CODE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*|\s*```\s*$")
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
 _MD_BOLD_RE = re.compile(r"(\*\*|__)(.+?)\1", re.DOTALL)
 _HTML_BR_RE = re.compile(r"<br\s*/?>|</p>|</div>|</tr>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"</?(?:p|div|span|table|thead|tbody|tr|td|th|b|strong|i|em|u|ul|ol|li|sup|sub)[^>]*>", re.IGNORECASE)
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*$")
+
+
+def strip_otsl_artifacts(text: str) -> str:
+    """Strip Xiaomi-OCR-0 OTSL loop tails and stray `><` artifacts while preserving `<0,5 g`."""
+    if not text:
+        return ""
+    s = _OTSL_LOOP_TAIL_RE.sub("", text)
+    s = _OTSL_NL_RE.sub("\n", s)
+    s = _OTSL_CELL_TAG_RE.sub(" ", s)
+    s = _OTSL_GLUED_GT_BEFORE_LT_NUM_RE.sub(" ", s)
+    s = _OTSL_STRAY_GTLT_RE.sub(" ", s)
+    lines = [_MULTI_HSPACE_RE.sub(" ", ln).strip() for ln in s.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
 
 
 def clean_vlm_ocr_text(raw: str) -> str:
@@ -167,12 +193,7 @@ def clean_vlm_ocr_text(raw: str) -> str:
     for tok in ("<|im_end|>", "<|im_start|>assistant", "<|im_start|>user", "<|endoftext|>", "<eos>"):
         s = s.replace(tok, "")
     s = _DANISH_HYPHEN_WRAP_RE.sub(lambda m: m.group(1) + m.group(2), s)
-    lines = [ln.rstrip() for ln in s.split("\n")]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines)
+    return strip_otsl_artifacts(s)
 
 
 def strip_teacher_markdown(raw: str) -> str:
@@ -975,14 +996,40 @@ class DanishOcrLexiconSnapperPy:
         "distance", "alert", "warning", "please", "not", "will", "animals",
     })
 
-    def __init__(self, db_path: str, aux_db_path: Optional[str] = None, enable_v2: bool = True) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        aux_db_path: Optional[str] = None,
+        enable_v2: bool = True,
+        proper_noun_core_db: Optional[str] = None,
+        proper_noun_off_db: Optional[str] = None,
+    ) -> None:
         self.db_path = db_path
         self.aux_db_path = aux_db_path
         self.enable_v2 = bool(enable_v2)
         self._conn = sqlite3.connect(f"file:{os.path.abspath(db_path)}?mode=ro", uri=True)
         self._aux_conn: Optional[sqlite3.Connection] = None
+        self._pn_conns: List[sqlite3.Connection] = []
         if aux_db_path and self.enable_v2:
             self._open_aux(aux_db_path)
+        if self.enable_v2:
+            for pn_path in (proper_noun_core_db, proper_noun_off_db):
+                if pn_path:
+                    self._open_proper_noun_db(pn_path)
+
+    def _open_proper_noun_db(self, db_path: str) -> None:
+        try:
+            abs_p = os.path.abspath(db_path)
+            if not os.path.isfile(abs_p) or os.path.getsize(abs_p) <= 1024:
+                return
+            conn = sqlite3.connect(f"file:{abs_p}?mode=ro", uri=True)
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema' LIMIT 1").fetchone()
+            if not row or str(row[0]) != "dkapp_proper_nouns_v1":
+                conn.close()
+                return
+            self._pn_conns.append(conn)
+        except Exception:
+            pass
 
     def _open_aux(self, aux_db_path: str) -> None:
         try:
@@ -1014,6 +1061,31 @@ class DanishOcrLexiconSnapperPy:
                 self._aux_conn.close()
             finally:
                 self._aux_conn = None
+        for c in self._pn_conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._pn_conns.clear()
+
+    def _find_proper_noun_hits(self, keys_lower: Iterable[str]) -> Set[str]:
+        if not self._pn_conns:
+            return set()
+        clean = sorted({k.strip().lower() for k in keys_lower if k and k.strip()})
+        if not clean:
+            return set()
+        out: Set[str] = set()
+        for conn in self._pn_conns:
+            try:
+                cur = conn.cursor()
+                for i in range(0, len(clean), 400):
+                    chunk = clean[i : i + 400]
+                    ph = ",".join(["?"] * len(chunk))
+                    for (k,) in cur.execute(f"SELECT key_lower FROM proper_nouns WHERE key_lower IN ({ph})", chunk):
+                        out.add(str(k).strip().lower())
+            except Exception:
+                pass
+        return out
 
     def _find_form_zipf(self, words_lower: Iterable[str]) -> Optional[Dict[str, float]]:
         if self._aux_conn is None:
@@ -1609,6 +1681,9 @@ class DanishOcrLexiconSnapperPy:
         occs: List[Tuple[int, int, int, str, str, str]] = []
         protected_idx: Set[int] = set()
         exact_q: Set[str] = set()
+        pn_phrase_cands: Set[str] = set()
+        pn_single_cands: Set[str] = set()
+        line_token_ranges: List[Tuple[int, List[Tuple[int, int, int, str, str, str]], int]] = []
         for l_idx, ln in enumerate(working):
             if foreign_flags[l_idx]:
                 continue
@@ -1624,6 +1699,18 @@ class DanishOcrLexiconSnapperPy:
                 for m in self._WORD_V2_RE.finditer(ln)
                 if not self._is_url_or_email_protected(ln, m.start(), m.end())
             ]
+            base_gi = len(occs)
+            line_token_ranges.append((l_idx, line_toks, base_gi))
+            for k, occ in enumerate(line_toks):
+                surf, low = occ[3], occ[4]
+                if any(ch.isupper() for ch in surf):
+                    if len(low) >= 3:
+                        pn_single_cands.add(low)
+                    for n in (2, 3):
+                        if k + n <= len(line_toks):
+                            span = line_toks[k : k + n]
+                            if any(any(ch.isupper() for ch in t[3]) for t in span):
+                                pn_phrase_cands.add(" ".join(t[4] for t in span))
             for k, occ in enumerate(line_toks):
                 low = occ[4]
                 key = occ[5]
@@ -1651,9 +1738,22 @@ class DanishOcrLexiconSnapperPy:
         if not occs:
             return "\n".join(working), changes
 
+        pn_hits = self._find_proper_noun_hits(pn_phrase_cands | pn_single_cands) if (pn_phrase_cands or pn_single_cands) else set()
+        if pn_hits:
+            for _, line_toks, base_gi in line_token_ranges:
+                for k in range(len(line_toks)):
+                    for n in (3, 2):
+                        if k + n <= len(line_toks):
+                            span = line_toks[k : k + n]
+                            if any(any(ch.isupper() for ch in t[3]) for t in span):
+                                if " ".join(t[4] for t in span) in pn_hits:
+                                    for j in range(n):
+                                        protected_idx.add(base_gi + k + j)
+
         exact_ranks = self._find_exact_ranks(exact_q)
         repl_cache: Dict[str, Optional[str]] = {}
         oov_key_to_lows: Dict[str, Set[str]] = {}
+        cand_zipf_cache: Dict[str, float] = {}
 
         for gi, occ in enumerate(occs):
             if gi in protected_idx:
@@ -1711,6 +1811,8 @@ class DanishOcrLexiconSnapperPy:
                     all_zipf_words.add(cand)
                     all_zipf_words.update(cset)
                 zipf_map = self._find_form_zipf(all_zipf_words)
+                if zipf_map is not None:
+                    cand_zipf_cache.update(zipf_map)
                 en_guard_hits = self._find_en_guard(tier12_cands.keys())
 
                 for w, cand in tier12_cands.items():
@@ -1726,6 +1828,11 @@ class DanishOcrLexiconSnapperPy:
 
             for w, opt_c in tier3_repl.items():
                 repl_key[w] = opt_c
+            t3_cands = {c for c in tier3_repl.values() if c}
+            if t3_cands and pn_hits:
+                z3 = self._find_form_zipf(t3_cands)
+                if z3:
+                    cand_zipf_cache.update(z3)
 
             for key, orig_lows in oov_key_to_lows.items():
                 resolved = repl_key.get(key)
@@ -1745,6 +1852,13 @@ class DanishOcrLexiconSnapperPy:
             for gi, (_, s, e, surf, low, _) in by_line[l_idx]:
                 parts.append(ln[cur_pos:s])
                 fixed_low = None if gi in protected_idx else repl_cache.get(low)
+                if fixed_low and fixed_low != low and pn_hits and low in pn_hits and any(ch.isupper() for ch in surf):
+                    cand_zipf = cand_zipf_cache.get(fixed_low, 0.0)
+                    is_all_caps = all((not ch.isalpha()) or ch.isupper() for ch in surf)
+                    pref_txt = ln[:s].rstrip()
+                    is_line_init = (s == 0) or (not pref_txt) or (pref_txt[-1] in ".!?:")
+                    if not (cand_zipf >= 4.0 and (is_all_caps or is_line_init)):
+                        fixed_low = None
                 if fixed_low and fixed_low != low:
                     styled = self._apply_case_style(surf, fixed_low)
                     parts.append(styled)

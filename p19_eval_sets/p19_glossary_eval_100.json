@@ -1,0 +1,2417 @@
+[
+  {
+    "id": "p19_gl_inf_01",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Kommunen fremsendte afgørelsen elektronisk til borgeren i går.",
+    "glossary": [
+      [
+        "fremsende",
+        "寄送"
+      ]
+    ],
+    "must_contain": [
+      "寄送"
+    ],
+    "prompt": "参考下面的翻译：\nfremsende 翻译成 寄送\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKommunen fremsendte afgørelsen elektronisk til borgeren i går.",
+    "target": "市政府昨天以电子方式向市民寄送了决定书。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_02",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Lægen anbefalede at man indtager tabletten sammen med et glas vand.",
+    "glossary": [
+      [
+        "indtage",
+        "服用"
+      ]
+    ],
+    "must_contain": [
+      "服用"
+    ],
+    "prompt": "参考下面的翻译：\nindtage 翻译成 服用\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nLægen anbefalede at man indtager tabletten sammen med et glas vand.",
+    "target": "医生建议随一杯水服用该药片。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_03",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Billetten skal valideres inden du stiger på letbanen.",
+    "glossary": [
+      [
+        "validere",
+        "验票"
+      ]
+    ],
+    "must_contain": [
+      "验票"
+    ],
+    "prompt": "参考下面的翻译：\nvalidere 翻译成 验票\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBilletten skal valideres inden du stiger på letbanen.",
+    "target": "上轻轨前必须先验票。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_04",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Vi har forlænget lejekontrakten med yderligere to år.",
+    "glossary": [
+      [
+        "forlænge",
+        "续签"
+      ]
+    ],
+    "must_contain": [
+      "续签"
+    ],
+    "prompt": "参考下面的翻译：\nforlænge 翻译成 续签\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVi har forlænget lejekontrakten med yderligere to år.",
+    "target": "我们已将租约续签了两年。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_05",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Mødet blev udsat på grund af kraftigt snefald i hele landet.",
+    "glossary": [
+      [
+        "udsætte",
+        "推迟"
+      ]
+    ],
+    "must_contain": [
+      "推迟"
+    ],
+    "prompt": "参考下面的翻译：\nudsætte 翻译成 推迟\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMødet blev udsat på grund af kraftigt snefald i hele landet.",
+    "target": "由于全国降大雪，会议被推迟了。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_06",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Butikken tilbagekaldte partiet efter en fejl i mærkningen.",
+    "glossary": [
+      [
+        "tilbagekalde",
+        "召回"
+      ]
+    ],
+    "must_contain": [
+      "召回"
+    ],
+    "prompt": "参考下面的翻译：\ntilbagekalde 翻译成 召回\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nButikken tilbagekaldte partiet efter en fejl i mærkningen.",
+    "target": "在发现标签错误后，商店召回了该批次商品。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_07",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Alle beboerne modtog en skriftlig varsling om vandafbrydelsen.",
+    "glossary": [
+      [
+        "varsling",
+        "提前通知"
+      ]
+    ],
+    "must_contain": [
+      "提前通知"
+    ],
+    "prompt": "参考下面的翻译：\nvarsling 翻译成 提前通知\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nAlle beboerne modtog en skriftlig varsling om vandafbrydelsen.",
+    "target": "所有住户都收到了关于停水的书面提前通知。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_08",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Hun vedhæftede lønsedlerne som dokumentation for sin indkomst.",
+    "glossary": [
+      [
+        "vedhæfte",
+        "附上"
+      ]
+    ],
+    "must_contain": [
+      "附上"
+    ],
+    "prompt": "参考下面的翻译：\nvedhæfte 翻译成 附上\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHun vedhæftede lønsedlerne som dokumentation for sin indkomst.",
+    "target": "她附上了工资单作为收入证明。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_09",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Klinikken aflyste konsultationen med kort varsel fredag morgen.",
+    "glossary": [
+      [
+        "aflyse",
+        "取消"
+      ]
+    ],
+    "must_contain": [
+      "取消"
+    ],
+    "prompt": "参考下面的翻译：\naflyse 翻译成 取消\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKlinikken aflyste konsultationen med kort varsel fredag morgen.",
+    "target": "诊所在周五上午临时取消了预约就诊。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_10",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Passagererne blev ombooket til det næste afgående regionaltog.",
+    "glossary": [
+      [
+        "ombooke",
+        "改签"
+      ]
+    ],
+    "must_contain": [
+      "改签"
+    ],
+    "prompt": "参考下面的翻译：\nombooke 翻译成 改签\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nPassagererne blev ombooket til det næste afgående regionaltog.",
+    "target": "乘客被改签到了下一班出发的区域列车。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_11",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Skolen opkræver et mindre depositum for udleverede nøgler.",
+    "glossary": [
+      [
+        "opkræve",
+        "收取"
+      ]
+    ],
+    "must_contain": [
+      "收取"
+    ],
+    "prompt": "参考下面的翻译：\nopkræve 翻译成 收取\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSkolen opkræver et mindre depositum for udleverede nøgler.",
+    "target": "学校对发放的钥匙收取少量押金。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_12",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Forsikringen dækker ikke skader forårsaget af manglende vedligeholdelse.",
+    "glossary": [
+      [
+        "dække",
+        "理赔"
+      ]
+    ],
+    "must_contain": [
+      "理赔"
+    ],
+    "prompt": "参考下面的翻译：\ndække 翻译成 理赔\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nForsikringen dækker ikke skader forårsaget af manglende vedligeholdelse.",
+    "target": "保险不对因缺乏维护造成的损坏进行理赔。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_13",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Ansøgningen blev godkendt af nævnet efter tre ugers behandling.",
+    "glossary": [
+      [
+        "godkende",
+        "批准"
+      ]
+    ],
+    "must_contain": [
+      "批准"
+    ],
+    "prompt": "参考下面的翻译：\ngodkende 翻译成 批准\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nAnsøgningen blev godkendt af nævnet efter tre ugers behandling.",
+    "target": "经过三周的审核，委员会批准了该申请。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_14",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Betalingen trækkes automatisk den første hverdag i måneden.",
+    "glossary": [
+      [
+        "trække",
+        "扣款"
+      ]
+    ],
+    "must_contain": [
+      "扣款"
+    ],
+    "prompt": "参考下面的翻译：\ntrække 翻译成 扣款\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBetalingen trækkes automatisk den første hverdag i måneden.",
+    "target": "款项将在每月第一个工作日自动扣款。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_15",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Varen kan ombyttes inden for fjorten dage mod fremvisning af bon.",
+    "glossary": [
+      [
+        "ombytte",
+        "调换"
+      ]
+    ],
+    "must_contain": [
+      "调换"
+    ],
+    "prompt": "参考下面的翻译：\nombytte 翻译成 调换\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVaren kan ombyttes inden for fjorten dage mod fremvisning af bon.",
+    "target": "凭购物小票可在十四天内调换商品。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_16",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Teknikeren udskiftede den defekte måler i kælderen i formiddags.",
+    "glossary": [
+      [
+        "udskifte",
+        "更换"
+      ]
+    ],
+    "must_contain": [
+      "更换"
+    ],
+    "prompt": "参考下面的翻译：\nudskifte 翻译成 更换\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nTeknikeren udskiftede den defekte måler i kælderen i formiddags.",
+    "target": "技术员今天上午更换了地下室损坏的仪表。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_17",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Myndighederne opdaterer vejledningen hver gang reglerne ændres.",
+    "glossary": [
+      [
+        "vejledning",
+        "指南"
+      ]
+    ],
+    "must_contain": [
+      "指南"
+    ],
+    "prompt": "参考下面的翻译：\nvejledning 翻译成 指南\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMyndighederne opdaterer vejledningen hver gang reglerne ændres.",
+    "target": "每次规则变更时，主管部门都会更新指南。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_18",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Du skal fremvise gyldig legitimation ved afhentning af pakken.",
+    "glossary": [
+      [
+        "legitimation",
+        "身份证件"
+      ]
+    ],
+    "must_contain": [
+      "身份证件"
+    ],
+    "prompt": "参考下面的翻译：\nlegitimation 翻译成 身份证件\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDu skal fremvise gyldig legitimation ved afhentning af pakken.",
+    "target": "领取包裹时必须出示有效的身份证件。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_19",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Ejendommen opvarmes med fjernvarme fra det lokale værk.",
+    "glossary": [
+      [
+        "opvarme",
+        "供暖"
+      ]
+    ],
+    "must_contain": [
+      "供暖"
+    ],
+    "prompt": "参考下面的翻译：\nopvarme 翻译成 供暖\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nEjendommen opvarmes med fjernvarme fra det lokale værk.",
+    "target": "该物业由当地热力厂提供集中供暖。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_20",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Politiet afspærrede krydset mens oprydningsarbejdet stod på.",
+    "glossary": [
+      [
+        "afspærre",
+        "封锁"
+      ]
+    ],
+    "must_contain": [
+      "封锁"
+    ],
+    "prompt": "参考下面的翻译：\nafspærre 翻译成 封锁\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nPolitiet afspærrede krydset mens oprydningsarbejdet stod på.",
+    "target": "在清理工作进行期间，警方封锁了该路口。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_21",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Eleverne afleverede opgaven via skolens digitale platform.",
+    "glossary": [
+      [
+        "aflevere",
+        "提交"
+      ]
+    ],
+    "must_contain": [
+      "提交"
+    ],
+    "prompt": "参考下面的翻译：\naflevere 翻译成 提交\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nEleverne afleverede opgaven via skolens digitale platform.",
+    "target": "学生们通过学校的数字平台提交了作业。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_22",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Beløbet refunderes til samme betalingskort inden fem bankdage.",
+    "glossary": [
+      [
+        "refundere",
+        "退还"
+      ]
+    ],
+    "must_contain": [
+      "退还"
+    ],
+    "prompt": "参考下面的翻译：\nrefundere 翻译成 退还\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBeløbet refunderes til samme betalingskort inden fem bankdage.",
+    "target": "该金额将在五个银行工作日内退还至同一张银行卡。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_23",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Kunden underskrev aftalen digitalt med sit personlige login.",
+    "glossary": [
+      [
+        "underskrive",
+        "签署"
+      ]
+    ],
+    "must_contain": [
+      "签署"
+    ],
+    "prompt": "参考下面的翻译：\nunderskrive 翻译成 签署\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKunden underskrev aftalen digitalt med sit personlige login.",
+    "target": "客户使用个人登录账号以数字方式签署了协议。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_24",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Apoteket udleverer receptpligtig medicin mod fremvisning af sundhedskort.",
+    "glossary": [
+      [
+        "udlevere",
+        "发放"
+      ]
+    ],
+    "must_contain": [
+      "发放"
+    ],
+    "prompt": "参考下面的翻译：\nudlevere 翻译成 发放\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nApoteket udleverer receptpligtig medicin mod fremvisning af sundhedskort.",
+    "target": "药房凭医保卡发放处方药。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_inf_25",
+    "track": "glossary",
+    "bucket": "inflection",
+    "target_lang": "中文",
+    "src": "Foreningen indkaldte medlemmerne til ekstraordinær generalforsamling.",
+    "glossary": [
+      [
+        "indkalde",
+        "召集"
+      ]
+    ],
+    "must_contain": [
+      "召集"
+    ],
+    "prompt": "参考下面的翻译：\nindkalde 翻译成 召集\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nForeningen indkaldte medlemmerne til ekstraordinær generalforsamling.",
+    "target": "协会召集成员召开特别全体大会。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_01",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Husk at tjekke ind på din rejsekortlæser før afgang.",
+    "glossary": [
+      [
+        "rejsekortlæser",
+        "交通卡读卡器"
+      ]
+    ],
+    "must_contain": [
+      "交通卡读卡器"
+    ],
+    "prompt": "参考下面的翻译：\nrejsekortlæser 翻译成 交通卡读卡器\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHusk at tjekke ind på din rejsekortlæser før afgang.",
+    "target": "出发前请记得在交通卡读卡器上刷卡进站。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_02",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Udfyld venligst din skatteopgørelse inden fristens udløb.",
+    "glossary": [
+      [
+        "skatteopgørelse",
+        "税单核算"
+      ]
+    ],
+    "must_contain": [
+      "税单核算"
+    ],
+    "prompt": "参考下面的翻译：\nskatteopgørelse 翻译成 税单核算\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nUdfyld venligst din skatteopgørelse inden fristens udløb.",
+    "target": "请在截止日期前填写您的税单核算。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_03",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Der er etableret cykelparkering bag hovedbygningen.",
+    "glossary": [
+      [
+        "cykelparkering",
+        "自行车停放区"
+      ]
+    ],
+    "must_contain": [
+      "自行车停放区"
+    ],
+    "prompt": "参考下面的翻译：\ncykelparkering 翻译成 自行车停放区\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDer er etableret cykelparkering bag hovedbygningen.",
+    "target": "主楼后面设有自行车停放区。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_04",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Lejligheden overtages nyistandsat med fuld varmemåling.",
+    "glossary": [
+      [
+        "varmemåling",
+        "供暖计量"
+      ]
+    ],
+    "must_contain": [
+      "供暖计量"
+    ],
+    "prompt": "参考下面的翻译：\nvarmemåling 翻译成 供暖计量\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nLejligheden overtages nyistandsat med fuld varmemåling.",
+    "target": "该公寓交付时已翻新并配有完整的供暖计量。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_05",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Børnehaven har udvidet sin åbningstid på hverdage.",
+    "glossary": [
+      [
+        "åbningstid",
+        "开放时间"
+      ]
+    ],
+    "must_contain": [
+      "开放时间"
+    ],
+    "prompt": "参考下面的翻译：\nåbningstid 翻译成 开放时间\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBørnehaven har udvidet sin åbningstid på hverdage.",
+    "target": "幼儿园在工作日延长了开放时间。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_06",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Kontroller din indbakke for en bekræftelsesmail fra udlejeren.",
+    "glossary": [
+      [
+        "bekræftelsesmail",
+        "确认邮件"
+      ]
+    ],
+    "must_contain": [
+      "确认邮件"
+    ],
+    "prompt": "参考下面的翻译：\nbekræftelsesmail 翻译成 确认邮件\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKontroller din indbakke for en bekræftelsesmail fra udlejeren.",
+    "target": "请检查您的收件箱中是否有房东发来的确认邮件。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_07",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Nyansatte skal gennemgå et obligatorisk sikkerhedskursus.",
+    "glossary": [
+      [
+        "sikkerhedskursus",
+        "安全培训"
+      ]
+    ],
+    "must_contain": [
+      "安全培训"
+    ],
+    "prompt": "参考下面的翻译：\nsikkerhedskursus 翻译成 安全培训\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nNyansatte skal gennemgå et obligatorisk sikkerhedskursus.",
+    "target": "新员工必须参加一次强制性的安全培训。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_08",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Låneren modtager en gebyrpåmindelse efter syv dages overskridelse.",
+    "glossary": [
+      [
+        "gebyrpåmindelse",
+        "滞纳金提醒"
+      ]
+    ],
+    "must_contain": [
+      "滞纳金提醒"
+    ],
+    "prompt": "参考下面的翻译：\ngebyrpåmindelse 翻译成 滞纳金提醒\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nLåneren modtager en gebyrpåmindelse efter syv dages overskridelse.",
+    "target": "借阅者逾期七天后会收到滞纳金提醒。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_09",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Medbring dit indkaldelsesbrev til den første sygehusundersøgelse.",
+    "glossary": [
+      [
+        "sygehusundersøgelse",
+        "医院检查"
+      ]
+    ],
+    "must_contain": [
+      "医院检查"
+    ],
+    "prompt": "参考下面的翻译：\nsygehusundersøgelse 翻译成 医院检查\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMedbring dit indkaldelsesbrev til den første sygehusundersøgelse.",
+    "target": "首次前往医院检查时请携带您的预约信。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_10",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Affaldssortering i gården omfatter nu også madaffald.",
+    "glossary": [
+      [
+        "affaldssortering",
+        "垃圾分类"
+      ]
+    ],
+    "must_contain": [
+      "垃圾分类"
+    ],
+    "prompt": "参考下面的翻译：\naffaldssortering 翻译成 垃圾分类\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nAffaldssortering i gården omfatter nu også madaffald.",
+    "target": "院内的垃圾分类现在也包括厨余垃圾。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_11",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Vær opmærksom på parkeringsforbuddet mellem klokken otte og sytten.",
+    "glossary": [
+      [
+        "parkeringsforbud",
+        "禁止停车规定"
+      ]
+    ],
+    "must_contain": [
+      "禁止停车规定"
+    ],
+    "prompt": "参考下面的翻译：\nparkeringsforbud 翻译成 禁止停车规定\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVær opmærksom på parkeringsforbuddet mellem klokken otte og sytten.",
+    "target": "请注意早上八点至下午五点之间的禁止停车规定。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_12",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Kontrakten indeholder en opsigelsesperiode på tre løbende måneder.",
+    "glossary": [
+      [
+        "opsigelsesperiode",
+        "解约通知期"
+      ]
+    ],
+    "must_contain": [
+      "解约通知期"
+    ],
+    "prompt": "参考下面的翻译：\nopsigelsesperiode 翻译成 解约通知期\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKontrakten indeholder en opsigelsesperiode på tre løbende måneder.",
+    "target": "该合同包含连续三个月的解约通知期。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_13",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Produktet opfylder EU's krav til fødevaresikkerhed.",
+    "glossary": [
+      [
+        "fødevaresikkerhed",
+        "食品安全"
+      ]
+    ],
+    "must_contain": [
+      "食品安全"
+    ],
+    "prompt": "参考下面的翻译：\nfødevaresikkerhed 翻译成 食品安全\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nProduktet opfylder EU's krav til fødevaresikkerhed.",
+    "target": "该产品符合欧盟的食品安全要求。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_14",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Der er installeret brandalarm i alle opgangens etager.",
+    "glossary": [
+      [
+        "brandalarm",
+        "火警报警器"
+      ]
+    ],
+    "must_contain": [
+      "火警报警器"
+    ],
+    "prompt": "参考下面的翻译：\nbrandalarm 翻译成 火警报警器\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDer er installeret brandalarm i alle opgangens etager.",
+    "target": "楼梯间的所有楼层都安装了火警报警器。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_15",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Borgeren kan søge om boligstøtte via den digitale ansøgningsportal.",
+    "glossary": [
+      [
+        "ansøgningsportal",
+        "申请门户"
+      ]
+    ],
+    "must_contain": [
+      "申请门户"
+    ],
+    "prompt": "参考下面的翻译：\nansøgningsportal 翻译成 申请门户\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBorgeren kan søge om boligstøtte via den digitale ansøgningsportal.",
+    "target": "市民可以通过数字申请门户申请住房补贴。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_16",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Ved strømsvigt skal du kontakte det lokale netselskab.",
+    "glossary": [
+      [
+        "netselskab",
+        "电网公司"
+      ]
+    ],
+    "must_contain": [
+      "电网公司"
+    ],
+    "prompt": "参考下面的翻译：\nnetselskab 翻译成 电网公司\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVed strømsvigt skal du kontakte det lokale netselskab.",
+    "target": "发生停电时，您必须联系当地的电网公司。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_17",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Hospitalet tilbyder døgnåben akutmodtagelse for alvorlige skader.",
+    "glossary": [
+      [
+        "akutmodtagelse",
+        "急诊科"
+      ]
+    ],
+    "must_contain": [
+      "急诊科"
+    ],
+    "prompt": "参考下面的翻译：\nakutmodtagelse 翻译成 急诊科\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHospitalet tilbyder døgnåben akutmodtagelse for alvorlige skader.",
+    "target": "医院为严重伤情提供全天候急诊科服务。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_18",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Huslejen reguleres årligt efter det officielle nettoprisindeks.",
+    "glossary": [
+      [
+        "nettoprisindeks",
+        "净价指数"
+      ]
+    ],
+    "must_contain": [
+      "净价指数"
+    ],
+    "prompt": "参考下面的翻译：\nnettoprisindeks 翻译成 净价指数\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHuslejen reguleres årligt efter det officielle nettoprisindeks.",
+    "target": "房租每年根据官方净价指数进行调整。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_19",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Tandlægen udfører en grundig tandrensning hvert halve år.",
+    "glossary": [
+      [
+        "tandrensning",
+        "洗牙"
+      ]
+    ],
+    "must_contain": [
+      "洗牙"
+    ],
+    "prompt": "参考下面的翻译：\ntandrensning 翻译成 洗牙\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nTandlægen udfører en grundig tandrensning hvert halve år.",
+    "target": "牙医每半年进行一次彻底的洗牙。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_20",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Togpassagerer skal være opmærksomme på sporændringer i myldretiden.",
+    "glossary": [
+      [
+        "sporændring",
+        "站台轨道变更"
+      ]
+    ],
+    "must_contain": [
+      "站台轨道变更"
+    ],
+    "prompt": "参考下面的翻译：\nsporændring 翻译成 站台轨道变更\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nTogpassagerer skal være opmærksomme på sporændringer i myldretiden.",
+    "target": "火车乘客在高峰时段应注意站台轨道变更。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_21",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Beregningen tager højde for din daglige pendlerafstand til arbejdet.",
+    "glossary": [
+      [
+        "pendlerafstand",
+        "通勤距离"
+      ]
+    ],
+    "must_contain": [
+      "通勤距离"
+    ],
+    "prompt": "参考下面的翻译：\npendlerafstand 翻译成 通勤距离\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBeregningen tager højde for din daglige pendlerafstand til arbejdet.",
+    "target": "该计算考虑了您每天上班的通勤距离。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_22",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Vaskemaskinen er udstyret med en automatisk børnesikring.",
+    "glossary": [
+      [
+        "børnesikring",
+        "童锁"
+      ]
+    ],
+    "must_contain": [
+      "童锁"
+    ],
+    "prompt": "参考下面的翻译：\nbørnesikring 翻译成 童锁\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVaskemaskinen er udstyret med en automatisk børnesikring.",
+    "target": "洗衣机配有自动童锁。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_23",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Biblioteket har indført selvbetjening i weekenderne.",
+    "glossary": [
+      [
+        "selvbetjening",
+        "自助服务"
+      ]
+    ],
+    "must_contain": [
+      "自助服务"
+    ],
+    "prompt": "参考下面的翻译：\nselvbetjening 翻译成 自助服务\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBiblioteket har indført selvbetjening i weekenderne.",
+    "target": "图书馆在周末推行了自助服务。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_24",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Udlevering af medicin kræver en gyldig lægerecept.",
+    "glossary": [
+      [
+        "lægerecept",
+        "医生处方"
+      ]
+    ],
+    "must_contain": [
+      "医生处方"
+    ],
+    "prompt": "参考下面的翻译：\nlægerecept 翻译成 医生处方\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nUdlevering af medicin kræver en gyldig lægerecept.",
+    "target": "领取药物需要有效的医生处方。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_cmp_25",
+    "track": "glossary",
+    "bucket": "compound",
+    "target_lang": "中文",
+    "src": "Ejendomsmægleren fremlagde en opdateret tilstandsrapport ved fremvisningen.",
+    "glossary": [
+      [
+        "tilstandsrapport",
+        "房屋状况报告"
+      ]
+    ],
+    "must_contain": [
+      "房屋状况报告"
+    ],
+    "prompt": "参考下面的翻译：\ntilstandsrapport 翻译成 房屋状况报告\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nEjendomsmægleren fremlagde en opdateret tilstandsrapport ved fremvisningen.",
+    "target": "房产中介在看房时出示了最新的房屋状况报告。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_01",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Ved ankomst skal patienten skanne sit sundhedskort og vente i venteværelset.",
+    "glossary": [
+      [
+        "patient",
+        "患者"
+      ],
+      [
+        "sundhedskort",
+        "医保卡"
+      ],
+      [
+        "venteværelse",
+        "候诊室"
+      ]
+    ],
+    "must_contain": [
+      "患者",
+      "医保卡",
+      "候诊室"
+    ],
+    "prompt": "参考下面的翻译：\npatient 翻译成 患者\nsundhedskort 翻译成 医保卡\nventeværelse 翻译成 候诊室\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVed ankomst skal patienten skanne sit sundhedskort og vente i venteværelset.",
+    "target": "到达后，患者必须扫描医保卡并在候诊室等候。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_02",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Lejeren betaler husleje samt et månedligt bidrag til vandforbrug.",
+    "glossary": [
+      [
+        "lejer",
+        "租客"
+      ],
+      [
+        "husleje",
+        "房租"
+      ],
+      [
+        "vandforbrug",
+        "用水量"
+      ]
+    ],
+    "must_contain": [
+      "租客",
+      "房租",
+      "用水量"
+    ],
+    "prompt": "参考下面的翻译：\nlejer 翻译成 租客\nhusleje 翻译成 房租\nvandforbrug 翻译成 用水量\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nLejeren betaler husleje samt et månedligt bidrag til vandforbrug.",
+    "target": "租客需支付房租以及每月的用水量分摊费用。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_03",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Bussen holder ved stationen før den fortsætter mod havnen.",
+    "glossary": [
+      [
+        "bus",
+        "公交车"
+      ],
+      [
+        "station",
+        "车站"
+      ],
+      [
+        "havn",
+        "港口"
+      ]
+    ],
+    "must_contain": [
+      "公交车",
+      "车站",
+      "港口"
+    ],
+    "prompt": "参考下面的翻译：\nbus 翻译成 公交车\nstation 翻译成 车站\nhavn 翻译成 港口\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBussen holder ved stationen før den fortsætter mod havnen.",
+    "target": "公交车先在车站停靠，然后继续开往港口。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_04",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Skolen udsender nyhedsbrev om forældremøde og ferieplan.",
+    "glossary": [
+      [
+        "skole",
+        "学校"
+      ],
+      [
+        "nyhedsbrev",
+        "简报"
+      ],
+      [
+        "forældremøde",
+        "家长会"
+      ]
+    ],
+    "must_contain": [
+      "学校",
+      "简报",
+      "家长会"
+    ],
+    "prompt": "参考下面的翻译：\nskole 翻译成 学校\nnyhedsbrev 翻译成 简报\nforældremøde 翻译成 家长会\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSkolen udsender nyhedsbrev om forældremøde og ferieplan.",
+    "target": "学校将发布关于家长会和假期安排的简报。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_05",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Køberen modtager kvittering og garanti via e-mail efter betaling.",
+    "glossary": [
+      [
+        "kvittering",
+        "收据"
+      ],
+      [
+        "garanti",
+        "保修单"
+      ],
+      [
+        "betaling",
+        "付款"
+      ]
+    ],
+    "must_contain": [
+      "收据",
+      "保修单",
+      "付款"
+    ],
+    "prompt": "参考下面的翻译：\nkvittering 翻译成 收据\ngaranti 翻译成 保修单\nbetaling 翻译成 付款\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKøberen modtager kvittering og garanti via e-mail efter betaling.",
+    "target": "买方在付款后将通过电子邮件收到收据和保修单。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_06",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Ansøgeren skal vedlægge pas og arbejdstilladelse ved fremmøde.",
+    "glossary": [
+      [
+        "pas",
+        "护照"
+      ],
+      [
+        "arbejdstilladelse",
+        "工作许可"
+      ]
+    ],
+    "must_contain": [
+      "护照",
+      "工作许可"
+    ],
+    "prompt": "参考下面的翻译：\npas 翻译成 护照\narbejdstilladelse 翻译成 工作许可\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nAnsøgeren skal vedlægge pas og arbejdstilladelse ved fremmøde.",
+    "target": "申请人到场时必须附上护照和工作许可。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_07",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Kokkene tilbereder frisk fisk med kartofler og urter i køkkenet.",
+    "glossary": [
+      [
+        "fisk",
+        "鱼肉"
+      ],
+      [
+        "kartoffel",
+        "土豆"
+      ],
+      [
+        "urt",
+        "香草"
+      ]
+    ],
+    "must_contain": [
+      "鱼肉",
+      "土豆",
+      "香草"
+    ],
+    "prompt": "参考下面的翻译：\nfisk 翻译成 鱼肉\nkartoffel 翻译成 土豆\nurt 翻译成 香草\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKokkene tilbereder frisk fisk med kartofler og urter i køkkenet.",
+    "target": "厨师们正在厨房里用土豆和香草烹制新鲜鱼肉。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_08",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Banken kræver dokumentation for formue og gæld før lånet godkendes.",
+    "glossary": [
+      [
+        "formue",
+        "资产"
+      ],
+      [
+        "gæld",
+        "债务"
+      ],
+      [
+        "lån",
+        "贷款"
+      ]
+    ],
+    "must_contain": [
+      "资产",
+      "债务",
+      "贷款"
+    ],
+    "prompt": "参考下面的翻译：\nformue 翻译成 资产\ngæld 翻译成 债务\nlån 翻译成 贷款\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBanken kræver dokumentation for formue og gæld før lånet godkendes.",
+    "target": "银行在批准贷款前需要提供资产和债务证明。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_09",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Cyklisten skal bruge lys og hjelm når mørket falder på.",
+    "glossary": [
+      [
+        "cyklist",
+        "骑行者"
+      ],
+      [
+        "lys",
+        "车灯"
+      ],
+      [
+        "hjelm",
+        "头盔"
+      ]
+    ],
+    "must_contain": [
+      "骑行者",
+      "车灯",
+      "头盔"
+    ],
+    "prompt": "参考下面的翻译：\ncyklist 翻译成 骑行者\nlys 翻译成 车灯\nhjelm 翻译成 头盔\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nCyklisten skal bruge lys og hjelm når mørket falder på.",
+    "target": "夜幕降临时，骑行者必须使用车灯并佩戴头盔。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_10",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Elevatoren er ude af drift så gæsterne må benytte trappen.",
+    "glossary": [
+      [
+        "elevator",
+        "电梯"
+      ],
+      [
+        "gæst",
+        "访客"
+      ],
+      [
+        "trappe",
+        "楼梯"
+      ]
+    ],
+    "must_contain": [
+      "电梯",
+      "访客",
+      "楼梯"
+    ],
+    "prompt": "参考下面的翻译：\nelevator 翻译成 电梯\ngæst 翻译成 访客\ntrappe 翻译成 楼梯\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nElevatoren er ude af drift så gæsterne må benytte trappen.",
+    "target": "电梯目前停运，因此访客必须走楼梯。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_11",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Postbuddet afleverede brevet og en stor pakke i postkassen.",
+    "glossary": [
+      [
+        "brev",
+        "信件"
+      ],
+      [
+        "pakke",
+        "包裹"
+      ],
+      [
+        "postkasse",
+        "信箱"
+      ]
+    ],
+    "must_contain": [
+      "信件",
+      "包裹",
+      "信箱"
+    ],
+    "prompt": "参考下面的翻译：\nbrev 翻译成 信件\npakke 翻译成 包裹\npostkasse 翻译成 信箱\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nPostbuddet afleverede brevet og en stor pakke i postkassen.",
+    "target": "邮递员把信件和一个大包裹投递进了信箱。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_12",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Læreren forklarede grammatikken på tavlen før øvelsen begyndte.",
+    "glossary": [
+      [
+        "lærer",
+        "教师"
+      ],
+      [
+        "grammatik",
+        "语法"
+      ],
+      [
+        "tavle",
+        "黑板"
+      ]
+    ],
+    "must_contain": [
+      "教师",
+      "语法",
+      "黑板"
+    ],
+    "prompt": "参考下面的翻译：\nlærer 翻译成 教师\ngrammatik 翻译成 语法\ntavle 翻译成 黑板\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nLæreren forklarede grammatikken på tavlen før øvelsen begyndte.",
+    "target": "在练习开始前，教师在黑板上讲解了语法。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_13",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Vinduet må ikke åbnes mens klimaanlægget kører i lokalet.",
+    "glossary": [
+      [
+        "vindue",
+        "窗户"
+      ],
+      [
+        "klimaanlæg",
+        "空调"
+      ]
+    ],
+    "must_contain": [
+      "窗户",
+      "空调"
+    ],
+    "prompt": "参考下面的翻译：\nvindue 翻译成 窗户\nklimaanlæg 翻译成 空调\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVinduet må ikke åbnes mens klimaanlægget kører i lokalet.",
+    "target": "房间内空调运行时请勿打开窗户。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_14",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Chaufføren kontrollerede bremser og dæk inden den lange køretur.",
+    "glossary": [
+      [
+        "chauffør",
+        "司机"
+      ],
+      [
+        "bremse",
+        "刹车"
+      ],
+      [
+        "dæk",
+        "轮胎"
+      ]
+    ],
+    "must_contain": [
+      "司机",
+      "刹车",
+      "轮胎"
+    ],
+    "prompt": "参考下面的翻译：\nchauffør 翻译成 司机\nbremse 翻译成 刹车\ndæk 翻译成 轮胎\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nChaufføren kontrollerede bremser og dæk inden den lange køretur.",
+    "target": "司机在长途驾驶前检查了刹车和轮胎。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_15",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Apotekeren anbefalede salve mod udslæt og febermåler til hjemmet.",
+    "glossary": [
+      [
+        "salve",
+        "药膏"
+      ],
+      [
+        "udslæt",
+        "皮疹"
+      ],
+      [
+        "febermåler",
+        "体温计"
+      ]
+    ],
+    "must_contain": [
+      "药膏",
+      "皮疹",
+      "体温计"
+    ],
+    "prompt": "参考下面的翻译：\nsalve 翻译成 药膏\nudslæt 翻译成 皮疹\nfebermåler 翻译成 体温计\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nApotekeren anbefalede salve mod udslæt og febermåler til hjemmet.",
+    "target": "药剂师推荐了治疗皮疹的药膏以及家用的体温计。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_16",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Redaktionen retter trykfejl inden avisen sendes til trykkeriet.",
+    "glossary": [
+      [
+        "redaktion",
+        "编辑部"
+      ],
+      [
+        "trykfejl",
+        "印刷错误"
+      ],
+      [
+        "avis",
+        "报纸"
+      ]
+    ],
+    "must_contain": [
+      "编辑部",
+      "印刷错误",
+      "报纸"
+    ],
+    "prompt": "参考下面的翻译：\nredaktion 翻译成 编辑部\ntrykfejl 翻译成 印刷错误\navis 翻译成 报纸\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nRedaktionen retter trykfejl inden avisen sendes til trykkeriet.",
+    "target": "编辑部在报纸送往印刷厂前纠正了印刷错误。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_17",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Museumsgæster bedes aflevere rygsæk og paraply i garderoben.",
+    "glossary": [
+      [
+        "rygsæk",
+        "双肩包"
+      ],
+      [
+        "paraply",
+        "雨伞"
+      ],
+      [
+        "garderobe",
+        "衣帽间"
+      ]
+    ],
+    "must_contain": [
+      "双肩包",
+      "雨伞",
+      "衣帽间"
+    ],
+    "prompt": "参考下面的翻译：\nrygsæk 翻译成 双肩包\nparaply 翻译成 雨伞\ngarderobe 翻译成 衣帽间\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMuseumsgæster bedes aflevere rygsæk og paraply i garderoben.",
+    "target": "请博物馆访客将双肩包和雨伞寄存在衣帽间。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_18",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Værkstedsregningen omfatter arbejdsløn samt udgifter til reservedele.",
+    "glossary": [
+      [
+        "arbejdsløn",
+        "工时费"
+      ],
+      [
+        "reservedel",
+        "零配件"
+      ]
+    ],
+    "must_contain": [
+      "工时费",
+      "零配件"
+    ],
+    "prompt": "参考下面的翻译：\narbejdsløn 翻译成 工时费\nreservedel 翻译成 零配件\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVærkstedsregningen omfatter arbejdsløn samt udgifter til reservedele.",
+    "target": "维修厂账单包含工时费以及零配件费用。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_19",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Fiskeren rensede net og anker på molen efter stormen.",
+    "glossary": [
+      [
+        "net",
+        "渔网"
+      ],
+      [
+        "anker",
+        "船锚"
+      ],
+      [
+        "mole",
+        "防波堤"
+      ]
+    ],
+    "must_contain": [
+      "渔网",
+      "船锚",
+      "防波堤"
+    ],
+    "prompt": "参考下面的翻译：\nnet 翻译成 渔网\nanker 翻译成 船锚\nmole 翻译成 防波堤\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nFiskeren rensede net og anker på molen efter stormen.",
+    "target": "风暴过后，渔民在防波堤上清理了渔网和船锚。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_20",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Journalisten interviewede borgmesteren om budget og trafik i byen.",
+    "glossary": [
+      [
+        "journalist",
+        "记者"
+      ],
+      [
+        "borgmester",
+        "市长"
+      ],
+      [
+        "trafik",
+        "交通"
+      ]
+    ],
+    "must_contain": [
+      "记者",
+      "市长",
+      "交通"
+    ],
+    "prompt": "参考下面的翻译：\njournalist 翻译成 记者\nborgmester 翻译成 市长\ntrafik 翻译成 交通\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nJournalisten interviewede borgmesteren om budget og trafik i byen.",
+    "target": "记者就城市预算和交通问题采访了市长。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_21",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Kontoret bestiller papir og blækpatroner hver anden uge.",
+    "glossary": [
+      [
+        "papir",
+        "纸张"
+      ],
+      [
+        "blækpatron",
+        "墨盒"
+      ]
+    ],
+    "must_contain": [
+      "纸张",
+      "墨盒"
+    ],
+    "prompt": "参考下面的翻译：\npapir 翻译成 纸张\nblækpatron 翻译成 墨盒\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKontoret bestiller papir og blækpatroner hver anden uge.",
+    "target": "办公室每两周订购一次纸张和墨盒。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_22",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Dommeren gav advarsel til spilleren efter en hård tackling.",
+    "glossary": [
+      [
+        "dommer",
+        "裁判"
+      ],
+      [
+        "advarsel",
+        "警告"
+      ],
+      [
+        "spiller",
+        "球员"
+      ]
+    ],
+    "must_contain": [
+      "裁判",
+      "警告",
+      "球员"
+    ],
+    "prompt": "参考下面的翻译：\ndommer 翻译成 裁判\nadvarsel 翻译成 警告\nspiller 翻译成 球员\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDommeren gav advarsel til spilleren efter en hård tackling.",
+    "target": "在一次激烈铲球后，裁判向该球员出示了警告。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_23",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Flyet blev forsinket på grund af tæt tåge over landingsbanen.",
+    "glossary": [
+      [
+        "fly",
+        "飞机"
+      ],
+      [
+        "tåge",
+        "大雾"
+      ],
+      [
+        "landingsbane",
+        "跑道"
+      ]
+    ],
+    "must_contain": [
+      "飞机",
+      "大雾",
+      "跑道"
+    ],
+    "prompt": "参考下面的翻译：\nfly 翻译成 飞机\ntåge 翻译成 大雾\nlandingsbane 翻译成 跑道\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nFlyet blev forsinket på grund af tæt tåge over landingsbanen.",
+    "target": "由于跑道上空有浓密大雾，飞机延误了。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_24",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Gartneren beskærer hækken og planter nye roser i haven.",
+    "glossary": [
+      [
+        "gartner",
+        "园丁"
+      ],
+      [
+        "hæk",
+        "树篱"
+      ],
+      [
+        "rose",
+        "玫瑰"
+      ]
+    ],
+    "must_contain": [
+      "园丁",
+      "树篱",
+      "玫瑰"
+    ],
+    "prompt": "参考下面的翻译：\ngartner 翻译成 园丁\nhæk 翻译成 树篱\nrose 翻译成 玫瑰\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nGartneren beskærer hækken og planter nye roser i haven.",
+    "target": "园丁正在修剪树篱并在花园里种植新的玫瑰。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_mul_25",
+    "track": "glossary",
+    "bucket": "multi_term",
+    "target_lang": "中文",
+    "src": "Tandklinikken sender påmindelse om eftersyn via sms dagen før.",
+    "glossary": [
+      [
+        "påmindelse",
+        "提醒"
+      ],
+      [
+        "eftersyn",
+        "复查"
+      ],
+      [
+        "sms",
+        "短信"
+      ]
+    ],
+    "must_contain": [
+      "提醒",
+      "复查",
+      "短信"
+    ],
+    "prompt": "参考下面的翻译：\npåmindelse 翻译成 提醒\neftersyn 翻译成 复查\nsms 翻译成 短信\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nTandklinikken sender påmindelse om eftersyn via sms dagen før.",
+    "target": "牙科诊所会在前一天通过短信发送复查提醒。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_01",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Toget afgår fra Nørreport mod Rødovre om fem minutter.",
+    "glossary": [
+      [
+        "Nørreport",
+        "诺雷波特"
+      ],
+      [
+        "Rødovre",
+        "勒藻厄"
+      ]
+    ],
+    "must_contain": [
+      "诺雷波特",
+      "勒藻厄"
+    ],
+    "prompt": "参考下面的翻译：\nNørreport 翻译成 诺雷波特\nRødovre 翻译成 勒藻厄\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nToget afgår fra Nørreport mod Rødovre om fem minutter.",
+    "target": "列车五分钟后从诺雷波特开往勒藻厄。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_02",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Hun bor på Amager og arbejder i nærheden af Østerport.",
+    "glossary": [
+      [
+        "Amager",
+        "阿迈厄"
+      ],
+      [
+        "Østerport",
+        "东门站"
+      ]
+    ],
+    "must_contain": [
+      "阿迈厄",
+      "东门站"
+    ],
+    "prompt": "参考下面的翻译：\nAmager 翻译成 阿迈厄\nØsterport 翻译成 东门站\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHun bor på Amager og arbejder i nærheden af Østerport.",
+    "target": "她住在阿迈厄，并在东门站附近工作。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_03",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Fiskerne sejler ud på Limfjorden tidligt om morgenen.",
+    "glossary": [
+      [
+        "Limfjorden",
+        "利姆峡湾"
+      ]
+    ],
+    "must_contain": [
+      "利姆峡湾"
+    ],
+    "prompt": "参考下面的翻译：\nLimfjorden 翻译成 利姆峡湾\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nFiskerne sejler ud på Limfjorden tidligt om morgenen.",
+    "target": "渔民一大早便驶入利姆峡湾。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_04",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Slottet ved Hillerød tiltrækker tusindvis af turister hvert år.",
+    "glossary": [
+      [
+        "Hillerød",
+        "希勒勒"
+      ]
+    ],
+    "must_contain": [
+      "希勒勒"
+    ],
+    "prompt": "参考下面的翻译：\nHillerød 翻译成 希勒勒\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSlottet ved Hillerød tiltrækker tusindvis af turister hvert år.",
+    "target": "希勒勒附近的城堡每年吸引成千上万名游客。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_05",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Færgen sejler mellem Helsingør og den svenske kyst hvert kvarter.",
+    "glossary": [
+      [
+        "Helsingør",
+        "赫尔辛格"
+      ]
+    ],
+    "must_contain": [
+      "赫尔辛格"
+    ],
+    "prompt": "参考下面的翻译：\nHelsingør 翻译成 赫尔辛格\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nFærgen sejler mellem Helsingør og den svenske kyst hvert kvarter.",
+    "target": "渡轮每十五分钟往返于赫尔辛格和瑞典海岸之间。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_06",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Vi krydsede Storebæltsbroen på vej mod Fyn i solskin.",
+    "glossary": [
+      [
+        "Storebæltsbroen",
+        "大贝尔特桥"
+      ],
+      [
+        "Fyn",
+        "菲英岛"
+      ]
+    ],
+    "must_contain": [
+      "大贝尔特桥",
+      "菲英岛"
+    ],
+    "prompt": "参考下面的翻译：\nStorebæltsbroen 翻译成 大贝尔特桥\nFyn 翻译成 菲英岛\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVi krydsede Storebæltsbroen på vej mod Fyn i solskin.",
+    "target": "我们在明媚的阳光下驶过大贝尔特桥前往菲英岛。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_07",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Øresundsbroen forbinder Sjælland med det sydlige Sverige.",
+    "glossary": [
+      [
+        "Øresundsbroen",
+        "厄勒海峡大桥"
+      ],
+      [
+        "Sjælland",
+        "西兰岛"
+      ]
+    ],
+    "must_contain": [
+      "厄勒海峡大桥",
+      "西兰岛"
+    ],
+    "prompt": "参考下面的翻译：\nØresundsbroen 翻译成 厄勒海峡大桥\nSjælland 翻译成 西兰岛\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nØresundsbroen forbinder Sjælland med det sydlige Sverige.",
+    "target": "厄勒海峡大桥连接着西兰岛和瑞典南部。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_08",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Bornholm ligger langt mod øst i Østersøen.",
+    "glossary": [
+      [
+        "Bornholm",
+        "博恩霍尔姆岛"
+      ]
+    ],
+    "must_contain": [
+      "博恩霍尔姆岛"
+    ],
+    "prompt": "参考下面的翻译：\nBornholm 翻译成 博恩霍尔姆岛\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nBornholm ligger langt mod øst i Østersøen.",
+    "target": "博恩霍尔姆岛位于波罗的海偏东处。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_09",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Det blæser kraftigt over Kattegat og langs kysten ved Skagen.",
+    "glossary": [
+      [
+        "Kattegat",
+        "卡特加特海峡"
+      ],
+      [
+        "Skagen",
+        "斯卡恩"
+      ]
+    ],
+    "must_contain": [
+      "卡特加特海峡",
+      "斯卡恩"
+    ],
+    "prompt": "参考下面的翻译：\nKattegat 翻译成 卡特加特海峡\nSkagen 翻译成 斯卡恩\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDet blæser kraftigt over Kattegat og langs kysten ved Skagen.",
+    "target": "卡特加特海峡上空以及斯卡恩沿岸正刮着大风。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_10",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Kystbanen stopper i Klampenborg før den når Helsingør.",
+    "glossary": [
+      [
+        "Klampenborg",
+        "克兰彭堡"
+      ],
+      [
+        "Helsingør",
+        "赫尔辛格"
+      ]
+    ],
+    "must_contain": [
+      "克兰彭堡",
+      "赫尔辛格"
+    ],
+    "prompt": "参考下面的翻译：\nKlampenborg 翻译成 克兰彭堡\nHelsingør 翻译成 赫尔辛格\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nKystbanen stopper i Klampenborg før den når Helsingør.",
+    "target": "海岸线列车在到达赫尔辛格之前会停靠克兰彭堡。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_11",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Mødet afholdes i Folketinget på Christiansborg i morgen eftermiddag.",
+    "glossary": [
+      [
+        "Folketinget",
+        "丹麦议会"
+      ],
+      [
+        "Christiansborg",
+        "克里斯蒂安堡"
+      ]
+    ],
+    "must_contain": [
+      "丹麦议会",
+      "克里斯蒂安堡"
+    ],
+    "prompt": "参考下面的翻译：\nFolketinget 翻译成 丹麦议会\nChristiansborg 翻译成 克里斯蒂安堡\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMødet afholdes i Folketinget på Christiansborg i morgen eftermiddag.",
+    "target": "会议将于明天下午在克里斯蒂安堡的丹麦议会举行。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_12",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Specialafdelingen på Rigshospitalet forsker i sjældne sygdomme.",
+    "glossary": [
+      [
+        "Rigshospitalet",
+        "丹麦国家医院"
+      ]
+    ],
+    "must_contain": [
+      "丹麦国家医院"
+    ],
+    "prompt": "参考下面的翻译：\nRigshospitalet 翻译成 丹麦国家医院\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSpecialafdelingen på Rigshospitalet forsker i sjældne sygdomme.",
+    "target": "丹麦国家医院的专科部门致力于研究罕见疾病。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_13",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Du skal logge ind med MitID for at læse din digitale post.",
+    "glossary": [
+      [
+        "MitID",
+        "丹麦电子身份认证"
+      ]
+    ],
+    "must_contain": [
+      "丹麦电子身份认证"
+    ],
+    "prompt": "参考下面的翻译：\nMitID 翻译成 丹麦电子身份认证\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDu skal logge ind med MitID for at læse din digitale post.",
+    "target": "您必须使用丹麦电子身份认证登录才能阅读数字邮件。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_14",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Husk at melde flytning til Folkeregisteret senest fem dage efter.",
+    "glossary": [
+      [
+        "Folkeregister",
+        "户籍登记处"
+      ]
+    ],
+    "must_contain": [
+      "户籍登记处"
+    ],
+    "prompt": "参考下面的翻译：\nFolkeregister 翻译成 户籍登记处\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nHusk at melde flytning til Folkeregisteret senest fem dage efter.",
+    "target": "请记得最迟在搬家后五天内向户籍登记处申报迁居。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_15",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Du kan bestille nyt pas hos Borgerservice efter forudgående tidsbestilling.",
+    "glossary": [
+      [
+        "Borgerservice",
+        "市民服务中心"
+      ]
+    ],
+    "must_contain": [
+      "市民服务中心"
+    ],
+    "prompt": "参考下面的翻译：\nBorgerservice 翻译成 市民服务中心\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDu kan bestille nyt pas hos Borgerservice efter forudgående tidsbestilling.",
+    "target": "提前预约后，您可以在市民服务中心办理新护照。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_16",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Alle officielle breve fra det offentlige lander i din e-Boks.",
+    "glossary": [
+      [
+        "e-Boks",
+        "丹麦电子邮箱"
+      ]
+    ],
+    "must_contain": [
+      "丹麦电子邮箱"
+    ],
+    "prompt": "参考下面的翻译：\ne-Boks 翻译成 丹麦电子邮箱\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nAlle officielle breve fra det offentlige lander i din e-Boks.",
+    "target": "所有来自公共部门的官方信件都会发送到您的丹麦电子邮箱。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_17",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Sundhedsstyrelsen anbefaler vaccination før vintersæsonen begynder.",
+    "glossary": [
+      [
+        "Sundhedsstyrelsen",
+        "丹麦卫生局"
+      ]
+    ],
+    "must_contain": [
+      "丹麦卫生局"
+    ],
+    "prompt": "参考下面的翻译：\nSundhedsstyrelsen 翻译成 丹麦卫生局\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSundhedsstyrelsen anbefaler vaccination før vintersæsonen begynder.",
+    "target": "丹麦卫生局建议在冬季来临前接种疫苗。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_18",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Skattestyrelsen udbetaler overskydende skat automatisk til din NemKonto.",
+    "glossary": [
+      [
+        "Skattestyrelsen",
+        "丹麦税务局"
+      ],
+      [
+        "NemKonto",
+        "指定收款账户"
+      ]
+    ],
+    "must_contain": [
+      "丹麦税务局",
+      "指定收款账户"
+    ],
+    "prompt": "参考下面的翻译：\nSkattestyrelsen 翻译成 丹麦税务局\nNemKonto 翻译成 指定收款账户\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSkattestyrelsen udbetaler overskydende skat automatisk til din NemKonto.",
+    "target": "丹麦税务局会自动将多缴的税款退还至您的指定收款账户。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_19",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Sommerhuset ligger på Lolland tæt ved færgelejet mod Falster.",
+    "glossary": [
+      [
+        "Lolland",
+        "洛兰岛"
+      ],
+      [
+        "Falster",
+        "法尔斯特岛"
+      ]
+    ],
+    "must_contain": [
+      "洛兰岛",
+      "法尔斯特岛"
+    ],
+    "prompt": "参考下面的翻译：\nLolland 翻译成 洛兰岛\nFalster 翻译成 法尔斯特岛\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nSommerhuset ligger på Lolland tæt ved færgelejet mod Falster.",
+    "target": "这栋度假屋位于洛兰岛，靠近通往法尔斯特岛的渡轮码头。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_20",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Vi kørte tværs over Jylland fra Ribe til Fredericia.",
+    "glossary": [
+      [
+        "Jylland",
+        "日德兰半岛"
+      ],
+      [
+        "Ribe",
+        "里伯"
+      ],
+      [
+        "Fredericia",
+        "腓特烈西亚"
+      ]
+    ],
+    "must_contain": [
+      "日德兰半岛",
+      "里伯",
+      "腓特烈西亚"
+    ],
+    "prompt": "参考下面的翻译：\nJylland 翻译成 日德兰半岛\nRibe 翻译成 里伯\nFredericia 翻译成 腓特烈西亚\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVi kørte tværs over Jylland fra Ribe til Fredericia.",
+    "target": "我们从里伯出发横穿日德兰半岛前往腓特烈西亚。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_21",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Mange turister besøger både Nyhavn og Kronborg i løbet af ferien.",
+    "glossary": [
+      [
+        "Nyhavn",
+        "新港"
+      ],
+      [
+        "Kronborg",
+        "克伦堡"
+      ]
+    ],
+    "must_contain": [
+      "新港",
+      "克伦堡"
+    ],
+    "prompt": "参考下面的翻译：\nNyhavn 翻译成 新港\nKronborg 翻译成 克伦堡\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nMange turister besøger både Nyhavn og Kronborg i løbet af ferien.",
+    "target": "许多游客在假期期间都会游览新港和克伦堡。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_22",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Øgruppen inkluderer Samsø og Møn samt den lille ø Ærø.",
+    "glossary": [
+      [
+        "Samsø",
+        "萨姆索岛"
+      ],
+      [
+        "Møn",
+        "默恩岛"
+      ],
+      [
+        "Ærø",
+        "艾尔岛"
+      ]
+    ],
+    "must_contain": [
+      "萨姆索岛",
+      "默恩岛",
+      "艾尔岛"
+    ],
+    "prompt": "参考下面的翻译：\nSamsø 翻译成 萨姆索岛\nMøn 翻译成 默恩岛\nÆrø 翻译成 艾尔岛\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nØgruppen inkluderer Samsø og Møn samt den lille ø Ærø.",
+    "target": "该群岛包括萨姆索岛、默恩岛以及小岛艾尔岛。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_23",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Toget fra Køge ankommer til Dybbølsbro klokken halv ni.",
+    "glossary": [
+      [
+        "Køge",
+        "克厄"
+      ],
+      [
+        "Dybbølsbro",
+        "迪伯尔斯布罗"
+      ]
+    ],
+    "must_contain": [
+      "克厄",
+      "迪伯尔斯布罗"
+    ],
+    "prompt": "参考下面的翻译：\nKøge 翻译成 克厄\nDybbølsbro 翻译成 迪伯尔斯布罗\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nToget fra Køge ankommer til Dybbølsbro klokken halv ni.",
+    "target": "从克厄开来的列车将于八点半抵达迪伯尔斯布罗。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_24",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Vejret i Nordjylland og omkring Skagerrak bliver blæsende i nat.",
+    "glossary": [
+      [
+        "Nordjylland",
+        "北日德兰"
+      ],
+      [
+        "Skagerrak",
+        "斯卡格拉克海峡"
+      ]
+    ],
+    "must_contain": [
+      "北日德兰",
+      "斯卡格拉克海峡"
+    ],
+    "prompt": "参考下面的翻译：\nNordjylland 翻译成 北日德兰\nSkagerrak 翻译成 斯卡格拉克海峡\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nVejret i Nordjylland og omkring Skagerrak bliver blæsende i nat.",
+    "target": "今晚北日德兰及斯卡格拉克海峡周边将有大风天气。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  },
+  {
+    "id": "p19_gl_exo_25",
+    "track": "glossary",
+    "bucket": "exonym_and_civic",
+    "target_lang": "中文",
+    "src": "Der er direkte regionaltog fra Holbæk og Kalundborg ind til byen.",
+    "glossary": [
+      [
+        "Holbæk",
+        "霍尔贝克"
+      ],
+      [
+        "Kalundborg",
+        "卡伦堡"
+      ]
+    ],
+    "must_contain": [
+      "霍尔贝克",
+      "卡伦堡"
+    ],
+    "prompt": "参考下面的翻译：\nHolbæk 翻译成 霍尔贝克\nKalundborg 翻译成 卡伦堡\n将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\nDer er direkte regionaltog fra Holbæk og Kalundborg ind til byen.",
+    "target": "从霍尔贝克和卡伦堡有直达市区的区域列车。",
+    "source": "p19_curated_offline",
+    "generator_model": "p19_offline_curated_v1",
+    "created_at": "2026-12-14T12:25:49Z"
+  }
+]

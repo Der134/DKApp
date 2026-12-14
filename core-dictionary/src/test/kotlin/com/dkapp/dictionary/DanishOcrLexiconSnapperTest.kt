@@ -183,4 +183,49 @@ class DanishOcrLexiconSnapperTest {
             assertEquals("Golden changes mismatch for $name", expectedChanges, res.changes)
         }
     }
+
+    @Test
+    fun `proper noun whitelist protects brands while allowing high-freq ALL-CAPS æøå restoration`() {
+        val vocab = mapOf(
+            "tørt" to 400,
+            "brød" to 250,
+            "før" to 120,
+            "vindskød" to 45_000,
+            "århus" to 500
+        )
+        val zipfMap = mapOf(
+            "tørt" to 4.5,
+            "brød" to 5.1,
+            "før" to 5.8,
+            "vindskød" to 1.8
+        )
+        val pnHits = setOf("vindskud", "rema", "tort", "brod")
+        val lookup = object : DanishLexiconLookup {
+            private fun asciiForms(word: String): List<String> = listOf(
+                word.replace("æ", "a").replace("ø", "o").replace("å", "a"),
+                word.replace("æ", "ae").replace("ø", "o").replace("å", "aa")
+            )
+
+            override fun findExactRanks(wordsLower: Set<String>): Map<String, Int> =
+                wordsLower.mapNotNull { w -> vocab[w]?.let { w to it } }.toMap()
+
+            override fun findDiacriticCandidatesByAscii(asciiKeys: Set<String>): List<Pair<String, Int>> =
+                vocab.entries.mapNotNull { (w, rk) ->
+                    if (w.any { it in "æøå" } && asciiForms(w).any { it in asciiKeys }) w to rk else null
+                }
+
+            override fun findFormZipf(wordsLower: Set<String>): Map<String, Double>? =
+                wordsLower.mapNotNull { w -> zipfMap[w]?.let { w to it } }.toMap()
+
+            override fun findProperNounHits(keysLower: Set<String>): Set<String>? =
+                keysLower.filter { it in pnHits }.toSet()
+        }
+
+        val snapper = DanishOcrLexiconSnapper(lookup)
+        // Brand "Vindskud" has rare candidate zipf < 4.0 -> MUST be protected!
+        // High-freq ALL-CAPS "TORT" (tørt, zipf=4.5) and "BROD" (brød, zipf=5.1) -> MUST still be restored!
+        val res = snapper.snapDocument("Vinbar Vindskud.\nTORT og BROD")
+        assertEquals("Vinbar Vindskud.\nTØRT og BRØD", res.snappedText)
+        assertEquals(listOf("TORT -> TØRT", "BROD -> BRØD"), res.changes)
+    }
 }

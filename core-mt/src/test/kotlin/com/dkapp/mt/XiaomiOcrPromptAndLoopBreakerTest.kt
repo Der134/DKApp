@@ -2,6 +2,7 @@ package com.dkapp.mt
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class XiaomiOcrPromptAndLoopBreakerTest {
@@ -92,5 +93,75 @@ class XiaomiOcrPromptAndLoopBreakerTest {
         val block24 = IntArray(24) { idx -> 600 + idx }
         val alpha24 = BooleanArray(24) { true }
         assertEquals(0, XiaomiOcrEngine.detectLongPeriodLoopTrim(block24 + block24 + block24, alpha24 + alpha24 + alpha24))
+    }
+
+    @Test
+    fun `cleanVlmOcrText matches shared P19 OTSL fixture cases`() {
+        val stream = checkNotNull(javaClass.classLoader?.getResourceAsStream("p19_otsl_cleaning_cases.json")) {
+            "Missing shared fixture p19_otsl_cleaning_cases.json"
+        }
+        val jsonText = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        val cases = parseSimpleJsonCases(jsonText)
+        assertTrue(cases.size >= 8)
+        for ((name, raw, expected) in cases) {
+            assertEquals("OTSL case failed: $name", expected, XiaomiOcrEngine.cleanVlmOcrText(raw))
+        }
+    }
+
+    private fun parseSimpleJsonCases(jsonText: String): List<Triple<String, String, String>> {
+        val out = ArrayList<Triple<String, String, String>>()
+        var i = 0
+        fun skipWs() {
+            while (i < jsonText.length && jsonText[i].isWhitespace()) i++
+        }
+        fun readStr(): String {
+            i++ // skip '"'
+            val sb = StringBuilder()
+            while (i < jsonText.length) {
+                val c = jsonText[i++]
+                if (c == '"') return sb.toString()
+                if (c == '\\' && i < jsonText.length) {
+                    when (val e = jsonText[i++]) {
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'u' -> {
+                            val hex = jsonText.substring(i, i + 4)
+                            sb.append(hex.toInt(16).toChar())
+                            i += 4
+                        }
+                        else -> sb.append(e)
+                    }
+                } else {
+                    sb.append(c)
+                }
+            }
+            error("Unterminated JSON string")
+        }
+        while (i < jsonText.length) {
+            skipWs()
+            if (i >= jsonText.length) break
+            if (jsonText[i] == '{') {
+                i++
+                val fields = HashMap<String, String>()
+                while (i < jsonText.length) {
+                    skipWs()
+                    if (jsonText[i] == '}') { i++; break }
+                    if (jsonText[i] == ',') { i++; continue }
+                    val key = readStr()
+                    skipWs()
+                    i++ // ':'
+                    skipWs()
+                    fields[key] = readStr()
+                }
+                out.add(Triple(fields.getValue("name"), fields.getValue("raw"), fields.getValue("expected")))
+            } else {
+                i++
+            }
+        }
+        return out
     }
 }

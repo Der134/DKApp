@@ -20,6 +20,7 @@ import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.dictionary.DanishOcrAuxLexicon
 import com.dkapp.dictionary.DanishOcrLexiconSnapper
+import com.dkapp.dictionary.DanishProperNounSidecar
 import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.DictionaryAiHelper
 import com.dkapp.dictionary.DictionaryAudioController
@@ -62,6 +63,9 @@ class AppContainer(context: Context) {
         HyMt3Engine().apply {
             glossaryLemmaResolver = GlossaryHitFilter.LemmaResolver { forms ->
                 lexiconEngine.findDanishLemmasForFormsSync(forms)
+            }
+            exonymLookup = GlossaryHitFilter.ExonymLookup { ngrams ->
+                danishProperNounSidecar.findMtExonymsSync(ngrams)
             }
         }
     }
@@ -153,8 +157,21 @@ class AppContainer(context: Context) {
         )
     }
 
+    val danishProperNounSidecar: DanishProperNounSidecar by lazy {
+        DanishProperNounSidecar(
+            coreFileProvider = { modelRegistry.resolveDictionaryProperNounsCoreFile() },
+            offAuxFileProvider = { modelRegistry.resolveDictionaryProperNounsOffAuxFile() }
+        )
+    }
+
     val danishOcrLexiconSnapper: DanishOcrLexiconSnapper by lazy {
-        DanishOcrLexiconSnapper(SqliteDanishLexiconLookup(lexiconEngine, danishOcrAuxLexicon))
+        DanishOcrLexiconSnapper(
+            SqliteDanishLexiconLookup(
+                engine = lexiconEngine,
+                aux = danishOcrAuxLexicon,
+                properNouns = danishProperNounSidecar
+            )
+        )
     }
 
     val danishVlmOcrPipeline: DanishVlmOcrPipeline by lazy {

@@ -288,6 +288,7 @@ class AppPreferences(context: Context) {
     companion object {
         fun normalizeMtQuant(raw: String?): String = when (raw?.trim()?.uppercase()) {
             "Q4_K_M" -> "Q4_K_M"
+            "IQ4_NL" -> "IQ4_NL"
             "IQ4_XS" -> "IQ4_XS"
             else -> "Q8_0"
         }

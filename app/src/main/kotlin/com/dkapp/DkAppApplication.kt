@@ -52,6 +52,8 @@ class DkAppApplication :
             override val appPreferences: AppPreferences
                 get() = container.appPreferences
             override val mainActivityClassName: String = MainActivity::class.java.name
+            override val danishProperNounSidecar
+                get() = container.danishProperNounSidecar
             override fun notifyGlossaryUpdated() {
                 container.dailySessionCoordinator.refreshActiveGlossaryFromDb()
             }

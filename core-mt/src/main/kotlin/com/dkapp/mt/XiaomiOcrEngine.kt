@@ -212,6 +212,18 @@ class XiaomiOcrEngine(
 
         private val THINK_BLOCK_REGEX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
         private val DANISH_HYPHEN_WRAP_REGEX = Regex("""([a-zæøåA-ZÆØÅ])-\s*\n\s*([a-zæøåA-ZÆØÅ])""")
+        private val OTSL_LOOP_TAIL_REGEX = Regex(
+            """(?:>?\s*(?:</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>|<nl>|><)){4,}(?:\s*<[^>]*>|\s*<[a-z]{0,6}|\s*>)?\s*$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val OTSL_CELL_TAG_REGEX = Regex(
+            """</?(?:fcel|ecel|lcel|ucel|xcel|ched|rhed|srow|otsl)>""",
+            RegexOption.IGNORE_CASE
+        )
+        private val OTSL_NL_REGEX = Regex("""<nl>""", RegexOption.IGNORE_CASE)
+        private val OTSL_GLUED_GT_BEFORE_LT_NUM_REGEX = Regex("""(?<=[A-Za-zÆØÅæøå])>(?=<\s*\d)""")
+        private val OTSL_STRAY_GTLT_REGEX = Regex("""><(?!\s*\d)""")
+        private val MULTI_HSPACE_REGEX = Regex("""[ \t]{2,}""")
 
         /**
          * 与 C++ llama_mtmd_jni.cpp 对齐的纯逻辑 N-gram 连续复读检测与尾部截断长度计算：
@@ -311,6 +323,20 @@ class XiaomiOcrEngine(
          */
         fun computeLoopEscapeCut(total: Int, trim: Int): Int = total - trim
 
+        fun stripOtslArtifacts(text: String): String {
+            if (text.isEmpty()) return ""
+            var s = OTSL_LOOP_TAIL_REGEX.replace(text, "")
+            s = OTSL_NL_REGEX.replace(s, "\n")
+            s = OTSL_CELL_TAG_REGEX.replace(s, " ")
+            s = OTSL_GLUED_GT_BEFORE_LT_NUM_REGEX.replace(s, " ")
+            s = OTSL_STRAY_GTLT_REGEX.replace(s, " ")
+            return s.lines()
+                .map { MULTI_HSPACE_REGEX.replace(it, " ").trim() }
+                .dropWhile { it.isEmpty() }
+                .dropLastWhile { it.isEmpty() }
+                .joinToString("\n")
+        }
+
         fun cleanVlmOcrText(raw: String): String {
             if (raw.isEmpty()) return ""
             var s = raw.replace("\r\n", "\n").replace('\r', '\n')
@@ -321,11 +347,7 @@ class XiaomiOcrEngine(
             }
             s = s.replace("</think>", "", ignoreCase = true)
             s = DANISH_HYPHEN_WRAP_REGEX.replace(s) { m -> "${m.groupValues[1]}${m.groupValues[2]}" }
-            return s.lines()
-                .map { it.trimEnd() }
-                .dropWhile { it.isBlank() }
-                .dropLastWhile { it.isBlank() }
-                .joinToString("\n")
+            return stripOtslArtifacts(s)
         }
     }
 }

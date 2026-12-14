@@ -46,3 +46,6 @@ models_staging/ocr_xiaomi_0.8b/
 
 # P16 丹麦语实拍视觉 OCR 暂存与数据包目录
 dkapp_p16_ocr_real/
+
+# P19 本地只读历史快照缓存（严禁入 git）
+local_readonly_cache/

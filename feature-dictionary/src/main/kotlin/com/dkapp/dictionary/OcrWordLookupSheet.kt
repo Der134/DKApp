@@ -99,6 +99,7 @@ fun OcrWordLookupSheet(
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository?,
     vlmOcrPipeline: DanishVlmOcrPipeline? = null,
+    properNounSidecar: DanishProperNounSidecar? = null,
     onExpandToFullDict: (String) -> Unit,
     onNotifyGlossaryUpdated: () -> Unit,
     onDismiss: () -> Unit
@@ -661,6 +662,7 @@ fun OcrWordLookupSheet(
             audioController = audioController,
             aiHelper = aiHelper,
             sessionRepository = sessionRepository,
+            properNounSidecar = properNounSidecar,
             onExpandToFullDict = { q ->
                 selectedBox = null
                 onDismiss()

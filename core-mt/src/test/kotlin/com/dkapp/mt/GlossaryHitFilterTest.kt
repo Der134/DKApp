@@ -91,13 +91,12 @@ class GlossaryHitFilterTest {
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
             resolver = null
         )
-        // mitid at pos 2, cpr-nummer at pos 4, egen læge (len 2 > egen len 1) at pos 6, egen at pos 6
+        // mitid at pos 2, cpr-nummer at pos 4, egen læge (len 2) covers [6, 8) so overlapping "egen" is deduplicated
         assertEquals(
             listOf(
                 MtGlossaryPair("MitID", "丹麦电子身份认证"),
                 MtGlossaryPair("CPR-nummer", "个人身份证号"),
-                MtGlossaryPair("egen læge", "家庭医生"),
-                MtGlossaryPair("egen", "自己的")
+                MtGlossaryPair("egen læge", "家庭医生")
             ),
             selected
         )
@@ -119,5 +118,139 @@ class GlossaryHitFilterTest {
             resolver = failingResolver
         )
         assertEquals(listOf(MtGlossaryPair("MitID", "丹麦电子身份认证")), selected)
+    }
+
+    @Test
+    fun `matches exonyms even when user glossary is empty and supports genitive -s`() {
+        val exonymLookup = GlossaryHitFilter.ExonymLookup { ngrams ->
+            buildMap {
+                if ("øresund" in ngrams) put("øresund", MtGlossaryPair("Øresund", "厄勒海峡"))
+                if ("amager" in ngrams) put("amager", MtGlossaryPair("Amager", "阿迈厄"))
+            }
+        }
+        val selected = GlossaryHitFilter.select(
+            source = "Toget krydser Øresunds kyst mod Amager.",
+            glossary = emptyList(),
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertEquals(
+            listOf(
+                MtGlossaryPair("Øresund", "厄勒海峡"),
+                MtGlossaryPair("Amager", "阿迈厄")
+            ),
+            selected
+        )
+    }
+
+    @Test
+    fun `user glossary has exclusive priority over earlier exonyms within 4-slot cap`() {
+        val exonymLookup = GlossaryHitFilter.ExonymLookup {
+            mapOf(
+                "rødovre" to MtGlossaryPair("Rødovre", "勒藻厄"),
+                "amager" to MtGlossaryPair("Amager", "阿迈厄")
+            )
+        }
+        val userGlossary = listOf(
+            MtGlossaryPair("en", "一"),
+            MtGlossaryPair("to", "二"),
+            MtGlossaryPair("tre", "三"),
+            MtGlossaryPair("fire", "四")
+        )
+        val selected = GlossaryHitFilter.select(
+            source = "Rødovre og Amager har en to tre fire stationer.",
+            glossary = userGlossary,
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertEquals(4, selected.size)
+        assertEquals(listOf("en", "to", "tre", "fire"), selected.map { it.sourceDanish })
+    }
+
+    @Test
+    fun `overlapping exonym spans keep longer phrase and zero hits return empty`() {
+        val exonymLookup = GlossaryHitFilter.ExonymLookup { ngrams ->
+            buildMap {
+                if ("nyhavn" in ngrams) put("nyhavn", MtGlossaryPair("Nyhavn", "新港"))
+                if ("nyhavn færge" in ngrams) put("nyhavn færge", MtGlossaryPair("Nyhavn Færge", "新港渡轮"))
+            }
+        }
+        val selected = GlossaryHitFilter.select(
+            source = "Vi tager Nyhavn Færge i dag.",
+            glossary = emptyList(),
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertEquals(listOf(MtGlossaryPair("Nyhavn Færge", "新港渡轮")), selected)
+
+        val empty = GlossaryHitFilter.select(
+            source = "God morgen i dag.",
+            glossary = emptyList(),
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertTrue(empty.isEmpty())
+    }
+
+    @Test
+    fun `conservative Danish suffix fallback matches inflections and compounds without resolver`() {
+        val cases = listOf(
+            "Kommunen fremsendte afgørelsen." to MtGlossaryPair("fremsende", "寄送"),
+            "Butikken tilbagekaldte partiet." to MtGlossaryPair("tilbagekalde", "召回"),
+            "Foreningen indkaldte medlemmerne." to MtGlossaryPair("indkalde", "召集"),
+            "Passagererne blev ombooket til næste tog." to MtGlossaryPair("ombooke", "改签"),
+            "Vær opmærksom på parkeringsforbuddet i gaden." to MtGlossaryPair("parkeringsforbud", "禁止停车规定"),
+            "Brevet ligger i postkassen." to MtGlossaryPair("postkasse", "信箱"),
+            "Aflever paraply i garderoben." to MtGlossaryPair("garderobe", "衣帽间"),
+            "Prisen inkluderer reservedele." to MtGlossaryPair("reservedel", "零配件"),
+            "Meld flytning til Folkeregisteret." to MtGlossaryPair("Folkeregister", "户籍登记处")
+        )
+        for ((src, pair) in cases) {
+            val selected = GlossaryHitFilter.select(
+                source = src,
+                glossary = listOf(pair),
+                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                resolver = null
+            )
+            assertEquals("Failed for source: $src", listOf(pair), selected)
+        }
+    }
+
+    @Test
+    fun `exonym phase 2 requires capitalized initial token and blocks lowercase common words`() {
+        val exonymLookup = GlossaryHitFilter.ExonymLookup { ngrams ->
+            buildMap {
+                if ("hovedstaden" in ngrams) put("hovedstaden", MtGlossaryPair("Hovedstaden", "首都大区"))
+                if ("rødovre" in ngrams) put("rødovre", MtGlossaryPair("Rødovre", "勒藻厄"))
+                if ("øresund" in ngrams) put("øresund", MtGlossaryPair("Øresund", "厄勒海峡"))
+            }
+        }
+        val lowercaseBlocked = GlossaryHitFilter.select(
+            source = "Jerusalem er hovedstaden i Israel og jeg så rødovre.",
+            glossary = emptyList(),
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertTrue(lowercaseBlocked.isEmpty())
+
+        val upperAllowed = GlossaryHitFilter.select(
+            source = "Toget kører fra RØDOVRE over Øresunds kyst.",
+            glossary = emptyList(),
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            resolver = null,
+            exonymLookup = exonymLookup
+        )
+        assertEquals(
+            listOf(
+                MtGlossaryPair("Rødovre", "勒藻厄"),
+                MtGlossaryPair("Øresund", "厄勒海峡")
+            ),
+            upperAllowed
+        )
     }
 }

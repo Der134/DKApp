@@ -1783,6 +1783,25 @@ class P16OcrPipelineTests(unittest.TestCase):
                 snap_aux.close()
                 snap_noaux.close()
 
+    def test_clean_vlm_ocr_text_shared_otsl_fixture(self) -> None:
+        fixture_path = os.path.join(
+            os.path.dirname(SCRIPT_DIR),
+            "core-mt",
+            "src",
+            "test",
+            "resources",
+            "p19_otsl_cleaning_cases.json",
+        )
+        with open(fixture_path, "r", encoding="utf-8") as rf:
+            cases = json.load(rf)
+        self.assertGreaterEqual(len(cases), 8)
+        for c in cases:
+            self.assertEqual(
+                p16.clean_vlm_ocr_text(c["raw"]),
+                c["expected"],
+                msg=f"OTSL case failed: {c['name']}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

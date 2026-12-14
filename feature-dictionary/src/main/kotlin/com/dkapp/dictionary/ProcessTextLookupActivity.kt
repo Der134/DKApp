@@ -74,6 +74,7 @@ class ProcessTextLookupActivity : ComponentActivity() {
                         audioController = deps.dictionaryAudioController,
                         aiHelper = deps.dictionaryAiHelper,
                         sessionRepository = deps.sessionRepository,
+                        properNounSidecar = deps.danishProperNounSidecar,
                         onExpandToFullDict = { fullQuery ->
                             val openMain = Intent().apply {
                                 setClassName(packageName, deps.mainActivityClassName)

@@ -203,6 +203,36 @@ class ModelRegistry(private val context: Context) {
     }
 
     /**
+     * 解析 P19 可选只读核心专有名词边车库（dk_proper_nouns_core.db，CC0/CC BY 4.0）。
+     */
+    fun resolveDictionaryProperNounsCoreFile(): File? {
+        val extDir = externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
+        val intDir = File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)
+        for (dir in listOfNotNull(extDir, intDir)) {
+            val f = File(dir, "dk_proper_nouns_core.db")
+            if (f.isFile && f.length() > 1024L) {
+                return f
+            }
+        }
+        return null
+    }
+
+    /**
+     * 解析 P19 可选只读商超食品包装专名边车库（dk_proper_nouns_off_aux.db，ODbL 1.0 物理隔离）。
+     */
+    fun resolveDictionaryProperNounsOffAuxFile(): File? {
+        val extDir = externalModelsRoot()?.let { File(it, ModelSlot.DICTIONARY.dirName) }
+        val intDir = File(internalModelsRoot(), ModelSlot.DICTIONARY.dirName)
+        for (dir in listOfNotNull(extDir, intDir)) {
+            val f = File(dir, "dk_proper_nouns_off_aux.db")
+            if (f.isFile && f.length() > 1024L) {
+                return f
+            }
+        }
+        return null
+    }
+
+    /**
      * 获取词典落盘目录（优先外部私有目录以方便 adb push / SAF 导入）。
      */
     fun preferredDictionaryDir(): File =
@@ -447,6 +477,7 @@ class ModelRegistry(private val context: Context) {
     companion object {
         fun inferQuantizationTag(fileName: String): String = when {
             fileName.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
+            fileName.contains("IQ4_NL", ignoreCase = true) -> "IQ4_NL"
             fileName.contains("IQ4_XS", ignoreCase = true) -> "IQ4_XS"
             fileName.contains("Q8_0", ignoreCase = true) -> "Q8_0"
             fileName.contains("Q4", ignoreCase = true) -> "Q4"
@@ -460,8 +491,9 @@ class ModelRegistry(private val context: Context) {
                     when (it.quantizationTag) {
                         "Q8_0" -> 0
                         "Q4_K_M" -> 1
-                        "IQ4_XS" -> 2
-                        else -> 3
+                        "IQ4_NL" -> 2
+                        "IQ4_XS" -> 3
+                        else -> 4
                     }
                 }.thenByDescending { it.file.name.contains("DKApp", ignoreCase = true) }
                     .thenBy { it.file.name }
@@ -472,6 +504,7 @@ class ModelRegistry(private val context: Context) {
             return sortedVariants.firstOrNull { it.quantizationTag.equals(preferredQuant, ignoreCase = true) }
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "Q8_0" }
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "Q4_K_M" }
+                ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ4_NL" }
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ4_XS" }
                 ?: sortedVariants.first()
         }

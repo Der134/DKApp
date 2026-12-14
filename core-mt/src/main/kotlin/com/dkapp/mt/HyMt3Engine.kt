@@ -72,6 +72,9 @@ class HyMt3Engine {
     @Volatile
     var glossaryLemmaResolver: GlossaryHitFilter.LemmaResolver? = null
 
+    @Volatile
+    var exonymLookup: GlossaryHitFilter.ExonymLookup? = null
+
     fun currentModelPath(): String? = loadedPath
     fun isLoaded(): Boolean = handle != 0L
 
@@ -156,7 +159,8 @@ class HyMt3Engine {
                 source = cleanSource,
                 glossary = glossary,
                 targetLang = targetLang,
-                resolver = glossaryLemmaResolver
+                resolver = glossaryLemmaResolver,
+                exonymLookup = exonymLookup
             )
             val wantCache = usePrefixCache && effective.isEmpty()
             val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)

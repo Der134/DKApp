@@ -57,9 +57,24 @@ import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+object ProperNounUiPolicy {
+    fun shouldPinAboveCommonEntry(rawQuery: String): Boolean {
+        val trimmed = rawQuery.trim()
+        val firstLetter = trimmed.firstOrNull { it.isLetter() } ?: return false
+        if (firstLetter.isUpperCase()) return true
+        val letters = trimmed.filter { it.isLetter() }
+        return letters.isNotEmpty() && letters.all { it.isUpperCase() }
+    }
+
+    fun formatLicenseBadge(sourceLicense: String): String =
+        sourceLicense.trim().ifEmpty { "CC0" }
+}
 
 /**
  * 半屏 Spotlight / 字幕点词 / OCR 点词 / 系统全局划词共享的轻量速查弹窗：
@@ -78,6 +93,7 @@ fun DictionaryQuickLookupSheet(
     audioController: DictionaryAudioController,
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository? = null,
+    properNounSidecar: DanishProperNounSidecar? = null,
     onExpandToFullDict: (String) -> Unit,
     onNotifyGlossaryUpdated: () -> Unit,
     onDismiss: () -> Unit
@@ -100,6 +116,7 @@ fun DictionaryQuickLookupSheet(
             audioController = audioController,
             aiHelper = aiHelper,
             sessionRepository = sessionRepository,
+            properNounSidecar = properNounSidecar,
             onExpandToFullDict = onExpandToFullDict,
             onNotifyGlossaryUpdated = onNotifyGlossaryUpdated,
             onDismiss = onDismiss,
@@ -126,6 +143,7 @@ fun DictionaryQuickLookupContent(
     audioController: DictionaryAudioController,
     aiHelper: DictionaryAiHelper,
     sessionRepository: SessionRepository? = null,
+    properNounSidecar: DanishProperNounSidecar? = null,
     onExpandToFullDict: (String) -> Unit,
     onNotifyGlossaryUpdated: () -> Unit,
     onDismiss: () -> Unit,
@@ -146,6 +164,7 @@ fun DictionaryQuickLookupContent(
     var searchQuery by remember(initialQuery) { mutableStateOf(initialQuery.trim()) }
     var outcome by remember { mutableStateOf<LexiconSearchOutcome?>(null) }
     var selectedEntry by remember { mutableStateOf<LexiconEntry?>(null) }
+    var properNounMatches by remember { mutableStateOf<List<ProperNounMatch>>(emptyList()) }
     var phraseCandidates by remember { mutableStateOf<List<PhraseCandidate>>(emptyList()) }
     val cjkCandidates = remember(initialQuery, initialContext.lineTokens, isCjkTap) {
         if (isCjkTap) initialContext.lineTokens else emptyList()
@@ -167,11 +186,19 @@ fun DictionaryQuickLookupContent(
         if (clean.isEmpty()) {
             outcome = null
             selectedEntry = null
+            properNounMatches = emptyList()
             return
         }
-        val res = lexiconEngine.search(clean, DictLangFilter.ALL, limit = 16)
+        val (res, pnHits) = coroutineScope {
+            val lexJob = async { lexiconEngine.search(clean, DictLangFilter.ALL, limit = 16) }
+            val pnJob = async(Dispatchers.IO) {
+                properNounSidecar?.lookupForUiSync(clean).orEmpty()
+            }
+            lexJob.await() to pnJob.await()
+        }
         outcome = res
         selectedEntry = res.results.firstOrNull()
+        properNounMatches = pnHits
         res.results.firstOrNull()?.let { wordbookRepository.addSearchHistory(it) }
     }
 
@@ -364,6 +391,10 @@ fun DictionaryQuickLookupContent(
             HorizontalDivider(thickness = 0.5.dp, color = c.divider)
 
             val activeEntry = selectedEntry
+            val pinProperNounTop = ProperNounUiPolicy.shouldPinAboveCommonEntry(searchQuery)
+            if (properNounMatches.isNotEmpty() && (activeEntry == null || pinProperNounTop)) {
+                ProperNounBadgeSection(matches = properNounMatches)
+            }
             if (activeEntry != null) {
                 var siblingEntries by remember(activeEntry.id) { mutableStateOf<List<LexiconEntry>>(emptyList()) }
                 LaunchedEffect(activeEntry.id) {
@@ -387,6 +418,9 @@ fun DictionaryQuickLookupContent(
                     onNotifyGlossaryUpdated = onNotifyGlossaryUpdated,
                     compactHeader = true
                 )
+                if (properNounMatches.isNotEmpty() && !pinProperNounTop) {
+                    ProperNounBadgeSection(matches = properNounMatches)
+                }
             } else if (outcome?.compoundAnalysis != null) {
                 val comp = outcome!!.compoundAnalysis!!
                 Surface(
@@ -413,7 +447,7 @@ fun DictionaryQuickLookupContent(
                         }
                     }
                 }
-            } else if (searchQuery.isNotBlank()) {
+            } else if (searchQuery.isNotBlank() && properNounMatches.isEmpty()) {
                 // Hy-MT3 整词/整句离线兜底翻译
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -463,4 +497,76 @@ fun DictionaryQuickLookupContent(
                 }
             }
         }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProperNounBadgeSection(matches: List<ProperNounMatch>) {
+    val c = DkTheme.colors
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        matches.forEach { m ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = c.accent.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.28f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = m.displayName,
+                            fontFamily = FontFamily.Serif,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.ink
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.accent.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = m.categoryZh,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.accent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = c.s2,
+                            border = BorderStroke(0.5.dp, c.pillBorder)
+                        ) {
+                            Text(
+                                text = ProperNounUiPolicy.formatLicenseBadge(m.sourceLicense),
+                                fontSize = 10.5.sp,
+                                color = c.inkMuted,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (m.matchedGenitiveFallback) {
+                            Text(
+                                text = "属格还原",
+                                fontSize = 10.5.sp,
+                                color = c.warm
+                            )
+                        }
+                    }
+                    if (!m.zhExonym.isNullOrBlank()) {
+                        Text(
+                            text = "常见中文译名：${m.zhExonym}",
+                            fontSize = 13.sp,
+                            color = c.inkSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

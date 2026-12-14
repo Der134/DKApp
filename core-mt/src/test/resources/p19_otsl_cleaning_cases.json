@@ -1,0 +1,42 @@
+[
+  {
+    "name": "p18_off_5712878286732_glued_gt_and_partial_tail",
+    "raw": "Økologiske chiafrø\nNettovægt: 300 g e\n><ecel><nl><fcel>><fcel><fcel><fcel><fcel><fcel><nl><f",
+    "expected": "Økologiske chiafrø\nNettovægt: 300 g e"
+  },
+  {
+    "name": "p18_off_5712878294454_repeated_gt_lt_loop_tail",
+    "raw": "Mariekiks\nHvedekiks.\nNettovægt: 200 g e\nAntal: Ca. 41 stk.\n><\n><\n><\n><\n><\n><\n><\n><",
+    "expected": "Mariekiks\nHvedekiks.\nNettovægt: 200 g e\nAntal: Ca. 41 stk."
+  },
+  {
+    "name": "p18_off_5701410403355_preserve_less_than_before_digit",
+    "raw": "Næringsindhold pr. 100 g:\nKulhydrat 70 g\nheraf><0,5 g\nSalt <0,01 g",
+    "expected": "Næringsindhold pr. 100 g:\nKulhydrat 70 g\nheraf <0,5 g\nSalt <0,01 g"
+  },
+  {
+    "name": "inline_otsl_table_tags_converted_to_plain_lines",
+    "raw": "<fcel>Energi<fcel>1466 kJ<nl><fcel>Protein<fcel>11 g<ecel>",
+    "expected": "Energi 1466 kJ\nProtein 11 g"
+  },
+  {
+    "name": "stray_gt_lt_not_before_digits_cleaned",
+    "raw": "Frugt><grønt\nPris: 12,50 kr.",
+    "expected": "Frugt grønt\nPris: 12,50 kr."
+  },
+  {
+    "name": "glued_gt_before_lt_space_digit_preserved",
+    "raw": "Sukker>< < 1,0 g",
+    "expected": "Sukker < 1,0 g"
+  },
+  {
+    "name": "think_block_and_danish_hyphen_regression",
+    "raw": "<think>\nreasoning step\n</think>\n\nFriskbagt gule-\nrødder & økolo-\ngisk rugbrød.\n",
+    "expected": "Friskbagt gulerødder & økologisk rugbrød."
+  },
+  {
+    "name": "unclosed_think_block_truncated",
+    "raw": "Rugbrød 250 g\n<think>unfinished thought",
+    "expected": "Rugbrød 250 g"
+  }
+]

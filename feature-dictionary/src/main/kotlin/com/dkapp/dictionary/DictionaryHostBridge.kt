@@ -16,6 +16,8 @@ interface DictionaryHostDependencies {
     val sessionRepository: SessionRepository
     val appPreferences: AppPreferences
     val mainActivityClassName: String
+    val danishProperNounSidecar: DanishProperNounSidecar?
+        get() = null
     fun notifyGlossaryUpdated()
 }
 

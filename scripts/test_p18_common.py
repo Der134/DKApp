@@ -1505,6 +1505,34 @@ class P18HybridAndQeSuitesTests(unittest.TestCase):
                 self.assertIn("-S", calls[0])
                 self.assertIn("--build", calls[1])
 
+    def test_p19_rule_pass_multiline_otsl_and_number_recall(self) -> None:
+        def _val(src: str, hyp: str, tl: str) -> bool:
+            return bool(hyp.strip())
+
+        # Legacy p18_rule_pass default remains backward-compatible (ignores multiline early-EOS)
+        ml_src = (
+            "Økologiske havregryn\n"
+            "Nettovægt: 500 g\n"
+            "Opbevares tørt og ikke for varmt.\n"
+            "Bedst før: 12.10.2027\n"
+            "><ecel><nl><fcel>><fcel><fcel><fcel><fcel>"
+        )
+        early_eos_hyp = "有机燕麦片"
+        self.assertTrue(p18.p18_rule_pass(_val, ml_src, early_eos_hyp, "中文"))
+        self.assertFalse(p18.p19_rule_pass(_val, ml_src, early_eos_hyp, "中文"))
+
+        # Full translation passes p19_rule_pass even though raw input_src had OTSL tail
+        full_hyp = "有机燕麦片\n净重：500克\n请置于阴凉干燥处保存。\n最佳食用日期：2027年10月12日"
+        self.assertTrue(p18.p19_rule_pass(_val, ml_src, full_hyp, "中文"))
+
+        # European floor exemption + one-way extra number + DD.MM.YY -> 20YY + merged decimal 36.95
+        floor_src = "Klinik på 1. sal. Døgnpleje. Dato: 13.02.26. Pris 36 95"
+        floor_hyp = "诊所位于2楼。24小时护理。日期：2026年2月13日。价格36.95"
+        self.assertTrue(p18.p19_rule_pass(_val, floor_src, floor_hyp, "中文"))
+
+        # Dropped multi-digit number fails p19_rule_pass
+        self.assertFalse(p18.p19_rule_pass(_val, "Nettovægt: 350 g, pris 29,95 kr.", "净重：350克，价格优惠。", "中文"))
+
 
 if __name__ == "__main__":
     unittest.main()
