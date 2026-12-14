@@ -87,7 +87,13 @@ EXPORT_PROMOTION_TIERS: Tuple[str, ...] = ("Q8_0", "Q4_K_M", "IQ4_XS")
 EXPORT_OBSERVATION_TIERS: Tuple[str, ...] = ("IQ4_NL",)
 
 COMET_MODEL_ID = "Unbabel/wmt22-comet-da"
-PREFERRED_GEMINI_STABLE_MODELS: Tuple[str, ...] = ("gemini-2.5-pro", "gemini-2.5-flash")
+PREFERRED_GEMINI_STABLE_MODELS: Tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+)
 
 P8_LEAK_ANNOTATION = (
     "基线 P8 存在训练集泄漏（holdout 37 道单术语题中 35 道原文在 p8_2_baseline_seen_keys.json 内）"

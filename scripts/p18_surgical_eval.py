@@ -1579,13 +1579,13 @@ def _call_gemini_live_select_model(api_key: str) -> str:
     return p18c.select_live_pinned_gemini_model(names)
 
 
-def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retries: int = 3) -> Tuple[str, str, str]:
+def _call_gemini_translate(api_key: str, model_id: str, prompt: str, *, max_retries: int = 5) -> Tuple[str, str, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
-    gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 2048}
+    gen_cfg: Dict[str, Any] = {"temperature": 0.0, "maxOutputTokens": 4096}
     low_model = str(model_id or "").lower()
-    if "2.5-pro" in low_model:
+    if "gemini-4-" in low_model or "2.5-pro" in low_model:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 128}
-    elif "2.5-flash" in low_model:
+    elif "flash" in low_model:
         gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],

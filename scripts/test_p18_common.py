@@ -1065,11 +1065,27 @@ class P18Commit9FixesTests(unittest.TestCase):
             txt, ver, _ = ev._call_gemini_translate("dummy_key", "gemini-2.5-pro", "translate this", max_retries=0)
         self.assertEqual(txt, "净重：400克。")
         self.assertEqual(ver, "gemini-2.5-pro-001")
-        self.assertEqual(captured_bodies[-1]["generationConfig"]["maxOutputTokens"], 2048)
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["maxOutputTokens"], 4096)
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 128})
+
+        # gemini-4-hydrogen priority selection and thinkingConfig / maxOutputTokens=4096
+        picked_g4 = p18.select_live_pinned_gemini_model(
+            [
+                "models/gemini-2.5-pro",
+                "models/gemini-3.8-flash",
+                "models/gemini-4-neon",
+                "models/gemini-4-hydrogen",
+                "models/gemini-3.1-pro-preview",
+            ]
+        )
+        self.assertEqual(picked_g4, "gemini-4-hydrogen")
+        with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(ok_payload)):
+            ev._call_gemini_translate("dummy_key", "gemini-4-hydrogen", "translate this", max_retries=0)
+        self.assertEqual(captured_bodies[-1]["generationConfig"]["maxOutputTokens"], 4096)
         self.assertEqual(captured_bodies[-1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 128})
 
         with mock.patch("urllib.request.urlopen", side_effect=_make_urlopen(ok_payload)):
-            ev._call_gemini_translate("dummy_key", "gemini-2.5-flash", "translate this", max_retries=0)
+            ev._call_gemini_translate("dummy_key", "gemini-3.8-flash", "translate this", max_retries=0)
         self.assertEqual(captured_bodies[-1]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
 
         # Non-STOP (MAX_TOKENS) must raise RuntimeError immediately
