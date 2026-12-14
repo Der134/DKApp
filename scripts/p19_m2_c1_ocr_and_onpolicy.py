@@ -403,7 +403,7 @@ def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
         if rec.get("has_loop") or p16.detect_repetition_loop(mode4):
             ocr_drop_reasons["repetition_loop"] += 1
             continue
-        ocr_cer = p18c.compute_cer(p18c.normalize_cer_text(mode4), p18c.normalize_cer_text(gt)) if gt else 0.0
+        ocr_cer = p16.normalized_cer(mode4, gt) if gt else 0.0
         if ocr_cer > 0.45:
             ocr_drop_reasons["bad_image_cer>0.45"] += 1
             continue
@@ -471,7 +471,7 @@ def run_stage_c1(args: argparse.Namespace) -> Dict[str, Any]:
         if not (0.80 <= ratio <= 1.20):
             asr_drop_reasons["length_ratio_bad"] += 1
             continue
-        asr_cer = p18c.compute_cer(p18c.normalize_cer_text(n_src), p18c.normalize_cer_text(c_src))
+        asr_cer = p16.normalized_cer(n_src, c_src)
         if asr_cer > 0.25:
             asr_drop_reasons["asr_cer>0.25"] += 1
             continue
