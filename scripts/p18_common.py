@@ -1068,18 +1068,28 @@ def run_rule_and_glossary_self_check(
             failures.append(f"suite[{sn}]: invalid size n={n}, refs={len(refs)}, tlangs={len(tls)}")
             continue
 
-        gold_pass = sum(1 for cs, rf, tl in zip(srcs, refs, tls) if p18_rule_pass(validate_fn, cs, rf, tl))
+        ref_pairs = [
+            (cs, str(rf), tl)
+            for cs, rf, tl in zip(srcs, refs, tls)
+            if rf is not None and str(rf).strip()
+        ]
+        if not ref_pairs:
+            failures.append(f"suite[{sn}]: zero gold references in primary suite")
+            continue
+
+        gold_pass = sum(1 for cs, rf, tl in ref_pairs if p18_rule_pass(validate_fn, cs, rf, tl))
         empty_fail = sum(1 for cs, tl in zip(srcs, tls) if not p18_rule_pass(validate_fn, cs, "", tl))
         copy_fail = sum(1 for cs, tl in zip(srcs, tls) if not p18_rule_pass(validate_fn, cs, cs, tl))
         legacy_copy_pass = sum(1 for cs, tl in zip(srcs, tls) if bool(validate_fn(cs, cs, tl)))
 
-        gold_rate = gold_pass / float(n)
+        gold_rate = gold_pass / float(len(ref_pairs))
         empty_rate = empty_fail / float(n)
         copy_rate = copy_fail / float(n)
         legacy_copy_rate = legacy_copy_pass / float(n)
 
         suite_stats[sn] = {
             "n": n,
+            "ref_n": len(ref_pairs),
             "gold_pass_rate": round(gold_rate, 4),
             "empty_fail_rate": round(empty_rate, 4),
             "copy_fail_rate": round(copy_rate, 4),
@@ -1211,6 +1221,7 @@ def is_score_cache_valid(
     *,
     mx_key: str = "mx_scores",
     comet_key: str = "comet_scores",
+    comet_required_suites: Optional[Sequence[str]] = None,
 ) -> bool:
     """Validate hash-bound score cache coverage before reusing cached MetricX/COMET arrays."""
     if not isinstance(cache_obj, Mapping):
@@ -1224,6 +1235,7 @@ def is_score_cache_valid(
     cm_map = cache_obj.get(comet_key)
     if not isinstance(mx_map, Mapping) or not isinstance(cm_map, Mapping):
         return False
+    comet_req_set = set(required_suites if comet_required_suites is None else comet_required_suites)
     for tag in required_tags:
         mx_t = mx_map.get(tag)
         cm_t = cm_map.get(tag)
@@ -1234,6 +1246,8 @@ def is_score_cache_valid(
             cm_vals = cm_t.get(sn)
             if not isinstance(mx_vals, list) or len(mx_vals) == 0:
                 return False
-            if not isinstance(cm_vals, list) or len(cm_vals) == 0:
+            if not isinstance(cm_vals, list):
+                return False
+            if sn in comet_req_set and len(cm_vals) == 0:
                 return False
     return True

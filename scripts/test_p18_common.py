@@ -1265,5 +1265,151 @@ class P18Commit9FixesTests(unittest.TestCase):
             self.assertNotIn("--reasoning-budget", cmd)
 
 
+class P18HybridAndQeSuitesTests(unittest.TestCase):
+    def test_rule_self_check_hybrid_and_all_none_primary_suite(self) -> None:
+        import p17_mt_eval_fixes as mtf
+
+        legacy_validate = lambda _s, h, t: (
+            bool(str(h or "").strip())
+            and (
+                bool(re.search(r"[\u4e00-\u9fff0-9]", h))
+                if t == "中文"
+                else (bool(re.search(r"[a-zA-Z]", h)) if t == "英语" else True)
+            )
+        )
+        hybrid_suite = {
+            "clean_srcs": [
+                "Bedst før 12.05.2027, opbevares tørt",
+                "Dette er en lang dansk meddelelse om åbningstider i butikken.",
+                "Ingredienser: Vand, rugmel, salt og gær fra dansk bageri.",
+            ],
+            "refs": [
+                "最佳食用期至2027年5月12日，请干燥保存",
+                None,
+                "配料：水、黑麦粉、盐和来自丹麦面包店的酵母。",
+            ],
+            "tlangs": ["中文", "英语", "中文"],
+        }
+        suites = {sn: hybrid_suite for sn in p18.VERIFIER_PRIMARY_SUITES}
+        gl_items = [
+            {
+                "id": "g1",
+                "track": "glossary",
+                "src": "Hvorfor er det sådan?",
+                "must_contain": ["因此"],
+                "target": "因此就是这样。",
+                "glossary": [["hvorfor", "因此"]],
+            },
+        ]
+        res = p18.run_rule_and_glossary_self_check(suites, legacy_validate, gl_items, mtf.score_glossary_track)
+        self.assertTrue(res["ok"], msg=f"Unexpected failures: {res['failures']}")
+        self.assertEqual(res["suites"]["p11_aligned"]["n"], 3)
+        self.assertEqual(res["suites"]["p11_aligned"]["ref_n"], 2)
+        self.assertEqual(res["suites"]["p11_aligned"]["gold_pass_rate"], 1.0)
+        self.assertEqual(res["suites"]["p11_aligned"]["empty_fail_rate"], 1.0)
+        self.assertEqual(res["suites"]["p11_aligned"]["copy_fail_rate"], 1.0)
+
+        # Primary suite with all None refs MUST fail
+        all_none = dict(suites)
+        all_none["p11_aligned"] = {
+            "clean_srcs": hybrid_suite["clean_srcs"],
+            "refs": [None, None, None],
+            "tlangs": hybrid_suite["tlangs"],
+        }
+        res_bad = p18.run_rule_and_glossary_self_check(all_none, legacy_validate, gl_items, mtf.score_glossary_track)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(any("zero gold references" in f for f in res_bad["failures"]))
+
+    def test_is_score_cache_valid_with_comet_required_suites(self) -> None:
+        cache = {
+            "hyps_sha256": "abc123",
+            "mx_scores": {"t1": {"clean_pure": [1.2], "p11_aligned": [2.1], "p12_wild": [1.8]}},
+            "comet_scores": {"t1": {"clean_pure": [0.85], "p11_aligned": [0.78], "p12_wild": []}},
+        }
+        # Default strict mode rejects empty comet array on p12_wild
+        self.assertFalse(p18.is_score_cache_valid(cache, "abc123", ["t1"], ["clean_pure", "p11_aligned", "p12_wild"]))
+        # Passing comet_required_suites allows empty list on zero-ref p12_wild
+        self.assertTrue(
+            p18.is_score_cache_valid(
+                cache,
+                "abc123",
+                ["t1"],
+                ["clean_pure", "p11_aligned", "p12_wild"],
+                comet_required_suites=["clean_pure", "p11_aligned"],
+            )
+        )
+        # Still rejects non-list on zero-ref suite or empty list on required suite
+        bad_non_list = {
+            **cache,
+            "comet_scores": {"t1": {"clean_pure": [0.85], "p11_aligned": [0.78], "p12_wild": None}},
+        }
+        self.assertFalse(
+            p18.is_score_cache_valid(
+                bad_non_list,
+                "abc123",
+                ["t1"],
+                ["clean_pure", "p11_aligned", "p12_wild"],
+                comet_required_suites=["clean_pure", "p11_aligned"],
+            )
+        )
+        bad_req_empty = {
+            **cache,
+            "comet_scores": {"t1": {"clean_pure": [], "p11_aligned": [0.78], "p12_wild": []}},
+        }
+        self.assertFalse(
+            p18.is_score_cache_valid(
+                bad_req_empty,
+                "abc123",
+                ["t1"],
+                ["clean_pure", "p11_aligned", "p12_wild"],
+                comet_required_suites=["clean_pure", "p11_aligned"],
+            )
+        )
+
+    def test_null_safe_forbid_keys_mean_or_none_and_zero_ref_comet_guard(self) -> None:
+        from unittest import mock
+        import p18_surgical_eval as ev
+
+        self.assertEqual(ev._mean_or_none([0.8, 0.9]), 0.85)
+        self.assertIsNone(ev._mean_or_none([]))
+
+        suites = {
+            "p11_aligned": {
+                "clean_srcs": ["  Rugmel  og vand ", "Salt"],
+                "refs": ["黑麦粉和水", None],
+                "ref_count": 1,
+            },
+            "p12_wild": {
+                "clean_srcs": ["Åbningstider 08-18"],
+                "refs": [None],
+                "ref_count": 0,
+            },
+        }
+        fkeys = ev._collect_suite_forbid_keys(suites)
+        self.assertEqual(fkeys, {"rugmel og vand", "salt", "黑麦粉和水", "åbningstider 08-18"})
+
+        all_hyps = {
+            "t1": {
+                "suites": {
+                    "p11_aligned": ["h1", "h2"],
+                    "p12_wild": ["h3"],
+                }
+            }
+        }
+
+        def _fake_subproc_run(cmd: List[str], check: bool = True) -> Any:
+            in_p, out_p = Path(cmd[3]), Path(cmd[4])
+            payload = json.loads(in_p.read_text(encoding="utf-8"))
+            # Only ref-bearing rows forwarded; zero-ref p12_wild has []
+            self.assertEqual(len(payload["t1"]["p11_aligned"]), 1)
+            self.assertEqual(payload["t1"]["p12_wild"], [])
+            out_p.write_text(json.dumps({"t1": {"p11_aligned": [0.84], "p12_wild": []}}), encoding="utf-8")
+            return mock.MagicMock(returncode=0)
+
+        with mock.patch("subprocess.run", side_effect=_fake_subproc_run):
+            res = ev._score_comet_all_tags(suites, all_hyps, ["t1"], comet_python="/fake/comet_venv/bin/python")
+        self.assertEqual(res, {"t1": {"p11_aligned": [0.84], "p12_wild": []}})
+
+
 if __name__ == "__main__":
     unittest.main()

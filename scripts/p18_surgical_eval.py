@@ -2249,6 +2249,25 @@ def _run_jni_batch_eval(exe: Path, gguf_path: Path, prompts: Sequence[str], work
     return [by_id[i] for i in range(len(prompts))]
 
 
+FULL_REF_SUITES = frozenset({"clean_pure", "p16_wild_real_150", "p16_wild_dev_17"})
+
+
+def _mean_or_none(vals: Sequence[float], digits: int = 5) -> Optional[float]:
+    return round(float(np.mean(vals)), digits) if vals else None
+
+
+def _collect_suite_forbid_keys(suites: Mapping[str, Mapping[str, Any]]) -> Set[str]:
+    keys: Set[str] = set()
+    for sd in suites.values():
+        for s, r in zip(sd["clean_srcs"], sd["refs"]):
+            if s:
+                keys.add(re.sub(r"\s+", " ", str(s).strip().lower()))
+            if r is not None and str(r).strip():
+                keys.add(re.sub(r"\s+", " ", str(r).strip().lower()))
+    keys.discard("")
+    return keys
+
+
 def _prepare_eval_suites(p82: Any, nvme: Path, save_dir: Path) -> Dict[str, Dict[str, Any]]:
     raw_specs = {
         "clean_pure": (_load_jsonl(nvme / "p82" / "p8_2_eval_clean_pure.jsonl"), False),
@@ -2260,16 +2279,21 @@ def _prepare_eval_suites(p82: Any, nvme: Path, save_dir: Path) -> Dict[str, Dict
     }
     prepared: Dict[str, Dict[str, Any]] = {}
     for sn, (rows, use_noisy) in raw_specs.items():
-        prompts, clean_srcs, refs, tlangs, empty_mask = [], [], [], [], []
+        prompts: List[str] = []
+        clean_srcs: List[str] = []
+        refs: List[Optional[str]] = []
+        tlangs: List[str] = []
+        empty_mask: List[bool] = []
         ocr_empty_count = 0
         for r in rows:
             tl = p82.normalize_target_lang(str(r.get("target_lang") or "中文"))
             cs = str(r.get("clean_src") or r.get("ref_text") or r.get("src") or "").strip()
-            ref = str(r.get("gold_translation") or r.get("reference") or r.get("target") or "").strip()
-            if not cs or not ref:
-                raise RuntimeError(
-                    f"Suite {sn} contains empty clean_src/ref row (refusing MetricX QE degradation!)"
-                )
+            if not cs:
+                raise RuntimeError(f"Suite {sn} contains empty clean_src row!")
+            raw_ref = str(r.get("gold_translation") or r.get("reference") or r.get("target") or "").strip()
+            if sn in FULL_REF_SUITES and not raw_ref:
+                raise RuntimeError(f"Full-ref suite {sn} contains empty ref row!")
+            ref: Optional[str] = raw_ref if raw_ref else None
             if use_noisy:
                 if "noisy_src" in r:
                     inp = str(r["noisy_src"] or "").strip()
@@ -2292,11 +2316,16 @@ def _prepare_eval_suites(p82: Any, nvme: Path, save_dir: Path) -> Dict[str, Dict
             tlangs.append(tl)
         if not prompts:
             raise RuntimeError(f"Suite {sn} is empty!")
-        _log(f"[SUITE {sn}] n={len(prompts)}, use_noisy={use_noisy}, ocr_empty_count={ocr_empty_count}")
+        ref_count = sum(1 for x in refs if x is not None)
+        _log(
+            f"[SUITE {sn}] n={len(prompts)}, ref_count={ref_count}/{len(prompts)}, "
+            f"use_noisy={use_noisy}, ocr_empty_count={ocr_empty_count}"
+        )
         prepared[sn] = {
             "prompts": prompts,
             "clean_srcs": clean_srcs,
             "refs": refs,
+            "ref_count": ref_count,
             "tlangs": tlangs,
             "empty_input_mask": empty_mask,
             "ocr_empty_count": ocr_empty_count,
@@ -2387,6 +2416,9 @@ try:
     for tag, suite_map in payload.items():
         out[tag] = {}
         for sn, rows in suite_map.items():
+            if not rows:
+                out[tag][sn] = []
+                continue
             res = comet_model.predict(rows, batch_size=32, gpus=gpus)
             out[tag][sn] = [float(x) for x in res.scores]
 finally:
@@ -2415,6 +2447,7 @@ def _score_comet_all_tags(
                 sn: [
                     {"src": s, "mt": h, "ref": r}
                     for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])
+                    if r is not None
                 ]
                 for sn, sd in suites.items()
             }
@@ -2435,9 +2468,10 @@ def _score_comet_all_tags(
             out_sub[t] = {}
             for sn, sd in suites.items():
                 vals = [float(x) for x in raw_out[t][sn]]
-                if len(vals) != len(sd["clean_srcs"]):
+                exp_ref_n = int(sd["ref_count"]) if "ref_count" in sd else sum(1 for r in sd["refs"] if r is not None)
+                if len(vals) != exp_ref_n:
                     raise RuntimeError(
-                        f"COMET subprocess count mismatch on {t}/{sn}: {len(vals)} != {len(sd['clean_srcs'])}"
+                        f"COMET subprocess count mismatch on {t}/{sn}: {len(vals)} != {exp_ref_n}"
                     )
                 out_sub[t][sn] = vals
         return out_sub
@@ -2452,7 +2486,14 @@ def _score_comet_all_tags(
     try:
         for t in tags:
             for sn, sd in suites.items():
-                data = [{"src": s, "mt": h, "ref": r} for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])]
+                data = [
+                    {"src": s, "mt": h, "ref": r}
+                    for s, h, r in zip(sd["clean_srcs"], all_hyps[t]["suites"][sn], sd["refs"])
+                    if r is not None
+                ]
+                if not data:
+                    out[t][sn] = []
+                    continue
                 res = comet_model.predict(data, batch_size=32, gpus=gpus)
                 out[t][sn] = [float(x) for x in res.scores]
     finally:
@@ -2564,6 +2605,7 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
     scores_cache_local = work_dir / "p18_phase4a_scores_per_item.json"
     scores_cache_drive = save_dir / "p18_phase4a_scores_per_item.json"
 
+    comet_req_suites = [sn for sn, sd in suites.items() if int(sd["ref_count"]) > 0]
     reused_scores = False
     if scores_cache_drive.is_file() and self_check_drive.is_file() and not args.force:
         try:
@@ -2576,11 +2618,17 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
                     sn in prev_ord
                     and isinstance(prev_ord[sn], Mapping)
                     and bool(prev_ord[sn].get("ok"))
-                    and int(prev_ord[sn].get("n", -1)) == len(suites[sn]["clean_srcs"])
+                    and int(prev_ord[sn].get("n", -1)) == int(suites[sn]["ref_count"])
                     for sn in p18c.VERIFIER_PRIMARY_SUITES
                 )
             )
-            if ord_ok and p18c.is_score_cache_valid(cached_sc, hyps_sha, tags, list(suites.keys())):
+            if ord_ok and p18c.is_score_cache_valid(
+                cached_sc,
+                hyps_sha,
+                tags,
+                list(suites.keys()),
+                comet_required_suites=comet_req_suites,
+            ):
                 mx_scores = cached_sc["mx_scores"]
                 comet_scores = cached_sc["comet_scores"]
                 self_check["metricx_ordering"] = dict(prev_ord)
@@ -2599,10 +2647,15 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             ordering_failures: List[str] = []
             for sn in p18c.VERIFIER_PRIMARY_SUITES:
                 sd = suites[sn]
-                mx_ref = scorer.score_batch(list(zip(sd["clean_srcs"], sd["refs"], sd["refs"])))
-                mx_copy = scorer.score_batch(list(zip(sd["clean_srcs"], sd["clean_srcs"], sd["refs"])))
+                ref_idx = [i for i, r in enumerate(sd["refs"]) if r is not None]
+                if not ref_idx:
+                    raise RuntimeError(f"Primary suite {sn} has zero references for metricx_ordering self-check!")
+                ref_srcs = [sd["clean_srcs"][i] for i in ref_idx]
+                ref_golds = [str(sd["refs"][i]) for i in ref_idx]
+                mx_ref = scorer.score_batch(list(zip(ref_srcs, ref_golds, ref_golds)))
+                mx_copy = scorer.score_batch(list(zip(ref_srcs, ref_srcs, ref_golds)))
                 mx_trunc = scorer.score_batch(
-                    list(zip(sd["clean_srcs"], [p18c.truncate_half(r) for r in sd["refs"]], sd["refs"]))
+                    list(zip(ref_srcs, [p18c.truncate_half(r) for r in ref_golds], ref_golds))
                 )
                 ord_s = p18c.evaluate_metricx_ordering(mx_ref, mx_copy, mx_trunc)
                 ordering_res[sn] = ord_s
@@ -2664,12 +2717,13 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             "glossary_strict_hits": int(gl_res["strict_hits"]),
             "glossary_lenient_rate": float(gl_res["lenient_rate"]),
             "zero_chatter_pct": float(h160_sc["ALL_160"]["zero_chatter_pct"]),
-            "comet_clean_pure": round(float(np.mean(comet_scores[tag]["clean_pure"])), 5),
-            "comet_p11_aligned": round(float(np.mean(comet_scores[tag]["p11_aligned"])), 5),
-            "comet_p11_aligned_clean_src": round(float(np.mean(comet_scores[tag]["p11_aligned_clean_src"])), 5),
-            "comet_p16_wild_real_150": round(float(np.mean(comet_scores[tag]["p16_wild_real_150"])), 5),
-            "comet_p16_wild_dev_17": round(float(np.mean(comet_scores[tag]["p16_wild_dev_17"])), 5),
-            "comet_p12_wild": round(float(np.mean(comet_scores[tag]["p12_wild"])), 5),
+            "comet_clean_pure": _mean_or_none(comet_scores[tag]["clean_pure"]),
+            "comet_p11_aligned": _mean_or_none(comet_scores[tag]["p11_aligned"]),
+            "comet_p11_aligned_n": int(suites["p11_aligned"]["ref_count"]),
+            "comet_p11_aligned_clean_src": _mean_or_none(comet_scores[tag]["p11_aligned_clean_src"]),
+            "comet_p16_wild_real_150": _mean_or_none(comet_scores[tag]["p16_wild_real_150"]),
+            "comet_p16_wild_dev_17": _mean_or_none(comet_scores[tag]["p16_wild_dev_17"]),
+            "comet_p12_wild": _mean_or_none(comet_scores[tag]["p12_wild"]),
         }
         return metrics, h160_sc
 
@@ -2688,7 +2742,11 @@ def run_phase4a_sweep(args: argparse.Namespace, mtf: Any, p82: Any, staged: Mapp
             for sn in suites
         },
         "comet_suites": {
-            sn: round(float(np.mean(comet_scores["p8_q8_jni"][sn])) - float(np.mean(comet_scores["p8_q8_server"][sn])), 5)
+            sn: (
+                round(float(np.mean(comet_scores["p8_q8_jni"][sn])) - float(np.mean(comet_scores["p8_q8_server"][sn])), 5)
+                if (comet_scores["p8_q8_jni"][sn] and comet_scores["p8_q8_server"][sn])
+                else None
+            )
             for sn in suites
         },
         "holdout_noleak_chrf_diff": round(
@@ -2887,10 +2945,7 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     for c in clean_holdout:
         forbid_keys.add(re.sub(r"\s+", " ", str(c.get("src") or "").strip().lower()))
         forbid_keys.add(re.sub(r"\s+", " ", str(c.get("target") or "").strip().lower()))
-    for sd in suites.values():
-        for s, r in zip(sd["clean_srcs"], sd["refs"]):
-            forbid_keys.add(re.sub(r"\s+", " ", s.strip().lower()))
-            forbid_keys.add(re.sub(r"\s+", " ", r.strip().lower()))
+    forbid_keys.update(_collect_suite_forbid_keys(suites))
     forbid_keys.discard("")
 
     calib_txt = work_dir / "p18_imatrix_calib.txt"
@@ -2968,6 +3023,7 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
     gguf_hyps_sha = p18c.compute_file_sha256(gguf_hyps_cache)
     mx_4b_cache_local = work_dir / "p18_phase4b_scores_per_item.json"
     mx_4b_cache_drive = save_dir / "p18_phase4b_scores_per_item.json"
+    comet_req_suites = [sn for sn, sd in suites.items() if int(sd["ref_count"]) > 0]
     reused_4b_scores = False
     if mx_4b_cache_drive.is_file() and not args.force:
         try:
@@ -2979,6 +3035,7 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
                 list(suites.keys()),
                 mx_key="mx_4b",
                 comet_key="comet_4b",
+                comet_required_suites=comet_req_suites,
             ):
                 mx_4b = sc_4b["mx_4b"]
                 comet_4b = sc_4b["comet_4b"]
@@ -3023,7 +3080,11 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
         try:
             scores_4a = json.loads(scores_4a_p.read_text(encoding="utf-8"))
             if p18c.is_score_cache_valid(
-                scores_4a, alpha_hyps_sha, [winner_tag, "alpha_0.00"], list(suites.keys())
+                scores_4a,
+                alpha_hyps_sha,
+                [winner_tag, "alpha_0.00"],
+                list(suites.keys()),
+                comet_required_suites=comet_req_suites,
             ):
                 bf16_mx_ref = scores_4a["mx_scores"][winner_tag]
                 p82_mx_ref = scores_4a["mx_scores"]["alpha_0.00"]
@@ -3091,11 +3152,12 @@ def run_phase4b_export_and_verify(args: argparse.Namespace, mtf: Any, p82: Any, 
             "glossary_strict_hits": int(gl_res["strict_hits"]),
             "glossary_lenient_rate": float(gl_res["lenient_rate"]),
             "zero_chatter_pct": float(h_sc["ALL_160"]["zero_chatter_pct"]),
-            "comet_clean_pure": round(float(np.mean(comet_4b[mtag]["clean_pure"])), 5),
-            "comet_p11_aligned": round(float(np.mean(comet_4b[mtag]["p11_aligned"])), 5),
-            "comet_p16_wild_real_150": round(float(np.mean(comet_4b[mtag]["p16_wild_real_150"])), 5),
-            "comet_p16_wild_dev_17": round(float(np.mean(comet_4b[mtag]["p16_wild_dev_17"])), 5),
-            "comet_p12_wild": round(float(np.mean(comet_4b[mtag]["p12_wild"])), 5),
+            "comet_clean_pure": _mean_or_none(comet_4b[mtag]["clean_pure"]),
+            "comet_p11_aligned": _mean_or_none(comet_4b[mtag]["p11_aligned"]),
+            "comet_p11_aligned_n": int(suites["p11_aligned"]["ref_count"]),
+            "comet_p16_wild_real_150": _mean_or_none(comet_4b[mtag]["p16_wild_real_150"]),
+            "comet_p16_wild_dev_17": _mean_or_none(comet_4b[mtag]["p16_wild_dev_17"]),
+            "comet_p12_wild": _mean_or_none(comet_4b[mtag]["p12_wild"]),
         }
         return metrics, h_sc, gl_res
 
