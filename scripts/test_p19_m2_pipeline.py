@@ -316,11 +316,29 @@ class P19M2PipelineTests(unittest.TestCase):
         m23_src = (SCRIPT_DIR / "p19_m2_3_danish_survival_and_en_patch.py").read_text(encoding="utf-8")
         self.assertIn("clean_opus_", m23_src)  # only in assertion banning it
         self.assertNotIn('load_dataset("google/fleurs"', m23_src)
+        self.assertNotIn("p8_2_baseline_seen_keys.json", m23_src)
+        self.assertIn("xet", m23_src)
         self.assertIn("a1_cal_", m23_src)
         self.assertIn("a2_v2_", m23_src)
         self.assertIn("0.15 <= c_ocr_ratio <= 0.20", m23_src)
         self.assertIn("880", m23_src)
         self.assertIn("flores200_dataset.tar.gz", m23_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p82_d = td_p / "p82"
+            p82_d.mkdir()
+            (p82_d / "p8_2_baseline_seen_keys.json").write_text(
+                json.dumps({"Eksempel fra gammel træningssæt": True}), encoding="utf-8"
+            )
+            (p82_d / "p8_2_holdout_160.json").write_text(
+                json.dumps([{"src": "Blind holdout sætning til test.", "gold_translation": "盲测保留句子。"}]), encoding="utf-8"
+            )
+            dec2 = pm23._build_comprehensive_decontam(
+                repo_root=td_p, p19_dir=td_p, p18_dir=td_p, p16_dir=td_p, p82_dir=p82_d, p15_dir=td_p
+            )
+            self.assertIsNone(dec2.has_text_leak("Eksempel fra gammel træningssæt"))
+            self.assertIsNotNone(dec2.has_text_leak("Blind holdout sætning til test."))
 
         with tempfile.TemporaryDirectory() as td:
             tar_p = Path(td) / "flores.tar.gz"

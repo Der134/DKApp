@@ -476,6 +476,10 @@ def _evict_hf_cache_dir(model_id: str) -> None:
     if hub_dir.is_dir():
         shutil.rmtree(hub_dir, ignore_errors=True)
         print(f"[M2.3 EVICT] Removed HF cache: {hub_dir}", flush=True)
+    xet_dir = Path.home() / ".cache" / "huggingface" / "xet"
+    if xet_dir.is_dir():
+        shutil.rmtree(xet_dir, ignore_errors=True)
+        print(f"[M2.3 EVICT] Removed HF Xet cache: {xet_dir}", flush=True)
 
 
 def _serial_transformers_translate(
@@ -588,12 +592,6 @@ def _build_comprehensive_decontam(
                     v = str(r.get(k) or "").strip()
                     if v:
                         decontam.add_text(v)
-
-    seen_p = p82_dir / "p8_2_baseline_seen_keys.json"
-    if seen_p.is_file():
-        sk = json.loads(seen_p.read_text(encoding="utf-8"))
-        for k in (sk.keys() if isinstance(sk, Mapping) else sk):
-            decontam.add_text(str(k))
 
     # Cross-reference stage_c1 clean_src for val_ml sample_ids
     val_ml_p = p19_dir / "p19_internal_val_multiline.jsonl"
