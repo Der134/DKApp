@@ -186,6 +186,7 @@ def score_holdout_160_suite(
     p8_hyps: Sequence[str],
     seen_keys: Mapping[str, Any],
     p82_mod: Any,
+    label: str = "tier",
     chrf_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Score holdout_160: glossary track (n=40), NOLEAK_BLIND chrF++ (n=124), zero_chatter, and vs BF16."""
@@ -193,9 +194,9 @@ def score_holdout_160_suite(
     gl_hyps = [h for it, h in zip(holdout_items, tier_hyps) if str(it.get("track") or "") == "glossary"]
     gl_res = mtf.score_glossary_track(gl_items, gl_hyps, gate_threshold=0.95)
 
-    p82_res = p82_mod.score_p8_holdout_160(holdout_items, tier_hyps, seen_keys=seen_keys)
+    p82_res = p82_mod.score_p8_holdout_160(holdout_items, tier_hyps, label, p8_seen_keys=seen_keys)
 
-    # Identify NOLEAK_BLIND items
+    # Identify NOLEAK_BLIND items (matching p18_surgical_eval.py:3120-3123)
     seen_set = set(seen_keys.keys()) if isinstance(seen_keys, Mapping) else set(seen_keys)
     nl_tier: List[str] = []
     nl_bf16: List[str] = []
@@ -203,7 +204,8 @@ def score_holdout_160_suite(
     nl_refs: List[str] = []
     for it, h_t, h_b, h_8 in zip(holdout_items, tier_hyps, bf16_hyps, p8_hyps):
         src_k = m2.norm_key(str(it.get("src") or it.get("clean_src") or ""))
-        is_seen = bool(it.get("seen_in_p8")) or (src_k in seen_set)
+        is_single_gl = (str(it.get("track") or "") == "glossary") and (len(it.get("glossary") or []) == 1)
+        is_seen = bool(it.get("seen_in_p8")) or (src_k in seen_set) or is_single_gl
         if not is_seen:
             nl_tier.append(str(h_t))
             nl_bf16.append(str(h_b))
@@ -222,6 +224,11 @@ def score_holdout_160_suite(
         b_chrf = float(chrf_fn(nl_bf16, nl_refs))
     delta_bf16 = round(t_chrf - b_chrf, 4)
 
+    if "ALL_160" in p82_res and "zero_chatter_pct" in p82_res["ALL_160"]:
+        zc_rate = float(p82_res["ALL_160"]["zero_chatter_pct"]) / 100.0
+    else:
+        zc_rate = float(p82_res.get("zero_chatter_rate", 1.0))
+
     return {
         "glossary_n": len(gl_items),
         "glossary_strict_acc": gl_res["strict_rate"],
@@ -232,7 +239,7 @@ def score_holdout_160_suite(
         "delta_vs_bf16_noleak_chrf": delta_bf16,
         "q8_vs_bf16_noleak_chrf_ok": abs(delta_bf16) <= 0.30,
         "noleak_chrf_ci_vs_p8": ci_vs_p8,
-        "zero_chatter_rate": float(p82_res.get("zero_chatter_rate", 1.0)),
+        "zero_chatter_rate": zc_rate,
         "p82_summary": p82_res,
     }
 
@@ -1041,6 +1048,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             p8_hyps=run_payloads[f"p8_{p8_tier}"]["preds_by_suite"]["holdout_160"],
             seen_keys=seen_keys,
             p82_mod=p82_mod,
+            label=f"p19_{tier}",
         )
 
     tier_promotions: Dict[str, Any] = {}
