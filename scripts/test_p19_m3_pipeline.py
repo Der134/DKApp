@@ -254,6 +254,33 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertTrue(res_nl["passed"])
         self.assertIn("iq4_nl_vs_p8_q4km_clean_pure_mx_delta", res_nl)
 
+    def test_verify_gguf_bos_eog_1d_numpy_scalar(self) -> None:
+        import types
+        import numpy as np
+
+        class _FakeField:
+            def __init__(self, val: int) -> None:
+                self.data = [0]
+                self.parts = [np.array([val], dtype=np.uint32)]
+
+        class _FakeReader:
+            def __init__(self, path: str, mode: str) -> None:
+                self.fields = {
+                    "tokenizer.ggml.bos_token_id": _FakeField(120000),
+                    "tokenizer.ggml.eos_token_id": _FakeField(120020),
+                }
+
+        fake_gguf = types.SimpleNamespace(GGUFReader=_FakeReader)
+        orig_gguf = sys.modules.get("gguf")
+        sys.modules["gguf"] = fake_gguf  # type: ignore[assignment]
+        try:
+            d34._verify_gguf_bos_eog(Path("dummy.gguf"), REPO_ROOT / "third_party" / "llama.cpp")
+        finally:
+            if orig_gguf is None:
+                sys.modules.pop("gguf", None)
+            else:
+                sys.modules["gguf"] = orig_gguf
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -285,8 +285,8 @@ def _verify_gguf_bos_eog(gguf_path: Path, llama_dir: Path) -> None:
     reader = GGUFReader(str(gguf_path), "r")
     bos_f = reader.fields.get("tokenizer.ggml.bos_token_id")
     eos_f = reader.fields.get("tokenizer.ggml.eos_token_id")
-    bos_id = int(bos_f.parts[bos_f.data[0]]) if bos_f else -1
-    eos_id = int(eos_f.parts[eos_f.data[0]]) if eos_f else -1
+    bos_id = int(np.asarray(bos_f.parts[bos_f.data[0]]).reshape(-1)[0]) if bos_f else -1
+    eos_id = int(np.asarray(eos_f.parts[eos_f.data[0]]).reshape(-1)[0]) if eos_f else -1
     if bos_id != HY_BOS_ID or eos_id != HY_EOG_ID:
         raise RuntimeError(f"GGUF {gguf_path.name} BOS/EOG mismatch: bos={bos_id} eos={eos_id}")
 
