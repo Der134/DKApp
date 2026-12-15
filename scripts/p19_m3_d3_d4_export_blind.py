@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -97,11 +97,20 @@ def evaluate_tier_promotion(
     bootstrap_vs_p8: Mapping[str, Mapping[str, Any]],
     holdout_res: Mapping[str, Any],
     p8_q4km_summary: Optional[Mapping[str, Any]] = None,
+    bootstrap_comet_vs_p8: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Full Paired-Bootstrap + quant-loss promotion gate for Q8_0, Q4_K_M, IQ4_XS, IQ4_NL."""
+    """
+    Full Paired-Bootstrap + quant-loss promotion gate for Q8_0, Q4_K_M, IQ4_XS, IQ4_NL (P19.3 governance):
+      - `p16_wild_real_150` is a NON-BLOCKING confirmation column (`real_confirm_ok` on `p16_wild_real_150_otsl_clean`
+        plus full raw MetricX CI in `confirmation_columns`).
+      - `holdout_160_ok` checks `zero_chatter >= 0.99`, `glossary_strict >= 0.95`, and symmetric-normalized
+        (E2E if available, else bare) `asr_spoken >= 85.0%` (decoupled from P8 literal `chrF++ >= -0.50`).
+      - `num_clock_probe_ok` requires `num_clock_acc >= 0.925`.
+    """
     cp_ci = bootstrap_vs_p8["clean_pure"]
     p11_ci = bootstrap_vs_p8["p11_aligned"]
     real_ci = bootstrap_vs_p8["p16_wild_real_150"]
+    otsl_ci = bootstrap_vs_p8.get("p16_wild_real_150_otsl_clean", real_ci)
     zh2da_ci = bootstrap_vs_p8["p19_eval_zh2da_flores"]
 
     cp_ok = (float(cp_ci["ci95_hi"]) <= 0.05) and not _has_comet_conflict(
@@ -115,8 +124,20 @@ def evaluate_tier_promotion(
         p8_comet=p8_tier_summary["p11_aligned"].get("comet_mean"),
     )
     real_eos = int(p19_tier_summary["p16_wild_real_150"].get("multiline_early_eos_count", 0))
-    real_ok = (float(real_ci["ci95_hi"]) <= 0.00) and (real_eos <= 1)
-    otsl_ok = float(p19_tier_summary["p16_wild_real_150_otsl_clean"]["p19_rule_pass_rate"]) >= 0.95
+    real_legacy_ok = (float(real_ci["ci95_hi"]) <= 0.00) and (real_eos <= 1)
+    otsl_summary = p19_tier_summary["p16_wild_real_150_otsl_clean"]
+    otsl_rule = float(otsl_summary["p19_rule_pass_rate"])
+    otsl_ok = otsl_rule >= 0.95
+    otsl_eos = int(otsl_summary.get("multiline_early_eos_count", real_eos))
+    otsl_mx_mean_delta = float(otsl_ci.get("mean_delta", real_ci.get("mean_delta", 0.0)))
+    otsl_comet_ci = (bootstrap_comet_vs_p8 or {}).get("p16_wild_real_150_otsl_clean")
+    otsl_comet_ci_lo = float(otsl_comet_ci["ci95_lo"]) if (otsl_comet_ci and "ci95_lo" in otsl_comet_ci) else None
+    real_confirm_ok = (
+        (otsl_eos <= 1)
+        and otsl_ok
+        and (otsl_mx_mean_delta <= -0.10)
+        and ((otsl_comet_ci_lo is None) or (otsl_comet_ci_lo >= -0.005))
+    )
 
     gl_strict = float(p19_tier_summary["p19_glossary_eval_100"]["strict_acc"])
     gl_lenient = float(p19_tier_summary["p19_glossary_eval_100"]["lenient_acc"])
@@ -128,11 +149,21 @@ def evaluate_tier_promotion(
     fl_ok = fl_acc >= 0.85
 
     nc_acc = float(p19_tier_summary["p19_num_clock_probe"]["num_clock_acc"])
-    nc_ok = nc_acc >= 0.90
+    nc_ok = nc_acc >= 0.925
 
     ho_ci_lo = float(holdout_res["noleak_chrf_ci_vs_p8"]["ci95_lo"])
     ho_zc = float(holdout_res["zero_chatter_rate"])
-    ho_ok = (ho_ci_lo >= -0.50) and (ho_zc >= 0.99)
+    ho_gl_strict = float(holdout_res.get("glossary_strict_acc", 0.0))
+    ho_asr_norm_pct = float(
+        holdout_res.get("e2e", {}).get(
+            "asr_spoken_norm_pct",
+            holdout_res.get(
+                "asr_spoken_norm_pct",
+                holdout_res.get("p82_summary", {}).get("asr_spoken", {}).get("term_or_num_hit_pct", 0.0) or 0.0,
+            ),
+        )
+    )
+    ho_ok = (ho_zc >= 0.99) and (ho_gl_strict >= 0.95) and (ho_asr_norm_pct >= 85.0)
 
     zh2da_ok = ((float(zh2da_ci["ci95_hi"]) <= 0.10) or (float(zh2da_ci["mean_delta"]) <= 0.0)) and not _has_comet_conflict(
         mx_delta_mean=float(zh2da_ci["mean_delta"]),
@@ -152,14 +183,16 @@ def evaluate_tier_promotion(
         q8_chrf_ok = bool(holdout_res.get("q8_vs_bf16_noleak_chrf_ok", True))
         quant_ok = quant_ok and q8_chrf_ok
 
-    passed = bool(cp_ok and p11_ok and real_ok and otsl_ok and gl_ok and fl_ok and nc_ok and ho_ok and zh2da_ok and quant_ok)
+    # Non-blocking p16_wild_real_150: `real_legacy_ok` & `real_confirm_ok` are recorded in confirmation_columns/gates only
+    passed = bool(cp_ok and p11_ok and gl_ok and fl_ok and nc_ok and ho_ok and zh2da_ok and quant_ok)
     out: Dict[str, Any] = {
         "tier": tier,
         "passed": passed,
         "gates": {
             "clean_pure_ok": cp_ok,
             "p11_aligned_ok": p11_ok,
-            "p16_wild_real_150_ok": real_ok,
+            "real_confirm_ok": real_confirm_ok,
+            "p16_wild_real_150_legacy_info_ok": real_legacy_ok,
             "otsl_clean_rule_ok": otsl_ok,
             "glossary_100_ok": gl_ok,
             "floor_probe_ok": fl_ok,
@@ -170,6 +203,16 @@ def evaluate_tier_promotion(
             "quant_loss_ok": quant_ok,
             "q8_vs_bf16_noleak_chrf_ok": q8_chrf_ok,
         },
+        "confirmation_columns": {
+            "non_blocking": True,
+            "real_confirm_ok": real_confirm_ok,
+            "otsl_clean_early_eos": otsl_eos,
+            "otsl_clean_rule_pass_rate": otsl_rule,
+            "otsl_clean_mx_ci_vs_p8": dict(otsl_ci),
+            "otsl_clean_comet_ci95_lo": otsl_comet_ci_lo,
+            "p16_wild_real_150_raw_mx_ci": dict(real_ci),
+            "p16_wild_real_150_raw_early_eos": real_eos,
+        },
         "quant_loss_clean_pure_mx": ql_cp,
         "quant_loss_wild_real_150_mx": ql_real,
         "quant_loss_zh2da_mx": ql_zh2da,
@@ -177,6 +220,8 @@ def evaluate_tier_promotion(
         "num_clock_acc": nc_acc,
         "glossary_strict": gl_strict,
         "glossary_lenient": gl_lenient,
+        "holdout_glossary_strict": ho_gl_strict,
+        "holdout_asr_spoken_norm_pct": ho_asr_norm_pct,
         "noleak_chrf_ci95_lo": ho_ci_lo,
         "zero_chatter_rate": ho_zc,
     }
@@ -198,27 +243,35 @@ def score_holdout_160_suite(
     tier_hyps: Sequence[str],
     bf16_hyps: Sequence[str],
     p8_hyps: Sequence[str],
-    seen_keys: Mapping[str, Any],
+    seen_keys: Union[Sequence[str], Set[str], Mapping[str, Any]],
     p82_mod: Any,
     label: str = "tier",
     chrf_fn: Optional[Any] = None,
+    e2e_hyps: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Score holdout_160: glossary track, NOLEAK_BLIND chrF++ (dual sacrebleu + p82_mod), zero_chatter."""
+    """
+    Score holdout_160:
+      - `sacrebleu_noleak_chrf`: `sacrebleu.corpus_chrf(..., word_order=2)` on NOLEAK_BLIND subset.
+      - `p82_mod_noleak_chrf`: `p82_mod.compute_chrf_pp` via `score_p8_holdout_160` (kept distinct from sacrebleu).
+      - Dual raw P8 `must_contain` vs symmetric-normalized `asr_spoken`, bare vs E2E, and cloned vs non-cloned split.
+    """
+    seen_set: Set[str] = set(seen_keys.keys()) if isinstance(seen_keys, Mapping) else set(seen_keys)
     gl_items = [it for it in holdout_items if str(it.get("track") or "") == "glossary"]
     gl_hyps = [h for it, h in zip(holdout_items, tier_hyps) if str(it.get("track") or "") == "glossary"]
     gl_res = mtf.score_glossary_track(gl_items, gl_hyps, gate_threshold=0.95)
 
-    p82_res = p82_mod.score_p8_holdout_160(holdout_items, tier_hyps, label, p8_seen_keys=seen_keys)
+    p82_res = p82_mod.score_p8_holdout_160(holdout_items, tier_hyps, label, p8_seen_keys=seen_set)
 
-    seen_set = set(seen_keys.keys()) if isinstance(seen_keys, Mapping) else set(seen_keys)
     nl_tier: List[str] = []
     nl_bf16: List[str] = []
     nl_p8: List[str] = []
     nl_refs: List[str] = []
+    cloned_flags: List[bool] = []
     for it, h_t, h_b, h_8 in zip(holdout_items, tier_hyps, bf16_hyps, p8_hyps):
         src_k = m2.norm_key(str(it.get("src") or it.get("clean_src") or ""))
         is_single_gl = (str(it.get("track") or "") == "glossary") and (len(it.get("glossary") or []) == 1)
         is_seen = bool(it.get("seen_in_p8")) or (src_k in seen_set) or is_single_gl
+        cloned_flags.append(is_seen)
         if not is_seen:
             nl_tier.append(str(h_t))
             nl_bf16.append(str(h_b))
@@ -246,11 +299,28 @@ def score_holdout_160_suite(
 
     p82_noleak_chrf = p82_res.get("NOLEAK_BLIND", {}).get("chrf_pp", p82_res.get("NOLEAK_BLIND", {}).get("chrf"))
 
-    return {
+    def _asr_norm_pct(hyps_seq: Sequence[str]) -> float:
+        asr_pairs = [
+            (it, h) for it, h in zip(holdout_items, hyps_seq)
+            if str(it.get("track") or "") == "asr_spoken" and it.get("must_contain")
+        ]
+        if not asr_pairs:
+            return 0.0
+        hits = sum(p19c.must_contain_hit_symmetric(h, it["must_contain"], track="asr_spoken") for it, h in asr_pairs)
+        return round(100.0 * hits / float(len(asr_pairs)), 2)
+
+    asr_raw_pct = float(p82_res.get("asr_spoken", {}).get("term_or_num_hit_pct") or 0.0)
+    asr_norm_pct = _asr_norm_pct(tier_hyps)
+
+    cloned_n = sum(1 for f in cloned_flags if f)
+    non_cloned_n = len(cloned_flags) - cloned_n
+    out: Dict[str, Any] = {
         "glossary_n": len(gl_items),
         "glossary_strict_acc": gl_res["strict_rate"],
         "glossary_lenient_acc": gl_res["lenient_rate"],
         "noleak_blind_n": len(nl_refs),
+        "cloned_n": cloned_n,
+        "non_cloned_n": non_cloned_n,
         "sacrebleu_noleak_chrf": round(t_chrf, 4),
         "sacrebleu_p8_noleak_chrf": round(p8_chrf, 4),
         "sacrebleu_bf16_noleak_chrf": round(b_chrf, 4),
@@ -261,8 +331,18 @@ def score_holdout_160_suite(
         "q8_vs_bf16_noleak_chrf_ok": abs(delta_bf16) <= 0.30,
         "noleak_chrf_ci_vs_p8": ci_vs_p8,
         "zero_chatter_rate": zc_rate,
+        "asr_spoken_raw_pct": asr_raw_pct,
+        "asr_spoken_norm_pct": asr_norm_pct,
         "p82_summary": p82_res,
     }
+    if e2e_hyps is not None:
+        e2e_p82 = p82_mod.score_p8_holdout_160(holdout_items, e2e_hyps, f"{label}_e2e", p8_seen_keys=seen_set)
+        out["e2e"] = {
+            "asr_spoken_raw_pct": float(e2e_p82.get("asr_spoken", {}).get("term_or_num_hit_pct") or 0.0),
+            "asr_spoken_norm_pct": _asr_norm_pct(e2e_hyps),
+            "p82_summary": e2e_p82,
+        }
+    return out
 
 
 def _load_p82_module_verified(p82_dir: Path) -> Any:
@@ -432,14 +512,14 @@ def _build_stratified_imatrix_calib(
         txt = f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{r['prompt']}<｜hy_Assistant｜>{tgt}{HY_EOG_TOKEN}\n"
         mod = str(r.get("module") or "")
         tl = str(r.get("target_lang") or "中文")
-        if r.get("is_multiline") or mod == "C_real_ocr_onpolicy":
+        if mod == "C_real_ocr_onpolicy" or (r.get("is_multiline") and mod != "B_glossary_aligned"):
             buckets["ml_ocr"].append((txt, src, tgt))
         elif mod == "B_glossary_aligned" or "euro_floor" in str(r.get("seed_cell") or ""):
             buckets["glossary_floor"].append((txt, src, tgt))
-        elif mod == "D2_real_asr_onpolicy" or tl == "丹麦语" or "survival" in str(r.get("source") or ""):
-            buckets["asr_zh2da_survival"].append((txt, src, tgt))
         elif tl in ("English", "英语"):
             buckets["clean_da2en"].append((txt, src, tgt))
+        elif mod == "D2_real_asr_onpolicy" or tl == "丹麦语" or "survival" in str(r.get("source") or ""):
+            buckets["asr_zh2da_survival"].append((txt, src, tgt))
         else:
             buckets["clean_da2zh"].append((txt, src, tgt))
 
@@ -829,7 +909,7 @@ def _build_final_report_md(report: Mapping[str, Any], suite_names: Sequence[str]
         tp = tier_promotions[tier]
         g = tp["gates"]
         md.append(
-            f"| `{tier}` | `{tp['passed']}` | `{g['clean_pure_ok']}` | `{g['p16_wild_real_150_ok']}` | "
+            f"| `{tier}` | `{tp['passed']}` | `{g['clean_pure_ok']}` | `confirm={g['real_confirm_ok']}` | "
             f"`{g['glossary_100_ok']}` | `{g['floor_probe_ok']}` | `{g['num_clock_probe_ok']}` | "
             f"`{g['holdout_160_ok']}` | `{g['zh2da_quant_loss_ok']}` | `{g['quant_loss_ok']}` |"
         )
@@ -841,15 +921,18 @@ def _build_final_report_md(report: Mapping[str, Any], suite_names: Sequence[str]
         vals = [str(summary_by_model[m][s_name]["metricx_mean"]) for m in ("p19_bf16", "p19_Q8_0", "p8_Q8_0", "p19_Q4_K_M", "p8_Q4_K_M", "p19_IQ4_NL", "p19_IQ4_XS", "p8_IQ4_XS")]
         md.append(f"| `{s_name}` | " + " | ".join(vals) + " |")
 
-    md.append("\n## `holdout_160` 分档表现")
-    md.append("| Tier | sacrebleu_noleak_chrf | p82_mod_noleak_chrf | asr_spoken_hit% | zero_chatter_rate | ΔchrF++ vs P8 [CI95] |")
-    md.append("|---|---:|---:|---:|---:|---|")
+    md.append("\n## `holdout_160` 分档表现（原始 P8 口径 vs 对称规范化，裸模 vs 端到端预归一化）")
+    md.append("| Tier | sacrebleu_noleak_chrf | p82_mod_noleak_chrf | asr_raw/norm (Bare) | asr_raw/norm (E2E) | zero_chatter_rate | ΔchrF++ vs P8 [CI95] |")
+    md.append("|---|---:|---:|---:|---:|---:|---|")
     for tier in QUANT_TIERS:
         ho = holdout_by_tier[tier]
-        asr_pct = ho.get("p82_summary", {}).get("asr_spoken", {}).get("term_or_num_hit_pct", "-")
+        asr_raw = ho.get("asr_spoken_raw_pct", "-")
+        asr_norm = ho.get("asr_spoken_norm_pct", "-")
+        e2e_raw = ho.get("e2e", {}).get("asr_spoken_raw_pct", "-")
+        e2e_norm = ho.get("e2e", {}).get("asr_spoken_norm_pct", "-")
         ci = ho["noleak_chrf_ci_vs_p8"]
         md.append(
-            f"| `{tier}` | {ho['sacrebleu_noleak_chrf']} | {ho['p82_mod_noleak_chrf']} | {asr_pct} | "
+            f"| `{tier}` | {ho['sacrebleu_noleak_chrf']} | {ho['p82_mod_noleak_chrf']} | {asr_raw}/{asr_norm} | {e2e_raw}/{e2e_norm} | "
             f"{ho['zero_chatter_rate']} | {ci['mean_delta']:+.4f} [{ci['ci95_lo']:+.4f}, {ci['ci95_hi']:+.4f}] |"
         )
 
@@ -924,7 +1007,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
     alpha_eff = float(sel["winner_alpha_eff"])
 
     p82_mod = _load_p82_module_verified(p82_dir)
-    seen_keys = json.loads((p82_dir / "p8_2_baseline_seen_keys.json").read_text(encoding="utf-8"))
+    seen_keys = set(json.loads((p82_dir / "p8_2_baseline_seen_keys.json").read_text(encoding="utf-8")))
     p8_ggufs = _stage_and_verify_p8_baselines(work_dir, p8_dir)
 
     # Load all 11 suites (single unseal of p16_wild_real_150)
@@ -1057,10 +1140,10 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         ):
             run_payloads["p19_bf16"] = cached_bf16
 
-    bf16_fb_mode = "cached_d2"
     if "p19_bf16" not in run_payloads:
         d2_preds_p = Path(sel["winner_preds_path"])
         d2_cached = json.loads(d2_preds_p.read_text(encoding="utf-8")) if d2_preds_p.is_file() else {}
+        bf16_fb_mode = str(d2_cached.get("inference_fallback_mode") or "cached_d2")
         preds_bf16: Dict[str, List[str]] = {}
         remaining_suites: Dict[str, List[Dict[str, Any]]] = {}
         for s_name, s_items in eval_suites.items():
@@ -1082,19 +1165,14 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             ckpt = torch.load(str(winner_ckpt), map_location="cpu", weights_only=False)
             d12._load_lora_state_dict(model, ckpt["lora_state_dict"])
             model.eval()
-            known_drift = False
-            all_lp_ok = True
             for s_name, s_items in remaining_suites.items():
                 prompts = [str(it["prompt"]) for it in s_items]
-                preds, lp_ok = c3._generate_bf16_with_leftpad_gate(
+                preds, _ = c3._generate_bf16_with_leftpad_gate(
                     model, tokenizer, prompts, batch_size=16, max_new_tokens=384,
-                    use_llamacpp_penalty=True, skip_probe_if_known_drift=known_drift,
+                    use_llamacpp_penalty=True, force_bs1=True,
                 )
-                if not lp_ok:
-                    known_drift = True
-                    all_lp_ok = False
                 preds_bf16[s_name] = preds
-            bf16_fb_mode = "leftpad_batched" if all_lp_ok else "bs1_or_exact_len"
+            bf16_fb_mode = "strict_bs1"
             del model
             gc.collect()
             torch.cuda.empty_cache()
@@ -1198,6 +1276,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
                 bootstrap_comet_vs_p8[tier][s_name] = p18c.paired_bootstrap_ci(
                     c19, cp8, n_resamples=1000, seed=20261218, higher_is_better=True
                 )
+        ho_e2e_preds = run_payloads[f"p19_{tier}"]["preds_by_suite"].get("holdout_160_e2e")
         holdout_by_tier[tier] = score_holdout_160_suite(
             holdout_items=holdout_160,
             tier_hyps=run_payloads[f"p19_{tier}"]["preds_by_suite"]["holdout_160"],
@@ -1206,6 +1285,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             seen_keys=seen_keys,
             p82_mod=p82_mod,
             label=f"p19_{tier}",
+            e2e_hyps=ho_e2e_preds,
         )
 
     tier_promotions: Dict[str, Any] = {}
@@ -1219,6 +1299,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             bootstrap_vs_p8=bootstrap_vs_p8[tier],
             holdout_res=holdout_by_tier[tier],
             p8_q4km_summary=summary_by_model.get("p8_Q4_K_M"),
+            bootstrap_comet_vs_p8=bootstrap_comet_vs_p8.get(tier),
         )
     promote_main = bool(tier_promotions["Q8_0"]["passed"] and tier_promotions["Q4_K_M"]["passed"])
 

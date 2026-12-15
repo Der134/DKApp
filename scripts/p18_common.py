@@ -1097,6 +1097,18 @@ def _number_recall_reason(cleaned_src: str, hyp: str) -> Optional[str]:
     hyp_nums = _normalize_number_tokens(hyp_s)
     hyp_all_digits = set(re.findall(r"\d+", hyp_s))
 
+    # Percentage alignment check: catch `76% -> 76 points` where digits remain but % marker is lost
+    pct_match = re.search(r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:%|procent\b)", cleaned_src, re.IGNORECASE)
+    if pct_match:
+        has_pct = (
+            ("%" in hyp_s)
+            or ("％" in hyp_s)
+            or ("百分之" in hyp_s)
+            or bool(re.search(r"\b(?:percent|procent|pct)\b", hyp_low))
+        )
+        if not has_pct:
+            return f"missing_percent_marker({pct_match.group(1)}%)"
+
     floor_nums: Set[str] = set()
     for m in _DANISH_FLOOR_SAL_RE.finditer(cleaned_src):
         n_str = m.group(1).lstrip("0") or "0"

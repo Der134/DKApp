@@ -80,17 +80,17 @@ object DanishEntityEngine {
         RegexOption.IGNORE_CASE
     )
 
-    // 2. 丹麦式时钟陷阱：fem i halv fem / fem over halv fire / halv fire / kvart i tre / kvart over to / kl. 14.30
+    // 2. 丹麦式时钟陷阱：fem i halv fem / fem over halv fire / halv fire / halvotte / kvart i tre / kvart over to / kl. 14.30
     private val minuteAroundHalfRegex = Regex(
-        """\b(?:(kl\.?|klokken)\s+)?(fem|ti|5|10)\s+(i|over)\s+halv\s+([a-zæøåé]+|\d{1,2})\b""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?(fem|ti|5|10)\s+(i|over)\s+halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val halvClockRegex = Regex(
-        """\b(?:(kl\.?|klokken)\s+)?halv\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])\b""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val kvartClockRegex = Regex(
-        """\b(?:(kl\.?|klokken)\s+)?kvart\s+(i|over)\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])\b""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?kvart\s+(i|over)\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val explicitClockRegex = Regex(
@@ -180,7 +180,7 @@ object DanishEntityEngine {
         minuteAroundHalfRegex.findAll(danishText).forEach { m ->
             val minWord = m.groupValues[2].lowercase()
             val dir = m.groupValues[3].lowercase()
-            val hourToken = m.groupValues[4].lowercase()
+            val hourToken = m.groupValues[4].ifEmpty { m.groupValues[5] }.lowercase()
             val minVal = when (minWord) {
                 "fem", "5" -> 5
                 "ti", "10" -> 10
@@ -206,7 +206,8 @@ object DanishEntityEngine {
         }
 
         halvClockRegex.findAll(danishText).forEach { m ->
-            val hour = hourWords[m.groupValues[2].lowercase()]
+            val hourToken = m.groupValues[2].ifEmpty { m.groupValues[3] }.lowercase()
+            val hour = hourWords[hourToken]
             if (hour != null) {
                 val prevHour = if (hour == 1) 12 else hour - 1
                 val display = String.format(Locale.US, "%02d:30", prevHour)

@@ -268,57 +268,30 @@ def open_sqlite_exonym_lookup(
         con.close()
 
 
+_DA_ONES: Tuple[str, ...] = ("", "en", "to", "tre", "fire", "fem", "seks", "syv", "otte", "ni")
+_DA_TENS_20_90: Dict[int, str] = {
+    20: "tyve",
+    30: "tredive",
+    40: "fyrre",
+    50: "halvtreds",
+    60: "tres",
+    70: "halvfjerds",
+    80: "firs",
+    90: "halvfems",
+}
+
+_DA_SMALL_WORD_TO_NUM: Dict[str, int] = {
+    "nul": 0, "en": 1, "én": 1, "et": 1, "ét": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5,
+    "seks": 6, "syv": 7, "otte": 8, "ni": 9, "ti": 10, "elleve": 11, "tolv": 12,
+    "tretten": 13, "fjorten": 14, "femten": 15, "seksten": 16, "sytten": 17, "atten": 18, "nitten": 19,
+}
+
 DANISH_WORD_TO_NUM: Dict[str, int] = {
-    "halvtreds": 50,
-    "enoghalvtreds": 51,
-    "tooghalvtreds": 52,
-    "treoghalvtreds": 53,
-    "fireoghalvtreds": 54,
-    "femoghalvtreds": 55,
-    "seksoghalvtreds": 56,
-    "syvoghalvtreds": 57,
-    "otteoghalvtreds": 58,
-    "nioghalvtreds": 59,
-    "tres": 60,
-    "enogtres": 61,
-    "toogtres": 62,
-    "treogtres": 63,
-    "fireogtres": 64,
-    "femogtres": 65,
-    "seksogtres": 66,
-    "syvogtres": 67,
-    "otteogtres": 68,
-    "niogtres": 69,
-    "halvfjerds": 70,
-    "enoghalvfjerds": 71,
-    "tooghalvfjerds": 72,
-    "treoghalvfjerds": 73,
-    "fireoghalvfjerds": 74,
-    "femoghalvfjerds": 75,
-    "seksoghalvfjerds": 76,
-    "syvoghalvfjerds": 77,
-    "otteoghalvfjerds": 78,
-    "nioghalvfjerds": 79,
-    "firs": 80,
-    "enogfirs": 81,
-    "toogfirs": 82,
-    "treogfirs": 83,
-    "fireogfirs": 84,
-    "femogfirs": 85,
-    "seksogfirs": 86,
-    "syvogfirs": 87,
-    "otteogfirs": 88,
-    "niogfirs": 89,
-    "halvfems": 90,
-    "enoghalvfems": 91,
-    "tooghalvfems": 92,
-    "treoghalvfems": 93,
-    "fireoghalvfems": 94,
-    "femoghalvfems": 95,
-    "seksoghalvfems": 96,
-    "syvoghalvfems": 97,
-    "otteoghalvfems": 98,
-    "nioghalvfems": 99,
+    **{
+        (base if o == 0 else f"{_DA_ONES[o]}og{base}"): t + o
+        for t, base in _DA_TENS_20_90.items()
+        for o in range(10)
+    },
     "halv et": 12,
     "halv to": 1,
     "halv tre": 2,
@@ -336,17 +309,21 @@ DANISH_WORD_TO_NUM: Dict[str, int] = {
 _CURRENCY_FORBIDDEN_RE = re.compile(r"(?:瑞典克朗|挪威克朗|\bSEK\b|\bNOK\b)")
 _UGE_SRC_RE = re.compile(r"\buge\s+(\d{1,2})\b", re.IGNORECASE)
 _NUM_TOKEN_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
-_ZH_VIGESIMAL_WORD_MAP: Dict[int, str] = {
-    50: "五十", 51: "五十一", 52: "五十二", 53: "五十三", 54: "五十四", 55: "五十五",
-    56: "五十六", 57: "五十七", 58: "五十八", 59: "五十九",
-    60: "六十", 61: "六十一", 62: "六十二", 63: "六十三", 64: "六十四", 65: "六十五",
-    66: "六十六", 67: "六十七", 68: "六十八", 69: "六十九",
-    70: "七十", 71: "七十一", 72: "七十二", 73: "七十三", 74: "七十四", 75: "七十五",
-    76: "七十六", 77: "七十七", 78: "七十八", 79: "七十九",
-    80: "八十", 81: "八十一", 82: "八十二", 83: "八十三", 84: "八十四", 85: "八十五",
-    86: "八十六", 87: "八十七", 88: "八十八", 89: "八十九",
-    90: "九十", 91: "九十一", 92: "九十二", 93: "九十三", 94: "九十四", 95: "九十五",
-    96: "九十六", 97: "九十七", 98: "九十八", 99: "九十九",
+_ZH_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+
+
+def _zh_cardinal_20_99(n: int) -> str:
+    t, o = n // 10, n % 10
+    if not (2 <= t <= 9):
+        return ""
+    return f"{_ZH_DIGITS[t]}十" if o == 0 else f"{_ZH_DIGITS[t]}十{_ZH_DIGITS[o]}"
+
+
+_ZH_VIGESIMAL_WORD_MAP: Dict[int, str] = {n: _zh_cardinal_20_99(n) for n in range(20, 100)}
+_ZH_SMALL_WORD_MAP: Dict[int, str] = {
+    1: "一", 2: "(?:二|两)", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九",
+    10: "十", 11: "十一", 12: "十二", 13: "十三", 14: "十四", 15: "十五",
+    16: "十六", 17: "十七", 18: "十八", 19: "十九",
 }
 _EN_HALF_HOUR_WORDS: Dict[int, str] = {
     1: "one thirty|half past one",
@@ -365,19 +342,39 @@ _EN_HALF_HOUR_WORDS: Dict[int, str] = {
 
 
 def _en_vigesimal_word(n: int) -> str:
-    tens = {50: "fifty", 60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety"}
+    tens = {20: "twenty", 30: "thirty", 40: "forty", 50: "fifty", 60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety"}
     ones = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine"}
     t, o = (n // 10) * 10, n % 10
     if t not in tens:
         return ""
     return tens[t] if o == 0 else f"{tens[t]}-{ones[o]}"
+
+
+def _en_small_word(n: int) -> str:
+    m = {
+        1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
+        10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen",
+        16: "sixteen", 17: "seventeen", 18: "eighteen", 19: "nineteen",
+    }
+    return m.get(n, "")
+
+
 _ZH_HALF_HOUR_WORDS: Dict[int, str] = {
-    1: "一点半", 2: "两点半|二点半", 3: "三点半", 4: "四点半",
-    5: "五点半", 6: "六点半", 7: "七点半", 8: "八点半",
-    9: "九点半", 10: "十点半", 11: "十一点半", 12: "十二点半",
+    1: "(?<![一二三四五六七八九十])一点半",
+    2: "(?<![一二三四五六七八九十])(?:两点半|二点半)",
+    3: "(?<![一二三四五六七八九十])三点半",
+    4: "(?<![一二三四五六七八九十])四点半",
+    5: "(?<![一二三四五六七八九十])五点半",
+    6: "(?<![一二三四五六七八九十])六点半",
+    7: "(?<![一二三四五六七八九十])七点半",
+    8: "(?<![一二三四五六七八九十])八点半",
+    9: "(?<![一二三四五六七八九十])九点半",
+    10: "十点半",
+    11: "十一点半",
+    12: "十二点半",
 }
 _DA_HOUR_WORD_TO_INT: Dict[str, int] = {
-    "et": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5, "seks": 6,
+    "et": 1, "ét": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5, "seks": 6,
     "syv": 7, "otte": 8, "ni": 9, "ti": 10, "elleve": 11, "tolv": 12,
 }
 _ZH_HOUR_CHAR: Dict[int, str] = {
@@ -388,14 +385,42 @@ _EN_HOUR_WORD: Dict[int, str] = {
     1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
     7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
 }
-_DA_HUNDRED_MAP: Dict[str, int] = {"et": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5}
-_ZH_HUNDRED_CHAR: Dict[int, str] = {1: "一百", 2: "(?:二百|两百)", 3: "三百", 4: "四百", 5: "五百"}
-_EN_HUNDRED_WORD: Dict[int, str] = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+_DA_HUNDRED_MAP: Dict[str, int] = {
+    "et": 1, "ét": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5,
+    "seks": 6, "syv": 7, "otte": 8, "ni": 9,
+}
+_ZH_HUNDRED_CHAR: Dict[int, str] = {
+    1: "一百", 2: "(?:二百|两百)", 3: "三百", 4: "四百", 5: "五百",
+    6: "六百", 7: "七百", 8: "八百", 9: "九百",
+}
+_EN_HUNDRED_WORD: Dict[int, str] = {
+    1: "one", 2: "two", 3: "three", 4: "four", 5: "five",
+    6: "six", 7: "seven", 8: "eight", 9: "nine",
+}
 _KVART_RE = re.compile(
-    r"\bkvart\s+(i|over)\s+(et|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|\d{1,2})\b",
+    r"\bkvart\s+(i|over)\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|\d{1,2})\b",
     re.IGNORECASE,
 )
-_HUNDREDE_OG_RE = re.compile(r"\b(et|to|tre|fire|fem)\s+hundrede\s+og\s+([a-zæøå]+)\b", re.IGNORECASE)
+_HUNDREDE_OG_RE = re.compile(
+    r"\b(?:(et|ét|to|tre|fire|fem|seks|syv|otte|ni)\s+)?hundrede\s+og\s+([a-zæøåé]+)\b",
+    re.IGNORECASE,
+)
+_HALV_COMPOUND_RE = re.compile(
+    r"\b(?!(?:fem|ti|5|10)\s+(?:i|over)\s+)(?:(?:kl\.?|klokken)\s+)?halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))\b",
+    re.IGNORECASE,
+)
+_MIN_AROUND_HALV_RE = re.compile(
+    r"\b(?:(?:kl\.?|klokken)\s+)?(fem|ti|5|10)\s+(i|over)\s+halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))\b",
+    re.IGNORECASE,
+)
+
+
+def _zh_num_boundary_re(zh_pat: str) -> str:
+    return rf"(?<![一二三四五六七八九十百千万]){zh_pat}(?![一二三四五六七八九十])"
+
+
+def _arabic_boundary_re(num_val: Union[int, str]) -> str:
+    return rf"(?<!\d){re.escape(str(num_val))}(?!\d)"
 
 
 def verify_num_clock_translation(
@@ -428,18 +453,36 @@ def verify_num_clock_translation(
         return False
 
     s_low = s.lower()
-    # Half-hour offset check
-    for hw_phrase, exp_hr in DANISH_WORD_TO_NUM.items():
-        if hw_phrase.startswith("halv ") and re.search(rf"\b{re.escape(hw_phrase)}\b", s_low):
-            bad_hr = 1 if exp_hr == 12 else exp_hr + 1
-            if tl in ("中文", "Chinese"):
-                exp_pat = rf"(?:{exp_hr:02d}|{exp_hr}):30|{exp_hr}点半|{_ZH_HALF_HOUR_WORDS[exp_hr]}"
-                bad_pat = rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30|(?<!\d){bad_hr}点半|{_ZH_HALF_HOUR_WORDS[bad_hr]}"
-            else:
-                exp_pat = rf"(?:{exp_hr:02d}|{exp_hr}):30|{_EN_HALF_HOUR_WORDS[exp_hr]}"
-                bad_pat = rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30|{_EN_HALF_HOUR_WORDS[bad_hr]}"
-            if not re.search(exp_pat, h, re.IGNORECASE) or re.search(bad_pat, h, re.IGNORECASE):
-                return False
+    # Half-hour offset check (supports both `halv otte` and `halvotte` without space)
+    for hm_half in _HALV_COMPOUND_RE.finditer(s_low):
+        # Skip if immediately preceded by `<fem|ti|5|10> <i|over> `
+        prefix_ctx = s_low[: hm_half.start()]
+        if re.search(r"\b(?:fem|ti|5|10)\s+(?:i|over)\s+$", prefix_ctx):
+            continue
+        hr_tok = (hm_half.group(1) or hm_half.group(2) or "").lower()
+        hr_int = int(hr_tok) if hr_tok.isdigit() else _DA_HOUR_WORD_TO_INT.get(hr_tok, 0)
+        if not (1 <= hr_int <= 12):
+            continue
+        exp_hr = 12 if hr_int == 1 else hr_int - 1
+        bad_hr = 1 if exp_hr == 12 else exp_hr + 1
+        if tl in ("中文", "Chinese"):
+            exp_zh_hr = _ZH_HOUR_CHAR[exp_hr]
+            bad_zh_hr = _ZH_HOUR_CHAR[bad_hr]
+            exp_pat = (
+                rf"(?<!\d)(?:{exp_hr:02d}|{exp_hr}):30"
+                rf"|(?<!\d){exp_hr}点半"
+                rf"|(?<![一二三四五六七八九十]){exp_zh_hr}点半"
+            )
+            bad_pat = (
+                rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30"
+                rf"|(?<!\d){bad_hr}点半"
+                rf"|(?<![一二三四五六七八九十]){bad_zh_hr}点半"
+            )
+        else:
+            exp_pat = rf"(?<!\d)(?:{exp_hr:02d}|{exp_hr}):30|\b(?:{_EN_HALF_HOUR_WORDS[exp_hr]})\b"
+            bad_pat = rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30|\b(?:{_EN_HALF_HOUR_WORDS[bad_hr]})\b"
+        if not re.search(exp_pat, h, re.IGNORECASE) or re.search(bad_pat, h, re.IGNORECASE):
+            return False
 
     # Quarter-hour (kvart i / kvart over) check
     for qm in _KVART_RE.finditer(s_low):
@@ -454,70 +497,114 @@ def verify_num_clock_translation(
         if q_dir == "i":
             if tl in ("中文", "Chinese"):
                 exp_p = (
-                    rf"(?:0?{prev_h}:45|(?:{prev_h}|{zh_prev})点(?:45|四十五|三刻)|"
-                    rf"差(?:一刻|15分|十五分)(?:{hr}|{zh_hr})点)"
+                    rf"(?<!\d)0?{prev_h}:45(?!\d)"
+                    rf"|(?<!\d){prev_h}点(?:45(?!\d)|四十五|三刻)"
+                    rf"|(?<![一二三四五六七八九十]){zh_prev}点(?:45(?!\d)|四十五|三刻)"
+                    rf"|差(?:一刻|15分|十五分)(?:(?<!\d){hr}|(?<![一二三四五六七八九十]){zh_hr})点"
                 )
                 bad_p = (
-                    rf"(?<!\d)(?:0?{hr}:15|0?{hr}:45|"
-                    rf"(?:{hr}|{zh_hr})点(?:15|十五|45|四十五|一刻|三刻))"
+                    rf"(?<!\d)0?{hr}:(?:15|45)(?!\d)"
+                    rf"|(?<!\d){hr}点(?:15(?!\d)|45(?!\d)|十五|四十五|一刻|三刻)"
+                    rf"|(?<![一二三四五六七八九十]){zh_hr}点(?:15(?!\d)|45(?!\d)|十五|四十五|一刻|三刻)"
                 )
             else:
-                exp_p = rf"(?:0?{prev_h}:45|quarter\s+to\s+(?:{hr}|{en_hr})|(?:{prev_h}|{en_prev})\s+forty[- ]five)"
-                bad_p = rf"(?<!\d)(?:0?{hr}:15|0?{hr}:45|quarter\s+past\s+(?:{hr}|{en_hr}))"
+                exp_p = rf"(?<!\d)0?{prev_h}:45(?!\d)|\bquarter\s+to\s+(?:{hr}|{en_hr})\b|\b(?:{prev_h}|{en_prev})[- ]forty[- ]five\b"
+                bad_p = rf"(?<!\d)0?{hr}:(?:15|45)(?!\d)|\bquarter\s+past\s+(?:{hr}|{en_hr})\b"
         else:  # "over"
             if tl in ("中文", "Chinese"):
-                exp_p = rf"(?:0?{hr}:15|(?:{hr}|{zh_hr})点(?:15|十五|一刻))"
+                exp_p = (
+                    rf"(?<!\d)0?{hr}:15(?!\d)"
+                    rf"|(?<!\d){hr}点(?:15(?!\d)|十五|一刻)"
+                    rf"|(?<![一二三四五六七八九十]){zh_hr}点(?:15(?!\d)|十五|一刻)"
+                )
                 bad_p = (
-                    rf"(?<!\d)(?:0?{prev_h}:45|0?{hr}:45|"
-                    rf"(?:{prev_h}|{zh_prev})点(?:45|四十五)|差(?:一刻|15分|十五分)(?:{hr}|{zh_hr})点)"
+                    rf"(?<!\d)0?{prev_h}:45(?!\d)|(?<!\d)0?{hr}:45(?!\d)"
+                    rf"|(?<!\d){prev_h}点(?:45(?!\d)|四十五|三刻)"
+                    rf"|(?<![一二三四五六七八九十]){zh_prev}点(?:45(?!\d)|四十五|三刻)"
+                    rf"|差(?:一刻|15分|十五分)(?:(?<!\d){hr}|(?<![一二三四五六七八九十]){zh_hr})点"
                 )
             else:
-                exp_p = rf"(?:0?{hr}:15|quarter\s+past\s+(?:{hr}|{en_hr})|(?:{hr}|{en_hr})\s+fifteen)"
-                bad_p = rf"(?<!\d)(?:0?{prev_h}:45|0?{hr}:45|quarter\s+to\s+(?:{hr}|{en_hr}))"
+                exp_p = rf"(?<!\d)0?{hr}:15(?!\d)|\bquarter\s+past\s+(?:{hr}|{en_hr})\b|\b(?:{hr}|{en_hr})[- ]fifteen\b"
+                bad_p = rf"(?<!\d)0?{prev_h}:45(?!\d)|(?<!\d)0?{hr}:45(?!\d)|\bquarter\s+to\s+(?:{hr}|{en_hr})\b"
         if not re.search(exp_p, h, re.IGNORECASE) or re.search(bad_p, h, re.IGNORECASE):
             return False
 
-    # 3-digit hundreds + vigesimal check: (et|to|tre|fire|fem) hundrede og <vigesimal>
+    # 3-digit hundreds + vigesimal/cardinal check: [(et|to|...)] hundrede og <1..99>
     h_low = h.lower()
+    hundrede_spans: List[Tuple[int, int]] = []
     for hm in _HUNDREDE_OG_RE.finditer(s_low):
-        h_word, vig_w = hm.group(1).lower(), hm.group(2).lower()
+        h_word = (hm.group(1) or "et").lower()
+        tail_w = hm.group(2).lower()
         h_val = _DA_HUNDRED_MAP.get(h_word)
-        vig_val = DANISH_WORD_TO_NUM.get(vig_w)
-        if h_val is None or vig_val is None:
+        tail_val = DANISH_WORD_TO_NUM.get(tail_w)
+        if tail_val is None:
+            tail_val = _DA_SMALL_WORD_TO_NUM.get(tail_w)
+        if h_val is None or tail_val is None or not (1 <= tail_val <= 99):
             continue
-        total = h_val * 100 + vig_val
-        zh_3 = f"{_ZH_HUNDRED_CHAR[h_val]}{_ZH_VIGESIMAL_WORD_MAP.get(vig_val, '')}"
-        en_vig = _en_vigesimal_word(vig_val)
-        en_3 = rf"{_EN_HUNDRED_WORD[h_val]}\s+hundred\s+(?:and\s+)?{en_vig.replace('-', '[- ]')}" if en_vig else ""
-        ok_3 = (str(total) in h) or bool(re.search(zh_3, h)) or (bool(en_3) and bool(re.search(en_3, h_low)))
+        hundrede_spans.append((hm.start(), hm.end()))
+        total = h_val * 100 + tail_val
+        if tail_val < 10:
+            zh_tail = f"零{_ZH_SMALL_WORD_MAP[tail_val]}"
+            en_tail = _en_small_word(tail_val)
+        elif tail_val < 20:
+            zh_tail = f"一{_ZH_SMALL_WORD_MAP[tail_val]}" if tail_val == 10 else f"一{_ZH_SMALL_WORD_MAP[tail_val]}"
+            en_tail = _en_small_word(tail_val)
+        else:
+            zh_tail = _ZH_VIGESIMAL_WORD_MAP.get(tail_val, "")
+            en_tail = _en_vigesimal_word(tail_val)
+        zh_3_pat = _zh_num_boundary_re(f"{_ZH_HUNDRED_CHAR[h_val]}{zh_tail}") if zh_tail else ""
+        en_3_pat = (
+            rf"\b{_EN_HUNDRED_WORD[h_val]}\s+hundred\s+(?:and\s+)?{en_tail.replace('-', '[- ]')}\b(?![- ](?:one|two|three|four|five|six|seven|eight|nine)\b)"
+            if en_tail
+            else ""
+        )
+        ok_3 = (
+            bool(re.search(_arabic_boundary_re(total), h))
+            or (bool(zh_3_pat) and bool(re.search(zh_3_pat, h)))
+            or ((tl not in ("中文", "Chinese")) and bool(en_3_pat) and bool(re.search(en_3_pat, h_low)))
+        )
         if not ok_3:
             return False
 
-    # Vigesimal check
+    # Mask matched `<hundrede og ...>` spans before standalone vigesimal check
+    if hundrede_spans:
+        chars = list(s_low)
+        for st, en in hundrede_spans:
+            for k in range(st, en):
+                chars[k] = " "
+        s_low_for_vig = "".join(chars)
+    else:
+        s_low_for_vig = s_low
+
+    # Standalone vigesimal/cardinal (20..99) check with strict numeric & Chinese boundaries
     for vig_word, num_val in DANISH_WORD_TO_NUM.items():
-        if not vig_word.startswith("halv ") and re.search(rf"\b{re.escape(vig_word)}\b", s_low):
+        if not vig_word.startswith("halv ") and re.search(rf"\b{re.escape(vig_word)}\b", s_low_for_vig):
             zh_w = _ZH_VIGESIMAL_WORD_MAP.get(num_val, "")
             en_w = _en_vigesimal_word(num_val)
-            en_ok = (tl not in ("中文", "Chinese")) and bool(en_w) and (en_w in h_low or en_w.replace("-", " ") in h_low)
-            zh_ok = bool(zh_w) and (zh_w in h)
-            if str(num_val) not in h and not zh_ok and not en_ok:
+            arabic_ok = bool(re.search(_arabic_boundary_re(num_val), h))
+            zh_ok = bool(zh_w) and bool(re.search(_zh_num_boundary_re(zh_w), h))
+            en_ok = False
+            if (tl not in ("中文", "Chinese")) and en_w:
+                en_pat = rf"\b{en_w.replace('-', '[- ]')}\b(?![- ](?:one|two|three|four|five|six|seven|eight|nine)\b)"
+                en_ok = bool(re.search(en_pat, h_low))
+            if not arabic_ok and not zh_ok and not en_ok:
                 return False
 
     # Week number check
     for m in _UGE_SRC_RE.finditer(s_low):
         wk = m.group(1)
         if tl in ("中文", "Chinese"):
-            if not re.search(rf"第\s*{wk}\s*周", h):
+            if not re.search(rf"第\s*(?<!\d){wk}(?!\d)\s*周", h):
                 return False
         else:
-            if not re.search(rf"\bweek\s*{wk}\b", h, re.IGNORECASE):
+            if not re.search(rf"\bweek\s*(?<!\d){wk}(?!\d)\b", h, re.IGNORECASE):
                 return False
 
-    # Numeric preservation check for digits in src
+    # Numeric preservation check for digits in src (with digit boundary)
     for num_m in _NUM_TOKEN_RE.finditer(s):
         tok = num_m.group(0).replace(",", ".")
         base_int = tok.split(".")[0]
-        if base_int not in h and tok not in h:
+        if not (re.search(_arabic_boundary_re(tok), h) or re.search(_arabic_boundary_re(base_int), h)):
             return False
     return True
 
@@ -555,3 +642,291 @@ def score_num_clock_probe(items: Sequence[Mapping[str, Any]], preds: Sequence[st
         "by_category": by_cat,
         "per_item": per_item,
     }
+
+
+# ---------------------------------------------------------------------------
+# Pre-registered Symmetric Chinese Number Normalizer & Self-Test
+# ---------------------------------------------------------------------------
+
+_ZH_NUM_CHAR_VAL: Dict[str, int] = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+
+# Order matters: longer/hundreds+thousands first, then tens (10..99)
+_ZH_CARDINAL_EXPR_RE = re.compile(
+    r"(?<![一二三四五六七八九十百千万0-9])"
+    r"("
+    r"[一二两三四五六七八九]千(?:零?[一二两三四五六七八九]百(?:(?:零?[一二两三四五六七八九])|(?:[一二两三四五六七八九]?十[一二三四五六七八九]?))?|零[一二三四五六七八九])?"
+    r"|[一二两三四五六七八九]百(?:[一二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九]?|零[一二三四五六七八九])?"
+    r"|[二三四五六七八九]十[一二三四五六七八九]?"
+    r"|十[一二三四五六七八九]"
+    r")"
+    r"(?![一二三四五六七八九十百千万0-9])"
+)
+
+
+def _parse_zh_cardinal_int(expr: str) -> Optional[int]:
+    """Parse unambiguous Chinese cardinal integer expression in [11, 9999] or [20, 9999]."""
+    s = str(expr or "").strip()
+    if not s:
+        return None
+    if s.startswith("十"):
+        if len(s) == 2 and s[1] in _ZH_NUM_CHAR_VAL:
+            return 10 + _ZH_NUM_CHAR_VAL[s[1]]
+        return None
+    total = 0
+    cur = 0
+    last_unit = 10000
+    saw_unit = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch in _ZH_NUM_CHAR_VAL:
+            val = _ZH_NUM_CHAR_VAL[ch]
+            if val == 0:
+                cur = 0
+                i += 1
+                continue
+            cur = val
+            i += 1
+        elif ch in ("十", "百", "千"):
+            unit = {"十": 10, "百": 100, "千": 1000}[ch]
+            if unit >= last_unit:
+                return None
+            mult = cur if cur > 0 else 1
+            total += mult * unit
+            cur = 0
+            last_unit = unit
+            saw_unit = True
+            i += 1
+        else:
+            return None
+    if cur > 0:
+        # Handle colloquial "一百四" -> 140 when trailing digit after 百/千 without 零
+        if last_unit in (100, 1000) and "零" not in s and len(s) >= 3 and s[-2] in ("百", "千"):
+            total += cur * (last_unit // 10)
+        else:
+            total += cur
+    if not saw_unit:
+        return None
+    return total
+
+
+def normalize_zh_numbers_symmetric(text: str) -> str:
+    """
+    Pre-registered symmetric normalizer for Chinese cardinal numbers (>=11 or tens >=20) -> Arabic digits.
+    Leaves idioms like 十分/一起/一般 untouched and never collapses boundaries.
+    """
+    s = str(text or "")
+    if not s:
+        return s
+
+    def _repl(m: re.Match[str]) -> str:
+        val = _parse_zh_cardinal_int(m.group(1))
+        return str(val) if val is not None else m.group(0)
+
+    out = _ZH_CARDINAL_EXPR_RE.sub(_repl, s)
+    # Also normalize standalone Chinese "十" only when clearly part of clock/minute/kr/number contexts
+    out = re.sub(r"(?<![一二三四五六七八九十百千万0-9])十(?=(?:点|分钟|克朗|丹麦克朗|块钱|元|人|个|岁|米|公里|千米|平方米))", "10", out)
+    return out
+
+
+def must_contain_hit_symmetric(pred: str, must_contain: Sequence[str], *, track: str = "asr_spoken") -> bool:
+    """
+    Boundary-safe symmetric `must_contain` matcher:
+      - Normalizes Chinese numbers in `pred` via `normalize_zh_numbers_symmetric`.
+      - For numeric `mc` tokens (all digits), uses `(?<!\\d){mc}(?!\\d)` so '90' NEVER matches '95' and '70' NEVER matches '370'.
+    """
+    norm_pred = normalize_zh_numbers_symmetric(str(pred or ""))
+    norm_low = norm_pred.lower()
+    if not must_contain:
+        return True
+    checks: List[bool] = []
+    for mc in must_contain:
+        mc_s = str(mc or "").strip()
+        if not mc_s:
+            continue
+        if mc_s.isdigit():
+            checks.append(bool(re.search(rf"(?<!\d){re.escape(mc_s)}(?!\d)", norm_pred)))
+        else:
+            checks.append(mc_s.lower() in norm_low)
+    if not checks:
+        return True
+    return all(checks) if track == "glossary" else any(checks)
+
+
+def verify_symmetric_number_normalizer() -> Dict[str, Any]:
+    """Self-check with gold positive pairs and wrong-number negative pairs (e.g. 90 != 95)."""
+    positives = [
+        ("药店里的药要六十克朗", ["60"], True),
+        ("延误了九十分钟", ["90"], True),
+        ("行李寄存费用为三百七十克朗", ["370"], True),
+        ("出租车费用为四百九十克朗", ["490"], True),
+        ("车票价格为一百四十克朗", ["140"], True),
+        ("延误了二十五分钟", ["25"], True),
+        ("延误了十五分钟", ["15"], True),
+        ("延误了十分钟", ["10"], True),
+    ]
+    negatives = [
+        ("延误了九十五分钟", ["90"], False),
+        ("行李寄存费用为三百七十五克朗", ["370"], False),
+        ("延误了七十五分钟", ["70"], False),
+        ("门票要五十五克朗", ["50"], False),
+        ("延误了六十五分钟", ["60"], False),
+        ("行李寄存费用为三百七十克朗", ["70"], False),
+        ("今天天气十分好", ["10"], False),
+    ]
+    for txt, mc, exp in positives + negatives:
+        got = must_contain_hit_symmetric(txt, mc, track="asr_spoken")
+        assert got == exp, f"Symmetric normalizer self-check failed: text={txt!r} mc={mc} exp={exp} got={got}"
+    return {"positives": len(positives), "negatives": len(negatives), "ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 1:1 Python Mirror of `DanishMtPreNormalizer.kt`
+# ---------------------------------------------------------------------------
+
+_MT_PRENORM_TARGETS = frozenset({"中文", "英语", "Chinese", "English"})
+_MT_MIN_AROUND_HALV_RE = re.compile(
+    r"(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?(fem|ti|5|10)\s+(i|over)\s+halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])",
+    re.IGNORECASE,
+)
+_MT_HALV_CLOCK_RE = re.compile(
+    r"(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])",
+    re.IGNORECASE,
+)
+_MT_KVART_CLOCK_RE = re.compile(
+    r"(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?kvart\s+(i|over)\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])(?![a-zæøåé0-9_])",
+    re.IGNORECASE,
+)
+_MT_HUNDREDE_OG_RE = re.compile(
+    r"(?<![a-zæøåé0-9_])(?:(et|ét|to|tre|fire|fem|seks|syv|otte|ni)\s+)?hundrede\s+og\s+([a-zæøåé]+)(?![a-zæøåé0-9_])(?!\s+(?:halv|kvart)(?![a-zæøåé0-9_]))",
+    re.IGNORECASE,
+)
+_MT_VIGESIMAL_RE = re.compile(
+    r"(?<![a-zæøåé0-9_])((?:(?:en|én|et|ét|to|tre|fire|fem|seks|syv|otte|ni)og)?(?:halvtreds|tres|halvfjerds|firs|halvfems)(?:indstyve)?)(?![a-zæøåé0-9_])",
+    re.IGNORECASE,
+)
+_MT_HOUR_WORDS: Dict[str, int] = {
+    "et": 1, "ét": 1, "1": 1, "to": 2, "2": 2, "tre": 3, "3": 3, "fire": 4, "4": 4,
+    "fem": 5, "5": 5, "seks": 6, "6": 6, "syv": 7, "7": 7, "otte": 8, "8": 8,
+    "ni": 9, "9": 9, "ti": 10, "10": 10, "elleve": 11, "11": 11, "tolv": 12, "12": 12,
+}
+_MT_TENS_LONG_TO_VAL: Dict[str, int] = {
+    "tyve": 20, "tredive": 30, "fyrre": 40, "fyrretyve": 40,
+    "halvtreds": 50, "halvtredsindstyve": 50,
+    "tres": 60, "tresindstyve": 60,
+    "halvfjerds": 70, "halvfjerdsindstyve": 70,
+    "firs": 80, "firsindstyve": 80,
+    "halvfems": 90, "halvfemsindstyve": 90,
+}
+_MT_UNIT_DIGITS: Dict[str, int] = {
+    "en": 1, "én": 1, "et": 1, "ét": 1, "to": 2, "tre": 3, "fire": 4,
+    "fem": 5, "seks": 6, "syv": 7, "otte": 8, "ni": 9,
+}
+
+
+def _parse_single_danish_int_for_mt(word: str) -> Optional[int]:
+    w = str(word or "").strip().lower()
+    if w in _DA_SMALL_WORD_TO_NUM:
+        return _DA_SMALL_WORD_TO_NUM[w]
+    if w in _MT_TENS_LONG_TO_VAL:
+        return _MT_TENS_LONG_TO_VAL[w]
+    m = re.match(r"^([a-zæøåé]+)og([a-zæøå]+)$", w)
+    if m:
+        ones = _MT_UNIT_DIGITS.get(m.group(1))
+        tens = _MT_TENS_LONG_TO_VAL.get(m.group(2))
+        if ones is not None and tens is not None:
+            return tens + ones
+    return None
+
+
+def _normalize_clock_traps_for_mt(danish_text: str) -> str:
+    occupied: List[Tuple[int, int]] = []
+    traps: List[Tuple[int, int, str]] = []
+
+    def _overlaps(st: int, en: int) -> bool:
+        return any(a < en and st < b for a, b in occupied)
+
+    for m in _MT_MIN_AROUND_HALV_RE.finditer(danish_text):
+        st, en = m.start(), m.end()
+        if _overlaps(st, en):
+            continue
+        mw = m.group(2).lower()
+        mv = 5 if mw in ("fem", "5") else (10 if mw in ("ti", "10") else None)
+        hr = _MT_HOUR_WORDS.get((m.group(4) or m.group(5) or "").lower())
+        if mv is not None and hr is not None:
+            prev_h = 12 if hr == 1 else hr - 1
+            minute = (30 - mv) if m.group(3).lower() == "i" else (30 + mv)
+            occupied.append((st, en))
+            traps.append((st, en, f"{prev_h:02d}:{minute:02d}"))
+
+    for m in _MT_HALV_CLOCK_RE.finditer(danish_text):
+        st, en = m.start(), m.end()
+        if _overlaps(st, en):
+            continue
+        hr = _MT_HOUR_WORDS.get((m.group(2) or m.group(3) or "").lower())
+        if hr is not None:
+            prev_h = 12 if hr == 1 else hr - 1
+            occupied.append((st, en))
+            traps.append((st, en, f"{prev_h:02d}:30"))
+
+    for m in _MT_KVART_CLOCK_RE.finditer(danish_text):
+        st, en = m.start(), m.end()
+        if _overlaps(st, en):
+            continue
+        hr = _MT_HOUR_WORDS.get(m.group(3).lower())
+        if hr is not None:
+            if m.group(2).lower() == "i":
+                h_out, min_out = (12 if hr == 1 else hr - 1), 45
+            else:
+                h_out, min_out = hr, 15
+            occupied.append((st, en))
+            traps.append((st, en, f"{h_out:02d}:{min_out:02d}"))
+
+    if not traps:
+        return danish_text
+
+    out = danish_text
+    for st, en, disp in sorted(traps, key=lambda x: x[0], reverse=True):
+        prefix_before = out[:st].rstrip().lower()
+        already_kl = prefix_before.endswith("kl.") or prefix_before.endswith("kl") or prefix_before.endswith("klokken")
+        repl = disp if already_kl else f"kl. {disp}"
+        out = out[:st] + repl + out[en:]
+    return out
+
+
+def normalize_danish_for_mt(source_text: str, target_lang: str = "中文") -> str:
+    """
+    1:1 Python mirror of `DanishMtPreNormalizer.normalizeForMt(sourceText, targetLang)`:
+      - Active only for DA->ZH and DA->EN (`target_lang in ("中文", "英语", "Chinese", "English")`).
+      - 1) Clock traps (`fem/ti i/over halv`, `halv <hr>` incl. `halvotte`, `kvart i/over <hr>`) -> `kl. HH:MM`.
+      - 2) `<mult?> hundrede og <1..99>` -> Arabic integer (`tre hundrede og halvfjerds` -> `370`).
+      - 3) Spoken vigesimal `50..99` (`tres` -> `60`, `halvfems` -> `90`, etc.) -> Arabic integer.
+      - Never rewrites `stuen` / `st.` / `1. sal` floors.
+    """
+    if not source_text or target_lang not in _MT_PRENORM_TARGETS:
+        return source_text
+    out = _normalize_clock_traps_for_mt(source_text)
+
+    def _repl_hundrede(m: re.Match[str]) -> str:
+        mult_w = (m.group(1) or "et").lower()
+        tail_w = m.group(2).lower()
+        mult_v = _DA_HUNDRED_MAP.get(mult_w)
+        tail_v = _parse_single_danish_int_for_mt(tail_w)
+        if mult_v is None or tail_v is None or not (1 <= tail_v <= 99):
+            return m.group(0)
+        return str(mult_v * 100 + tail_v)
+
+    out = _MT_HUNDREDE_OG_RE.sub(_repl_hundrede, out)
+
+    def _repl_vig(m: re.Match[str]) -> str:
+        val = _parse_single_danish_int_for_mt(m.group(1))
+        if val is not None and 50 <= val <= 99:
+            return str(val)
+        return m.group(0)
+
+    out = _MT_VIGESIMAL_RE.sub(_repl_vig, out)
+    return out
+

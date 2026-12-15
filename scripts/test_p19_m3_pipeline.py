@@ -131,10 +131,10 @@ class P19M3PipelineTests(unittest.TestCase):
         summary = {
             "ep1p5_a128": _mk_cand(0.85, 0.94, 0.97, 0, 3.30, 0.68, 1.00, 1.10, 0.95),  # fails floor < 0.90
             "ep1p5_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.69, 1.02, 1.10, 0.95),   # passes
-            "ep1p5_a80": _mk_cand(0.90, 0.94, 0.97, 0, 3.30, 0.70, 1.05, 1.10, 0.92),   # passes
-            "ep2p0_a128": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.85),  # fails nc < 0.90
+            "ep1p5_a80": _mk_cand(0.90, 0.94, 0.97, 0, 3.30, 0.70, 1.05, 1.10, 0.925),  # passes (>= 0.925)
+            "ep2p0_a128": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.90),  # fails nc < 0.925
             "ep2p0_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.95),   # fails g5 da2en > 0.53
-            "ep2p0_a80": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.95),   # fails g7 asr < 85
+            "ep2p0_a80": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 1.08, 1.10, 0.95),   # passes even with asr=80 (g7 removed from D2!)
         }
         dir_map = {
             "ep1p5_a128": {"da2en_mx": 0.49},
@@ -147,12 +147,17 @@ class P19M3PipelineTests(unittest.TestCase):
         ho_map = {k: {"asr_spoken": {"term_or_num_hit_pct": 90.0 if k != "ep2p0_a80" else 80.0}} for k in summary}
         res = d12.evaluate_d2_v3_pregate(summary_by_cand=summary, clean_pure_by_dir=dir_map, holdout_by_cand=ho_map)
         self.assertTrue(res["pre_gate_passed"])
+        self.assertTrue(res["pre_gate_details"]["ep2p0_a80"]["passed"])
+        self.assertFalse(res["pre_gate_details"]["ep2p0_a128"]["g6_num_clock_ge_0925"])
         self.assertEqual(res["top2_bf16_tags"], ["ep1p5_a96", "ep1p5_a80"])
 
-        q8_ok = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.71, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.95)
+        q8_ok = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.71, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.925)
         self.assertTrue(q8_ok["passed"])
+        q8_bad_nc = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.71, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.90)
+        self.assertFalse(q8_bad_nc["passed"])
         q8_bad = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.74, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.95)
         self.assertFalse(q8_bad["passed"])  # delta 0.05 > 0.04
+        self.assertIn("force_bs1=True", src)
 
         # Verify _parse_gguf_eval_outputs id & length checks and q8loop cleanup
         suites_mock = {"clean_pure": [{"prompt": "p0"}], "p19_floor_probe": [{"prompt": "p1"}]}
@@ -194,37 +199,45 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertIn("assert len(out_rows) == len(index_map)", d34_src)
         self.assertIn("post_unseal_confirmation", d34_src)
 
-        # Holdout-160 glossary-only + NOLEAK_BLIND.chrf_pp + |ΔchrF++| <= 0.30 test
+        # Holdout-160 glossary-only + NOLEAK_BLIND.chrf_pp + |ΔchrF++| <= 0.30 + list seen_keys test
         class _DummyP82:
             @staticmethod
             def score_p8_holdout_160(items, preds, label, p8_seen_keys=None):
-                assert label == "p19_Q8_0"
-                assert p8_seen_keys is not None
-                return {"ALL_160": {"zero_chatter_pct": 100.0}, "NOLEAK_BLIND": {"chrf_pp": 77.77}}
+                assert label.startswith("p19_Q8_0")
+                assert isinstance(p8_seen_keys, set)
+                return {
+                    "ALL_160": {"zero_chatter_pct": 100.0},
+                    "NOLEAK_BLIND": {"chrf_pp": 77.77},
+                    "asr_spoken": {"term_or_num_hit_pct": 75.0},
+                }
 
         ho_items = [
             {"id": "g1", "track": "glossary", "src": "Hej", "glossary": [["Hej", "你好"]], "must_contain": ["你好"], "gold_translation": "你好"},
+            {"id": "a1", "track": "asr_spoken", "src": "Det koster halvfems kroner.", "must_contain": ["90"], "gold_translation": "要90克朗。"},
             {"id": "n1", "track": "noleak", "src": "God dag", "gold_translation": "你好世界", "seen_in_p8": False},
             {"id": "n2", "track": "noleak", "src": "Tak", "gold_translation": "谢谢", "seen_in_p8": False},
         ]
         ho_res = d34.score_holdout_160_suite(
             holdout_items=ho_items,
-            tier_hyps=["你好", "你好世界", "谢谢"],
-            bf16_hyps=["你好", "你好世界", "谢谢"],
-            p8_hyps=["你好", "你好", "谢"],
-            seen_keys={},
+            tier_hyps=["你好", "要九十克朗。", "你好世界", "谢谢"],
+            bf16_hyps=["你好", "要九十克朗。", "你好世界", "谢谢"],
+            p8_hyps=["你好", "要九十克朗。", "你好", "谢"],
+            seen_keys=["Seen phrase"],
             p82_mod=_DummyP82(),
             label="p19_Q8_0",
             chrf_fn=lambda hs, rs: sum(100.0 if h == r else 50.0 for h, r in zip(hs, rs)) / float(len(rs)),
+            e2e_hyps=["你好", "要90克朗。", "你好世界", "谢谢"],
         )
         self.assertEqual(ho_res["glossary_n"], 1)
-        self.assertEqual(ho_res["noleak_blind_n"], 2)
+        self.assertEqual(ho_res["noleak_blind_n"], 3)
         self.assertEqual(ho_res["p82_mod_noleak_chrf"], 77.77)
         self.assertEqual(ho_res["zero_chatter_rate"], 1.0)
+        self.assertEqual(ho_res["asr_spoken_norm_pct"], 100.0)
+        self.assertEqual(ho_res["e2e"]["asr_spoken_norm_pct"], 100.0)
         self.assertTrue(ho_res["q8_vs_bf16_noleak_chrf_ok"])
         self.assertGreater(ho_res["noleak_chrf_ci_vs_p8"]["ci95_lo"], -0.50)
 
-        # Full 4-tier Paired Bootstrap + quant loss promotion test
+        # Full 4-tier Paired Bootstrap + non-blocking p16_wild_real_150 + decoupled holdout_160_ok
         bf16 = {
             "clean_pure": {"metricx_mean": 0.65, "comet_mean": 0.90},
             "p11_aligned": {"metricx_mean": 0.90, "comet_mean": 0.88},
@@ -244,31 +257,55 @@ class P19M3PipelineTests(unittest.TestCase):
         boot = {
             "clean_pure": {"mean_delta": -0.05, "ci95_hi": 0.02},
             "p11_aligned": {"mean_delta": -0.04, "ci95_hi": 0.03},
-            "p16_wild_real_150": {"mean_delta": -0.20, "ci95_hi": -0.05},
+            "p16_wild_real_150": {"mean_delta": +0.10, "ci95_hi": +0.25},  # raw real_150 fails legacy gate, MUST NOT block!
+            "p16_wild_real_150_otsl_clean": {"mean_delta": -0.15, "ci95_hi": -0.02},
             "p19_eval_zh2da_flores": {"mean_delta": -0.05, "ci95_hi": 0.05},
+        }
+        boot_cm = {
+            "p16_wild_real_150_otsl_clean": {"mean_delta": 0.004, "ci95_lo": -0.002},
         }
         good_q4 = {
             "clean_pure": {"metricx_mean": 0.72, "comet_mean": 0.895},
             "p11_aligned": {"metricx_mean": 0.96, "comet_mean": 0.875},
             "p16_wild_real_150": {"metricx_mean": 1.35, "multiline_early_eos_count": 0},
-            "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.97},
+            "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.97, "multiline_early_eos_count": 0},
             "p19_floor_probe": {"floor_acc": 0.90},
             "p19_num_clock_probe": {"num_clock_acc": 0.95},
             "p19_glossary_eval_100": {"strict_acc": 0.94, "lenient_acc": 0.97, "strict_hits": 94},
             "p19_eval_zh2da_flores": {"metricx_mean": 3.25, "comet_mean": 0.848},
         }
+        # Even if chrF++ vs P8 is -2.0, decoupled holdout_160_ok passes via zero_chatter + glossary + norm asr >= 85%
+        ho_decoupled = dict(ho_res, noleak_chrf_ci_vs_p8={"mean_delta": -1.2, "ci95_lo": -2.0, "ci95_hi": -0.4})
         res_ok = d34.evaluate_tier_promotion(
             tier="Q4_K_M",
             p19_tier_summary=good_q4,
             p8_tier_summary=p8,
             p19_bf16_summary=bf16,
             bootstrap_vs_p8=boot,
-            holdout_res=ho_res,
+            holdout_res=ho_decoupled,
+            bootstrap_comet_vs_p8=boot_cm,
         )
         self.assertTrue(res_ok["passed"])
+        self.assertTrue(res_ok["gates"]["real_confirm_ok"])
+        self.assertFalse(res_ok["gates"]["p16_wild_real_150_legacy_info_ok"])
+        self.assertTrue(res_ok["confirmation_columns"]["non_blocking"])
+        self.assertTrue(res_ok["gates"]["holdout_160_ok"])
         self.assertIsNone(res_ok["gates"]["q8_vs_bf16_noleak_chrf_ok"])
         self.assertTrue(res_ok["gates"]["zh2da_quant_loss_ok"])
         self.assertTrue(res_ok["gates"]["num_clock_probe_ok"])
+
+        # Q4_K_M fails if num_clock_acc < 0.925
+        bad_nc_q4 = dict(good_q4, p19_num_clock_probe={"num_clock_acc": 0.90})
+        self.assertFalse(
+            d34.evaluate_tier_promotion(
+                tier="Q4_K_M",
+                p19_tier_summary=bad_nc_q4,
+                p8_tier_summary=p8,
+                p19_bf16_summary=bf16,
+                bootstrap_vs_p8=boot,
+                holdout_res=ho_decoupled,
+            )["passed"]
+        )
 
         # Q8_0 fails if quant loss > 0.05 on clean_pure
         bad_q8 = dict(good_q4, clean_pure={"metricx_mean": 0.73, "comet_mean": 0.895})  # 0.73 - 0.65 = 0.08 > 0.05
@@ -371,6 +408,23 @@ class P19M3PipelineTests(unittest.TestCase):
             self.assertEqual(man["llama_imatrix_chunks"], 160)
             self.assertTrue(man["first_80_chunks_all_5_buckets_present"])
             self.assertEqual(len(man["first_80_chunks_bucket_shares"]), 5)
+
+            # Verify bucket priority: multiline B_glossary_aligned -> glossary_floor; survival DA->EN -> clean_da2en
+            prio_rows = [
+                {"module": "B_glossary_aligned", "is_multiline": True, "target_lang": "中文", "src": "A\nB", "target": "甲\n乙", "prompt": "p1", "seed_cell": "a|b|clean|da2zh"},
+                {"module": "D1_clean_flores_multidir", "is_multiline": False, "target_lang": "英语", "src": "Survival DA", "target": "Survival EN", "prompt": "p2", "source": "p19_4_survival_num_clock", "seed_cell": "a|b|clean|da2en"},
+                {"module": "C_real_ocr_onpolicy", "is_multiline": True, "target_lang": "中文", "src": "OCR\nLine", "target": "识别\n行", "prompt": "p3", "seed_cell": "a|b|ocr|da2zh"},
+                {"module": "A_lexicon_bilingual", "is_multiline": False, "target_lang": "中文", "src": "Ord", "target": "词", "prompt": "p4", "seed_cell": "a|b|clean|da2zh"},
+                {"module": "D2_real_asr_onpolicy", "is_multiline": False, "target_lang": "丹麦语", "src": "你好", "target": "Hej", "prompt": "p5", "seed_cell": "a|b|asr|zh2da"},
+            ] * 30
+            out_p2 = Path(td) / "calib2.txt"
+            man_p2 = Path(td) / "manifest2.json"
+            d34._build_stratified_imatrix_calib(
+                train_rows=prio_rows, decontam=dec, out_path=out_p2, manifest_path=man_p2, target_bytes=4000
+            )
+            man2 = json.loads(man_p2.read_text(encoding="utf-8"))
+            self.assertGreater(man2["bucket_bytes"]["glossary_floor"], 0)
+            self.assertGreater(man2["bucket_bytes"]["clean_da2en"], 0)
 
 
 if __name__ == "__main__":

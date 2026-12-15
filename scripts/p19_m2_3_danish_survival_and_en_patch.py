@@ -471,15 +471,7 @@ def _download_flores_da_en(work_dir: Path, decontam: m2.DecontaminationIndex) ->
 
 
 def _evict_hf_cache_dir(model_id: str) -> None:
-    slug = "models--" + model_id.replace("/", "--")
-    hub_dir = Path.home() / ".cache" / "huggingface" / "hub" / slug
-    if hub_dir.is_dir():
-        shutil.rmtree(hub_dir, ignore_errors=True)
-        print(f"[M2.3 EVICT] Removed HF cache: {hub_dir}", flush=True)
-    xet_dir = Path.home() / ".cache" / "huggingface" / "xet"
-    if xet_dir.is_dir():
-        shutil.rmtree(xet_dir, ignore_errors=True)
-        print(f"[M2.3 EVICT] Removed HF Xet cache: {xet_dir}", flush=True)
+    m2.evict_hf_cache_dir(model_id)
 
 
 def _serial_transformers_translate(
@@ -505,50 +497,56 @@ def _serial_transformers_translate(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     print(f"[M2.3 TEACHER] Loading {model_id} for {len(todo)} items...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
-    tokenizer.padding_side = "left"
-
+    tokenizer = None
+    model = None
     try:
-        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cuda")
-    except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="cuda")
-    model.eval()
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token_id = tokenizer.eos_token_id
+        tokenizer.padding_side = "left"
 
-    new_rows: List[Dict[str, Any]] = []
-    for b0 in range(0, len(todo), batch_size):
-        chunk = todo[b0 : b0 + batch_size]
-        chat_prompts: List[str] = []
-        for it in chunk:
-            msgs = [{"role": "user", "content": str(it["teacher_prompt"])}]
-            try:
-                txt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
-            except TypeError:
-                txt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-            chat_prompts.append(txt)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cuda")
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="cuda")
+        model.eval()
 
-        enc = tokenizer(chat_prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(model.device)
-        in_len = int(enc["input_ids"].shape[1])
-        with torch.no_grad():
-            gen = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False)
-        for ri, it in enumerate(chunk):
-            raw = tokenizer.decode(gen[ri, in_len:], skip_special_tokens=True).strip()
-            cleaned = _THINK_RE.sub("", raw).strip()
-            ck = str(it["cache_key"])
-            cached[ck] = cleaned
-            new_rows.append({"cache_key": ck, "output": cleaned})
+        new_rows: List[Dict[str, Any]] = []
+        for b0 in range(0, len(todo), batch_size):
+            chunk = todo[b0 : b0 + batch_size]
+            chat_prompts: List[str] = []
+            for it in chunk:
+                msgs = [{"role": "user", "content": str(it["teacher_prompt"])}]
+                try:
+                    txt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+                except TypeError:
+                    txt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                chat_prompts.append(txt)
 
-        # Periodic incremental flush
-        if len(new_rows) >= 64 or (b0 + batch_size) >= len(todo):
-            all_rows = [{"cache_key": k, "output": v} for k, v in cached.items()]
-            m2.atomic_write_jsonl(cache_path, all_rows, write_sha256=True)
-            new_rows.clear()
+            enc = tokenizer(chat_prompts, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(model.device)
+            in_len = int(enc["input_ids"].shape[1])
+            with torch.no_grad():
+                gen = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False)
+            for ri, it in enumerate(chunk):
+                raw = tokenizer.decode(gen[ri, in_len:], skip_special_tokens=True).strip()
+                cleaned = _THINK_RE.sub("", raw).strip()
+                ck = str(it["cache_key"])
+                cached[ck] = cleaned
+                new_rows.append({"cache_key": ck, "output": cleaned})
 
-    del model, tokenizer
-    gc.collect()
-    torch.cuda.empty_cache()
-    _evict_hf_cache_dir(model_id)
+            # Periodic incremental flush
+            if len(new_rows) >= 64 or (b0 + batch_size) >= len(todo):
+                all_rows = [{"cache_key": k, "output": v} for k, v in cached.items()]
+                m2.atomic_write_jsonl(cache_path, all_rows, write_sha256=True)
+                new_rows.clear()
+    finally:
+        if model is not None:
+            del model
+        if tokenizer is not None:
+            del tokenizer
+        gc.collect()
+        torch.cuda.empty_cache()
+        _evict_hf_cache_dir(model_id)
     return cached
 
 

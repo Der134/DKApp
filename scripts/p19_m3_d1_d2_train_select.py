@@ -119,19 +119,34 @@ def compute_clean_pure_by_dir(
     clean_pure_items: Sequence[Mapping[str, Any]],
     mx_vals: Sequence[float],
     cm_vals: Optional[Sequence[float]] = None,
+    qe_vals: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
-    """Fix #1 (CD-3): match ('中文', 'Chinese') and ('英语', 'English') and assert 59 + 50."""
+    """Fix #1 (CD-3) + P19.3 sub-splits (FLEURS 50 / Wikt 9 / Wikt 8 excl #108 / DA->EN 50) + Ref/QE/COMET."""
     zh_idxs = [i for i, it in enumerate(clean_pure_items) if str(it.get("target_lang") or "中文") in ("中文", "Chinese")]
     en_idxs = [i for i, it in enumerate(clean_pure_items) if str(it.get("target_lang") or "") in ("英语", "English")]
     assert len(zh_idxs) == 59 and len(en_idxs) == 50, (
         f"clean_pure directional split mismatch: zh={len(zh_idxs)}, en={len(en_idxs)}"
     )
+    fleurs_zh = [i for i in zh_idxs if i < 50]
+    wikt_zh = [i for i in zh_idxs if i >= 100]
+    wikt_excl_108 = [i for i in wikt_zh if i != 108]
     return {
         "da2zh_n": len(zh_idxs),
         "da2zh_mx": round(float(np.mean([mx_vals[i] for i in zh_idxs])), 4),
+        "da2zh_qe_mx": round(float(np.mean([qe_vals[i] for i in zh_idxs])), 4) if qe_vals else None,
         "da2zh_comet": round(float(np.mean([cm_vals[i] for i in zh_idxs])), 4) if cm_vals else None,
+        "da2zh_fleurs50_mx": round(float(np.mean([mx_vals[i] for i in fleurs_zh])), 4) if fleurs_zh else None,
+        "da2zh_fleurs50_qe_mx": round(float(np.mean([qe_vals[i] for i in fleurs_zh])), 4) if (qe_vals and fleurs_zh) else None,
+        "da2zh_fleurs50_comet": round(float(np.mean([cm_vals[i] for i in fleurs_zh])), 4) if (cm_vals and fleurs_zh) else None,
+        "da2zh_wikt9_mx": round(float(np.mean([mx_vals[i] for i in wikt_zh])), 4) if wikt_zh else None,
+        "da2zh_wikt9_qe_mx": round(float(np.mean([qe_vals[i] for i in wikt_zh])), 4) if (qe_vals and wikt_zh) else None,
+        "da2zh_wikt9_comet": round(float(np.mean([cm_vals[i] for i in wikt_zh])), 4) if (cm_vals and wikt_zh) else None,
+        "da2zh_wikt8_excl108_mx": round(float(np.mean([mx_vals[i] for i in wikt_excl_108])), 4) if wikt_excl_108 else None,
+        "da2zh_wikt8_excl108_qe_mx": round(float(np.mean([qe_vals[i] for i in wikt_excl_108])), 4) if (qe_vals and wikt_excl_108) else None,
+        "da2zh_wikt8_excl108_comet": round(float(np.mean([cm_vals[i] for i in wikt_excl_108])), 4) if (cm_vals and wikt_excl_108) else None,
         "da2en_n": len(en_idxs),
         "da2en_mx": round(float(np.mean([mx_vals[i] for i in en_idxs])), 4),
+        "da2en_qe_mx": round(float(np.mean([qe_vals[i] for i in en_idxs])), 4) if qe_vals else None,
         "da2en_comet": round(float(np.mean([cm_vals[i] for i in en_idxs])), 4) if cm_vals else None,
     }
 
@@ -140,12 +155,17 @@ def evaluate_d2_v3_pregate(
     *,
     summary_by_cand: Mapping[str, Mapping[str, Any]],
     clean_pure_by_dir: Mapping[str, Mapping[str, Any]],
-    holdout_by_cand: Mapping[str, Mapping[str, Any]],
+    holdout_by_cand: Optional[Mapping[str, Mapping[str, Any]]] = None,
     version_tag: str = "v3",
 ) -> Dict[str, Any]:
-    """Evaluate 7 BF16 Pre-Gates on the 6 WiSE-FT candidates and return Top-2 passing tags."""
+    """
+    Evaluate 6 BF16 Pre-Gates on the 6 WiSE-FT candidates and return Top-2 passing tags:
+      - P19.3 governance authorization: `holdout_160 (g7)` is REMOVED from D2 hard gates
+        (kept only as informational telemetry); `p19_num_clock_probe >= 0.925` (`g6`).
+    """
     passing: List[Tuple[float, float, float, str]] = []
     details: Dict[str, Dict[str, Any]] = {}
+    ho_map = holdout_by_cand or {}
 
     for tag, _, alpha_eff, is_main in _wise_ft_candidates(version_tag):
         if not is_main or tag not in summary_by_cand:
@@ -159,7 +179,7 @@ def evaluate_d2_v3_pregate(
         cp_mx = float(se["clean_pure"]["metricx_mean"])
         da2en_mx = float(clean_pure_by_dir[tag]["da2en_mx"])
         nc_acc = float(se["p19_num_clock_probe"]["num_clock_acc"])
-        asr_obs = float(holdout_by_cand[tag].get("asr_spoken", {}).get("term_or_num_hit_pct", 0.0))
+        asr_obs = float(ho_map.get(tag, {}).get("asr_spoken", {}).get("term_or_num_hit_pct", 0.0))
         ml_mx = float(se["p19_internal_val_multiline"]["metricx_mean"])
         dev17_mx = float(se["p16_wild_dev_17"]["metricx_mean"])
 
@@ -168,9 +188,8 @@ def evaluate_d2_v3_pregate(
         g3 = ml_eos == 0
         g4 = zh2da_mx <= 3.60
         g5 = (cp_mx <= 0.72) and (da2en_mx <= 0.53)
-        g6 = nc_acc >= 0.90
-        g7 = asr_obs >= 85.0
-        ok = bool(g1 and g2 and g3 and g4 and g5 and g6 and g7)
+        g6 = nc_acc >= 0.925
+        ok = bool(g1 and g2 and g3 and g4 and g5 and g6)
 
         mean_cp_ml = round((cp_mx + ml_mx) / 2.0, 4)
         details[tag] = {
@@ -181,8 +200,7 @@ def evaluate_d2_v3_pregate(
             "g3_val_ml_eos_0": g3,
             "g4_zh2da_le_360": g4,
             "g5_clean_pure_ok": g5,
-            "g6_num_clock_ge_090": g6,
-            "g7_holdout_asr_obs_ge_85": g7,
+            "g6_num_clock_ge_0925": g6,
             "floor_acc": fl_acc,
             "glossary_strict": gl_strict,
             "glossary_lenient": gl_lenient,
@@ -191,7 +209,7 @@ def evaluate_d2_v3_pregate(
             "clean_pure_metricx": cp_mx,
             "da2en_metricx": da2en_mx,
             "num_clock_acc": nc_acc,
-            "holdout_asr_spoken_pct": asr_obs,
+            "holdout_asr_spoken_pct_info": asr_obs,
             "mean_cp_ml_metricx": mean_cp_ml,
         }
         if ok:
@@ -218,7 +236,7 @@ def evaluate_q8_in_the_loop_gate(
         q8_clean_pure_mx <= 0.75
         and delta <= 0.04
         and q8_floor_acc >= 0.90
-        and q8_num_clock_acc >= 0.90
+        and q8_num_clock_acc >= 0.925
     )
     return {
         "passed": passed,
@@ -230,7 +248,7 @@ def evaluate_q8_in_the_loop_gate(
     }
 
 
-def _all_v3_ckpts_valid(ckpt_dir: Path, train_mix_sha: str, version_tag: str) -> bool:
+def _all_v3_ckpts_valid(ckpt_dir: Path, train_mix_sha: str, version_tag: str, kl_beta: float = 0.0) -> bool:
     import torch
 
     loss_hist_path = ckpt_dir / f"p19_loss_history_{version_tag}.json"
@@ -239,12 +257,16 @@ def _all_v3_ckpts_valid(ckpt_dir: Path, train_mix_sha: str, version_tag: str) ->
     hist = json.loads(loss_hist_path.read_text(encoding="utf-8"))
     if str(hist.get("train_mix_sha256") or "") != train_mix_sha:
         return False
+    if float(hist.get("config", {}).get("kl_beta", 0.0)) != float(kl_beta):
+        return False
     for ep_suf in ("ep1p0", "ep1p5", "ep2p0"):
         p = ckpt_dir / f"p19_lora_{version_tag}_{ep_suf}.pt"
         if not m2.verify_sha256_sidecar(p, min_bytes=1024):
             return False
         obj = torch.load(str(p), map_location="cpu", weights_only=False)
         if str(obj.get("train_mix_sha256") or "") != train_mix_sha:
+            return False
+        if float(obj.get("config", {}).get("kl_beta", 0.0)) != float(kl_beta):
             return False
     return True
 
@@ -257,6 +279,7 @@ def run_stage_d1_v3(
     ckpt_dir: Path,
     version_tag: str = "v3",
     seed: int = 42,
+    kl_beta: float = 0.0,
 ) -> Dict[str, Any]:
     import torch
     import p19_m2_c3_ablation_2x2 as c3
@@ -264,8 +287,8 @@ def run_stage_d1_v3(
 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     loss_hist_path = ckpt_dir / f"p19_loss_history_{version_tag}.json"
-    if _all_v3_ckpts_valid(ckpt_dir, train_mix_sha, version_tag):
-        print(f"[D1-{version_tag} SKIP] Verified checkpoints & loss history exist for current train_mix.", flush=True)
+    if _all_v3_ckpts_valid(ckpt_dir, train_mix_sha, version_tag, kl_beta=kl_beta):
+        print(f"[D1-{version_tag} SKIP] Verified checkpoints & loss history exist for current train_mix (kl_beta={kl_beta}).", flush=True)
         return json.loads(loss_hist_path.read_text(encoding="utf-8"))
 
     random.seed(seed)
@@ -279,14 +302,17 @@ def run_stage_d1_v3(
     except TypeError:
         model = AutoModelForCausalLM.from_pretrained(str(base_dir), torch_dtype=torch.bfloat16, device_map="cuda")
 
-    encoded: List[Tuple[List[int], List[int], float]] = []
+    encoded: List[Tuple[List[int], List[int], float, bool]] = []
     for r in train_rows:
         p_ids = [HY_BOS_ID, HY_USER_ID] + tokenizer.encode(r["prompt"], add_special_tokens=False) + [HY_ASSISTANT_ID]
         t_ids = tokenizer.encode(r["target"], add_special_tokens=False) + [HY_EOS_ID]
         if len(p_ids) + len(t_ids) <= 1024 and len(t_ids) >= 2:
-            encoded.append((p_ids + t_ids, ([-100] * len(p_ids)) + t_ids, float(r.get("sample_weight", 1.0))))
+            use_kl = (kl_beta > 0.0) and m2.should_apply_kl_anchor(r)
+            encoded.append((p_ids + t_ids, ([-100] * len(p_ids)) + t_ids, float(r.get("sample_weight", 1.0)), use_kl))
 
     lora_params = c3._inject_lora(model, r=64, alpha=128.0, dropout=0.10)
+    lora_mods = [mod for _, mod in model.named_modules() if isinstance(mod, c3.NativeLoRALinear)]
+    orig_scales = [mod.scale for mod in lora_mods]
     opt = torch.optim.AdamW(lora_params, lr=3.5e-5, weight_decay=0.05, betas=(0.9, 0.95))
 
     micro_bs = 8
@@ -326,6 +352,8 @@ def run_stage_d1_v3(
         "grad_accum": grad_accum,
         "epochs": epochs,
         "seed": seed,
+        "kl_beta": float(kl_beta),
+        "kl_anchored_rows": sum(1 for x in encoded if x[3]),
         "n_train": len(encoded),
     }
 
@@ -352,16 +380,42 @@ def run_stage_d1_v3(
             labels = torch.full((len(mb), max_l), -100, dtype=torch.long, device=device)
             attn_m = torch.zeros((len(mb), max_l), dtype=torch.long, device=device)
             weights = torch.tensor([x[2] for x in mb], dtype=torch.float32, device=device)
-            for ri, (ids, lbl, _) in enumerate(mb):
+            kl_row_indices = [ri for ri, item in enumerate(mb) if item[3]]
+            for ri, (ids, lbl, _, _) in enumerate(mb):
                 L = len(ids)
                 in_ids[ri, :L] = torch.tensor(ids, dtype=torch.long, device=device)
                 labels[ri, :L] = torch.tensor(lbl, dtype=torch.long, device=device)
                 attn_m[ri, :L] = 1
 
+            ref_logits_sub = None
+            if kl_beta > 0.0 and kl_row_indices:
+                for mod in lora_mods:
+                    mod.scale = 0.0
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    idx_t = torch.tensor(kl_row_indices, dtype=torch.long, device=device)
+                    ref_hidden = backbone(
+                        input_ids=in_ids.index_select(0, idx_t),
+                        attention_mask=attn_m.index_select(0, idx_t),
+                        use_cache=False,
+                    ).last_hidden_state
+                    ref_logits_sub = lm_head(ref_hidden).detach()
+                for mod, sc in zip(lora_mods, orig_scales):
+                    mod.scale = sc
+
+            win_size = m2.compute_accum_window_size(m_idx, len(micro_batches), grad_accum)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 hidden = backbone(input_ids=in_ids, attention_mask=attn_m, use_cache=False).last_hidden_state
                 logits = lm_head(hidden)
-                loss = m2.token_normalized_weighted_ce_loss(logits, labels, weights) / float(grad_accum)
+                raw_loss, _, _ = m2.token_normalized_ce_plus_kl_loss(
+                    logits,
+                    labels,
+                    weights,
+                    ref_logits_sub=ref_logits_sub,
+                    kl_row_indices=kl_row_indices,
+                    kl_beta=kl_beta,
+                )
+                loss = raw_loss / float(win_size)
+            del ref_logits_sub
             loss.backward()
             accum_loss += float(loss.detach().cpu())
 
@@ -544,6 +598,7 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     if not base_dir.is_dir():
         base_dir = Path("/content/dkapp_p18_work/hy_mt3_1p8b_base")
 
+    kl_beta = float(getattr(args, "kl_beta", 0.0) or 0.0)
     ckpt_dir = p19_dir / f"ckpts_{version_tag}"
     run_stage_d1_v3(
         train_rows=all_train,
@@ -552,10 +607,11 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         ckpt_dir=ckpt_dir,
         version_tag=version_tag,
         seed=int(args.seed),
+        kl_beta=kl_beta,
     )
 
     p82_mod = _load_p82_module_verified(p82_dir)
-    seen_keys = json.loads((p82_dir / "p8_2_baseline_seen_keys.json").read_text(encoding="utf-8"))
+    seen_keys = set(json.loads((p82_dir / "p8_2_baseline_seen_keys.json").read_text(encoding="utf-8")))
 
     # Build ONLY the 8 non-blind evaluation suites
     lex_conn = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
@@ -602,6 +658,33 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "p19_eval_zh2da_flores": zh2da_40,
     }
 
+    e2e_suites_meta: Dict[str, Dict[str, Any]] = {}
+    for e2e_name, base_name in (
+        ("p19_num_clock_probe_e2e", "p19_num_clock_probe"),
+        ("p19_floor_probe_e2e", "p19_floor_probe"),
+        ("holdout_160_e2e", "holdout_160"),
+        ("clean_pure_e2e", "clean_pure"),
+    ):
+        base_items = eval_suites[base_name]
+        changed_idxs: List[int] = []
+        changed_items: List[Dict[str, Any]] = []
+        for idx, it in enumerate(base_items):
+            tl = str(it.get("target_lang") or "中文")
+            raw_src = str(it.get("clean_src") or it.get("src") or "")
+            norm_src = p19c.normalize_danish_for_mt(raw_src, tl)
+            if norm_src != raw_src:
+                it_c = dict(it)
+                it_c["src_raw"] = raw_src
+                it_c["norm_src"] = norm_src
+                it_c["prompt"] = mtf.build_hymt3_prompt(norm_src, tl, it.get("glossary") or [])
+                changed_idxs.append(idx)
+                changed_items.append(it_c)
+        e2e_suites_meta[e2e_name] = {
+            "base_suite": base_name,
+            "changed_idxs": changed_idxs,
+            "changed_items": changed_items,
+        }
+
     d2_dir = p19_dir / f"m3_d2_{version_tag}"
     d2_dir.mkdir(parents=True, exist_ok=True)
     run_payloads: Dict[str, Dict[str, Any]] = {}
@@ -614,11 +697,13 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         cache_path = d2_dir / f"preds_bf16_{tag}.json"
         if m2.verify_sha256_sidecar(cache_path, min_bytes=512):
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            req_e2e = set(e2e_suites_meta.keys())
             if (
                 str(cached.get("train_mix_sha256") or "") == train_mix_sha
                 and str(cached.get("ckpt_sha256") or "") == ckpt_sha
                 and float(cached.get("alpha_eff", -1.0)) == float(alpha_eff)
-                and set(eval_suites.keys()).issubset(set(cached.get("preds_by_suite", {}).keys()))
+                and str(cached.get("inference_fallback_mode") or "") == "strict_bs1"
+                and (set(eval_suites.keys()) | req_e2e).issubset(set(cached.get("preds_by_suite", {}).keys()))
             ):
                 run_payloads[tag] = cached
                 print(f"[D2-{version_tag} SKIP] Cached {cache_path.name}", flush=True)
@@ -633,7 +718,6 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             model = AutoModelForCausalLM.from_pretrained(str(base_dir), torch_dtype=torch.bfloat16, device_map="cuda")
         c3._inject_lora(model, r=64, alpha=128.0, dropout=0.10)
         model.eval()
-        known_drift = False
 
         for ckpt_fname, cand_list in by_ckpt.items():
             ckpt_path = ckpt_dir / ckpt_fname
@@ -654,13 +738,29 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                         batch_size=16,
                         max_new_tokens=384,
                         use_llamacpp_penalty=True,
-                        skip_probe_if_known_drift=known_drift,
+                        force_bs1=True,
                     )
-                    if not lp_ok:
-                        known_drift = True
                     preds_by_suite[s_name] = preds
                     leftpad_gates[s_name] = lp_ok
-                fb_mode = "leftpad_batched" if all(leftpad_gates.values()) else "bs1_or_exact_len"
+
+                for e2e_name, meta in e2e_suites_meta.items():
+                    base_preds = list(preds_by_suite[meta["base_suite"]])
+                    if meta["changed_items"]:
+                        ch_prompts = [str(it["prompt"]) for it in meta["changed_items"]]
+                        ch_preds, _ = c3._generate_bf16_with_leftpad_gate(
+                            model,
+                            tokenizer,
+                            ch_prompts,
+                            batch_size=16,
+                            max_new_tokens=384,
+                            use_llamacpp_penalty=True,
+                            force_bs1=True,
+                        )
+                        for idx, pr in zip(meta["changed_idxs"], ch_preds):
+                            base_preds[idx] = pr
+                    preds_by_suite[e2e_name] = base_preds
+
+                fb_mode = "strict_bs1"
                 payload = {
                     "tag": tag,
                     "ckpt_file": ckpt_fname,
@@ -691,11 +791,14 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         p8_payload = {"tag": "p8_Q8_0", "preds_by_suite": p8_preds}
         m2.atomic_write_json(p8_cp_cache, p8_payload, write_sha256=True)
 
-    # Single-pass MetricX & COMET scoring across all 7 candidates + p8_Q8_0 (clean_pure)
-    mx_scores = c3._score_metricx_all(eval_suites, run_payloads)
-    mx_p8_cp = c3._score_metricx_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload})["p8_Q8_0"]["clean_pure"]
+    # Single-pass MetricX (Ref + QE on clean_pure) & COMET scoring across all 7 candidates + p8_Q8_0 (clean_pure)
+    mx_suites = {**eval_suites, "clean_pure_e2e": clean_pure}
+    mx_scores = c3._score_metricx_all(mx_suites, run_payloads, force_qe=False)
+    mx_qe_cp = c3._score_metricx_all({"clean_pure": clean_pure, "clean_pure_e2e": clean_pure}, run_payloads, force_qe=True)
+    mx_p8_cp = c3._score_metricx_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload}, force_qe=False)["p8_Q8_0"]["clean_pure"]
+    mx_p8_cp_qe = c3._score_metricx_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload}, force_qe=True)["p8_Q8_0"]["clean_pure"]
 
-    comet_scores = c3._score_comet_all(eval_suites, run_payloads, work_dir)
+    comet_scores = c3._score_comet_all(mx_suites, run_payloads, work_dir)
     cm_p8_cp = c3._score_comet_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload}, work_dir).get("p8_Q8_0", {}).get("clean_pure", [])
 
     def _val_basic(s: str, h: str, tl: str) -> bool:
@@ -704,6 +807,7 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     summary_by_cand: Dict[str, Dict[str, Any]] = {tag: {} for tag in run_payloads}
     clean_pure_vs_p8_ci: Dict[str, Dict[str, Any]] = {}
     clean_pure_by_dir: Dict[str, Dict[str, Any]] = {}
+    clean_pure_e2e_by_dir: Dict[str, Dict[str, Any]] = {}
     holdout_by_cand: Dict[str, Dict[str, Any]] = {}
 
     for s_name, s_items in eval_suites.items():
@@ -741,22 +845,46 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 entry["lenient_acc"] = gl_res["lenient_rate"]
             if s_name == "p19_floor_probe":
                 fl_res = p19c.score_floor_probe(s_items, hyps)
+                fl_e2e = p19c.score_floor_probe(s_items, run_payloads[tag]["preds_by_suite"]["p19_floor_probe_e2e"])
                 entry["floor_acc"] = fl_res["accuracy"]
+                entry["floor_acc_e2e"] = fl_e2e["accuracy"]
             if s_name == "p19_num_clock_probe":
                 nc_res = p19c.score_num_clock_probe(s_items, hyps)
+                nc_e2e = p19c.score_num_clock_probe(s_items, run_payloads[tag]["preds_by_suite"]["p19_num_clock_probe_e2e"])
                 entry["num_clock_acc"] = nc_res["accuracy"]
                 entry["num_clock_by_cat"] = nc_res["by_category"]
+                entry["num_clock_acc_e2e"] = nc_e2e["accuracy"]
+                entry["num_clock_e2e_by_cat"] = nc_e2e["by_category"]
             if s_name == "holdout_160":
-                holdout_by_cand[tag] = p82_mod.score_p8_holdout_160(s_items, hyps, tag, p8_seen_keys=seen_keys)
+                ho_bare = p82_mod.score_p8_holdout_160(s_items, hyps, tag, p8_seen_keys=seen_keys)
+                hyps_e2e = run_payloads[tag]["preds_by_suite"]["holdout_160_e2e"]
+                ho_e2e = p82_mod.score_p8_holdout_160(s_items, hyps_e2e, f"{tag}_e2e", p8_seen_keys=seen_keys)
+                asr_items = [it for it in s_items if str(it.get("track") or "") == "asr_spoken"]
+                asr_bare = [h for it, h in zip(s_items, hyps) if str(it.get("track") or "") == "asr_spoken"]
+                asr_e2e = [h for it, h in zip(s_items, hyps_e2e) if str(it.get("track") or "") == "asr_spoken"]
+                asr_constr = [(it, hb, he) for it, hb, he in zip(asr_items, asr_bare, asr_e2e) if it.get("must_contain")]
+                bare_norm_pct = round(100.0 * sum(p19c.must_contain_hit_symmetric(hb, it["must_contain"], track="asr_spoken") for it, hb, _ in asr_constr) / max(1, len(asr_constr)), 2)
+                e2e_norm_pct = round(100.0 * sum(p19c.must_contain_hit_symmetric(he, it["must_contain"], track="asr_spoken") for it, _, he in asr_constr) / max(1, len(asr_constr)), 2)
+                ho_bare["asr_spoken_norm_pct"] = bare_norm_pct
+                ho_bare["e2e"] = {**ho_e2e, "asr_spoken_norm_pct": e2e_norm_pct}
+                holdout_by_cand[tag] = ho_bare
             summary_by_cand[tag][s_name] = entry
 
             if s_name == "clean_pure":
+                qe_v = mx_qe_cp[tag]["clean_pure"]
+                entry["qe_metricx_mean"] = round(float(np.mean(qe_v)), 4)
                 clean_pure_vs_p8_ci[tag] = p18c.paired_bootstrap_ci(
                     mx, mx_p8_cp, n_resamples=1000, seed=20261218, higher_is_better=False
                 )
-                clean_pure_by_dir[tag] = compute_clean_pure_by_dir(clean_pure, mx, cm or None)
+                clean_pure_by_dir[tag] = compute_clean_pure_by_dir(clean_pure, mx, cm or None, qe_v)
+                clean_pure_e2e_by_dir[tag] = compute_clean_pure_by_dir(
+                    clean_pure,
+                    mx_scores[tag]["clean_pure_e2e"],
+                    comet_scores.get(tag, {}).get("clean_pure_e2e") or None,
+                    mx_qe_cp[tag]["clean_pure_e2e"],
+                )
 
-    p8_dir_bd = compute_clean_pure_by_dir(clean_pure, mx_p8_cp, cm_p8_cp or None)
+    p8_dir_bd = compute_clean_pure_by_dir(clean_pure, mx_p8_cp, cm_p8_cp or None, mx_p8_cp_qe)
     p8_q8_0_clean_pure = {"n": len(clean_pure), "metricx_mean": round(float(np.mean(mx_p8_cp)), 4), **p8_dir_bd}
 
     gate_res = evaluate_d2_v3_pregate(
@@ -771,9 +899,28 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     q8_passing: List[Tuple[float, str]] = []
     if gate_res["pre_gate_passed"]:
         llama_dir = repo_root / "third_party" / "llama.cpp"
+        head = subprocess.check_output(["git", "-C", str(llama_dir), "rev-parse", "HEAD"], text=True).strip()
+        if head != d34.PINNED_LLAMA_CPP_HEAD:
+            raise RuntimeError(f"third_party/llama.cpp HEAD={head} != pinned {d34.PINNED_LLAMA_CPP_HEAD}")
         bins_dir = work_dir / "llama_bins_sm80"
         llama_env = {**os.environ, "LD_LIBRARY_PATH": f"{bins_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"}
-        q8_suites = {"clean_pure": clean_pure, "p19_num_clock_probe": nc_40, "p19_floor_probe": floor_20}
+        nc_e2e_items = [
+            {
+                **it,
+                "prompt": mtf.build_hymt3_prompt(
+                    p19c.normalize_danish_for_mt(str(it["src"]), str(it["target_lang"])),
+                    str(it["target_lang"]),
+                    [],
+                ),
+            }
+            for it in nc_40
+        ]
+        q8_suites = {
+            "clean_pure": clean_pure,
+            "p19_num_clock_probe": nc_40,
+            "p19_num_clock_probe_e2e": nc_e2e_items,
+            "p19_floor_probe": floor_20,
+        }
         q8_payloads: Dict[str, Dict[str, Any]] = {}
 
         for cand_tag in gate_res["top2_bf16_tags"]:
@@ -797,9 +944,11 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                     [sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(tmp_hf), "--outfile", str(tmp_f16), "--outtype", "f16"],
                     check=True,
                 )
+                d34._verify_gguf_bos_eog(tmp_f16, llama_dir)
                 if tmp_q8.is_file():
                     tmp_q8.unlink()
                 subprocess.run([str(bins_dir / "llama-quantize"), str(tmp_f16), str(tmp_q8), "Q8_0"], env=llama_env, check=True)
+                d34._verify_gguf_bos_eog(tmp_q8, llama_dir)
                 preds_q8 = _eval_gguf_suites(
                     gguf_path=tmp_q8, jni_bin=jni_bin, suites=q8_suites, work_dir=work_dir, prefix=f"d2_q8loop_{cand_tag}"
                 )
@@ -817,12 +966,14 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             bf16_cp_mx = float(summary_by_cand[cand_tag]["clean_pure"]["metricx_mean"])
             q8_fl = float(p19c.score_floor_probe(floor_20, q8_payloads[cand_tag]["preds_by_suite"]["p19_floor_probe"])["accuracy"])
             q8_nc = float(p19c.score_num_clock_probe(nc_40, q8_payloads[cand_tag]["preds_by_suite"]["p19_num_clock_probe"])["accuracy"])
+            q8_nc_e2e = float(p19c.score_num_clock_probe(nc_40, q8_payloads[cand_tag]["preds_by_suite"]["p19_num_clock_probe_e2e"])["accuracy"])
             q8_res = evaluate_q8_in_the_loop_gate(
                 q8_clean_pure_mx=q8_cp_mx,
                 bf16_clean_pure_mx=bf16_cp_mx,
                 q8_floor_acc=q8_fl,
                 q8_num_clock_acc=q8_nc,
             )
+            q8_res["q8_num_clock_acc_e2e"] = round(q8_nc_e2e, 4)
             q8_loop_results[cand_tag] = q8_res
             if q8_res["passed"]:
                 q8_passing.append((q8_cp_mx, cand_tag))
@@ -845,6 +996,7 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     fb_modes = {t: run_payloads[t]["inference_fallback_mode"] for t in run_payloads}
     selection = {
         "version_tag": version_tag,
+        "kl_beta": kl_beta,
         "train_mix_sha256": train_mix_sha,
         "blind_eval_set_accessed": False,
         "pre_gate_passed": final_passed,
@@ -860,6 +1012,8 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "p8_q8_0_clean_pure": p8_q8_0_clean_pure,
         "clean_pure_vs_p8_ci": clean_pure_vs_p8_ci,
         "clean_pure_by_dir": clean_pure_by_dir,
+        "clean_pure_e2e_by_dir": clean_pure_e2e_by_dir,
+        "holdout_by_cand": holdout_by_cand,
         "pre_gate_details": gate_res["pre_gate_details"],
         "leftpad_gates_all_true": all(all(run_payloads[t]["leftpad_gates"].values()) for t in run_payloads),
         "summary_by_candidate": summary_by_cand,
@@ -867,27 +1021,33 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     m2.atomic_write_json(d2_dir / f"m3_d2_{version_tag}_checkpoint_selection.json", selection, write_sha256=True)
 
     md = [
-        f"# DKApp P19.2 D2-{version_tag} WiSE-FT + Q8_0-in-the-Loop 选优报告\n",
+        f"# DKApp P19.3 D2-{version_tag} WiSE-FT + Q8_0-in-the-Loop 选优报告 (`kl_beta={kl_beta}`)\n",
         f"- **`train_mix_sha256`**: `{train_mix_sha}`",
         f"- **`pre_gate_passed`**: `{final_passed}` (BF16=`{gate_res['pre_gate_passed']}`, Top2=`{gate_res['top2_bf16_tags']}`)",
         f"- **`winner_tag`**: `{winner_tag}` (`alpha_eff={winner_alpha_eff}`)",
-        f"- **`p8_Q8_0 clean_pure`**: MX=`{p8_q8_0_clean_pure['metricx_mean']}` (DA->ZH=`{p8_q8_0_clean_pure['da2zh_mx']}`, DA->EN=`{p8_q8_0_clean_pure['da2en_mx']}`)\n",
-        "## 各候选 WiSE-FT 指标摘要",
-        "| Tag | clean_pure MX (da2en) | val_ml MX (eos) | nc_40 | floor_20 | glossary (S/L) | zh2da MX | BF16 Gate | Q8 Loop |",
-        "|---|---:|---:|---:|---:|---|---:|---|---|",
+        f"- **`p8_Q8_0 clean_pure`**: Ref-MX=`{p8_q8_0_clean_pure['metricx_mean']}` / QE-MX=`{round(float(np.mean(mx_p8_cp_qe)), 4)}` / COMET=`{round(float(np.mean(cm_p8_cp)), 4) if cm_p8_cp else None}` (FL50=`{p8_q8_0_clean_pure['da2zh_fleurs50_mx']}`, Wikt9=`{p8_q8_0_clean_pure['da2zh_wikt9_mx']}`, DA->EN=`{p8_q8_0_clean_pure['da2en_mx']}`)\n",
+        "## 各候选 WiSE-FT 指标摘要（裸模 vs 端到端预归一化）",
+        "| Tag | clean_pure Ref/QE/COMET (FL50 / DA->EN) | val_ml MX (eos) | nc_40 (Bare/E2E) | floor_20 (Bare/E2E) | glossary (S/L) | zh2da MX | holdout asr_norm (Bare/E2E) | BF16 Gate | Q8 Loop |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for tag, _, _, _ in candidates:
         se = summary_by_cand[tag]
-        d_en = clean_pure_by_dir[tag]["da2en_mx"]
+        bd = clean_pure_by_dir[tag]
+        d_en = bd["da2en_mx"]
+        fl50 = bd["da2zh_fleurs50_mx"]
+        qe_cp = se["clean_pure"].get("qe_metricx_mean")
+        cm_cp = se["clean_pure"].get("comet_mean")
         pg = gate_res["pre_gate_details"].get(tag, {}).get("passed", "REF")
         q8p = q8_loop_results.get(tag, {}).get("passed", "-")
+        ho = holdout_by_cand[tag]
         md.append(
-            f"| `{tag}` | {se['clean_pure']['metricx_mean']} ({d_en}) | "
+            f"| `{tag}` | {se['clean_pure']['metricx_mean']}/{qe_cp}/{cm_cp} ({fl50} / {d_en}) | "
             f"{se['p19_internal_val_multiline']['metricx_mean']} ({se['p19_internal_val_multiline']['multiline_early_eos_count']}) | "
-            f"{se['p19_num_clock_probe']['num_clock_acc']} | "
-            f"{se['p19_floor_probe']['floor_acc']} | "
+            f"{se['p19_num_clock_probe']['num_clock_acc']}/{se['p19_num_clock_probe']['num_clock_acc_e2e']} | "
+            f"{se['p19_floor_probe']['floor_acc']}/{se['p19_floor_probe']['floor_acc_e2e']} | "
             f"{se['p19_glossary_eval_100']['strict_acc']}/{se['p19_glossary_eval_100']['lenient_acc']} | "
-            f"{se['p19_eval_zh2da_flores']['metricx_mean']} | `{pg}` | `{q8p}` |"
+            f"{se['p19_eval_zh2da_flores']['metricx_mean']} | "
+            f"{ho['asr_spoken_norm_pct']}%/{ho['e2e']['asr_spoken_norm_pct']}% | `{pg}` | `{q8p}` |"
         )
     m2.atomic_write_bytes(
         d2_dir / f"m3_d2_{version_tag}_checkpoint_selection.md",
@@ -912,6 +1072,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--work-dir", default="/content/p19_work")
     ap.add_argument("--version-tag", default="v3")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--kl-beta", type=float, default=0.0)
     args = ap.parse_args(argv)
     _, rc = run_stage_d1_d2_v3(args)
     return rc

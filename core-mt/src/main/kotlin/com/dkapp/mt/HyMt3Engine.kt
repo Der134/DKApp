@@ -1,5 +1,6 @@
 package com.dkapp.mt
 
+import com.dkapp.nlp.DanishMtPreNormalizer
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -170,10 +171,11 @@ class HyMt3Engine {
             }
 
             val applyPrefixCache = wantCache && (warmedPrefix == expectedPrefix)
+            val mtSource = DanishMtPreNormalizer.normalizeForMt(cleanSource, targetLang)
             val inputToNative = if (applyPrefixCache) {
-                cleanSource
+                mtSource
             } else {
-                expectedPrefix + cleanSource
+                expectedPrefix + mtSource
             }
 
             var result: MtTranslationResult? = null

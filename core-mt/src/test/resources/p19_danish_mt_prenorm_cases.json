@@ -1,0 +1,152 @@
+[
+  {
+    "name": "halv_otte_spaced",
+    "target_lang": "中文",
+    "raw": "Toget afgår klokken halv otte i morgen tidlig.",
+    "expected": "Toget afgår kl. 07:30 i morgen tidlig."
+  },
+  {
+    "name": "halvotte_compound_no_space",
+    "target_lang": "中文",
+    "raw": "Vores børn vågner sjældent før halvotte i weekenderne.",
+    "expected": "Vores børn vågner sjældent før kl. 07:30 i weekenderne."
+  },
+  {
+    "name": "halv_et_noon_midnight",
+    "target_lang": "中文",
+    "raw": "Frokosten serveres klokken halv et.",
+    "expected": "Frokosten serveres kl. 12:30."
+  },
+  {
+    "name": "halv_4_arabic_hour",
+    "target_lang": "中文",
+    "raw": "Vi mødes klokken halv 4 ved indgangen.",
+    "expected": "Vi mødes kl. 03:30 ved indgangen."
+  },
+  {
+    "name": "fem_i_halv_fem",
+    "target_lang": "中文",
+    "raw": "Vi spiser fem i halv fem.",
+    "expected": "Vi spiser kl. 04:25."
+  },
+  {
+    "name": "ti_over_halv_fire",
+    "target_lang": "中文",
+    "raw": "Bussen kommer ti over halv fire.",
+    "expected": "Bussen kommer kl. 03:40."
+  },
+  {
+    "name": "kvart_i_otte",
+    "target_lang": "中文",
+    "raw": "Bussen kommer kvart i otte.",
+    "expected": "Bussen kommer kl. 07:45."
+  },
+  {
+    "name": "kvart_over_ni",
+    "target_lang": "中文",
+    "raw": "Vi mødes kvart over ni ved stationen.",
+    "expected": "Vi mødes kl. 09:15 ved stationen."
+  },
+  {
+    "name": "explicit_clock_preserved",
+    "target_lang": "中文",
+    "raw": "Mødet starter kl. 14:30 sharp.",
+    "expected": "Mødet starter kl. 14:30 sharp."
+  },
+  {
+    "name": "vigesimal_tres_zh",
+    "target_lang": "中文",
+    "raw": "nå men medicinen på apoteket koster tres kroner",
+    "expected": "nå men medicinen på apoteket koster 60 kroner"
+  },
+  {
+    "name": "vigesimal_halvtreds_halvfjerds_firs_halvfems",
+    "target_lang": "中文",
+    "raw": "Prisen er halvtreds, halvfjerds, firs eller halvfems kroner.",
+    "expected": "Prisen er 50, 70, 80 eller 90 kroner."
+  },
+  {
+    "name": "vigesimal_compound_51_to_99",
+    "target_lang": "中文",
+    "raw": "Lejligheden er på enoghalvtreds kvadratmeter og har femoghalvfems stole.",
+    "expected": "Lejligheden er på 51 kvadratmeter og har 95 stole."
+  },
+  {
+    "name": "hundreds_tre_hundrede_og_halvfjerds",
+    "target_lang": "中文",
+    "raw": "bagageopbevaringen i kælderen koster tre hundrede og halvfjerds kroner",
+    "expected": "bagageopbevaringen i kælderen koster 370 kroner"
+  },
+  {
+    "name": "hundreds_fire_hundrede_og_halvfems",
+    "target_lang": "中文",
+    "raw": "toget på spor 5 er forsinket fire hundrede og halvfems minutter",
+    "expected": "toget på spor 5 er forsinket 490 minutter"
+  },
+  {
+    "name": "hundreds_to_hundrede_og_tredive",
+    "target_lang": "中文",
+    "raw": "toget er forsinket to hundrede og tredive minutter",
+    "expected": "toget er forsinket 230 minutter"
+  },
+  {
+    "name": "hundreds_implicit_et_hundrede_og_fyrre",
+    "target_lang": "中文",
+    "raw": "billetten koster hundrede og fyrre kroner",
+    "expected": "billetten koster 140 kroner"
+  },
+  {
+    "name": "hundreds_small_tail_fem_hundrede_og_tolv",
+    "target_lang": "英语",
+    "raw": "Der var fem hundrede og tolv gæster.",
+    "expected": "Der var 512 gæster."
+  },
+  {
+    "name": "english_target_active_combined",
+    "target_lang": "英语",
+    "raw": "Vi kørte to hundrede og halvfjerds kilometer klokken halv ti med nioghalvfems elever.",
+    "expected": "Vi kørte 270 kilometer kl. 09:30 med 99 elever."
+  },
+  {
+    "name": "danish_target_untouched",
+    "target_lang": "丹麦语",
+    "raw": "Vi mødes klokken halv otte med halvfems gæster.",
+    "expected": "Vi mødes klokken halv otte med halvfems gæster."
+  },
+  {
+    "name": "floor_stuen_untouched_room_context",
+    "target_lang": "中文",
+    "raw": "Vi sidder i stuen og venter på klinikken på 1. sal.",
+    "expected": "Vi sidder i stuen og venter på klinikken på 1. sal."
+  },
+  {
+    "name": "floor_stuen_and_vigesimal_combined",
+    "target_lang": "中文",
+    "raw": "Lejligheden ligger i stuen og koster halvfjerds kroner i gebyr.",
+    "expected": "Lejligheden ligger i stuen og koster 70 kroner i gebyr."
+  },
+  {
+    "name": "false_positive_guard_stress_and_derivatives",
+    "target_lang": "中文",
+    "raw": "Der er meget stress i halvtredserne og på tresårsfødselsdagen.",
+    "expected": "Der er meget stress i halvtredserne og på tresårsfødselsdagen."
+  },
+  {
+    "name": "false_positive_guard_small_numbers_and_half",
+    "target_lang": "中文",
+    "raw": "Et hus med to biler koster et hundrede og en halv krone, og femogtyve cykler.",
+    "expected": "Et hus med to biler koster et hundrede og en halv krone, og femogtyve cykler."
+  },
+  {
+    "name": "mixed_halv_and_vigesimal_in_holdout_style",
+    "target_lang": "中文",
+    "raw": "jo næste letbane mod aarhus universitet kører klokken halv otte og billetten koster fire hundrede og halvfems kroner",
+    "expected": "jo næste letbane mod aarhus universitet kører kl. 07:30 og billetten koster 490 kroner"
+  },
+  {
+    "name": "multiline_preserved",
+    "target_lang": "中文",
+    "raw": "Bussen kører klokken halv fem.\nPris: tres kroner.",
+    "expected": "Bussen kører kl. 04:30.\nPris: 60 kroner."
+  }
+]

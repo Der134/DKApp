@@ -459,6 +459,116 @@ def token_normalized_weighted_ce_loss(logits: Any, labels: Any, sample_weights: 
     return (per_tok_ce.float() * tok_weights).sum() / denom
 
 
+def compute_accum_window_size(micro_idx: int, total_micro_batches: int, grad_accum: int) -> int:
+    """
+    Actual number of microbatches in the current gradient accumulation window:
+      - Normal windows: `grad_accum`
+      - Final tail window when `total_micro_batches % grad_accum != 0`: `total_micro_batches - win_start`
+    Fixes the 8x tail gradient shrink when dividing the last partial window by `grad_accum`.
+    """
+    if grad_accum <= 0 or total_micro_batches <= 0:
+        raise ValueError("grad_accum and total_micro_batches must be positive")
+    win_start = (micro_idx // grad_accum) * grad_accum
+    return max(1, min(grad_accum, total_micro_batches - win_start))
+
+
+def evict_hf_cache_dir(model_id: str) -> List[str]:
+    """
+    Evict HF Hub model cache & Xet cache while respecting `HF_HOME`, `HF_HUB_CACHE`, and `HF_XET_CACHE`.
+    """
+    import shutil
+
+    removed: List[str] = []
+    slug = "models--" + str(model_id).replace("/", "--")
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    hub_base = Path(os.environ.get("HF_HUB_CACHE") or (hf_home / "hub"))
+    xet_dir = Path(os.environ.get("HF_XET_CACHE") or (hf_home / "xet"))
+
+    hub_dir = hub_base / slug
+    if hub_dir.is_dir():
+        shutil.rmtree(hub_dir, ignore_errors=True)
+        removed.append(str(hub_dir))
+        print(f"[HF EVICT] Removed hub cache: {hub_dir}", flush=True)
+    if xet_dir.is_dir():
+        shutil.rmtree(xet_dir, ignore_errors=True)
+        removed.append(str(xet_dir))
+        print(f"[HF EVICT] Removed xet cache: {xet_dir}", flush=True)
+    return removed
+
+
+def should_apply_kl_anchor(row: Mapping[str, Any]) -> bool:
+    """
+    Directional Asymmetric Functional KL Anchor predicate:
+      - Applies ONLY to clean, single-line, non-glossary, non-floor, non-num_clock rows in:
+        1) `DA -> EN` (`target_lang in ("英语", "English")`)
+        2) `ZH -> DA` (`target_lang == "丹麦语"` and source contains CJK)
+      - All `DA -> ZH` / OCR / ASR / floor / glossary / num_clock rows get `beta=0.0`.
+    """
+    if row.get("is_multiline"):
+        return False
+    mod = str(row.get("module") or "")
+    if mod in ("C_real_ocr_onpolicy", "D2_real_asr_onpolicy", "B_glossary_aligned"):
+        return False
+    if row.get("glossary"):
+        return False
+    src = str(row.get("src") or "")
+    if "\n" in src:
+        return False
+    src_tag = str(row.get("source") or "")
+    if "num_clock" in src_tag or "floor" in src_tag or "euro_floor" in str(row.get("seed_cell") or ""):
+        return False
+    tl = str(row.get("target_lang") or "")
+    if tl in ("英语", "English"):
+        return True
+    if tl == "丹麦语" and bool(_CJK_RE_COMMON.search(src)):
+        return True
+    return False
+
+
+_CJK_RE_COMMON = re.compile(r"[\u4e00-\u9fff]")
+
+
+def token_normalized_ce_plus_kl_loss(
+    logits: Any,
+    labels: Any,
+    sample_weights: Any,
+    *,
+    ref_logits_sub: Optional[Any] = None,
+    kl_row_indices: Optional[Sequence[int]] = None,
+    kl_beta: float = 0.0,
+) -> Tuple[Any, float, float]:
+    """
+    Compute token-normalized weighted CE loss + optional directional forward KL anchor:
+      L = L_CE + beta * sum_{i in kl_row_indices, t valid} KL(p_ref || p_theta) / max(1, N_valid_batch_tokens)
+    Returns `(total_loss, ce_scalar, kl_scalar)`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    ce_loss = token_normalized_weighted_ce_loss(logits, labels, sample_weights)
+    if kl_beta <= 0.0 or ref_logits_sub is None or not kl_row_indices:
+        return ce_loss, float(ce_loss.detach().cpu()), 0.0
+
+    shift_labels = labels[:, 1:]
+    valid_batch_toks = shift_labels.ne(-100).sum().to(dtype=torch.float32).clamp_min(1.0)
+
+    idx_t = torch.tensor(list(kl_row_indices), dtype=torch.long, device=logits.device)
+    stu_sub = logits.index_select(0, idx_t)[:, :-1, :].float()
+    ref_sub = ref_logits_sub[:, :-1, :].detach().float()
+    lbl_sub = shift_labels.index_select(0, idx_t)
+    mask_sub = lbl_sub.ne(-100).unsqueeze(-1)
+
+    log_p_stu = F.log_softmax(stu_sub, dim=-1)
+    log_p_ref = F.log_softmax(ref_sub, dim=-1)
+    p_ref = log_p_ref.exp()
+    # Forward KL(p_ref || p_stu) = sum_v p_ref * (log p_ref - log p_stu)
+    tok_kl = (p_ref * (log_p_ref - log_p_stu)).sum(dim=-1)
+    kl_sum = (tok_kl * mask_sub.squeeze(-1).to(dtype=torch.float32)).sum()
+    kl_term = (float(kl_beta) * kl_sum) / valid_batch_toks
+    total = ce_loss + kl_term
+    return total, float(ce_loss.detach().cpu()), float(kl_term.detach().cpu())
+
+
 _REP_CHAR_TAIL_RE = re.compile(r"(.{3,24})\1{3,}")
 
 

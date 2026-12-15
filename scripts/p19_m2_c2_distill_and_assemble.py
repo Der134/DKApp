@@ -228,10 +228,7 @@ def _stop_vllm_and_evict_hf(proc: subprocess.Popen[Any], log_f: Any, model_id: s
             proc.wait(timeout=10)
     log_f.close()
     gc.collect()
-    hf_dir = Path.home() / ".cache" / "huggingface" / "hub" / ("models--" + model_id.replace("/", "--"))
-    if hf_dir.exists():
-        shutil.rmtree(hf_dir, ignore_errors=True)
-        print(f"[C2 EVICT] Removed HF cache: {hf_dir}", flush=True)
+    m2.evict_hf_cache_dir(model_id)
 
 
 def _distill_via_vllm(

@@ -56,6 +56,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":core-danish-nlp"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.junit)
