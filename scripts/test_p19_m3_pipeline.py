@@ -194,13 +194,13 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertIn("assert len(out_rows) == len(index_map)", d34_src)
         self.assertIn("post_unseal_confirmation", d34_src)
 
-        # Holdout-160 glossary-only + NOLEAK_BLIND + |ΔchrF++| <= 0.30 test
+        # Holdout-160 glossary-only + NOLEAK_BLIND.chrf_pp + |ΔchrF++| <= 0.30 test
         class _DummyP82:
             @staticmethod
             def score_p8_holdout_160(items, preds, label, p8_seen_keys=None):
                 assert label == "p19_Q8_0"
                 assert p8_seen_keys is not None
-                return {"ALL_160": {"zero_chatter_pct": 100.0}}
+                return {"ALL_160": {"zero_chatter_pct": 100.0}, "NOLEAK_BLIND": {"chrf_pp": 77.77}}
 
         ho_items = [
             {"id": "g1", "track": "glossary", "src": "Hej", "glossary": [["Hej", "你好"]], "must_contain": ["你好"], "gold_translation": "你好"},
@@ -219,6 +219,7 @@ class P19M3PipelineTests(unittest.TestCase):
         )
         self.assertEqual(ho_res["glossary_n"], 1)
         self.assertEqual(ho_res["noleak_blind_n"], 2)
+        self.assertEqual(ho_res["p82_mod_noleak_chrf"], 77.77)
         self.assertEqual(ho_res["zero_chatter_rate"], 1.0)
         self.assertTrue(ho_res["q8_vs_bf16_noleak_chrf_ok"])
         self.assertGreater(ho_res["noleak_chrf_ci_vs_p8"]["ci95_lo"], -0.50)

@@ -244,7 +244,7 @@ def score_holdout_160_suite(
     else:
         zc_rate = float(p82_res.get("zero_chatter_rate", 1.0))
 
-    p82_noleak_chrf = p82_res.get("NOLEAK_BLIND", {}).get("chrf")
+    p82_noleak_chrf = p82_res.get("NOLEAK_BLIND", {}).get("chrf_pp", p82_res.get("NOLEAK_BLIND", {}).get("chrf"))
 
     return {
         "glossary_n": len(gl_items),
@@ -809,6 +809,76 @@ def _score_comet_ref_only(
     return out
 
 
+def _build_final_report_md(report: Mapping[str, Any], suite_names: Sequence[str]) -> str:
+    tier_promotions = report["tier_promotions"]
+    summary_by_model = report["summary_by_model_and_suite"]
+    holdout_by_tier = report["holdout_by_tier"]
+    iq4_compare = report["iq4_nl_vs_iq4_xs"]
+    boot_comet = report.get("paired_bootstrap_comet_p19_vs_p8", {})
+
+    md = [
+        "# DKApp P19.2 终局盲测与四档量化验收报告\n",
+        f"- **Winner**: `{report.get('winner_tag')}` (`alpha_eff={report.get('winner_alpha_eff')}`) | **`PROMOTE_MAIN` (`Q8_0 && Q4_K_M`)**: `{report['promote_main']}`",
+        f"- **`p16_wild_real_150_role`**: `{report.get('p16_wild_real_150_role')}` | **`inference_fallback_mode`**: `{report.get('inference_fallback_mode')}`",
+        f"- **`train_mix_sha256`**: `{report.get('train_mix_sha256')}`\n",
+        "## 各档位独立晋级判定",
+        "| Tier | Passed | CleanPure | Real150 | Glossary100 | Floor20 | NumClock40 | Holdout160 | ZH2DA_QL | QuantLoss |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for tier in QUANT_TIERS:
+        tp = tier_promotions[tier]
+        g = tp["gates"]
+        md.append(
+            f"| `{tier}` | `{tp['passed']}` | `{g['clean_pure_ok']}` | `{g['p16_wild_real_150_ok']}` | "
+            f"`{g['glossary_100_ok']}` | `{g['floor_probe_ok']}` | `{g['num_clock_probe_ok']}` | "
+            f"`{g['holdout_160_ok']}` | `{g['zh2da_quant_loss_ok']}` | `{g['quant_loss_ok']}` |"
+        )
+
+    md.append("\n## 8 模型 × 11 套件 MetricX 摘要")
+    md.append("| Suite | p19_bf16 | p19_Q8_0 | p8_Q8_0 | p19_Q4_K_M | p8_Q4_K_M | p19_IQ4_NL | p19_IQ4_XS | p8_IQ4_XS |")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for s_name in suite_names:
+        vals = [str(summary_by_model[m][s_name]["metricx_mean"]) for m in ("p19_bf16", "p19_Q8_0", "p8_Q8_0", "p19_Q4_K_M", "p8_Q4_K_M", "p19_IQ4_NL", "p19_IQ4_XS", "p8_IQ4_XS")]
+        md.append(f"| `{s_name}` | " + " | ".join(vals) + " |")
+
+    md.append("\n## `holdout_160` 分档表现")
+    md.append("| Tier | sacrebleu_noleak_chrf | p82_mod_noleak_chrf | asr_spoken_hit% | zero_chatter_rate | ΔchrF++ vs P8 [CI95] |")
+    md.append("|---|---:|---:|---:|---:|---|")
+    for tier in QUANT_TIERS:
+        ho = holdout_by_tier[tier]
+        asr_pct = ho.get("p82_summary", {}).get("asr_spoken", {}).get("term_or_num_hit_pct", "-")
+        ci = ho["noleak_chrf_ci_vs_p8"]
+        md.append(
+            f"| `{tier}` | {ho['sacrebleu_noleak_chrf']} | {ho['p82_mod_noleak_chrf']} | {asr_pct} | "
+            f"{ho['zero_chatter_rate']} | {ci['mean_delta']:+.4f} [{ci['ci95_lo']:+.4f}, {ci['ci95_hi']:+.4f}] |"
+        )
+
+    nl_b = int(iq4_compare["gguf_bytes"]["p19_IQ4_NL"])
+    xs_b = int(iq4_compare["gguf_bytes"]["p19_IQ4_XS"])
+    md.append("\n## `IQ4_NL vs IQ4_XS` 体积与各套件 MetricX 对比")
+    md.append(f"- **GGUF 体积**：`p19_IQ4_NL` = `{nl_b}` bytes (`{nl_b / (1024**2):.2f} MB`) vs `p19_IQ4_XS` = `{xs_b}` bytes (`{xs_b / (1024**2):.2f} MB`)")
+    md.append("| Suite | p19_IQ4_NL MX | p19_IQ4_XS MX | Δ (NL - XS) |")
+    md.append("|---|---:|---:|---:|")
+    for s_name in suite_names:
+        row_iq = iq4_compare["suites"][s_name]
+        md.append(f"| `{s_name}` | {row_iq['p19_IQ4_NL_mx']} | {row_iq['p19_IQ4_XS_mx']} | {row_iq['delta_NL_minus_XS']:+.4f} |")
+
+    md.append("\n## COMET Paired Bootstrap CI (P19 vs P8, 正为优)")
+    md.append("| Tier | clean_pure | p11_aligned | p16_wild_real_150 | p19_eval_zh2da_flores |")
+    md.append("|---|---|---|---|---|")
+    for tier in QUANT_TIERS:
+        tc = boot_comet.get(tier, {})
+        cells = []
+        for s_k in ("clean_pure", "p11_aligned", "p16_wild_real_150", "p19_eval_zh2da_flores"):
+            if s_k in tc:
+                c = tc[s_k]
+                cells.append(f"{c['mean_delta']:+.4f} [{c['ci95_lo']:+.4f}, {c['ci95_hi']:+.4f}]")
+            else:
+                cells.append("N/A")
+        md.append(f"| `{tier}` | " + " | ".join(cells) + " |")
+    return "\n".join(md) + "\n"
+
+
 def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
     import torch
     import p19_m2_c3_ablation_2x2 as c3
@@ -1192,35 +1262,8 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         {"run_payloads": run_payloads, "metricx_scores": mx_scores, "comet_info": comet_info},
         write_sha256=True,
     )
-
-    md = [
-        "# DKApp P19.2 终局盲测与四档量化验收报告\n",
-        f"- **Winner**: `{sel.get('winner_tag')}` (`alpha_eff={alpha_eff}`) | **`PROMOTE_MAIN` (`Q8_0 && Q4_K_M`)**: `{promote_main}`",
-        f"- **`p16_wild_real_150_role`**: `post_unseal_confirmation` | **`inference_fallback_mode`**: `{report['inference_fallback_mode']}`",
-        f"- **`train_mix_sha256`**: `{train_mix_sha}`\n",
-        "## 各档位独立晋级判定",
-        "| Tier | Passed | CleanPure | Real150 | Glossary100 | Floor20 | NumClock40 | Holdout160 | ZH2DA_QL | QuantLoss |",
-        "|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for tier in QUANT_TIERS:
-        tp = tier_promotions[tier]
-        g = tp["gates"]
-        md.append(
-            f"| `{tier}` | `{tp['passed']}` | `{g['clean_pure_ok']}` | `{g['p16_wild_real_150_ok']}` | "
-            f"`{g['glossary_100_ok']}` | `{g['floor_probe_ok']}` | `{g['num_clock_probe_ok']}` | "
-            f"`{g['holdout_160_ok']}` | `{g['zh2da_quant_loss_ok']}` | `{g['quant_loss_ok']}` |"
-        )
-    md.append("\n## 8 模型 × 11 套件 MetricX / COMET 摘要")
-    md.append("| Suite | p19_bf16 | p19_Q8_0 | p8_Q8_0 | p19_Q4_K_M | p8_Q4_K_M | p19_IQ4_NL | p19_IQ4_XS | p8_IQ4_XS |")
-    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for s_name in eval_suites:
-        vals = [str(summary_by_model[m][s_name]["metricx_mean"]) for m in ("p19_bf16", "p19_Q8_0", "p8_Q8_0", "p19_Q4_K_M", "p8_Q4_K_M", "p19_IQ4_NL", "p19_IQ4_XS", "p8_IQ4_XS")]
-        md.append(f"| `{s_name}` | " + " | ".join(vals) + " |")
-    m2.atomic_write_bytes(
-        d4_dir / "m3_final_eval_report.md",
-        ("\n".join(md) + "\n").encode("utf-8"),
-        write_sha256=True,
-    )
+    md_text = _build_final_report_md(report, list(eval_suites.keys()))
+    m2.atomic_write_bytes(d4_dir / "m3_final_eval_report.md", md_text.encode("utf-8"), write_sha256=True)
     print(f"[D4 DONE] PROMOTE_MAIN={promote_main}", flush=True)
     return report
 

@@ -76,8 +76,43 @@ def _da_vigesimal(n: int) -> str:
     return base if o == 0 else f"{_DA_ONES[o]}og{base}"
 
 
+def _build_a1_hint(cat: str, src: str, tl: str) -> str:
+    s_low = src.lower()
+    if cat == "half_hour":
+        for hw, hr in p19c.DANISH_WORD_TO_NUM.items():
+            if hw.startswith("halv ") and re.search(rf"\b{re.escape(hw)}\b", s_low):
+                bad = 1 if hr == 12 else hr + 1
+                if tl == "中文":
+                    return f"klokken {hw} = {hr}:30 / {hr}点半（不是{bad}点半）"
+                return f"klokken {hw} = {hr}:30 (NOT {bad}:30)"
+    hm = p19c._HUNDREDE_OG_RE.search(s_low)
+    if hm:
+        h_val = p19c._DA_HUNDRED_MAP.get(hm.group(1).lower(), 0)
+        v_val = p19c.DANISH_WORD_TO_NUM.get(hm.group(2).lower(), 0)
+        if h_val and v_val:
+            tot = h_val * 100 + v_val
+            return f"{hm.group(0)} = {tot}（保留精确数字 {tot}）"
+    for vw, nv in p19c.DANISH_WORD_TO_NUM.items():
+        if not vw.startswith("halv ") and re.search(rf"\b{re.escape(vw)}\b", s_low):
+            return f"{vw} = {nv}（保留精确数字 {nv}）"
+    qm = p19c._KVART_RE.search(s_low)
+    if qm:
+        q_dir, hr_tok = qm.group(1).lower(), qm.group(2).lower()
+        hr = int(hr_tok) if hr_tok.isdigit() else p19c._DA_HOUR_WORD_TO_INT.get(hr_tok, 0)
+        if hr:
+            prev_h = 12 if hr == 1 else hr - 1
+            if q_dir == "i":
+                return f"kvart i {hr_tok} = {prev_h}:45（{prev_h}点45分 / 差一刻{hr}点，不是{hr}:15或{hr}:45）"
+            return f"kvart over {hr_tok} = {hr}:15（{hr}点15分 / {hr}点一刻）"
+    wm = p19c._UGE_SRC_RE.search(s_low)
+    if wm:
+        wk = wm.group(1)
+        return f"uge {wk} = 第{wk}周 / Week {wk}"
+    return "保留所有阿拉伯数字与丹麦克朗/DKK（勿译为瑞典或挪威克朗）"
+
+
 def build_a1_num_clock_sources(decontam: m2.DecontaminationIndex) -> List[Dict[str, str]]:
-    """Generate ~650 candidate A1 Danish survival number/clock/week/currency sources."""
+    """Generate ~665 candidate A1 Danish survival sources (first 505 order/tl preserved for cache hit)."""
     rng = random.Random(20261231)
     cands: List[Tuple[str, str]] = []
 
@@ -148,14 +183,81 @@ def build_a1_num_clock_sources(decontam: m2.DecontaminationIndex) -> List[Dict[s
             continue
         seen.add(nk)
         tl = "英语" if (i % 4 == 0) else "中文"
-        out.append({"category": cat, "src": src, "target_lang": tl})
+        out.append({"category": cat, "src": src, "target_lang": tl, "hint": _build_a1_hint(cat, src, tl)})
+
+    # Extra ~160 diverse candidates appended AFTER the first 505 so existing cache keys stay 100% intact
+    extra_cands: List[Tuple[str, str]] = []
+    for n in range(50, 100, 2):
+        w = _da_vigesimal(n)
+        extra_cands.append(("vigesimal", f"Der blev solgt {w} billetter til koncerten i går."))
+        extra_cands.append(("vigesimal", f"Løbet er på {w} kilometer gennem skoven."))
+    for hh in _DA_HALF_HOURS:
+        extra_cands.append(("half_hour", f"Flyet lander klokken {hh} i terminal tre."))
+        extra_cands.append(("half_hour", f"Vi lukker dørene klokken {hh} præcis."))
+    for hr in _DA_HOURS[:8]:
+        extra_cands.append(("quarter_hour", f"Foredraget begynder kvart i {hr} i store sal."))
+        extra_cands.append(("quarter_hour", f"Lægen ringer tilbage kvart over {hr}."))
+    for wk in range(3, 51, 3):
+        if wk not in (7, 14, 23, 38, 49):
+            extra_cands.append(("week_num", f"Vi planlægger eftersyn i uge {wk}."))
+    for amt in (35, 68, 92, 135, 215, 360, 495, 680, 920, 1350, 2400, 3900):
+        extra_cands.append(("currency", f"Abonnementet koster {amt} kr. om måneden."))
+        extra_cands.append(("currency", f"Depositum udgør {amt} DKK ved indflytning."))
+
+    rng_ext = random.Random(20261233)
+    rng_ext.shuffle(extra_cands)
+    for j, (cat, src) in enumerate(extra_cands[:165]):
+        nk = m2.norm_key(src)
+        if nk in seen or decontam.has_text_leak(src):
+            continue
+        seen.add(nk)
+        tl = "英语" if (j % 4 == 0) else "中文"
+        out.append({"category": cat, "src": src, "target_lang": tl, "hint": _build_a1_hint(cat, src, tl)})
     return out
 
 
 def build_a2_menu_retail_sources(decontam: m2.DecontaminationIndex) -> List[Dict[str, str]]:
-    """Generate ~400 Danish menu/supermarket/discount/VAT/pant sources (~35% multiline)."""
+    """Generate ~400 Danish menu/supermarket/discount/VAT/pant sources (~35% multiline, 45 verified places)."""
     rng = random.Random(20261232)
-    single_items = [
+    places_45 = [
+        "Billund", "Bornholm", "Christianshavn", "Christiansborg", "Dragør",
+        "Ebeltoft", "Faaborg", "Fanø", "Amagerbro", "Albertslund",
+        "Ballerup", "Birkerød", "Bispebjerg", "Aabenraa", "Assens",
+        "Brønshøj", "Rødovre", "Helsingør", "Køge", "Næstved",
+        "Viborg", "Skagen", "Kolding", "Vejle", "Esbjerg",
+        "Silkeborg", "Frederikshavn", "Herning", "Randers", "Nyhavn",
+        "Dybbølsbro", "Kalundborg", "Holbæk", "Slagelse", "Korsør",
+        "Ringsted", "Taastrup", "Tårnby", "Nørreport", "Kongens Nytorv",
+        "Rådhuspladsen", "Middelfart", "Christiania", "Frederikssund", "Hillerød",
+    ]
+    place_zh_cands: List[str] = []
+    place_en_cands: List[str] = []
+    for idx, pl in enumerate(places_45):
+        t6 = [
+            f"Gårdbutik i {pl}\nFriske grøntsager og honning\nTilbud: 2 glas for 75 kr. inkl. moms.",
+            f"Café ved {pl}\nDagens frokostplatte: 135 kr.\nKaffe ad libitum: 35 kr.\nPant tillægges drikkevarer.",
+            f"Lokal markedshal i {pl}: Frisk fisk og skaldyr hver fredag fra 45 kr.",
+            f"Bageriet nær {pl} giver 20% rabat på morgenbrød mellem 07 og 09.",
+            f"Apoteket på {pl} har åbent til klokken 18:00 på hverdage.",
+            f"Supermarkedet ved {pl} tilbyder gratis pantaflevering og 25% moms inkluderet i alle priser.",
+        ]
+        for j, s in enumerate(t6):
+            if (idx * 6 + j) % 6 == 0:
+                place_en_cands.append(s)
+            else:
+                place_zh_cands.append(s)
+
+    general_cands: List[str] = [
+        "FROKOSTKORT\nSmørrebrød med sild: 75 kr.\nSmørrebrød med æg og rejer: 89 kr.\nDagens suppe med brød: 79 kr.",
+        "UGENS TILBUD\nØkologisk havregryn 1 kg: 12 kr.\nDansk skæreost 45+: 39 kr.\nGælder fra mandag til søndag.",
+        "KVITTERING\nMælk 1L: 12,00 kr.\nRugbrød: 18,00 kr.\nPant B: 1,50 kr.\nI alt inkl. 25% moms: 31,50 kr.",
+        "PANTINFORMATION\nPant A (1,00 kr.): Dåser og glasflasker.\nPant B (1,50 kr.): Plastflasker under 1 liter.\nPant C (3,00 kr.): Store flasker.",
+        "CAFÉMENY\nLatte eller cappuccino: 42 kr.\nVarm chokolade med flødeskum: 45 kr.\nFriskbagt croissant: 24 kr.",
+        "AFTENMENU\nForret: Rejecocktail - 85 kr.\nHovedret: Laks med nye kartofler - 175 kr.\nDessert: Jordbærtærte - 68 kr.",
+        "BAGERIETS ÅBNINGSTIDER\nMandag-fredag: 06:30 - 17:30\nLørdag-søndag: 07:00 - 15:00\nHalv pris på brød sidste time.",
+        "RABATREGLER\nStudierabat: 15% mod gyldigt studiekort.\nPensionistrabat: 10% om tirsdagen.\nKan ikke kombineres med andre tilbud.",
+        "SUPERMARKED INFO\nAlle oplyste priser er i DKK inkl. moms.\nBytteret 30 dage med original bon.\nFerskvarer byttes ikke.",
+        "MADPAKKE TILBUD\n2 stk. smørrebrød efter valg\n1 flaske kildevand (pant inkl.)\nSamlet pris: 99 kr.",
         "Dagens ret: Stegt flæsk med persillesovs og kartofler, 129 kr.",
         "Frokosttilbud: Smørrebrød med laks eller roastbeef for 85 kr.",
         "Økologisk sødmælk 1 liter, normalpris 16 kr., tilbud i dag 11 kr.",
@@ -177,7 +279,6 @@ def build_a2_menu_retail_sources(decontam: m2.DecontaminationIndex) -> List[Dict
         "Køleskabstemperatur skal holdes under 5 grader efter åbning.",
         "Mindst holdbar til: Se datomærkningen på låget.",
     ]
-    # Expand single items cleanly with product/price variations
     groceries = [
         ("rugbrød", "800 g", 18), ("havregryn", "1 kg", 14), ("skummetmælk", "1 liter", 12),
         ("piskefløde", "500 ml", 22), ("æblejuice", "1 liter", 19), ("olivenolie", "750 ml", 55),
@@ -188,9 +289,9 @@ def build_a2_menu_retail_sources(decontam: m2.DecontaminationIndex) -> List[Dict
         ("frikadeller", "400 g", 34), ("leverpostej", "350 g", 23),
     ]
     for prod, wt, pr in groceries:
-        single_items.append(f"Tilbud i denne uge: Dansk {prod} ({wt}) til kun {pr} kr. inkl. moms.")
-        single_items.append(f"Spar 20% på {prod} ({wt}) ved køb af mindst to pakker.")
-        single_items.append(f"Nettovægt: {wt} {prod}. Opbevares tørt og køligt.")
+        general_cands.append(f"Tilbud i denne uge: Dansk {prod} ({wt}) til kun {pr} kr. inkl. moms.")
+        general_cands.append(f"Spar 20% på {prod} ({wt}) ved køb af mindst to pakker.")
+        general_cands.append(f"Nettovægt: {wt} {prod}. Opbevares tørt og køligt.")
 
     dishes = [
         ("Stjerneskud", 145), ("Pariserbøf", 139), ("Hakkebøf med bløde løg", 125),
@@ -201,54 +302,33 @@ def build_a2_menu_retail_sources(decontam: m2.DecontaminationIndex) -> List[Dict
         ("Kanelsnegl og filterkaffe", 45),
     ]
     for dish, pr in dishes:
-        single_items.append(f"Dagens menu: {dish} serveres fra kl. 12 til {pr} kr.")
-        single_items.append(f"Takeaway: {dish} pakket klar til afhentning, {pr} kr. inkl. emballage.")
+        general_cands.append(f"Dagens menu: {dish} serveres fra kl. 12 til {pr} kr.")
+        general_cands.append(f"Takeaway: {dish} pakket klar til afhentning, {pr} kr. inkl. emballage.")
 
-    # Multiline menu / receipt / supermarket sign blocks
-    ml_items: List[str] = [
-        "FROKOSTKORT\nSmørrebrød med sild: 75 kr.\nSmørrebrød med æg og rejer: 89 kr.\nDagens suppe med brød: 79 kr.",
-        "UGENS TILBUD\nØkologisk havregryn 1 kg: 12 kr.\nDansk skæreost 45+: 39 kr.\nGælder fra mandag til søndag.",
-        "KVITTERING\nMælk 1L: 12,00 kr.\nRugbrød: 18,00 kr.\nPant B: 1,50 kr.\nI alt inkl. 25% moms: 31,50 kr.",
-        "PANTINFORMATION\nPant A (1,00 kr.): Dåser og glasflasker.\nPant B (1,50 kr.): Plastflasker under 1 liter.\nPant C (3,00 kr.): Store flasker.",
-        "CAFÉMENY\nLatte eller cappuccino: 42 kr.\nVarm chokolade med flødeskum: 45 kr.\nFriskbagt croissant: 24 kr.",
-        "AFTENMENU\nForret: Rejecocktail - 85 kr.\nHovedret: Laks med nye kartofler - 175 kr.\nDessert: Jordbærtærte - 68 kr.",
-        "BAGERIETS ÅBNINGSTIDER\nMandag-fredag: 06:30 - 17:30\nLørdag-søndag: 07:00 - 15:00\nHalv pris på brød sidste time.",
-        "RABATREGLER\nStudierabat: 15% mod gyldigt studiekort.\nPensionistrabat: 10% om tirsdagen.\nKan ikke kombineres med andre tilbud.",
-        "SUPERMARKED INFO\nAlle oplyste priser er i DKK inkl. moms.\nBytteret 30 dage med original bon.\nFerskvarer byttes ikke.",
-        "MADPAKKE TILBUD\n2 stk. smørrebrød efter valg\n1 flaske kildevand (pant inkl.)\nSamlet pris: 99 kr.",
-    ]
-    # Add generated multiline retail/menu signs with Danish places/exonyms for B_glossary_aligned diversity
-    places = [
-        "Aarhus", "Odense", "Aalborg", "Roskilde", "Helsingør", "Skagen", "Ribe", "Kolding",
-        "Horsens", "Vejle", "Esbjerg", "Silkeborg", "Viborg", "Bornholm", "Køge", "Næstved",
-        "Sønderborg", "Frederikshavn", "Herning", "Randers", "Amager", "Rødovre", "Christianshavn", "Nyhavn",
-    ]
-    for idx, pl in enumerate(places):
-        ml_items.append(
-            f"Gårdbutik nær {pl}\nFriske grøntsager og honning\nTilbud: 2 glas for 75 kr. inkl. moms."
-        )
-        ml_items.append(
-            f"Café i {pl}\nDagens frokostplatte: 135 kr.\nKaffe ad libitum: 35 kr.\nPant tillægges drikkevarer."
-        )
-        single_items.append(f"Lokal markedshal i {pl}: Frisk fisk og skaldyr hver fredag fra 45 kr.")
-        single_items.append(f"Byens bageri i {pl} giver 20% rabat på morgenbrød mellem 07 og 09.")
+    # Extra multiline general blocks (~18) to keep overall pool ~35% multiline
+    for idx_m, (dish, pr) in enumerate(dishes):
+        general_cands.append(f"DAGENS TILBUD\n{dish}: {pr} kr.\nInkl. 25% moms og emballage.")
 
-    # ~35% multiline target
-    all_cands: List[str] = []
-    for s in ml_items:
-        all_cands.append(s)
-    for s in single_items:
-        all_cands.append(s)
+    rng.shuffle(place_zh_cands)
+    rng.shuffle(place_en_cands)
+    rng.shuffle(general_cands)
 
-    rng.shuffle(all_cands)
+    # Order place-containing DA->ZH BEFORE general DA->ZH so ~200 B_glossary_aligned rows are selected first
+    ordered: List[Tuple[str, str]] = []
+    for s in place_zh_cands:
+        ordered.append((s, "中文"))
+    for s in place_en_cands:
+        ordered.append((s, "英语"))
+    for i, s in enumerate(general_cands):
+        ordered.append((s, "英语" if (i % 3 == 0) else "中文"))
+
     out: List[Dict[str, str]] = []
     seen: Set[str] = set()
-    for i, src in enumerate(all_cands):
+    for src, tl in ordered:
         nk = m2.norm_key(src)
         if nk in seen or decontam.has_text_leak(src):
             continue
         seen.add(nk)
-        tl = "英语" if (i % 4 == 0) else "中文"
         out.append({"src": src, "target_lang": tl})
     return out
 
@@ -576,38 +656,76 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
     a3_cands = build_a3_zh2da_survival_sources(decontam)
     flores_pairs = _download_flores_da_en(work_dir, decontam)
 
-    # Prepare teacher jobs
+    def _val_basic(s: str, h: str, tl: str) -> bool:
+        return bool(str(h or "").strip()) and not m2.has_degenerate_repetition(h)
+
+    c23_dir = p19_dir / "stage_c2_3"
+    c23_dir.mkdir(parents=True, exist_ok=True)
+    qwen_cache_path = c23_dir / "qwen_da2zh_cache.jsonl"
+    gemma_cache_path = c23_dir / "gemma_en_zh2da_cache.jsonl"
+    pre_qwen = {str(r["cache_key"]): str(r["output"]) for r in m2.load_jsonl_safe(qwen_cache_path)} if qwen_cache_path.is_file() else {}
+    pre_gemma = {str(r["cache_key"]): str(r["output"]) for r in m2.load_jsonl_safe(gemma_cache_path)} if gemma_cache_path.is_file() else {}
+
+    # Prepare teacher jobs (reusing valid A1 cache & pre-computing A2 exonyms)
     qwen_jobs: List[Dict[str, Any]] = []
     gemma_jobs: List[Dict[str, Any]] = []
+    a1_cache_reused = 0
+    a1_cal_retried = 0
 
     for idx, it in enumerate(a1_cands):
         tl = it["target_lang"]
-        ck = f"a1_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
-        tp = mtf.build_hymt3_prompt(it["src"], tl, [])
-        job = {"cache_key": ck, "teacher_prompt": tp, **it}
-        if tl == "中文":
-            qwen_jobs.append(job)
+        orig_ck = f"a1_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
+        pre_map = pre_qwen if tl == "中文" else pre_gemma
+        cached_tgt = pre_map.get(orig_ck, "")
+        if cached_tgt and _val_basic(it["src"], cached_tgt, tl) and p19c.verify_num_clock_translation(it["src"], cached_tgt, tl, category=it["category"]):
+            it["_resolved_ck"] = orig_ck
+            a1_cache_reused += 1
         else:
-            gemma_jobs.append(job)
+            cal_ck = f"a1_cal_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
+            it["_resolved_ck"] = cal_ck
+            a1_cal_retried += 1
+            tp = mtf.build_hymt3_prompt(it["src"], tl, []) + f"\n\n[校准提示：{it['hint']}。只输出最终译文，保留准确数值/时间，不要解释。]"
+            job = {"cache_key": cal_ck, "teacher_prompt": tp, **it}
+            if tl == "中文":
+                qwen_jobs.append(job)
+            else:
+                gemma_jobs.append(job)
 
-    for idx, it in enumerate(a2_cands):
-        tl = it["target_lang"]
-        ck = f"a2_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
-        tp = mtf.build_hymt3_prompt(it["src"], tl, [])
-        job = {"cache_key": ck, "teacher_prompt": tp, **it}
-        if tl == "中文":
-            qwen_jobs.append(job)
-        else:
-            gemma_jobs.append(job)
+    lex_conn_pre = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
+    try:
+        with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
+            for idx, it in enumerate(a2_cands):
+                tl = it["target_lang"]
+                ck = f"a2_v2_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
+                it["_cache_key"] = ck
+                if tl == "中文":
+                    lm = p19c.load_sqlite_lemma_map(lex_conn_pre, p19c.tokenize_lower(it["src"]))
+                    eff = p19c.select_glossary_and_exonyms(it["src"], [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup)
+                    eff_list = [list(x) for x in eff]
+                    it["_eff_gl"] = eff_list
+                    tp = (
+                        mtf.build_hymt3_prompt(it["src"], "中文", eff_list)
+                        + "\n\n[校准提示：保留所有阿拉伯数字、百分比（如“20%折扣”，勿改写为“八折”）及“克朗”，如有[术语表]则严格采用其中的指定译名，只输出最终译文。]"
+                    )
+                    qwen_jobs.append({"cache_key": ck, "teacher_prompt": tp, **it})
+                else:
+                    it["_eff_gl"] = []
+                    tp = (
+                        mtf.build_hymt3_prompt(it["src"], "英语", [])
+                        + "\n\n[Calibration hint: Keep all Arabic numerals, percentages, and Danish kroner/DKK accurately. Output ONLY the final English translation.]"
+                    )
+                    gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, **it})
+    finally:
+        lex_conn_pre.close()
 
     for idx, src in enumerate(a3_cands):
         ck = f"a3_da_{m2.norm_key(src)[:40]}_{idx}"
         tp = f"Translate the following Chinese sentence into natural, polite Danish. Output ONLY the Danish translation:\n\n{src}"
         gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, "src": src, "target_lang": "丹麦语"})
 
-    # Top up B (DA->EN) from decontaminated a100_p15_noisy_sources.jsonl if human FLORES < 850
+    # Top up B (DA->EN) from decontaminated a100_p15_noisy_sources.jsonl if human FLORES < 880
     fleurs_topup_cands: List[str] = []
-    if len(flores_pairs) < 850:
+    if len(flores_pairs) < 880:
         p11_eval = m2.load_jsonl_safe(p15_dir / "a100_p15_eval_p11_coral.jsonl")
         max_fl = max(
             int(m.group(1))
@@ -630,20 +748,18 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
             seen_topup.add(nk_s)
             fleurs_topup_cands.append(s)
-            if len(fleurs_topup_cands) >= (950 - len(flores_pairs)):
+            if len(fleurs_topup_cands) >= (980 - len(flores_pairs)):
                 break
         for idx, s in enumerate(fleurs_topup_cands):
             ck = f"b_fleurs_{idx}_{m2.norm_key(s)[:32]}"
             tp = mtf.build_hymt3_prompt(s, "英语", [])
             gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, "src": s, "target_lang": "英语"})
 
-    c23_dir = p19_dir / "stage_c2_3"
-    c23_dir.mkdir(parents=True, exist_ok=True)
     qwen_out = _serial_transformers_translate(
-        model_id=QWEN_MODEL_ID, items=qwen_jobs, cache_path=c23_dir / "qwen_da2zh_cache.jsonl"
+        model_id=QWEN_MODEL_ID, items=qwen_jobs, cache_path=qwen_cache_path
     )
     gemma_out = _serial_transformers_translate(
-        model_id=GEMMA_MODEL_ID, items=gemma_jobs, cache_path=c23_dir / "gemma_en_zh2da_cache.jsonl"
+        model_id=GEMMA_MODEL_ID, items=gemma_jobs, cache_path=gemma_cache_path
     )
 
     tok_dir = work_dir / "hy_mt3_1p8b_base"
@@ -651,9 +767,6 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
         tok_dir = Path("/content/dkapp_p18_work/hy_mt3_1p8b_base")
     tokenizer = AutoTokenizer.from_pretrained(str(tok_dir))
     utc_now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def _val_basic(s: str, h: str, tl: str) -> bool:
-        return bool(str(h or "").strip()) and not m2.has_degenerate_repetition(h)
 
     def _finalize_rec(
         *, module: str, src: str, tgt: str, tl: str, gl: Sequence[Sequence[str]],
@@ -701,7 +814,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
             continue
         if tl == "英语" and a1_en_cnt >= 120:
             continue
-        ck = f"a1_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
+        ck = it["_resolved_ck"]
         tgt = (qwen_out if tl == "中文" else gemma_out).get(ck, "")
         if not p19c.verify_num_clock_translation(it["src"], tgt, tl, category=it["category"]):
             continue
@@ -720,43 +833,37 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
 
     added_a2: List[Dict[str, Any]] = []
     a2_zh_cnt, a2_en_cnt, b_gl_cnt = 0, 0, 0
-    lex_conn = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
-    try:
-        with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
-            for idx, it in enumerate(a2_cands):
-                tl = it["target_lang"]
-                if tl == "中文" and a2_zh_cnt >= 220:
-                    continue
-                if tl == "英语" and a2_en_cnt >= 80:
-                    continue
-                ck = f"a2_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
-                tgt = (qwen_out if tl == "中文" else gemma_out).get(ck, "")
-                if not tgt or _ANTI_SEK_NOK_RE.search(tgt):
-                    continue
-                eff_gl: List[List[str]] = []
-                mod_name = "C_multiline_clean" if "\n" in it["src"] else "D1_clean_flores_multidir"
-                if tl == "中文":
-                    lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(it["src"]))
-                    eff = p19c.select_glossary_and_exonyms(it["src"], [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup)
-                    eff_gl = [list(x) for x in eff if x[1] in tgt]
-                    if eff_gl and b_gl_cnt < 210:
-                        mod_name = "B_glossary_aligned"
-                gm = QWEN_MODEL_ID if tl == "中文" else GEMMA_MODEL_ID
-                rec = _finalize_rec(
-                    module=mod_name, src=it["src"], tgt=tgt, tl=tl, gl=eff_gl,
-                    source="p19_2_survival_menu_retail", gen_model=gm, channel="clean",
-                    ftrace="a2_menu_retail+anti_sek_nok+p19_rule_pass+decontam",
-                )
-                if rec is not None:
-                    added_a2.append(rec)
-                    if mod_name == "B_glossary_aligned":
-                        b_gl_cnt += 1
-                    if tl == "中文":
-                        a2_zh_cnt += 1
-                    else:
-                        a2_en_cnt += 1
-    finally:
-        lex_conn.close()
+    for idx, it in enumerate(a2_cands):
+        tl = it["target_lang"]
+        if tl == "中文" and a2_zh_cnt >= 220:
+            continue
+        if tl == "英语" and a2_en_cnt >= 80:
+            continue
+        ck = it["_cache_key"]
+        tgt = (qwen_out if tl == "中文" else gemma_out).get(ck, "")
+        if not tgt or _ANTI_SEK_NOK_RE.search(tgt):
+            continue
+        eff_gl: List[List[str]] = list(it.get("_eff_gl") or [])
+        mod_name = "C_multiline_clean" if "\n" in it["src"] else "D1_clean_flores_multidir"
+        if tl == "中文" and eff_gl:
+            if not all(x[1] in tgt for x in eff_gl):
+                continue
+            if b_gl_cnt < 215:
+                mod_name = "B_glossary_aligned"
+        gm = QWEN_MODEL_ID if tl == "中文" else GEMMA_MODEL_ID
+        rec = _finalize_rec(
+            module=mod_name, src=it["src"], tgt=tgt, tl=tl, gl=eff_gl,
+            source="p19_2_survival_menu_retail", gen_model=gm, channel="clean",
+            ftrace="a2_menu_retail+anti_sek_nok+p19_rule_pass+decontam",
+        )
+        if rec is not None:
+            added_a2.append(rec)
+            if mod_name == "B_glossary_aligned":
+                b_gl_cnt += 1
+            if tl == "中文":
+                a2_zh_cnt += 1
+            else:
+                a2_en_cnt += 1
 
     added_a3: List[Dict[str, Any]] = []
     for idx, src in enumerate(a3_cands):
@@ -776,7 +883,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
 
     added_b: List[Dict[str, Any]] = []
     for da_s, en_s in flores_pairs:
-        if len(added_b) >= 850:
+        if len(added_b) >= 880:
             break
         rec = _finalize_rec(
             module="D1_clean_flores_multidir", src=da_s, tgt=en_s, tl="英语", gl=[],
@@ -785,9 +892,9 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
         )
         if rec is not None:
             added_b.append(rec)
-    if len(added_b) < 850:
+    if len(added_b) < 880:
         for idx, s in enumerate(fleurs_topup_cands):
-            if len(added_b) >= 850:
+            if len(added_b) >= 880:
                 break
             ck = f"b_fleurs_{idx}_{m2.norm_key(s)[:32]}"
             tgt = gemma_out.get(ck, "")
@@ -814,6 +921,8 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
     assert 14000 <= n_tot <= 14500, f"Total rows {n_tot} outside [14000, 14500]"
     assert a_ratio <= 0.40, f"A_lexicon_bilingual {a_ratio:.4f} > 0.40"
     assert b_ratio >= 0.14, f"B_glossary_aligned {b_ratio:.4f} < 0.14"
+    c_ocr_ratio = mod_counts["C_real_ocr_onpolicy"] / float(n_tot)
+    assert 0.15 <= c_ocr_ratio <= 0.20, f"C_real_ocr_onpolicy {c_ocr_ratio:.4f} outside [0.15, 0.20]"
     assert 0.26 <= ml_ratio <= 0.35, f"Multiline ratio {ml_ratio:.4f} outside [0.26, 0.35]"
     assert da2en_share >= 0.185, f"da2en_share {da2en_share:.4f} < 0.185"
     assert max(int(r["seq_len_tokens"]) for r in rows) <= 1024, "seq_len_tokens > 1024"
@@ -852,6 +961,13 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
             "A3_zh2da": len(added_a3),
             "B_flores_da2en": len(added_b),
         },
+        "a1_breakdown": {
+            "zh": a1_zh_cnt,
+            "en": a1_en_cnt,
+            "cache_reused": a1_cache_reused,
+            "cal_retried": a1_cal_retried,
+        },
+        "b_gl_added": b_gl_cnt,
         "zero_eval_leakage_verified": True,
         "zero_opus_gemini_hymt_mbr_verified": True,
         "seed_grid_4d_summary": m2.build_seed_grid_summary(rows),

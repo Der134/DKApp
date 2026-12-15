@@ -376,6 +376,26 @@ _ZH_HALF_HOUR_WORDS: Dict[int, str] = {
     5: "五点半", 6: "六点半", 7: "七点半", 8: "八点半",
     9: "九点半", 10: "十点半", 11: "十一点半", 12: "十二点半",
 }
+_DA_HOUR_WORD_TO_INT: Dict[str, int] = {
+    "et": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5, "seks": 6,
+    "syv": 7, "otte": 8, "ni": 9, "ti": 10, "elleve": 11, "tolv": 12,
+}
+_ZH_HOUR_CHAR: Dict[int, str] = {
+    1: "一", 2: "(?:两|二)", 3: "三", 4: "四", 5: "五", 6: "六",
+    7: "七", 8: "八", 9: "九", 10: "十", 11: "十一", 12: "十二",
+}
+_EN_HOUR_WORD: Dict[int, str] = {
+    1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+    7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
+}
+_DA_HUNDRED_MAP: Dict[str, int] = {"et": 1, "to": 2, "tre": 3, "fire": 4, "fem": 5}
+_ZH_HUNDRED_CHAR: Dict[int, str] = {1: "一百", 2: "(?:二百|两百)", 3: "三百", 4: "四百", 5: "五百"}
+_EN_HUNDRED_WORD: Dict[int, str] = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+_KVART_RE = re.compile(
+    r"\bkvart\s+(i|over)\s+(et|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|\d{1,2})\b",
+    re.IGNORECASE,
+)
+_HUNDREDE_OG_RE = re.compile(r"\b(et|to|tre|fire|fem)\s+hundrede\s+og\s+([a-zæøå]+)\b", re.IGNORECASE)
 
 
 def verify_num_clock_translation(
@@ -421,8 +441,59 @@ def verify_num_clock_translation(
             if not re.search(exp_pat, h, re.IGNORECASE) or re.search(bad_pat, h, re.IGNORECASE):
                 return False
 
-    # Vigesimal check
+    # Quarter-hour (kvart i / kvart over) check
+    for qm in _KVART_RE.finditer(s_low):
+        q_dir = qm.group(1).lower()
+        hr_tok = qm.group(2).lower()
+        hr = int(hr_tok) if hr_tok.isdigit() else _DA_HOUR_WORD_TO_INT.get(hr_tok, 0)
+        if not (1 <= hr <= 12):
+            continue
+        prev_h = 12 if hr == 1 else hr - 1
+        zh_hr, zh_prev = _ZH_HOUR_CHAR[hr], _ZH_HOUR_CHAR[prev_h]
+        en_hr, en_prev = _EN_HOUR_WORD[hr], _EN_HOUR_WORD[prev_h]
+        if q_dir == "i":
+            if tl in ("中文", "Chinese"):
+                exp_p = (
+                    rf"(?:0?{prev_h}:45|(?:{prev_h}|{zh_prev})点(?:45|四十五|三刻)|"
+                    rf"差(?:一刻|15分|十五分)(?:{hr}|{zh_hr})点)"
+                )
+                bad_p = (
+                    rf"(?<!\d)(?:0?{hr}:15|0?{hr}:45|"
+                    rf"(?:{hr}|{zh_hr})点(?:15|十五|45|四十五|一刻|三刻))"
+                )
+            else:
+                exp_p = rf"(?:0?{prev_h}:45|quarter\s+to\s+(?:{hr}|{en_hr})|(?:{prev_h}|{en_prev})\s+forty[- ]five)"
+                bad_p = rf"(?<!\d)(?:0?{hr}:15|0?{hr}:45|quarter\s+past\s+(?:{hr}|{en_hr}))"
+        else:  # "over"
+            if tl in ("中文", "Chinese"):
+                exp_p = rf"(?:0?{hr}:15|(?:{hr}|{zh_hr})点(?:15|十五|一刻))"
+                bad_p = (
+                    rf"(?<!\d)(?:0?{prev_h}:45|0?{hr}:45|"
+                    rf"(?:{prev_h}|{zh_prev})点(?:45|四十五)|差(?:一刻|15分|十五分)(?:{hr}|{zh_hr})点)"
+                )
+            else:
+                exp_p = rf"(?:0?{hr}:15|quarter\s+past\s+(?:{hr}|{en_hr})|(?:{hr}|{en_hr})\s+fifteen)"
+                bad_p = rf"(?<!\d)(?:0?{prev_h}:45|0?{hr}:45|quarter\s+to\s+(?:{hr}|{en_hr}))"
+        if not re.search(exp_p, h, re.IGNORECASE) or re.search(bad_p, h, re.IGNORECASE):
+            return False
+
+    # 3-digit hundreds + vigesimal check: (et|to|tre|fire|fem) hundrede og <vigesimal>
     h_low = h.lower()
+    for hm in _HUNDREDE_OG_RE.finditer(s_low):
+        h_word, vig_w = hm.group(1).lower(), hm.group(2).lower()
+        h_val = _DA_HUNDRED_MAP.get(h_word)
+        vig_val = DANISH_WORD_TO_NUM.get(vig_w)
+        if h_val is None or vig_val is None:
+            continue
+        total = h_val * 100 + vig_val
+        zh_3 = f"{_ZH_HUNDRED_CHAR[h_val]}{_ZH_VIGESIMAL_WORD_MAP.get(vig_val, '')}"
+        en_vig = _en_vigesimal_word(vig_val)
+        en_3 = rf"{_EN_HUNDRED_WORD[h_val]}\s+hundred\s+(?:and\s+)?{en_vig.replace('-', '[- ]')}" if en_vig else ""
+        ok_3 = (str(total) in h) or bool(re.search(zh_3, h)) or (bool(en_3) and bool(re.search(en_3, h_low)))
+        if not ok_3:
+            return False
+
+    # Vigesimal check
     for vig_word, num_val in DANISH_WORD_TO_NUM.items():
         if not vig_word.startswith("halv ") and re.search(rf"\b{re.escape(vig_word)}\b", s_low):
             zh_w = _ZH_VIGESIMAL_WORD_MAP.get(num_val, "")

@@ -257,10 +257,16 @@ class P19M2PipelineTests(unittest.TestCase):
             )
             self.assertTrue(p18c.p19_rule_pass(m2.val_rules_basic, r["src"], r["gold_translation"], r["target_lang"]))
 
-        # Off-by-one half hour & SEK/NOK rejection
+        # Off-by-one half hour, kvart i / kvart over, 3-digit hundrede og & SEK/NOK rejection
         self.assertFalse(p19c.verify_num_clock_translation("Toget afgår klokken halv otte.", "火车8点半发车。", "中文"))
         self.assertTrue(p19c.verify_num_clock_translation("Toget afgår klokken halv otte.", "火车7点半发车。", "中文"))
         self.assertFalse(p19c.verify_num_clock_translation("Prisen er 100 kr.", "价格是100瑞典克朗。", "中文"))
+        self.assertTrue(p19c.verify_num_clock_translation("Vi ses kvart i otte.", "我们7点45分见。", "中文"))
+        self.assertFalse(p19c.verify_num_clock_translation("Vi ses kvart i otte.", "我们8点15分见。", "中文"))
+        self.assertTrue(p19c.verify_num_clock_translation("Vi ses kvart over ni.", "We meet at quarter past nine.", "英语"))
+        self.assertFalse(p19c.verify_num_clock_translation("Vi ses kvart over ni.", "We meet at quarter to nine.", "英语"))
+        self.assertTrue(p19c.verify_num_clock_translation("Afstanden er to hundrede og otteogtres kilometer.", "距离是268公里。", "中文"))
+        self.assertFalse(p19c.verify_num_clock_translation("Afstanden er to hundrede og otteogtres kilometer.", "距离是286公里。", "中文"))
 
         lex_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
         core_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_proper_nouns_core.db"
@@ -283,15 +289,37 @@ class P19M2PipelineTests(unittest.TestCase):
         a1 = pm23.build_a1_num_clock_sources(dec)
         a2 = pm23.build_a2_menu_retail_sources(dec)
         a3 = pm23.build_a3_zh2da_survival_sources(dec)
-        self.assertGreaterEqual(len(a1), 400)
-        self.assertGreaterEqual(len(a2), 150)
+        self.assertGreaterEqual(len(a1), 630)
+        self.assertGreaterEqual(len(a2), 360)
         self.assertGreaterEqual(len(a3), 400)
         self.assertTrue({x["target_lang"] for x in a1}.issubset({"中文", "英语"}))
         self.assertTrue({x["target_lang"] for x in a2}.issubset({"中文", "英语"}))
+        self.assertTrue(all(x.get("hint") for x in a1))
+
+        if lex_db.is_file() and core_db.is_file():
+            lex_conn = sqlite3.connect(f"file:{lex_db.resolve()}?mode=ro", uri=True)
+            try:
+                with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
+                    b_hits = 0
+                    for x in a2:
+                        if x["target_lang"] == "中文":
+                            lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(x["src"]))
+                            eff = p19c.select_glossary_and_exonyms(
+                                x["src"], [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup
+                            )
+                            if eff:
+                                b_hits += 1
+                    self.assertGreaterEqual(b_hits, 200)
+            finally:
+                lex_conn.close()
 
         m23_src = (SCRIPT_DIR / "p19_m2_3_danish_survival_and_en_patch.py").read_text(encoding="utf-8")
         self.assertIn("clean_opus_", m23_src)  # only in assertion banning it
         self.assertNotIn('load_dataset("google/fleurs"', m23_src)
+        self.assertIn("a1_cal_", m23_src)
+        self.assertIn("a2_v2_", m23_src)
+        self.assertIn("0.15 <= c_ocr_ratio <= 0.20", m23_src)
+        self.assertIn("880", m23_src)
         self.assertIn("flores200_dataset.tar.gz", m23_src)
 
         with tempfile.TemporaryDirectory() as td:
