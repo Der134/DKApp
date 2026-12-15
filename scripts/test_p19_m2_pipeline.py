@@ -239,7 +239,10 @@ class P19M2PipelineTests(unittest.TestCase):
         rows = m2.load_jsonl_safe(nc_path)
         self.assertEqual(len(rows), 40)
         self.assertEqual(sum(1 for r in rows if r["target_lang"] == "中文"), 30)
-        self.assertEqual(sum(1 for r in rows if r["target_lang"] == "English"), 10)
+        self.assertEqual(sum(1 for r in rows if r["target_lang"] == "英语"), 10)
+        for r in rows:
+            self.assertIn(r["target_lang"], ("中文", "英语", "丹麦语"))
+            self.assertNotIn("翻译为English", r["prompt"])
 
         res = p19c.score_num_clock_probe(rows, [r["gold_translation"] for r in rows])
         self.assertEqual(res["hits"], 40)
@@ -283,9 +286,12 @@ class P19M2PipelineTests(unittest.TestCase):
         self.assertGreaterEqual(len(a1), 400)
         self.assertGreaterEqual(len(a2), 150)
         self.assertGreaterEqual(len(a3), 400)
+        self.assertTrue({x["target_lang"] for x in a1}.issubset({"中文", "英语"}))
+        self.assertTrue({x["target_lang"] for x in a2}.issubset({"中文", "英语"}))
 
         m23_src = (SCRIPT_DIR / "p19_m2_3_danish_survival_and_en_patch.py").read_text(encoding="utf-8")
         self.assertIn("clean_opus_", m23_src)  # only in assertion banning it
+        self.assertNotIn('load_dataset("google/fleurs"', m23_src)
         self.assertIn("flores200_dataset.tar.gz", m23_src)
 
         with tempfile.TemporaryDirectory() as td:

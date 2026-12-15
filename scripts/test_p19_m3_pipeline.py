@@ -154,6 +154,23 @@ class P19M3PipelineTests(unittest.TestCase):
         q8_bad = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.74, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.95)
         self.assertFalse(q8_bad["passed"])  # delta 0.05 > 0.04
 
+        # Verify _parse_gguf_eval_outputs id & length checks and q8loop cleanup
+        suites_mock = {"clean_pure": [{"prompt": "p0"}], "p19_floor_probe": [{"prompt": "p1"}]}
+        idx_map = [("clean_pure", 0, "clean_pure__0"), ("p19_floor_probe", 0, "p19_floor_probe__0")]
+        parsed = d12._parse_gguf_eval_outputs(
+            [{"id": "clean_pure__0", "pred": "ok0"}, {"id": "p19_floor_probe__0", "pred": "ok1"}],
+            idx_map,
+            suites_mock,
+        )
+        self.assertEqual(parsed, {"clean_pure": ["ok0"], "p19_floor_probe": ["ok1"]})
+        with self.assertRaises(AssertionError):
+            d12._parse_gguf_eval_outputs(
+                [{"id": "wrong_id", "pred": "ok0"}, {"id": "p19_floor_probe__0", "pred": "ok1"}],
+                idx_map,
+                suites_mock,
+            )
+        self.assertIn("shutil.rmtree(tmp_hf, ignore_errors=True)", src)
+
     def test_d3_d4_metricx_dual_prompt_and_tier_promotion(self) -> None:
         ref_p = d34.format_metricx_prompt("Hej verden", "你好世界", "你好，世界")
         self.assertEqual(ref_p, "source: Hej verden candidate: 你好世界 reference: 你好，世界")

@@ -456,6 +456,20 @@ def _stage_p8_q8_0(work_dir: Path, p8_dir: Path) -> Path:
     return staged_path
 
 
+def _parse_gguf_eval_outputs(
+    out_rows: Sequence[Mapping[str, Any]],
+    index_map: Sequence[Tuple[str, int, str]],
+    suites: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> Dict[str, List[str]]:
+    assert len(out_rows) == len(index_map), f"GGUF output row count mismatch: {len(out_rows)} != {len(index_map)}"
+    preds_by_suite: Dict[str, List[str]] = {s: [""] * len(items) for s, items in suites.items()}
+    for (s_name, idx, exp_id), row in zip(index_map, out_rows):
+        got_id = str(row.get("id") or "")
+        assert got_id == exp_id, f"GGUF output id mismatch: {got_id!r} != {exp_id!r}"
+        preds_by_suite[s_name][idx] = str(row.get("pred") or row.get("output") or "").strip()
+    return preds_by_suite
+
+
 def _eval_gguf_suites(
     *,
     gguf_path: Path,
@@ -465,11 +479,12 @@ def _eval_gguf_suites(
     prefix: str,
 ) -> Dict[str, List[str]]:
     in_rows: List[Dict[str, Any]] = []
-    index_map: List[Tuple[str, int]] = []
+    index_map: List[Tuple[str, int, str]] = []
     for s_name, s_items in suites.items():
         for idx, it in enumerate(s_items):
-            in_rows.append({"id": f"{s_name}__{idx}", "prompt": str(it["prompt"])})
-            index_map.append((s_name, idx))
+            eid = f"{s_name}__{idx}"
+            in_rows.append({"id": eid, "prompt": str(it["prompt"])})
+            index_map.append((s_name, idx, eid))
     in_p = work_dir / f"{prefix}_in.jsonl"
     out_p = work_dir / f"{prefix}_out.jsonl"
     m2.atomic_write_jsonl(in_p, in_rows, write_sha256=False)
@@ -488,11 +503,7 @@ def _eval_gguf_suites(
         check=True,
     )
     out_rows = m2.load_jsonl_safe(out_p)
-    assert len(out_rows) == len(index_map), f"GGUF output row count mismatch: {len(out_rows)} != {len(index_map)}"
-    preds_by_suite: Dict[str, List[str]] = {s: [""] * len(items) for s, items in suites.items()}
-    for (s_name, idx), row in zip(index_map, out_rows):
-        preds_by_suite[s_name][idx] = str(row.get("pred") or row.get("output") or "").strip()
-    return preds_by_suite
+    return _parse_gguf_eval_outputs(out_rows, index_map, suites)
 
 
 def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
@@ -770,28 +781,35 @@ def run_stage_d1_d2_v3(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             tmp_hf = work_dir / f"d2_q8loop_{cand_tag}_hf"
             tmp_f16 = work_dir / f"d2_q8loop_{cand_tag}_f16.gguf"
             tmp_q8 = work_dir / f"d2_q8loop_{cand_tag}_q8.gguf"
-            d34._merge_lora_cpu_fp32(
-                base_dir=base_dir,
-                ckpt_path=ckpt_dir / rp["ckpt_file"],
-                merged_hf_dir=tmp_hf,
-                alpha_eff=float(rp["alpha_eff"]),
-                winner_ckpt_sha256=str(rp["ckpt_sha256"]),
-                merge_dtype="float16",
-            )
-            d34._ensure_hy_mt3_eog_120020_in_hf_configs(tmp_hf)
-            if tmp_f16.is_file():
-                tmp_f16.unlink()
-            subprocess.run(
-                [sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(tmp_hf), "--outfile", str(tmp_f16), "--outtype", "f16"],
-                check=True,
-            )
-            if tmp_q8.is_file():
-                tmp_q8.unlink()
-            subprocess.run([str(bins_dir / "llama-quantize"), str(tmp_f16), str(tmp_q8), "Q8_0"], env=llama_env, check=True)
-            preds_q8 = _eval_gguf_suites(
-                gguf_path=tmp_q8, jni_bin=jni_bin, suites=q8_suites, work_dir=work_dir, prefix=f"d2_q8loop_{cand_tag}"
-            )
-            q8_payloads[cand_tag] = {"preds_by_suite": preds_q8}
+            try:
+                d34._merge_lora_cpu_fp32(
+                    base_dir=base_dir,
+                    ckpt_path=ckpt_dir / rp["ckpt_file"],
+                    merged_hf_dir=tmp_hf,
+                    alpha_eff=float(rp["alpha_eff"]),
+                    winner_ckpt_sha256=str(rp["ckpt_sha256"]),
+                    merge_dtype="float16",
+                )
+                d34._ensure_hy_mt3_eog_120020_in_hf_configs(tmp_hf)
+                if tmp_f16.is_file():
+                    tmp_f16.unlink()
+                subprocess.run(
+                    [sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(tmp_hf), "--outfile", str(tmp_f16), "--outtype", "f16"],
+                    check=True,
+                )
+                if tmp_q8.is_file():
+                    tmp_q8.unlink()
+                subprocess.run([str(bins_dir / "llama-quantize"), str(tmp_f16), str(tmp_q8), "Q8_0"], env=llama_env, check=True)
+                preds_q8 = _eval_gguf_suites(
+                    gguf_path=tmp_q8, jni_bin=jni_bin, suites=q8_suites, work_dir=work_dir, prefix=f"d2_q8loop_{cand_tag}"
+                )
+                q8_payloads[cand_tag] = {"preds_by_suite": preds_q8}
+            finally:
+                if tmp_hf.exists():
+                    shutil.rmtree(tmp_hf, ignore_errors=True)
+                for tmp_f in (tmp_f16, tmp_q8):
+                    if tmp_f.is_file():
+                        tmp_f.unlink()
 
         mx_q8_loop = c3._score_metricx_all({"clean_pure": clean_pure}, q8_payloads)
         for cand_tag in gate_res["top2_bf16_tags"]:

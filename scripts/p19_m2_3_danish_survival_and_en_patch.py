@@ -147,7 +147,7 @@ def build_a1_num_clock_sources(decontam: m2.DecontaminationIndex) -> List[Dict[s
         if nk in seen or decontam.has_text_leak(src):
             continue
         seen.add(nk)
-        tl = "English" if (i % 4 == 0) else "中文"
+        tl = "英语" if (i % 4 == 0) else "中文"
         out.append({"category": cat, "src": src, "target_lang": tl})
     return out
 
@@ -248,7 +248,7 @@ def build_a2_menu_retail_sources(decontam: m2.DecontaminationIndex) -> List[Dict
         if nk in seen or decontam.has_text_leak(src):
             continue
         seen.add(nk)
-        tl = "English" if (i % 4 == 0) else "中文"
+        tl = "英语" if (i % 4 == 0) else "中文"
         out.append({"src": src, "target_lang": tl})
     return out
 
@@ -605,21 +605,37 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
         tp = f"Translate the following Chinese sentence into natural, polite Danish. Output ONLY the Danish translation:\n\n{src}"
         gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, "src": src, "target_lang": "丹麦语"})
 
-    # Top up B (DA->EN) from FLEURS DA if human FLORES < 850
+    # Top up B (DA->EN) from decontaminated a100_p15_noisy_sources.jsonl if human FLORES < 850
     fleurs_topup_cands: List[str] = []
     if len(flores_pairs) < 850:
-        from datasets import load_dataset
-        ds = load_dataset("google/fleurs", "da_dk", split="train")
-        for row in ds:
-            s = str(row.get("transcription") or row.get("raw_transcription") or "").strip()
-            if s and not decontam.has_text_leak(s) and (m2.norm_key(s), "English") not in existing_nks:
-                fleurs_topup_cands.append(s)
+        p11_eval = m2.load_jsonl_safe(p15_dir / "a100_p15_eval_p11_coral.jsonl")
+        max_fl = max(
+            int(m.group(1))
+            for r in p11_eval
+            for m in [re.match(r"speech_(\d+)_", str(r.get("sample_id") or ""))]
+            if m and "fleurs" in str(r.get("source") or "").lower()
+        )
+        seen_topup: Set[str] = set()
+        for r in m2.load_jsonl_safe(p15_dir / "a100_p15_noisy_sources.jsonl"):
+            if r.get("kind") != "p11_asr_real":
+                continue
+            m_id = re.match(r"speech_(\d+)_", str(r.get("sample_id") or ""))
+            if not m_id or int(m_id.group(1)) > max_fl:
+                continue
+            s = str(r.get("clean_src") or "").strip()
+            if len(s) < 20 or len(s) > 220:
+                continue
+            nk_s = m2.norm_key(s)
+            if nk_s in seen_topup or decontam.has_text_leak(s) or (nk_s, "英语") in existing_nks:
+                continue
+            seen_topup.add(nk_s)
+            fleurs_topup_cands.append(s)
             if len(fleurs_topup_cands) >= (950 - len(flores_pairs)):
                 break
         for idx, s in enumerate(fleurs_topup_cands):
             ck = f"b_fleurs_{idx}_{m2.norm_key(s)[:32]}"
-            tp = mtf.build_hymt3_prompt(s, "English", [])
-            gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, "src": s, "target_lang": "English"})
+            tp = mtf.build_hymt3_prompt(s, "英语", [])
+            gemma_jobs.append({"cache_key": ck, "teacher_prompt": tp, "src": s, "target_lang": "英语"})
 
     c23_dir = p19_dir / "stage_c2_3"
     c23_dir.mkdir(parents=True, exist_ok=True)
@@ -683,7 +699,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
         tl = it["target_lang"]
         if tl == "中文" and a1_zh_cnt >= 380:
             continue
-        if tl == "English" and a1_en_cnt >= 120:
+        if tl == "英语" and a1_en_cnt >= 120:
             continue
         ck = f"a1_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
         tgt = (qwen_out if tl == "中文" else gemma_out).get(ck, "")
@@ -711,7 +727,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
                 tl = it["target_lang"]
                 if tl == "中文" and a2_zh_cnt >= 220:
                     continue
-                if tl == "English" and a2_en_cnt >= 80:
+                if tl == "英语" and a2_en_cnt >= 80:
                     continue
                 ck = f"a2_{tl}_{m2.norm_key(it['src'])[:40]}_{idx}"
                 tgt = (qwen_out if tl == "中文" else gemma_out).get(ck, "")
@@ -763,7 +779,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
         if len(added_b) >= 850:
             break
         rec = _finalize_rec(
-            module="D1_clean_flores_multidir", src=da_s, tgt=en_s, tl="English", gl=[],
+            module="D1_clean_flores_multidir", src=da_s, tgt=en_s, tl="英语", gl=[],
             source="p19_2_flores_human_da2en", gen_model="human_flores", channel="clean",
             ftrace="flores_human+p19_rule_pass+decontam",
         )
@@ -776,7 +792,7 @@ def patch_danish_survival_and_en(args: argparse.Namespace) -> Dict[str, Any]:
             ck = f"b_fleurs_{idx}_{m2.norm_key(s)[:32]}"
             tgt = gemma_out.get(ck, "")
             rec = _finalize_rec(
-                module="D1_clean_flores_multidir", src=s, tgt=tgt, tl="English", gl=[],
+                module="D1_clean_flores_multidir", src=s, tgt=tgt, tl="英语", gl=[],
                 source="p19_2_fleurs_gemma_da2en", gen_model=GEMMA_MODEL_ID, channel="clean",
                 ftrace="fleurs_gemma_topup+p19_rule_pass+decontam",
             )
