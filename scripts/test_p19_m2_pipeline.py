@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import re
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import p17_mt_eval_fixes as mtf  # noqa: E402
 import p18_common as p18c  # noqa: E402
 import p19_common as p19c  # noqa: E402
+import p19_m2_2_patch_mix as pm22  # noqa: E402
 import p19_m2_c2_distill_and_assemble as c2  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
 
@@ -165,6 +168,62 @@ class P19M2PipelineTests(unittest.TestCase):
         # 5. LlamaCppRepeatPenaltyProcessor instantiation
         proc = mtf.LlamaCppRepeatPenaltyProcessor(prompt_len=10, last_n=64, penalty=1.05)
         self.assertEqual(proc.last_n, 64)
+
+    def test_m2_2_deterministic_floor_v3_pairs(self) -> None:
+        fp_path = REPO_ROOT / "p19_eval_sets" / "p19_floor_probe.jsonl"
+        probe_rows = m2.load_jsonl_safe(fp_path) if fp_path.is_file() else []
+        dec = m2.DecontaminationIndex(jaccard_max=0.50, phash_max_dist=10)
+        for r in probe_rows:
+            dec.add_text(str(r.get("src") or ""))
+            if r.get("target"):
+                dec.add_text(str(r["target"]))
+
+        pairs = pm22.generate_deterministic_floor_v3_pairs(dec, probe_rows, limit=160)
+        self.assertGreaterEqual(len(pairs), 150)
+        cats = {p["category"] for p in pairs}
+        self.assertEqual(len(cats), 10)
+
+        probe_5grams = set()
+        for r in probe_rows:
+            g, _ = pm22._word_5grams_and_keys(str(r.get("src") or ""))
+            probe_5grams.update(g)
+
+        for p in pairs:
+            self.assertTrue(p18c.p19_rule_pass(m2.val_rules_basic, p["src"], p["target"], "中文"))
+            self.assertIsNotNone(re.search(p["exp_re"], p["target"], re.DOTALL))
+            self.assertIsNone(re.search(p["forb_re"], p["target"], re.DOTALL))
+            self.assertIsNone(dec.has_text_leak(p["src"]))
+            self.assertIsNone(dec.has_text_leak(p["target"]))
+            g, _ = pm22._word_5grams_and_keys(p["src"])
+            self.assertFalse(g & probe_5grams, f"5-gram overlap for {p['src']}")
+
+        lex_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
+        core_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_proper_nouns_core.db"
+        if lex_db.is_file() and core_db.is_file():
+            lex_conn = sqlite3.connect(f"file:{lex_db.resolve()}?mode=ro", uri=True)
+            try:
+                with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
+                    for p in pairs:
+                        lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(p["src"]))
+                        eff = p19c.select_glossary_and_exonyms(
+                            p["src"], [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup
+                        )
+                        self.assertEqual(eff, [], f"Unexpected glossary/exonym {eff} on {p['src']}")
+            finally:
+                lex_conn.close()
+
+    def test_c2_blocks_val_asr_zh_clean_src_in_decontam(self) -> None:
+        c2_src = (SCRIPT_DIR / "p19_m2_c2_distill_and_assemble.py").read_text(encoding="utf-8")
+        self.assertIn("for r in val_ocr_zh + val_ocr_en + val_asr_zh:", c2_src)
+        self.assertIn('if r.get("clean_src"):', c2_src)
+        self.assertIn('decontam.add_text(r["clean_src"])', c2_src)
+
+    def test_c3_supports_treatment_v3_mode(self) -> None:
+        c3_src = (SCRIPT_DIR / "p19_m2_c3_ablation_2x2.py").read_text(encoding="utf-8")
+        self.assertIn('"treatment_v3"', c3_src)
+        self.assertIn("p19_m2_2_ablation_v3_report", c3_src)
+        self.assertIn("treat_v3_s42", c3_src)
+        self.assertIn("train_mix_sha256", c3_src)
 
 
 if __name__ == "__main__":

@@ -473,9 +473,11 @@ def run_stage_c2(args: argparse.Namespace) -> Dict[str, Any]:
     val_clean50_da = fleurs_clean[40:90]  # 20 DA->ZH, 15 DA->EN, 15 ZH->DA
     train_fleurs_da = fleurs_clean[90:]
 
-    # Block all validation splits in decontam immediately
+    # Block all validation splits in decontam immediately (both noisy_src AND clean_src)
     for r in val_ocr_zh + val_ocr_en + val_asr_zh:
         decontam.add_text(r["noisy_src"])
+        if r.get("clean_src"):
+            decontam.add_text(r["clean_src"])
     for s in zh2da_eval_src_da + val_clean50_da:
         decontam.add_text(s)
 

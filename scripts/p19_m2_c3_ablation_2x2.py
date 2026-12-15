@@ -229,6 +229,7 @@ def _train_and_eval_one_run(
     base_model_dir: Path,
     eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
     out_path: Path,
+    train_mix_sha256: str = "",
 ) -> Dict[str, Any]:
     if m2.verify_sha256_sidecar(out_path, min_bytes=512):
         print(f"[C3 SKIP] Verified run output exists: {out_path.name}", flush=True)
@@ -333,6 +334,7 @@ def _train_and_eval_one_run(
     payload = {
         "tag": tag,
         "seed": seed,
+        "train_mix_sha256": train_mix_sha256,
         "n_train": len(encoded),
         "multiline_train": sum(1 for r in train_rows if r.get("is_multiline")),
         "train_sec": train_sec,
@@ -509,6 +511,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
         if not m2.verify_sha256_sidecar(p):
             raise RuntimeError(f"Missing or invalid SHA-256 sidecar for {p}")
 
+    train_mix_sha = m2.compute_sha256(train_mix_path)
     all_train = m2.load_jsonl_safe(train_mix_path)
     base_dir = work_dir / "hy_mt3_1p8b_base"
     if not base_dir.is_dir():
@@ -553,8 +556,12 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
     ab_dir = p19_dir / "ablation_2x2"
     ab_dir.mkdir(parents=True, exist_ok=True)
     mode = str(getattr(args, "mode", "full") or "full")
-    if mode == "treatment_v2":
-        t42_tag, t26_tag = "treat_v2_s42", "treat_v2_s2026"
+    if mode in ("treatment_v2", "treatment_v3"):
+        t42_tag, t26_tag = (
+            ("treat_v3_s42", "treat_v3_s2026")
+            if mode == "treatment_v3"
+            else ("treat_v2_s42", "treat_v2_s2026")
+        )
         runs = (
             (t42_tag, True, 42),
             (t26_tag, True, 2026),
@@ -571,11 +578,12 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                 base_model_dir=base_dir,
                 eval_suites=eval_suites,
                 out_path=ab_dir / f"preds_{tag}.json",
+                train_mix_sha256=train_mix_sha,
             )
         for c_tag in ("ctrl_s42", "ctrl_s2026"):
             c_path = ab_dir / f"preds_{c_tag}.json"
             if not m2.verify_sha256_sidecar(c_path, min_bytes=512):
-                raise RuntimeError(f"Missing verified Control predictions for treatment_v2 mode: {c_path}")
+                raise RuntimeError(f"Missing verified Control predictions for {mode} mode: {c_path}")
             run_payloads[c_tag] = json.loads(c_path.read_text(encoding="utf-8"))
     else:
         t42_tag, t26_tag = "treat_s42", "treat_s2026"
@@ -595,6 +603,7 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                 base_model_dir=base_dir,
                 eval_suites=eval_suites,
                 out_path=ab_dir / f"preds_{tag}.json",
+                train_mix_sha256=train_mix_sha,
             )
 
     mx_scores = _score_metricx_all(eval_suites, run_payloads)
@@ -660,26 +669,41 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
                 comp[label]["comet_delta_treat_minus_ctrl"] = p18c.paired_bootstrap_ci(cm_t, cm_c, higher_is_better=True)
         bootstrap_comparisons[s_name] = comp
 
-    decoding_note = (
-        "treat_v2 uses LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05); "
-        "reused ctrl_s42/ctrl_s2026 keep M2 repetition_penalty=1.05 decoding baseline."
-        if mode == "treatment_v2"
-        else "All 4 runs use LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05)."
-    )
+    if mode == "treatment_v3":
+        decoding_note = (
+            "treat_v3 uses p17_mt_eval_fixes.LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05) "
+            "+ 32-sample left-pad gate + 5-end BOS [120000, 120006, ..., 120007]; "
+            "reused ctrl_s42/ctrl_s2026 keep M2 repetition_penalty=1.05 baseline."
+        )
+        rep_stem = "p19_m2_2_ablation_v3_report"
+        md_title = "M2.2 Treatment-v3 快速复验报告"
+    elif mode == "treatment_v2":
+        decoding_note = (
+            "treat_v2 uses LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05); "
+            "reused ctrl_s42/ctrl_s2026 keep M2 repetition_penalty=1.05 decoding baseline."
+        )
+        rep_stem = "p19_m2_1_ablation_v2_report"
+        md_title = "M2.1 Treatment-v2 快速复验报告"
+    else:
+        decoding_note = "All 4 runs use LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05)."
+        rep_stem = "p19_m2_ablation_2x2_report"
+        md_title = "M2 2×2 双种子小消融报告"
+
     report = {
         "mode": mode,
+        "train_mix_sha256": train_mix_sha,
         "decoding_note": decoding_note,
         "p16_wild_real_150_accessed": False,
         "leftpad_gates_all_true": all(all(run_payloads[t]["leftpad_gates"].values()) for t in run_payloads),
         "summary_by_run_and_suite": summary_table,
         "paired_bootstrap_treat_vs_ctrl": bootstrap_comparisons,
     }
-    rep_stem = "p19_m2_1_ablation_v2_report" if mode == "treatment_v2" else "p19_m2_ablation_2x2_report"
     m2.atomic_write_json(ab_dir / f"{rep_stem}.json", report, write_sha256=True)
 
     md = [
-        f"# DKApp P19 {'M2.1 Treatment-v2 快速复验报告' if mode == 'treatment_v2' else 'M2 2×2 双种子小消融报告'} (`seed=42, 2026`)\n",
+        f"# DKApp P19 {md_title} (`seed=42, 2026`)\n",
         f"- **`p16_wild_real_150_accessed`**: `false`（100% 封存未读/未评）",
+        f"- **`train_mix_sha256`**: `{train_mix_sha}`",
         f"- **解码口径说明**：`{decoding_note}`",
         f"- **32 样本左填充一致性门控全部通过**: `{report['leftpad_gates_all_true']}`\n",
         "## 各套件 Pooled 对比（Treatment [multiline + sample_weight=1.75] vs Control [single-line, w=1.0]）",
@@ -717,7 +741,7 @@ def main(argv=None) -> int:
     ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
     ap.add_argument("--p82-dir", default="/content/drive/MyDrive/dkapp_p8_2_surgical")
     ap.add_argument("--work-dir", default="/content/p19_work")
-    ap.add_argument("--mode", choices=("full", "treatment_v2"), default="full")
+    ap.add_argument("--mode", choices=("full", "treatment_v2", "treatment_v3"), default="full")
     args = ap.parse_args(argv)
     run_stage_c3(args)
     return 0
