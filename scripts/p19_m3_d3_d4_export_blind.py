@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """
-DKApp P19 Milestone 3.1 — Stage D3 (WiSE-FT FP32 LoRA Merge + F16 GGUF + Stratified imatrix + 4-Tier Quantize)
-                      & Stage D4 (Single-Unseal Blind Evaluation across 8 Models + Hybrid COMET + Dual MetricX-24):
-  - Reads `--d2-selection` (default `m3_d2_v2/m3_d2_v2_checkpoint_selection.json`), verifies `pre_gate_passed`,
-    `train_mix_sha256`, `winner_ckpt_sha256`, and merges with `alpha_eff = float(sel["winner_alpha_eff"])`.
-  - D3: Verifies `third_party/llama.cpp` HEAD == `7258196bf3df9cd7d78e8a00111f5412cf8c55da`,
-    merges winner LoRA in CPU FP32 (`W + (alpha_eff/r)*(B@A)`), asserts `torch.isfinite`, exports BF16 HF,
-    converts to F16 GGUF (BOS=120000, EOG=120020), builds 4-bucket stratified `p19_imatrix_calib.txt`
-    with `<｜hy_place▁holder▁no▁2｜>` EOG & `exports/p19_imatrix_calib_manifest.json`, runs SM80 `llama-imatrix`
-    with `LD_LIBRARY_PATH`, quantizes `Q8_0`, `Q4_K_M`, `IQ4_XS`, `IQ4_NL`, verifies EOG=120020,
-    and copies to `exports/Hy-MT3-1.8B-DKApp-P19-{tier}.gguf` + `exports/p19_imatrix.dat` (+ .sha256).
-  - D4: Stages & verifies P8 baselines (`Hy-MT3-1.8B-DKApp-{tier}.gguf` via `P8_ONLINE_BASELINE_MANIFEST`),
-    evaluates 8 models across 10 non-empty suites, scores with dual-calibrated MetricX-24 XXL,
-    ref-only Hybrid COMET, `dkapp_p8_2_g4_surgical.py` `holdout_160` (`NOLEAK_BLIND` + `zero_chatter`),
-    and runs full Paired Bootstrap + 4-tier quant-loss promotion (`Q8_0`, `Q4_K_M`, `IQ4_XS`, `IQ4_NL`).
+DKApp P19.2 Milestone 3.2 — Stage D3 (FP16 Direct Merge + Shuffled 5-Bucket imatrix + 4-Tier Quantize)
+                        & Stage D4 (Single-Unseal Blind Evaluation across 8 Models, 11 Suites, Hybrid COMET):
+  - Default `--d2-selection`: `m3_d2_v3/m3_d2_v3_checkpoint_selection.json`, exports -> `exports_v3/`,
+    reports -> `m3_final_v3/`.
+  - Fix #3 (CD-4): 5-bucket stratified imatrix (`ml_ocr` 32%, `glossary_floor` 20%, `clean_da2zh` 16%,
+    `clean_da2en` 16%, `asr_zh2da_survival` 16%), deterministically shuffled, `--chunks 160`, asserting all
+    5 buckets >= 5% in first 80 chunks (`first_80_chunks_all_5_buckets_present`).
+  - Fix #4 (IC-2): `_merge_lora_cpu_fp32` verifies `torch.isfinite` + `max_abs < 60000.0` and saves directly
+    as `torch.float16` (`merge_dtype=float16`).
+  - Fix #6 (CD-1/2/5/6/7): 11 suites (+ `p19_num_clock_probe`), `len(out_rows) == len(index_map)` & `id`
+    match assert, `q8_vs_bf16_noleak_chrf_ok` `None` for non-`Q8_0`, `zh2da_quant_loss_ok`,
+    `num_clock_probe_ok >= 0.90`, `paired_bootstrap_comet_p19_vs_p8`, dual holdout chrF++ columns,
+    and full programmatic Markdown tables.
 """
 
 from __future__ import annotations
@@ -56,6 +55,12 @@ QUANT_LOSS_LIMITS: Dict[str, Tuple[float, float]] = {
     "IQ4_NL": (0.25, 0.40),
     "IQ4_XS": (0.35, 0.50),
 }
+ZH2DA_QUANT_LOSS_LIMITS: Dict[str, float] = {
+    "Q8_0": 0.25,
+    "Q4_K_M": 0.60,
+    "IQ4_NL": 0.75,
+    "IQ4_XS": 0.90,
+}
 
 
 def format_metricx_prompt(
@@ -80,7 +85,6 @@ def _has_comet_conflict(
 ) -> bool:
     if p19_comet is None or p8_comet is None:
         return False
-    # Conflict if MetricX says P19 is better (delta < -0.02) while COMET drops noticeably (< -0.005)
     return (mx_delta_mean < -0.02) and ((p19_comet - p8_comet) < -0.005)
 
 
@@ -123,6 +127,9 @@ def evaluate_tier_promotion(
     fl_acc = float(p19_tier_summary["p19_floor_probe"]["floor_acc"])
     fl_ok = fl_acc >= 0.85
 
+    nc_acc = float(p19_tier_summary["p19_num_clock_probe"]["num_clock_acc"])
+    nc_ok = nc_acc >= 0.90
+
     ho_ci_lo = float(holdout_res["noleak_chrf_ci_vs_p8"]["ci95_lo"])
     ho_zc = float(holdout_res["zero_chatter_rate"])
     ho_ok = (ho_ci_lo >= -0.50) and (ho_zc >= 0.99)
@@ -136,13 +143,16 @@ def evaluate_tier_promotion(
     lim_cp, lim_real = QUANT_LOSS_LIMITS[tier]
     ql_cp = round(float(p19_tier_summary["clean_pure"]["metricx_mean"]) - float(p19_bf16_summary["clean_pure"]["metricx_mean"]), 4)
     ql_real = round(float(p19_tier_summary["p16_wild_real_150"]["metricx_mean"]) - float(p19_bf16_summary["p16_wild_real_150"]["metricx_mean"]), 4)
-    quant_ok = (ql_cp <= lim_cp) and (ql_real <= lim_real)
-    q8_chrf_ok = True
+    ql_zh2da = round(float(p19_tier_summary["p19_eval_zh2da_flores"]["metricx_mean"]) - float(p19_bf16_summary["p19_eval_zh2da_flores"]["metricx_mean"]), 4)
+    zh2da_ql_ok = ql_zh2da <= ZH2DA_QUANT_LOSS_LIMITS[tier]
+    quant_ok = (ql_cp <= lim_cp) and (ql_real <= lim_real) and zh2da_ql_ok
+
+    q8_chrf_ok: Optional[bool] = None
     if tier == "Q8_0":
         q8_chrf_ok = bool(holdout_res.get("q8_vs_bf16_noleak_chrf_ok", True))
         quant_ok = quant_ok and q8_chrf_ok
 
-    passed = bool(cp_ok and p11_ok and real_ok and otsl_ok and gl_ok and fl_ok and ho_ok and zh2da_ok and quant_ok)
+    passed = bool(cp_ok and p11_ok and real_ok and otsl_ok and gl_ok and fl_ok and nc_ok and ho_ok and zh2da_ok and quant_ok)
     out: Dict[str, Any] = {
         "tier": tier,
         "passed": passed,
@@ -153,14 +163,18 @@ def evaluate_tier_promotion(
             "otsl_clean_rule_ok": otsl_ok,
             "glossary_100_ok": gl_ok,
             "floor_probe_ok": fl_ok,
+            "num_clock_probe_ok": nc_ok,
             "holdout_160_ok": ho_ok,
             "zh2da_ok": zh2da_ok,
+            "zh2da_quant_loss_ok": zh2da_ql_ok,
             "quant_loss_ok": quant_ok,
             "q8_vs_bf16_noleak_chrf_ok": q8_chrf_ok,
         },
         "quant_loss_clean_pure_mx": ql_cp,
         "quant_loss_wild_real_150_mx": ql_real,
+        "quant_loss_zh2da_mx": ql_zh2da,
         "floor_acc": fl_acc,
+        "num_clock_acc": nc_acc,
         "glossary_strict": gl_strict,
         "glossary_lenient": gl_lenient,
         "noleak_chrf_ci95_lo": ho_ci_lo,
@@ -189,14 +203,13 @@ def score_holdout_160_suite(
     label: str = "tier",
     chrf_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Score holdout_160: glossary track (n=40), NOLEAK_BLIND chrF++ (n=124), zero_chatter, and vs BF16."""
+    """Score holdout_160: glossary track, NOLEAK_BLIND chrF++ (dual sacrebleu + p82_mod), zero_chatter."""
     gl_items = [it for it in holdout_items if str(it.get("track") or "") == "glossary"]
     gl_hyps = [h for it, h in zip(holdout_items, tier_hyps) if str(it.get("track") or "") == "glossary"]
     gl_res = mtf.score_glossary_track(gl_items, gl_hyps, gate_threshold=0.95)
 
     p82_res = p82_mod.score_p8_holdout_160(holdout_items, tier_hyps, label, p8_seen_keys=seen_keys)
 
-    # Identify NOLEAK_BLIND items (matching p18_surgical_eval.py:3120-3123)
     seen_set = set(seen_keys.keys()) if isinstance(seen_keys, Mapping) else set(seen_keys)
     nl_tier: List[str] = []
     nl_bf16: List[str] = []
@@ -219,9 +232,11 @@ def score_holdout_160_suite(
         import sacrebleu
         t_chrf = float(sacrebleu.corpus_chrf(nl_tier, [nl_refs], word_order=2).score)
         b_chrf = float(sacrebleu.corpus_chrf(nl_bf16, [nl_refs], word_order=2).score)
+        p8_chrf = float(sacrebleu.corpus_chrf(nl_p8, [nl_refs], word_order=2).score)
     else:
         t_chrf = float(chrf_fn(nl_tier, nl_refs))
         b_chrf = float(chrf_fn(nl_bf16, nl_refs))
+        p8_chrf = float(chrf_fn(nl_p8, nl_refs))
     delta_bf16 = round(t_chrf - b_chrf, 4)
 
     if "ALL_160" in p82_res and "zero_chatter_pct" in p82_res["ALL_160"]:
@@ -229,11 +244,17 @@ def score_holdout_160_suite(
     else:
         zc_rate = float(p82_res.get("zero_chatter_rate", 1.0))
 
+    p82_noleak_chrf = p82_res.get("NOLEAK_BLIND", {}).get("chrf")
+
     return {
         "glossary_n": len(gl_items),
         "glossary_strict_acc": gl_res["strict_rate"],
         "glossary_lenient_acc": gl_res["lenient_rate"],
         "noleak_blind_n": len(nl_refs),
+        "sacrebleu_noleak_chrf": round(t_chrf, 4),
+        "sacrebleu_p8_noleak_chrf": round(p8_chrf, 4),
+        "sacrebleu_bf16_noleak_chrf": round(b_chrf, 4),
+        "p82_mod_noleak_chrf": p82_noleak_chrf,
         "noleak_chrf": round(t_chrf, 4),
         "bf16_noleak_chrf": round(b_chrf, 4),
         "delta_vs_bf16_noleak_chrf": delta_bf16,
@@ -325,16 +346,18 @@ def _merge_lora_cpu_fp32(
     merged_hf_dir: Path,
     alpha_eff: float,
     winner_ckpt_sha256: Optional[str] = None,
+    merge_dtype: str = "float16",
 ) -> Path:
+    """Fix #4 (IC-2): merge LoRA in CPU FP32, assert finite & < 60000, save directly as float16."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     ckpt_sha = winner_ckpt_sha256 or m2.compute_sha256(ckpt_path)
     marker = merged_hf_dir / ".merge_done"
-    expected_marker = f"winner_ckpt_sha256={ckpt_sha}\nalpha_eff={float(alpha_eff)}\n"
+    expected_marker = f"winner_ckpt_sha256={ckpt_sha}\nalpha_eff={float(alpha_eff)}\nmerge_dtype={merge_dtype}\n"
     if marker.is_file() and (merged_hf_dir / "config.json").is_file():
         if marker.read_text(encoding="utf-8").startswith(expected_marker):
-            print(f"[D3 SKIP] Merged BF16 HF dir matches ckpt+alpha_eff={alpha_eff}: {merged_hf_dir}", flush=True)
+            print(f"[D3 SKIP] Merged {merge_dtype} HF dir matches ckpt+alpha_eff={alpha_eff}: {merged_hf_dir}", flush=True)
             return merged_hf_dir
 
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
@@ -366,8 +389,11 @@ def _merge_lora_cpu_fp32(
     for p_name, p in model.named_parameters():
         if not torch.isfinite(p).all():
             raise RuntimeError(f"Non-finite parameter after FP32 merge: {p_name}")
+        if float(p.abs().max().item()) >= 60000.0:
+            raise RuntimeError(f"Parameter overflow (>= 60000.0) for FP16 in {p_name}")
 
-    model = model.to(dtype=torch.bfloat16)
+    out_dtype = torch.float16 if merge_dtype == "float16" else torch.bfloat16
+    model = model.to(dtype=out_dtype)
     if merged_hf_dir.exists():
         shutil.rmtree(merged_hf_dir)
     merged_hf_dir.mkdir(parents=True, exist_ok=True)
@@ -389,12 +415,14 @@ def _build_stratified_imatrix_calib(
     manifest_path: Path,
     target_bytes: int = 180_000,
 ) -> Path:
+    """Fix #3 (CD-4): 5-bucket stratified imatrix, shuffled so first 80 chunks cover all 5 buckets."""
     rng = random.Random(20261230)
     buckets: Dict[str, List[Tuple[str, str, str]]] = {
         "ml_ocr": [],
         "glossary_floor": [],
-        "clean_single": [],
-        "asr_zh2da": [],
+        "clean_da2zh": [],
+        "clean_da2en": [],
+        "asr_zh2da_survival": [],
     }
     for r in train_rows:
         src = str(r.get("src") or "")
@@ -403,33 +431,42 @@ def _build_stratified_imatrix_calib(
             continue
         txt = f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{r['prompt']}<｜hy_Assistant｜>{tgt}{HY_EOG_TOKEN}\n"
         mod = str(r.get("module") or "")
+        tl = str(r.get("target_lang") or "中文")
         if r.get("is_multiline") or mod == "C_real_ocr_onpolicy":
             buckets["ml_ocr"].append((txt, src, tgt))
         elif mod == "B_glossary_aligned" or "euro_floor" in str(r.get("seed_cell") or ""):
             buckets["glossary_floor"].append((txt, src, tgt))
-        elif mod == "D2_real_asr_onpolicy" or r.get("target_lang") == "丹麦语":
-            buckets["asr_zh2da"].append((txt, src, tgt))
+        elif mod == "D2_real_asr_onpolicy" or tl == "丹麦语" or "survival" in str(r.get("source") or ""):
+            buckets["asr_zh2da_survival"].append((txt, src, tgt))
+        elif tl in ("English", "英语"):
+            buckets["clean_da2en"].append((txt, src, tgt))
         else:
-            buckets["clean_single"].append((txt, src, tgt))
+            buckets["clean_da2zh"].append((txt, src, tgt))
 
     for v in buckets.values():
         rng.shuffle(v)
 
-    lines: List[str] = []
+    selected_entries: List[Tuple[str, str, int]] = []
     bucket_bytes: Dict[str, int] = {k: 0 for k in buckets}
     cur_bytes = 0
     leaks = 0
-    quotas = [("ml_ocr", 0.36), ("glossary_floor", 0.24), ("clean_single", 0.24), ("asr_zh2da", 0.16)]
+    quotas = [
+        ("ml_ocr", 0.32),
+        ("glossary_floor", 0.20),
+        ("clean_da2zh", 0.16),
+        ("clean_da2en", 0.16),
+        ("asr_zh2da_survival", 0.16),
+    ]
     for b_name, frac in quotas:
         lim = int(target_bytes * frac)
         for txt, src, tgt in buckets[b_name]:
-            if bucket_bytes[b_name] >= lim or cur_bytes >= 200_000:
+            if bucket_bytes[b_name] >= lim or cur_bytes >= 210_000:
                 break
             if decontam.has_text_leak(src) or decontam.has_text_leak(tgt):
                 leaks += 1
                 continue
-            lines.append(txt)
             sz = len(txt.encode("utf-8"))
+            selected_entries.append((b_name, txt, sz))
             bucket_bytes[b_name] += sz
             cur_bytes += sz
 
@@ -437,15 +474,33 @@ def _build_stratified_imatrix_calib(
     ml_share = bucket_bytes["ml_ocr"] / float(max(1, cur_bytes))
     assert ml_share >= 0.30, f"ml_ocr share {ml_share:.4f} < 0.30!"
 
+    # Shuffle selected calibration lines so first 80 chunks see all 5 buckets
+    rng.shuffle(selected_entries)
+    lines = [e[1] for e in selected_entries]
+
+    half_n = max(1, len(selected_entries) // 2)
+    first_half_bytes: Dict[str, int] = {k: 0 for k in buckets}
+    first_half_tot = 0
+    for b_name, _, sz in selected_entries[:half_n]:
+        first_half_bytes[b_name] += sz
+        first_half_tot += sz
+    first_80_shares = {k: round(v / float(max(1, first_half_tot)), 4) for k, v in first_half_bytes.items()}
+    all_5_present = all(v >= 0.05 for v in first_80_shares.values())
+    assert all_5_present, f"First 80 chunks missing >=5% bucket coverage: {first_80_shares}"
+
     calib_sha = m2.atomic_write_bytes(out_path, "".join(lines).encode("utf-8"), write_sha256=True)
     manifest = {
         "calib_sha256": calib_sha,
         "total_bytes": cur_bytes,
         "total_lines": len(lines),
         "eog_token": HY_EOG_TOKEN,
+        "shuffled": True,
+        "llama_imatrix_chunks": 160,
         "leaks": leaks,
         "bucket_bytes": bucket_bytes,
         "bucket_shares": {k: round(v / float(max(1, cur_bytes)), 4) for k, v in bucket_bytes.items()},
+        "first_80_chunks_bucket_shares": first_80_shares,
+        "first_80_chunks_all_5_buckets_present": all_5_present,
     }
     m2.atomic_write_json(manifest_path, manifest, write_sha256=True)
     return out_path
@@ -461,6 +516,7 @@ def run_stage_d3(
     alpha_eff: float,
     train_rows: Sequence[Mapping[str, Any]],
     decontam: m2.DecontaminationIndex,
+    exports_subdir: str = "exports_v3",
 ) -> Dict[str, Path]:
     llama_dir = repo_root / "third_party" / "llama.cpp"
     head = subprocess.check_output(["git", "-C", str(llama_dir), "rev-parse", "HEAD"], text=True).strip()
@@ -474,13 +530,14 @@ def run_stage_d3(
     merged_hf = _merge_lora_cpu_fp32(
         base_dir=base_dir,
         ckpt_path=winner_ckpt,
-        merged_hf_dir=work_dir / "p19_merged_hf",
+        merged_hf_dir=work_dir / "p19_merged_hf_v3",
         alpha_eff=alpha_eff,
         winner_ckpt_sha256=winner_ckpt_sha256,
+        merge_dtype="float16",
     )
     _ensure_hy_mt3_eog_120020_in_hf_configs(merged_hf)
 
-    f16_gguf = work_dir / "p19_merged_f16.gguf"
+    f16_gguf = work_dir / "p19_merged_f16_v3.gguf"
     if f16_gguf.is_file():
         try:
             _verify_gguf_bos_eog(f16_gguf, llama_dir)
@@ -494,12 +551,12 @@ def run_stage_d3(
         )
     _verify_gguf_bos_eog(f16_gguf, llama_dir)
 
-    exports_dir = p19_dir / "exports"
+    exports_dir = p19_dir / exports_subdir
     exports_dir.mkdir(parents=True, exist_ok=True)
     calib_txt = _build_stratified_imatrix_calib(
         train_rows=train_rows,
         decontam=decontam,
-        out_path=work_dir / "p19_imatrix_calib.txt",
+        out_path=work_dir / "p19_imatrix_calib_v3.txt",
         manifest_path=exports_dir / "p19_imatrix_calib_manifest.json",
     )
 
@@ -507,7 +564,7 @@ def run_stage_d3(
     llama_env = {**os.environ, "LD_LIBRARY_PATH": f"{bins_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"}
     imatrix_bin = bins_dir / "llama-imatrix"
     quantize_bin = bins_dir / "llama-quantize"
-    imatrix_dat = work_dir / "p19_imatrix.dat"
+    imatrix_dat = work_dir / "p19_imatrix_v3.dat"
     if not imatrix_dat.is_file():
         subprocess.run(
             [
@@ -517,7 +574,7 @@ def run_stage_d3(
                 "--parse-special",
                 "--process-output",
                 "-c", "512",
-                "--chunks", "80",
+                "--chunks", "160",
                 "-ngl", "99",
                 "-o", str(imatrix_dat),
             ],
@@ -537,7 +594,7 @@ def run_stage_d3(
             _verify_gguf_bos_eog(dst, llama_dir)
             exported[tier] = dst
             continue
-        local_q = work_dir / f"p19_{tier}.gguf"
+        local_q = work_dir / f"p19_v3_{tier}.gguf"
         if not local_q.is_file():
             cmd = [str(quantize_bin)]
             if tier != "Q8_0":
@@ -563,11 +620,12 @@ def _run_gguf_batch_eval(
     tag: str,
 ) -> Dict[str, List[str]]:
     in_rows: List[Dict[str, Any]] = []
-    index_map: List[Tuple[str, int]] = []
+    index_map: List[Tuple[str, int, str]] = []
     for s_name, s_items in eval_suites.items():
         for idx, it in enumerate(s_items):
-            in_rows.append({"id": f"{s_name}__{idx}", "prompt": str(it["prompt"])})
-            index_map.append((s_name, idx))
+            eid = f"{s_name}__{idx}"
+            in_rows.append({"id": eid, "prompt": str(it["prompt"])})
+            index_map.append((s_name, idx, eid))
     in_p = work_dir / f"d4_in_{tag}.jsonl"
     out_p = work_dir / f"d4_out_{tag}.jsonl"
     m2.atomic_write_jsonl(in_p, in_rows, write_sha256=False)
@@ -585,9 +643,12 @@ def _run_gguf_batch_eval(
         ],
         check=True,
     )
-    preds_by_suite: Dict[str, List[str]] = {s: [""] * len(items) for s, items in eval_suites.items()}
     out_rows = m2.load_jsonl_safe(out_p)
-    for (s_name, idx), row in zip(index_map, out_rows):
+    assert len(out_rows) == len(index_map), f"GGUF output len mismatch: {len(out_rows)} != {len(index_map)}"
+    preds_by_suite: Dict[str, List[str]] = {s: [""] * len(items) for s, items in eval_suites.items()}
+    for (s_name, idx, exp_id), row in zip(index_map, out_rows):
+        if "id" in row:
+            assert str(row["id"]) == exp_id, f"GGUF output id mismatch: {row['id']!r} != {exp_id!r}"
         preds_by_suite[s_name][idx] = str(row.get("pred") or row.get("output") or "").strip()
     return preds_by_suite
 
@@ -773,7 +834,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         ocr_aux_db=ocr_aux_db,
     )
 
-    sel_path = Path(args.d2_selection) if args.d2_selection else (p19_dir / "m3_d2_v2" / "m3_d2_v2_checkpoint_selection.json")
+    sel_path = Path(args.d2_selection) if args.d2_selection else (p19_dir / "m3_d2_v3" / "m3_d2_v3_checkpoint_selection.json")
     if not m2.verify_sha256_sidecar(sel_path):
         raise RuntimeError(f"Missing or invalid SHA-256 sidecar for {sel_path}")
     sel = json.loads(sel_path.read_text(encoding="utf-8"))
@@ -796,7 +857,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
     seen_keys = json.loads((p82_dir / "p8_2_baseline_seen_keys.json").read_text(encoding="utf-8"))
     p8_ggufs = _stage_and_verify_p8_baselines(work_dir, p8_dir)
 
-    # Load all 10 suites (single unseal of p16_wild_real_150)
+    # Load all 11 suites (single unseal of p16_wild_real_150)
     lex_conn = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
     try:
         with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
@@ -813,7 +874,6 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
                 src_raw = str(it.get("noisy_src") or it.get("clean_src") or "")
                 tl = str(it.get("target_lang") or "中文")
                 it["input_src"] = src_raw
-                # Raw column: glossary=[] (1:1 with p8_q8_jni)
                 it["prompt"] = mtf.build_hymt3_prompt(src_raw, tl, [])
                 it_c = dict(it)
                 src_cln = p16c.clean_vlm_ocr_text(src_raw)
@@ -862,6 +922,9 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
     floor_20 = m2.load_jsonl_safe(repo_root / "p19_eval_sets" / "p19_floor_probe.jsonl")
     for it in floor_20:
         it["input_src"] = str(it.get("src") or "")
+    nc_40 = m2.load_jsonl_safe(repo_root / "p19_eval_sets" / "p19_num_clock_probe.jsonl")
+    for it in nc_40:
+        it["input_src"] = str(it.get("src") or "")
     zh2da_40 = m2.load_jsonl_safe(p19_dir / "p19_eval_zh2da_flores.jsonl")
     for it in zh2da_40:
         it["input_src"] = str(it.get("src") or it.get("clean_src") or "")
@@ -876,6 +939,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         "holdout_160": holdout_160,
         "p19_glossary_eval_100": gl_100,
         "p19_floor_probe": floor_20,
+        "p19_num_clock_probe": nc_40,
         "p19_eval_zh2da_flores": zh2da_40,
     }
     for s_name, s_items in eval_suites.items():
@@ -906,19 +970,24 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         alpha_eff=alpha_eff,
         train_rows=all_train,
         decontam=decontam,
+        exports_subdir=str(args.exports_subdir),
     )
 
-    d4_dir = p19_dir / "m3_final"
+    d4_dir = p19_dir / str(args.report_subdir)
     d4_dir.mkdir(parents=True, exist_ok=True)
     run_payloads: Dict[str, Dict[str, Any]] = {}
 
-    # 1. p19_bf16 (reuse D2 winner preds for overlapping suites; run remaining with alpha_eff)
     bf16_path = d4_dir / "preds_p19_bf16.json"
     if m2.verify_sha256_sidecar(bf16_path, min_bytes=512):
         cached_bf16 = json.loads(bf16_path.read_text(encoding="utf-8"))
-        if str(cached_bf16.get("winner_ckpt_sha256") or "") == winner_ckpt_sha and float(cached_bf16.get("alpha_eff", -1.0)) == alpha_eff:
+        if (
+            str(cached_bf16.get("winner_ckpt_sha256") or "") == winner_ckpt_sha
+            and float(cached_bf16.get("alpha_eff", -1.0)) == alpha_eff
+            and set(eval_suites.keys()).issubset(set(cached_bf16.get("preds_by_suite", {}).keys()))
+        ):
             run_payloads["p19_bf16"] = cached_bf16
 
+    bf16_fb_mode = "cached_d2"
     if "p19_bf16" not in run_payloads:
         d2_preds_p = Path(sel["winner_preds_path"])
         d2_cached = json.loads(d2_preds_p.read_text(encoding="utf-8")) if d2_preds_p.is_file() else {}
@@ -944,6 +1013,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             d12._load_lora_state_dict(model, ckpt["lora_state_dict"])
             model.eval()
             known_drift = False
+            all_lp_ok = True
             for s_name, s_items in remaining_suites.items():
                 prompts = [str(it["prompt"]) for it in s_items]
                 preds, lp_ok = c3._generate_bf16_with_leftpad_gate(
@@ -952,7 +1022,9 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 if not lp_ok:
                     known_drift = True
+                    all_lp_ok = False
                 preds_bf16[s_name] = preds
+            bf16_fb_mode = "leftpad_batched" if all_lp_ok else "bs1_or_exact_len"
             del model
             gc.collect()
             torch.cuda.empty_cache()
@@ -960,11 +1032,11 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             "tag": "p19_bf16",
             "winner_ckpt_sha256": winner_ckpt_sha,
             "alpha_eff": alpha_eff,
+            "inference_fallback_mode": bf16_fb_mode,
             "preds_by_suite": preds_bf16,
         }
         m2.atomic_write_json(bf16_path, run_payloads["p19_bf16"], write_sha256=True)
 
-    # 2. 7 GGUFs via p18_jni_batch_eval
     jni_bin = work_dir / "p18_jni_batch_eval_build" / "p18_jni_batch_eval"
     gguf_models: List[Tuple[str, Path]] = [(f"p19_{t}", exported_ggufs[t]) for t in QUANT_TIERS]
     gguf_models.extend((f"p8_{t}", p8_ggufs[t]) for t in ("Q8_0", "Q4_K_M", "IQ4_XS"))
@@ -974,7 +1046,10 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         m_sha = m2.compute_sha256(m_gguf)
         if m2.verify_sha256_sidecar(out_p, min_bytes=512):
             cached = json.loads(out_p.read_text(encoding="utf-8"))
-            if str(cached.get("gguf_sha256") or "") == m_sha:
+            if (
+                str(cached.get("gguf_sha256") or "") == m_sha
+                and set(eval_suites.keys()).issubset(set(cached.get("preds_by_suite", {}).keys()))
+            ):
                 run_payloads[m_tag] = cached
                 continue
         preds_map = _run_gguf_batch_eval(
@@ -1023,10 +1098,14 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             if s_name == "p19_floor_probe":
                 fl_res = p19c.score_floor_probe(s_items, hyps)
                 entry["floor_acc"] = fl_res["accuracy"]
+            if s_name == "p19_num_clock_probe":
+                nc_res = p19c.score_num_clock_probe(s_items, hyps)
+                entry["num_clock_acc"] = nc_res["accuracy"]
+                entry["num_clock_by_cat"] = nc_res["by_category"]
             summary_by_model[tag][s_name] = entry
 
-    # Paired bootstrap comparisons (B=1000, seed=20261218); IQ4_NL compared vs p8_IQ4_XS
     bootstrap_vs_p8: Dict[str, Dict[str, Any]] = {}
+    bootstrap_comet_vs_p8: Dict[str, Dict[str, Any]] = {}
     holdout_by_tier: Dict[str, Dict[str, Any]] = {}
     bf16_ho_hyps = run_payloads["p19_bf16"]["preds_by_suite"]["holdout_160"]
     for tier in QUANT_TIERS:
@@ -1041,6 +1120,14 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
             )
             for s_name in eval_suites
         }
+        bootstrap_comet_vs_p8[tier] = {}
+        for s_name in eval_suites:
+            c19 = comet_info.get(f"p19_{tier}", {}).get(s_name, {}).get("scores", [])
+            cp8 = comet_info.get(f"p8_{p8_tier}", {}).get(s_name, {}).get("scores", [])
+            if c19 and cp8 and len(c19) == len(cp8):
+                bootstrap_comet_vs_p8[tier][s_name] = p18c.paired_bootstrap_ci(
+                    c19, cp8, n_resamples=1000, seed=20261218, higher_is_better=True
+                )
         holdout_by_tier[tier] = score_holdout_160_suite(
             holdout_items=holdout_160,
             tier_hyps=run_payloads[f"p19_{tier}"]["preds_by_suite"]["holdout_160"],
@@ -1089,12 +1176,15 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
         "winner_tag": sel.get("winner_tag"),
         "winner_ckpt_sha256": winner_ckpt_sha,
         "winner_alpha_eff": alpha_eff,
+        "p16_wild_real_150_role": "post_unseal_confirmation",
+        "inference_fallback_mode": run_payloads["p19_bf16"].get("inference_fallback_mode", bf16_fb_mode),
         "promote_main": promote_main,
         "tier_promotions": tier_promotions,
         "holdout_by_tier": holdout_by_tier,
         "iq4_nl_vs_iq4_xs": iq4_compare,
         "summary_by_model_and_suite": summary_by_model,
         "paired_bootstrap_p19_vs_p8": bootstrap_vs_p8,
+        "paired_bootstrap_comet_p19_vs_p8": bootstrap_comet_vs_p8,
     }
     m2.atomic_write_json(d4_dir / "m3_final_eval_report.json", report, write_sha256=True)
     m2.atomic_write_json(
@@ -1104,20 +1194,28 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     md = [
-        "# DKApp P19 M3.1 终局盲测与四档量化验收报告\n",
+        "# DKApp P19.2 终局盲测与四档量化验收报告\n",
         f"- **Winner**: `{sel.get('winner_tag')}` (`alpha_eff={alpha_eff}`) | **`PROMOTE_MAIN` (`Q8_0 && Q4_K_M`)**: `{promote_main}`",
+        f"- **`p16_wild_real_150_role`**: `post_unseal_confirmation` | **`inference_fallback_mode`**: `{report['inference_fallback_mode']}`",
         f"- **`train_mix_sha256`**: `{train_mix_sha}`\n",
         "## 各档位独立晋级判定",
-        "| Tier | Passed | CleanPure | Real150 | Glossary100 | Floor20 | Holdout160 | QuantLoss |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Tier | Passed | CleanPure | Real150 | Glossary100 | Floor20 | NumClock40 | Holdout160 | ZH2DA_QL | QuantLoss |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for tier in QUANT_TIERS:
         tp = tier_promotions[tier]
         g = tp["gates"]
         md.append(
             f"| `{tier}` | `{tp['passed']}` | `{g['clean_pure_ok']}` | `{g['p16_wild_real_150_ok']}` | "
-            f"`{g['glossary_100_ok']}` | `{g['floor_probe_ok']}` | `{g['holdout_160_ok']}` | `{g['quant_loss_ok']}` |"
+            f"`{g['glossary_100_ok']}` | `{g['floor_probe_ok']}` | `{g['num_clock_probe_ok']}` | "
+            f"`{g['holdout_160_ok']}` | `{g['zh2da_quant_loss_ok']}` | `{g['quant_loss_ok']}` |"
         )
+    md.append("\n## 8 模型 × 11 套件 MetricX / COMET 摘要")
+    md.append("| Suite | p19_bf16 | p19_Q8_0 | p8_Q8_0 | p19_Q4_K_M | p8_Q4_K_M | p19_IQ4_NL | p19_IQ4_XS | p8_IQ4_XS |")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for s_name in eval_suites:
+        vals = [str(summary_by_model[m][s_name]["metricx_mean"]) for m in ("p19_bf16", "p19_Q8_0", "p8_Q8_0", "p19_Q4_K_M", "p8_Q4_K_M", "p19_IQ4_NL", "p19_IQ4_XS", "p8_IQ4_XS")]
+        md.append(f"| `{s_name}` | " + " | ".join(vals) + " |")
     m2.atomic_write_bytes(
         d4_dir / "m3_final_eval_report.md",
         ("\n".join(md) + "\n").encode("utf-8"),
@@ -1128,7 +1226,7 @@ def run_stage_d3_d4(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="P19 M3.1 Stage D3 & D4: GGUF Export & 8-Model Blind Eval")
+    ap = argparse.ArgumentParser(description="P19.2 Stage D3 & D4: GGUF Export & 8-Model Blind Eval")
     ap.add_argument("--repo-root", default="/content/DKApp")
     ap.add_argument("--p19-dir", default="/content/drive/MyDrive/dkapp_p19_surgical")
     ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
@@ -1136,6 +1234,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--p15-dir", default="/content/drive/MyDrive/dkapp_p14_p15_sync")
     ap.add_argument("--p8-dir", default="/content/drive/MyDrive/dkapp_p8_hymt3_denmark")
     ap.add_argument("--d2-selection", default="")
+    ap.add_argument("--exports-subdir", default="exports_v3")
+    ap.add_argument("--report-subdir", default="m3_final_v3")
     ap.add_argument("--work-dir", default="/content/p19_work")
     args = ap.parse_args(argv)
     run_stage_d3_d4(args)

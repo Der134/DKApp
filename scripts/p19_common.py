@@ -266,3 +266,221 @@ def open_sqlite_exonym_lookup(
         yield _lookup
     finally:
         con.close()
+
+
+DANISH_WORD_TO_NUM: Dict[str, int] = {
+    "halvtreds": 50,
+    "enoghalvtreds": 51,
+    "tooghalvtreds": 52,
+    "treoghalvtreds": 53,
+    "fireoghalvtreds": 54,
+    "femoghalvtreds": 55,
+    "seksoghalvtreds": 56,
+    "syvoghalvtreds": 57,
+    "otteoghalvtreds": 58,
+    "nioghalvtreds": 59,
+    "tres": 60,
+    "enogtres": 61,
+    "toogtres": 62,
+    "treogtres": 63,
+    "fireogtres": 64,
+    "femogtres": 65,
+    "seksogtres": 66,
+    "syvogtres": 67,
+    "otteogtres": 68,
+    "niogtres": 69,
+    "halvfjerds": 70,
+    "enoghalvfjerds": 71,
+    "tooghalvfjerds": 72,
+    "treoghalvfjerds": 73,
+    "fireoghalvfjerds": 74,
+    "femoghalvfjerds": 75,
+    "seksoghalvfjerds": 76,
+    "syvoghalvfjerds": 77,
+    "otteoghalvfjerds": 78,
+    "nioghalvfjerds": 79,
+    "firs": 80,
+    "enogfirs": 81,
+    "toogfirs": 82,
+    "treogfirs": 83,
+    "fireogfirs": 84,
+    "femogfirs": 85,
+    "seksogfirs": 86,
+    "syvogfirs": 87,
+    "otteogfirs": 88,
+    "niogfirs": 89,
+    "halvfems": 90,
+    "enoghalvfems": 91,
+    "tooghalvfems": 92,
+    "treoghalvfems": 93,
+    "fireoghalvfems": 94,
+    "femoghalvfems": 95,
+    "seksoghalvfems": 96,
+    "syvoghalvfems": 97,
+    "otteoghalvfems": 98,
+    "nioghalvfems": 99,
+    "halv et": 12,
+    "halv to": 1,
+    "halv tre": 2,
+    "halv fire": 3,
+    "halv fem": 4,
+    "halv seks": 5,
+    "halv syv": 6,
+    "halv otte": 7,
+    "halv ni": 8,
+    "halv ti": 9,
+    "halv elleve": 10,
+    "halv tolv": 11,
+}
+
+_CURRENCY_FORBIDDEN_RE = re.compile(r"(?:瑞典克朗|挪威克朗|\bSEK\b|\bNOK\b)")
+_UGE_SRC_RE = re.compile(r"\buge\s+(\d{1,2})\b", re.IGNORECASE)
+_NUM_TOKEN_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
+_ZH_VIGESIMAL_WORD_MAP: Dict[int, str] = {
+    50: "五十", 51: "五十一", 52: "五十二", 53: "五十三", 54: "五十四", 55: "五十五",
+    56: "五十六", 57: "五十七", 58: "五十八", 59: "五十九",
+    60: "六十", 61: "六十一", 62: "六十二", 63: "六十三", 64: "六十四", 65: "六十五",
+    66: "六十六", 67: "六十七", 68: "六十八", 69: "六十九",
+    70: "七十", 71: "七十一", 72: "七十二", 73: "七十三", 74: "七十四", 75: "七十五",
+    76: "七十六", 77: "七十七", 78: "七十八", 79: "七十九",
+    80: "八十", 81: "八十一", 82: "八十二", 83: "八十三", 84: "八十四", 85: "八十五",
+    86: "八十六", 87: "八十七", 88: "八十八", 89: "八十九",
+    90: "九十", 91: "九十一", 92: "九十二", 93: "九十三", 94: "九十四", 95: "九十五",
+    96: "九十六", 97: "九十七", 98: "九十八", 99: "九十九",
+}
+_EN_HALF_HOUR_WORDS: Dict[int, str] = {
+    1: "one thirty|half past one",
+    2: "two thirty|half past two",
+    3: "three thirty|half past three",
+    4: "four thirty|half past four",
+    5: "five thirty|half past five",
+    6: "six thirty|half past six",
+    7: "seven thirty|half past seven",
+    8: "eight thirty|half past eight",
+    9: "nine thirty|half past nine",
+    10: "ten thirty|half past ten",
+    11: "eleven thirty|half past eleven",
+    12: "twelve thirty|half past twelve",
+}
+
+
+def _en_vigesimal_word(n: int) -> str:
+    tens = {50: "fifty", 60: "sixty", 70: "seventy", 80: "eighty", 90: "ninety"}
+    ones = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine"}
+    t, o = (n // 10) * 10, n % 10
+    if t not in tens:
+        return ""
+    return tens[t] if o == 0 else f"{tens[t]}-{ones[o]}"
+_ZH_HALF_HOUR_WORDS: Dict[int, str] = {
+    1: "一点半", 2: "两点半|二点半", 3: "三点半", 4: "四点半",
+    5: "五点半", 6: "六点半", 7: "七点半", 8: "八点半",
+    9: "九点半", 10: "十点半", 11: "十一点半", 12: "十二点半",
+}
+
+
+def verify_num_clock_translation(
+    src: str,
+    hyp: str,
+    tl: str,
+    *,
+    category: str = "",
+    expected_regex: str = "",
+    forbidden_regex: str = "",
+) -> bool:
+    """Deterministic verifier for Danish vigesimals, half-hours, quarters, week numbers, and DKK."""
+    import p18_common as p18c
+
+    s = str(src or "").strip()
+    h = str(hyp or "").strip()
+    if not s or not h:
+        return False
+
+    def _val_basic(_s: str, _h: str, _tl: str) -> bool:
+        return bool(str(_h or "").strip())
+
+    if not p18c.p19_rule_pass(_val_basic, s, h, tl):
+        return False
+    if _CURRENCY_FORBIDDEN_RE.search(h):
+        return False
+    if expected_regex and not re.search(expected_regex, h, re.IGNORECASE | re.DOTALL):
+        return False
+    if forbidden_regex and re.search(forbidden_regex, h, re.IGNORECASE | re.DOTALL):
+        return False
+
+    s_low = s.lower()
+    # Half-hour offset check
+    for hw_phrase, exp_hr in DANISH_WORD_TO_NUM.items():
+        if hw_phrase.startswith("halv ") and re.search(rf"\b{re.escape(hw_phrase)}\b", s_low):
+            bad_hr = 1 if exp_hr == 12 else exp_hr + 1
+            if tl in ("中文", "Chinese"):
+                exp_pat = rf"(?:{exp_hr:02d}|{exp_hr}):30|{exp_hr}点半|{_ZH_HALF_HOUR_WORDS[exp_hr]}"
+                bad_pat = rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30|(?<!\d){bad_hr}点半|{_ZH_HALF_HOUR_WORDS[bad_hr]}"
+            else:
+                exp_pat = rf"(?:{exp_hr:02d}|{exp_hr}):30|{_EN_HALF_HOUR_WORDS[exp_hr]}"
+                bad_pat = rf"(?<!\d)(?:{bad_hr:02d}|{bad_hr}):30|{_EN_HALF_HOUR_WORDS[bad_hr]}"
+            if not re.search(exp_pat, h, re.IGNORECASE) or re.search(bad_pat, h, re.IGNORECASE):
+                return False
+
+    # Vigesimal check
+    h_low = h.lower()
+    for vig_word, num_val in DANISH_WORD_TO_NUM.items():
+        if not vig_word.startswith("halv ") and re.search(rf"\b{re.escape(vig_word)}\b", s_low):
+            zh_w = _ZH_VIGESIMAL_WORD_MAP.get(num_val, "")
+            en_w = _en_vigesimal_word(num_val)
+            en_ok = (tl not in ("中文", "Chinese")) and bool(en_w) and (en_w in h_low or en_w.replace("-", " ") in h_low)
+            zh_ok = bool(zh_w) and (zh_w in h)
+            if str(num_val) not in h and not zh_ok and not en_ok:
+                return False
+
+    # Week number check
+    for m in _UGE_SRC_RE.finditer(s_low):
+        wk = m.group(1)
+        if tl in ("中文", "Chinese"):
+            if not re.search(rf"第\s*{wk}\s*周", h):
+                return False
+        else:
+            if not re.search(rf"\bweek\s*{wk}\b", h, re.IGNORECASE):
+                return False
+
+    # Numeric preservation check for digits in src
+    for num_m in _NUM_TOKEN_RE.finditer(s):
+        tok = num_m.group(0).replace(",", ".")
+        base_int = tok.split(".")[0]
+        if base_int not in h and tok not in h:
+            return False
+    return True
+
+
+def score_num_clock_probe(items: Sequence[Mapping[str, Any]], preds: Sequence[str]) -> Dict[str, Any]:
+    """Deterministic scorer for `p19_num_clock_probe.jsonl` (`expected_regex` & `forbidden_regex`)."""
+    if len(items) != len(preds):
+        raise ValueError(f"items ({len(items)}) and preds ({len(preds)}) length mismatch")
+    if not items:
+        raise ValueError("items must be non-empty")
+    hits = 0
+    by_cat: Dict[str, Dict[str, Any]] = {}
+    per_item: List[Dict[str, Any]] = []
+    for it, pred in zip(items, preds):
+        p = str(pred or "").strip()
+        cat = str(it.get("category") or "unknown")
+        exp_re = re.compile(str(it["expected_regex"]), re.IGNORECASE | re.DOTALL)
+        forb_re_str = str(it.get("forbidden_regex") or "").strip()
+        exp_ok = bool(exp_re.search(p))
+        forb_hit = bool(re.search(forb_re_str, p, re.IGNORECASE | re.DOTALL)) if forb_re_str else False
+        ok = exp_ok and not forb_hit
+        if ok:
+            hits += 1
+        st = by_cat.setdefault(cat, {"hits": 0, "total": 0})
+        st["total"] += 1
+        if ok:
+            st["hits"] += 1
+        per_item.append({"id": it.get("id"), "category": cat, "ok": ok, "exp_ok": exp_ok, "forb_hit": forb_hit, "pred": p})
+    for st in by_cat.values():
+        st["accuracy"] = round(st["hits"] / float(max(1, st["total"])), 4)
+    return {
+        "total": len(items),
+        "hits": hits,
+        "accuracy": round(hits / float(len(items)), 4),
+        "by_category": by_cat,
+        "per_item": per_item,
+    }

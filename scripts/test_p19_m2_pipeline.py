@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import sys
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,6 +21,7 @@ import p17_mt_eval_fixes as mtf  # noqa: E402
 import p18_common as p18c  # noqa: E402
 import p19_common as p19c  # noqa: E402
 import p19_m2_2_patch_mix as pm22  # noqa: E402
+import p19_m2_3_danish_survival_and_en_patch as pm23  # noqa: E402
 import p19_m2_c2_distill_and_assemble as c2  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
 
@@ -221,9 +225,79 @@ class P19M2PipelineTests(unittest.TestCase):
     def test_c3_supports_treatment_v3_mode(self) -> None:
         c3_src = (SCRIPT_DIR / "p19_m2_c3_ablation_2x2.py").read_text(encoding="utf-8")
         self.assertIn('"treatment_v3"', c3_src)
+        self.assertIn('"p19_2_ablation"', c3_src)
+        self.assertIn("p19_2_ablation_2seed_report", c3_src)
         self.assertIn("p19_m2_2_ablation_v3_report", c3_src)
         self.assertIn("treat_v3_s42", c3_src)
         self.assertIn("train_mix_sha256", c3_src)
+        # Fix #2: clean_src first in MetricX & COMET
+        self.assertIn("it.get(\"clean_src\") or it.get(\"noisy_src\")", c3_src)
+
+    def test_num_clock_probe_and_m2_3_survival_helpers(self) -> None:
+        nc_path = REPO_ROOT / "p19_eval_sets" / "p19_num_clock_probe.jsonl"
+        self.assertTrue(m2.verify_sha256_sidecar(nc_path))
+        rows = m2.load_jsonl_safe(nc_path)
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(sum(1 for r in rows if r["target_lang"] == "中文"), 30)
+        self.assertEqual(sum(1 for r in rows if r["target_lang"] == "English"), 10)
+
+        res = p19c.score_num_clock_probe(rows, [r["gold_translation"] for r in rows])
+        self.assertEqual(res["hits"], 40)
+        self.assertEqual(res["accuracy"], 1.0)
+
+        for r in rows:
+            self.assertTrue(
+                p19c.verify_num_clock_translation(
+                    r["src"], r["gold_translation"], r["target_lang"],
+                    category=r["category"], expected_regex=r["expected_regex"], forbidden_regex=r["forbidden_regex"],
+                )
+            )
+            self.assertTrue(p18c.p19_rule_pass(m2.val_rules_basic, r["src"], r["gold_translation"], r["target_lang"]))
+
+        # Off-by-one half hour & SEK/NOK rejection
+        self.assertFalse(p19c.verify_num_clock_translation("Toget afgår klokken halv otte.", "火车8点半发车。", "中文"))
+        self.assertTrue(p19c.verify_num_clock_translation("Toget afgår klokken halv otte.", "火车7点半发车。", "中文"))
+        self.assertFalse(p19c.verify_num_clock_translation("Prisen er 100 kr.", "价格是100瑞典克朗。", "中文"))
+
+        lex_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
+        core_db = REPO_ROOT / "dkapp_p6_lexicon" / "dk_proper_nouns_core.db"
+        if lex_db.is_file() and core_db.is_file():
+            lex_conn = sqlite3.connect(f"file:{lex_db.resolve()}?mode=ro", uri=True)
+            try:
+                with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
+                    for r in rows:
+                        if r["target_lang"] == "中文":
+                            lm = p19c.load_sqlite_lemma_map(lex_conn, p19c.tokenize_lower(r["src"]))
+                            eff = p19c.select_glossary_and_exonyms(
+                                r["src"], [], "中文", lemma_map=lm, exonym_lookup_fn=exo_lookup
+                            )
+                            self.assertEqual(eff, [])
+            finally:
+                lex_conn.close()
+
+        # M2.3 pure builders & FLORES tar extraction
+        dec = m2.DecontaminationIndex(jaccard_max=0.50, phash_max_dist=10)
+        a1 = pm23.build_a1_num_clock_sources(dec)
+        a2 = pm23.build_a2_menu_retail_sources(dec)
+        a3 = pm23.build_a3_zh2da_survival_sources(dec)
+        self.assertGreaterEqual(len(a1), 400)
+        self.assertGreaterEqual(len(a2), 150)
+        self.assertGreaterEqual(len(a3), 400)
+
+        m23_src = (SCRIPT_DIR / "p19_m2_3_danish_survival_and_en_patch.py").read_text(encoding="utf-8")
+        self.assertIn("clean_opus_", m23_src)  # only in assertion banning it
+        self.assertIn("flores200_dataset.tar.gz", m23_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            tar_p = Path(td) / "flores.tar.gz"
+            (Path(td) / "dan_Latn.dev").write_text("Hej med dig.\nGod morgen.\n", encoding="utf-8")
+            (Path(td) / "eng_Latn.dev").write_text("Hello there.\nGood morning.\n", encoding="utf-8")
+            with tarfile.open(str(tar_p), "w:gz") as tf:
+                tf.add(Path(td) / "dan_Latn.dev", arcname="flores200_dataset/dev/dan_Latn.dev")
+                tf.add(Path(td) / "eng_Latn.dev", arcname="flores200_dataset/dev/eng_Latn.dev")
+            pairs = pm23.extract_flores_da_en_from_tar(tar_p, dec)
+            self.assertEqual(len(pairs), 2)
+            self.assertEqual(pairs[0], ("Hej med dig.", "Hello there."))
 
 
 if __name__ == "__main__":

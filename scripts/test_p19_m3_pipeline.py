@@ -103,13 +103,21 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertIn("EXIT_PREGATE_FAILED = 42", src)
         self.assertIn("use_llamacpp_penalty=True", src)
         self.assertIn("dropout=0.10", src)
+        self.assertIn("evaluate_q8_in_the_loop_gate", src)
         c3_src = (SCRIPT_DIR / "p19_m2_c3_ablation_2x2.py").read_text(encoding="utf-8")
         self.assertIn("LlamaCppRepeatPenaltyProcessor", c3_src)
         self.assertIn("dropout: float = 0.05", c3_src)
         self.assertIn("dropout=dropout", c3_src)
 
-        # Test 5-gate D2-v2 pregate logic & winner selection
-        def _mk_cand(fl: float, gl_s: float, gl_l: float, eos: int, zh2da: float, cp: float, ml: float, dev17: float):
+        # Fix #1 (CD-3): clean_pure_by_dir supports 中文/Chinese (59) & 英语/English (50)
+        cp_items = [{"target_lang": "中文"}] * 30 + [{"target_lang": "Chinese"}] * 29 + [{"target_lang": "英语"}] * 25 + [{"target_lang": "English"}] * 25
+        bd = d12.compute_clean_pure_by_dir(cp_items, [0.7] * 59 + [0.4] * 50)
+        self.assertEqual(bd["da2zh_n"], 59)
+        self.assertEqual(bd["da2en_n"], 50)
+        self.assertAlmostEqual(bd["da2en_mx"], 0.4, places=4)
+
+        # Test 7-gate D2-v3 pregate logic & Q8_0-in-the-loop gate
+        def _mk_cand(fl: float, gl_s: float, gl_l: float, eos: int, zh2da: float, cp: float, ml: float, dev17: float, nc: float):
             return {
                 "p19_floor_probe": {"floor_acc": fl},
                 "p19_glossary_eval_100": {"strict_acc": gl_s, "lenient_acc": gl_l},
@@ -117,31 +125,34 @@ class P19M3PipelineTests(unittest.TestCase):
                 "p19_eval_zh2da_flores": {"metricx_mean": zh2da},
                 "clean_pure": {"metricx_mean": cp},
                 "p16_wild_dev_17": {"metricx_mean": dev17},
+                "p19_num_clock_probe": {"num_clock_acc": nc},
             }
 
         summary = {
-            "ep1p5_a128": _mk_cand(0.85, 0.94, 0.97, 0, 3.30, 0.72, 1.00, 1.10),  # fails floor < 0.90
-            "ep1p5_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.73, 1.02, 1.10),   # passes (mean=0.875)
-            "ep1p5_a80": _mk_cand(0.90, 0.94, 0.97, 0, 3.30, 0.78, 1.05, 1.10),   # passes via ci95_hi <= 0.04 (mean=0.915)
-            "ep2p0_a128": _mk_cand(0.95, 0.94, 0.97, 1, 3.30, 0.71, 0.99, 1.10),  # fails eos > 0
-            "ep2p0_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.75, 0.71, 0.99, 1.10),   # fails zh2da > 3.60
-            "ep2p0_a80": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.80, 1.10, 1.10),   # fails g5 (cp > 0.76 and ci > 0.04)
+            "ep1p5_a128": _mk_cand(0.85, 0.94, 0.97, 0, 3.30, 0.68, 1.00, 1.10, 0.95),  # fails floor < 0.90
+            "ep1p5_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.69, 1.02, 1.10, 0.95),   # passes
+            "ep1p5_a80": _mk_cand(0.90, 0.94, 0.97, 0, 3.30, 0.70, 1.05, 1.10, 0.92),   # passes
+            "ep2p0_a128": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.85),  # fails nc < 0.90
+            "ep2p0_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.95),   # fails g5 da2en > 0.53
+            "ep2p0_a80": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.68, 0.99, 1.10, 0.95),   # fails g7 asr < 85
         }
-        ci_map = {
-            "ep1p5_a128": {"ci95_hi": 0.02},
-            "ep1p5_a96": {"ci95_hi": 0.05},
-            "ep1p5_a80": {"ci95_hi": 0.03},
-            "ep2p0_a128": {"ci95_hi": 0.01},
-            "ep2p0_a96": {"ci95_hi": 0.01},
-            "ep2p0_a80": {"ci95_hi": 0.06},
+        dir_map = {
+            "ep1p5_a128": {"da2en_mx": 0.49},
+            "ep1p5_a96": {"da2en_mx": 0.50},
+            "ep1p5_a80": {"da2en_mx": 0.51},
+            "ep2p0_a128": {"da2en_mx": 0.49},
+            "ep2p0_a96": {"da2en_mx": 0.56},
+            "ep2p0_a80": {"da2en_mx": 0.49},
         }
-        res = d12.evaluate_d2_v2_pregate(summary_by_cand=summary, clean_pure_vs_p8_ci=ci_map)
+        ho_map = {k: {"asr_spoken": {"term_or_num_hit_pct": 90.0 if k != "ep2p0_a80" else 80.0}} for k in summary}
+        res = d12.evaluate_d2_v3_pregate(summary_by_cand=summary, clean_pure_by_dir=dir_map, holdout_by_cand=ho_map)
         self.assertTrue(res["pre_gate_passed"])
-        self.assertEqual(res["winner_tag"], "ep1p5_a96")
-        self.assertFalse(res["pre_gate_details"]["ep1p5_a128"]["g1_floor_ge_090"])
-        self.assertFalse(res["pre_gate_details"]["ep2p0_a128"]["g3_val_ml_eos_0"])
-        self.assertFalse(res["pre_gate_details"]["ep2p0_a96"]["g4_zh2da_le_360"])
-        self.assertFalse(res["pre_gate_details"]["ep2p0_a80"]["g5_clean_pure_ok"])
+        self.assertEqual(res["top2_bf16_tags"], ["ep1p5_a96", "ep1p5_a80"])
+
+        q8_ok = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.71, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.95)
+        self.assertTrue(q8_ok["passed"])
+        q8_bad = d12.evaluate_q8_in_the_loop_gate(q8_clean_pure_mx=0.74, bf16_clean_pure_mx=0.69, q8_floor_acc=0.95, q8_num_clock_acc=0.95)
+        self.assertFalse(q8_bad["passed"])  # delta 0.05 > 0.04
 
     def test_d3_d4_metricx_dual_prompt_and_tier_promotion(self) -> None:
         ref_p = d34.format_metricx_prompt("Hej verden", "你好世界", "你好，世界")
@@ -161,6 +172,10 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertIn("P82_SCRIPT_SHA256", d34_src)
         self.assertIn("winner_alpha_eff", d34_src)
         self.assertIn("alpha_eff", inspect.signature(d34._merge_lora_cpu_fp32).parameters)
+        self.assertEqual(inspect.signature(d34._merge_lora_cpu_fp32).parameters["merge_dtype"].default, "float16")
+        self.assertIn("60000.0", d34_src)
+        self.assertIn("assert len(out_rows) == len(index_map)", d34_src)
+        self.assertIn("post_unseal_confirmation", d34_src)
 
         # Holdout-160 glossary-only + NOLEAK_BLIND + |ΔchrF++| <= 0.30 test
         class _DummyP82:
@@ -199,6 +214,7 @@ class P19M3PipelineTests(unittest.TestCase):
             "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.98},
             "p19_glossary_eval_100": {"strict_acc": 0.95, "lenient_acc": 0.98, "strict_hits": 95},
             "p19_floor_probe": {"floor_acc": 0.90},
+            "p19_num_clock_probe": {"num_clock_acc": 0.95},
             "p19_eval_zh2da_flores": {"metricx_mean": 3.20, "comet_mean": 0.85},
         }
         p8 = {
@@ -219,6 +235,7 @@ class P19M3PipelineTests(unittest.TestCase):
             "p16_wild_real_150": {"metricx_mean": 1.35, "multiline_early_eos_count": 0},
             "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.97},
             "p19_floor_probe": {"floor_acc": 0.90},
+            "p19_num_clock_probe": {"num_clock_acc": 0.95},
             "p19_glossary_eval_100": {"strict_acc": 0.94, "lenient_acc": 0.97, "strict_hits": 94},
             "p19_eval_zh2da_flores": {"metricx_mean": 3.25, "comet_mean": 0.848},
         }
@@ -231,6 +248,9 @@ class P19M3PipelineTests(unittest.TestCase):
             holdout_res=ho_res,
         )
         self.assertTrue(res_ok["passed"])
+        self.assertIsNone(res_ok["gates"]["q8_vs_bf16_noleak_chrf_ok"])
+        self.assertTrue(res_ok["gates"]["zh2da_quant_loss_ok"])
+        self.assertTrue(res_ok["gates"]["num_clock_probe_ok"])
 
         # Q8_0 fails if quant loss > 0.05 on clean_pure
         bad_q8 = dict(good_q4, clean_pure={"metricx_mean": 0.73, "comet_mean": 0.895})  # 0.73 - 0.65 = 0.08 > 0.05
@@ -308,6 +328,31 @@ class P19M3PipelineTests(unittest.TestCase):
             self.assertEqual(gcfg["bos_token_id"], 120000)
             self.assertEqual(gcfg["eos_token_id"], 120020)
             self.assertEqual(gcfg["eod_token_id"], 120020)
+
+    def test_build_stratified_imatrix_calib_5_buckets_shuffled(self) -> None:
+        import json
+        import tempfile
+
+        fake_rows = []
+        for i in range(40):
+            fake_rows.append({"module": "C_real_ocr_onpolicy", "is_multiline": True, "target_lang": "中文", "src": f"Linje {i}\nB", "target": f"行{i}\nB", "prompt": f"p_ml_{i}", "seed_cell": "a|b|ocr|da2zh"})
+            fake_rows.append({"module": "B_glossary_aligned", "is_multiline": False, "target_lang": "中文", "src": f"Ord {i}", "target": f"词{i}", "prompt": f"p_gl_{i}", "seed_cell": "a|b|clean|da2zh"})
+            fake_rows.append({"module": "A_lexicon_bilingual", "is_multiline": False, "target_lang": "中文", "src": f"Dag {i}", "target": f"天{i}", "prompt": f"p_zh_{i}", "seed_cell": "a|b|clean|da2zh"})
+            fake_rows.append({"module": "D1_clean_flores_multidir", "is_multiline": False, "target_lang": "English", "src": f"Eng {i}", "target": f"Eng {i}", "prompt": f"p_en_{i}", "seed_cell": "a|b|clean|da2en"})
+            fake_rows.append({"module": "D2_real_asr_onpolicy", "is_multiline": False, "target_lang": "丹麦语", "src": f"中文{i}", "target": f"Dansk {i}", "prompt": f"p_as_{i}", "seed_cell": "a|b|asr|zh2da"})
+
+        dec = m2.DecontaminationIndex()
+        with tempfile.TemporaryDirectory() as td:
+            out_txt = Path(td) / "calib.txt"
+            man_p = Path(td) / "manifest.json"
+            d34._build_stratified_imatrix_calib(
+                train_rows=fake_rows, decontam=dec, out_path=out_txt, manifest_path=man_p, target_bytes=4000
+            )
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            self.assertTrue(man["shuffled"])
+            self.assertEqual(man["llama_imatrix_chunks"], 160)
+            self.assertTrue(man["first_80_chunks_all_5_buckets_present"])
+            self.assertEqual(len(man["first_80_chunks_bucket_shares"]), 5)
 
 
 if __name__ == "__main__":

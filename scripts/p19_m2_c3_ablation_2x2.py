@@ -435,12 +435,14 @@ def _score_metricx_all(
     for s_name, s_items in eval_suites.items():
         for tag, payload in run_payloads.items():
             hyps = payload["preds_by_suite"][s_name]
-            prompts = [
-                f"source: {str(it.get('noisy_src') or it.get('clean_src') or it.get('src') or '').strip()} "
-                f"candidate: {str(h).strip()} "
-                f"reference: {str(it.get('gold_translation') or it.get('target') or '').strip()}"
-                for it, h in zip(s_items, hyps)
-            ]
+            prompts = []
+            for it, h in zip(s_items, hyps):
+                src_s = str(it.get("clean_src") or it.get("noisy_src") or it.get("src") or "").strip()
+                ref_s = str(it.get("gold_translation") or it.get("ref") or it.get("target") or "").strip()
+                if ref_s:
+                    prompts.append(f"source: {src_s} candidate: {str(h).strip()} reference: {ref_s}")
+                else:
+                    prompts.append(f"source: {src_s} candidate: {str(h).strip()}")
             scores[tag][s_name] = _score_prompts(prompts)
 
     del model
@@ -463,9 +465,9 @@ def _score_comet_all(
         for tag, payload in run_payloads.items():
             for idx, (it, h) in enumerate(zip(s_items, payload["preds_by_suite"][s_name])):
                 in_items.append({
-                    "src": str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or ""),
+                    "src": str(it.get("clean_src") or it.get("noisy_src") or it.get("src") or "").strip(),
                     "mt": str(h),
-                    "ref": str(it.get("gold_translation") or it.get("target") or ""),
+                    "ref": str(it.get("gold_translation") or it.get("ref") or it.get("target") or "").strip(),
                 })
                 keys.append((tag, s_name, idx))
     in_p = work_dir / "c3_comet_in.json"
@@ -556,6 +558,104 @@ def run_stage_c3(args: argparse.Namespace) -> Dict[str, Any]:
     ab_dir = p19_dir / "ablation_2x2"
     ab_dir.mkdir(parents=True, exist_ok=True)
     mode = str(getattr(args, "mode", "full") or "full")
+    if mode == "p19_2_ablation":
+        nc_40 = m2.load_jsonl_safe(repo_root / "p19_eval_sets" / "p19_num_clock_probe.jsonl")
+        p19_2_suites: Dict[str, List[Dict[str, Any]]] = {
+            "clean_pure": clean_pure,
+            "p19_num_clock_probe": nc_40,
+            "p19_floor_probe": floor_20,
+            "p19_internal_val_multiline": val_ml,
+            "p19_glossary_eval_100": gl_100,
+            "p19_eval_zh2da_flores": zh2da_40,
+        }
+        ab2_dir = p19_dir / "ablation_p19_2"
+        ab2_dir.mkdir(parents=True, exist_ok=True)
+        p19_2_payloads: Dict[str, Dict[str, Any]] = {}
+        for seed in (42, 2026):
+            tag = f"p19_2_s{seed}"
+            sub_rows = _sample_4000_ablation_rows(all_train, is_treatment=True, seed=seed, budget=4000)
+            p19_2_payloads[tag] = _train_and_eval_one_run(
+                tag=tag,
+                train_rows=sub_rows,
+                seed=seed,
+                base_model_dir=base_dir,
+                eval_suites=p19_2_suites,
+                out_path=ab2_dir / f"preds_{tag}.json",
+                train_mix_sha256=train_mix_sha,
+            )
+        mx_2 = _score_metricx_all(p19_2_suites, p19_2_payloads)
+        cm_2 = _score_comet_all(p19_2_suites, p19_2_payloads, work_dir)
+        zh_idxs = [i for i, it in enumerate(clean_pure) if str(it.get("target_lang") or "中文") in ("中文", "Chinese")]
+        en_idxs = [i for i, it in enumerate(clean_pure) if str(it.get("target_lang") or "") in ("英语", "English")]
+
+        def _val_b2(s: str, h: str, tl: str) -> bool:
+            return bool(str(h or "").strip()) and not m2.has_degenerate_repetition(h)
+
+        sum2: Dict[str, Dict[str, Any]] = {tag: {} for tag in p19_2_payloads}
+        for s_name, s_items in p19_2_suites.items():
+            for tag in p19_2_payloads:
+                hyps = p19_2_payloads[tag]["preds_by_suite"][s_name]
+                mx = mx_2[tag][s_name]
+                cm = cm_2.get(tag, {}).get(s_name, [])
+                rule_ok = sum(
+                    1 for it, h in zip(s_items, hyps)
+                    if p18c.p19_rule_pass(_val_b2, str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or ""), h, str(it.get("target_lang") or "中文"))
+                )
+                ent: Dict[str, Any] = {
+                    "n": len(s_items),
+                    "metricx_mean": round(float(np.mean(mx)), 4),
+                    "comet_mean": round(float(np.mean(cm)), 4) if cm else None,
+                    "p19_rule_pass_rate": round(rule_ok / float(len(s_items)), 4),
+                }
+                if s_name == "clean_pure":
+                    ent["da2zh_mx"] = round(float(np.mean([mx[i] for i in zh_idxs])), 4)
+                    ent["da2en_mx"] = round(float(np.mean([mx[i] for i in en_idxs])), 4)
+                if s_name == "p19_num_clock_probe":
+                    ent["num_clock_acc"] = p19c.score_num_clock_probe(s_items, hyps)["accuracy"]
+                if s_name == "p19_floor_probe":
+                    ent["floor_acc"] = p19c.score_floor_probe(s_items, hyps)["accuracy"]
+                if s_name == "p19_glossary_eval_100":
+                    gl_r = mtf.score_glossary_track(s_items, hyps, gate_threshold=0.95)
+                    ent["strict_acc"] = gl_r["strict_rate"]
+                    ent["lenient_acc"] = gl_r["lenient_rate"]
+                if s_name == "p19_internal_val_multiline":
+                    eos = sum(
+                        1 for it, h in zip(s_items, hyps)
+                        if "\n" in str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or "")
+                        and any(r.startswith("multiline_") for r in p18c.evaluate_p19_rule_detail(_val_b2, str(it.get("noisy_src") or it.get("clean_src") or it.get("src") or ""), h, str(it.get("target_lang") or "中文"))["reasons"])
+                    )
+                    ent["multiline_early_eos_count"] = eos
+                sum2[tag][s_name] = ent
+
+        rep2 = {
+            "mode": mode,
+            "train_mix_sha256": train_mix_sha,
+            "p16_wild_real_150_accessed": False,
+            "leftpad_gates_all_true": all(all(p19_2_payloads[t]["leftpad_gates"].values()) for t in p19_2_payloads),
+            "summary_by_run_and_suite": sum2,
+        }
+        m2.atomic_write_json(ab2_dir / "p19_2_ablation_2seed_report.json", rep2, write_sha256=True)
+        md2 = [
+            "# DKApp P19.2 双种子小消融报告 (`seed=42, 2026`)\n",
+            f"- **`p16_wild_real_150_accessed`**: `false`",
+            f"- **`train_mix_sha256`**: `{train_mix_sha}`\n",
+            "| 套件 | s42 MetricX | s2026 MetricX | 专项指标 |",
+            "|---|---:|---:|---|",
+        ]
+        for s_name in p19_2_suites:
+            a, b = sum2["p19_2_s42"][s_name], sum2["p19_2_s2026"][s_name]
+            extra = f"rule={a['p19_rule_pass_rate']}/{b['p19_rule_pass_rate']}"
+            if "da2en_mx" in a:
+                extra += f", da2zh={a['da2zh_mx']}/{b['da2zh_mx']}, da2en={a['da2en_mx']}/{b['da2en_mx']}"
+            if "num_clock_acc" in a:
+                extra += f", nc={a['num_clock_acc']}/{b['num_clock_acc']}"
+            if "floor_acc" in a:
+                extra += f", floor={a['floor_acc']}/{b['floor_acc']}"
+            md2.append(f"| `{s_name}` | {a['metricx_mean']} | {b['metricx_mean']} | {extra} |")
+        m2.atomic_write_bytes(ab2_dir / "p19_2_ablation_2seed_report.md", ("\n".join(md2) + "\n").encode("utf-8"), write_sha256=True)
+        print("[C3 DONE] P19.2 2-seed Ablation complete!", flush=True)
+        return rep2
+
     if mode in ("treatment_v2", "treatment_v3"):
         t42_tag, t26_tag = (
             ("treat_v3_s42", "treat_v3_s2026")
@@ -741,7 +841,7 @@ def main(argv=None) -> int:
     ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
     ap.add_argument("--p82-dir", default="/content/drive/MyDrive/dkapp_p8_2_surgical")
     ap.add_argument("--work-dir", default="/content/p19_work")
-    ap.add_argument("--mode", choices=("full", "treatment_v2", "treatment_v3"), default="full")
+    ap.add_argument("--mode", choices=("full", "treatment_v2", "treatment_v3", "p19_2_ablation"), default="full")
     args = ap.parse_args(argv)
     run_stage_c3(args)
     return 0
