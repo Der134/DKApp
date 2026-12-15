@@ -415,11 +415,17 @@ def rebalance_train_mix(args: argparse.Namespace) -> Dict[str, Any]:
     rng = random.Random(20261229)
     tier_before = _floor_tier_counts(clean_rows)
 
-    def _is_v2_st_rep(r: Mapping[str, Any]) -> bool:
+    def _is_v2_st_single_rep(r: Mapping[str, Any]) -> bool:
         if r.get("source") != "p19_euro_floor_curated_v2" or r.get("is_multiline") or r.get("target_lang") != "中文":
             return False
         s = str(r.get("src") or "")
         return s.startswith("Henvendelse i st. hos") or bool(re.search(r"\bligger i st\.\s*(?:tv\.|th\.|mf\.)", s))
+
+    def _is_v2_st_ml_2sal_rep(r: Mapping[str, Any]) -> bool:
+        if r.get("source") != "p19_euro_floor_curated_v2" or r.get("target_lang") != "中文":
+            return False
+        s = str(r.get("src") or "")
+        return ("Indgang i stuen." in s) and ("2. sal" in s)
 
     def _is_v2_2sal_rep(r: Mapping[str, Any]) -> bool:
         if r.get("source") != "p19_euro_floor_curated_v2" or r.get("is_multiline") or r.get("target_lang") != "中文":
@@ -433,20 +439,34 @@ def rebalance_train_mix(args: argparse.Namespace) -> Dict[str, Any]:
         s = str(r.get("src") or "")
         return ("3. sal" in s) and (s.startswith("Tandpleje og") or s.startswith("Afdelingen ved"))
 
-    st_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_st_rep(r)]
-    sal2_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_2sal_rep(r)]
+    st_single_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_st_single_rep(r)]
+    st_ml_2sal_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_st_ml_2sal_rep(r)]
     sal3_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_3sal_rep(r)]
 
-    # Target ~150 for st./stuen and 2. sal (within [140, 165]), and trim ~23 repetitive 3. sal rows
-    n_trim_st = min(len(st_rep_idxs), max(0, tier_before["st_stuen"]["total"] - 150))
-    n_trim_2sal = min(len(sal2_rep_idxs), max(0, tier_before["2_sal"]["total"] - 150))
+    # Trim st_single_rep first; if remaining st_stuen > 155, trim from st_ml_2sal_rep into [145, 155]
+    n_trim_st_single = min(len(st_single_rep_idxs), max(0, tier_before["st_stuen"]["total"] - 150))
+    rem_st = tier_before["st_stuen"]["total"] - n_trim_st_single
+    n_trim_st_ml = min(len(st_ml_2sal_rep_idxs), max(0, rem_st - 150)) if rem_st > 155 else 0
+    n_trim_st = n_trim_st_single + n_trim_st_ml
     n_trim_3sal = min(len(sal3_rep_idxs), 23)
 
-    rng.shuffle(st_rep_idxs)
-    rng.shuffle(sal2_rep_idxs)
+    rng.shuffle(st_single_rep_idxs)
+    rng.shuffle(st_ml_2sal_rep_idxs)
     rng.shuffle(sal3_rep_idxs)
-    drop_floor_idxs = set(st_rep_idxs[:n_trim_st] + sal2_rep_idxs[:n_trim_2sal] + sal3_rep_idxs[:n_trim_3sal])
-    clean_rows = [r for i, r in enumerate(clean_rows) if i not in drop_floor_idxs]
+    drop_step1 = set(
+        st_single_rep_idxs[:n_trim_st_single]
+        + st_ml_2sal_rep_idxs[:n_trim_st_ml]
+        + sal3_rep_idxs[:n_trim_3sal]
+    )
+    clean_rows = [r for i, r in enumerate(clean_rows) if i not in drop_step1]
+
+    # Recompute 2_sal AFTER trimming st_stuen, then trim sal2_rep_idxs to ~150 ([140, 165])
+    tier_after_st = _floor_tier_counts(clean_rows)
+    sal2_rep_idxs = [i for i, r in enumerate(clean_rows) if _is_v2_2sal_rep(r)]
+    n_trim_2sal = min(len(sal2_rep_idxs), max(0, tier_after_st["2_sal"]["total"] - 150))
+    rng.shuffle(sal2_rep_idxs)
+    drop_step2 = set(sal2_rep_idxs[:n_trim_2sal])
+    clean_rows = [r for i, r in enumerate(clean_rows) if i not in drop_step2]
 
     # 3. Add deterministic floor_v3b pairs (1. sal -> 2楼, 3. sal -> 4楼)
     floor_probe_rows = m2.load_jsonl_safe(repo_root / "p19_eval_sets" / "p19_floor_probe.jsonl")
