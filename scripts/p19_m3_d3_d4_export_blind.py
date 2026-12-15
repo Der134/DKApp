@@ -291,6 +291,26 @@ def _verify_gguf_bos_eog(gguf_path: Path, llama_dir: Path) -> None:
         raise RuntimeError(f"GGUF {gguf_path.name} BOS/EOG mismatch: bos={bos_id} eos={eos_id}")
 
 
+def _ensure_hy_mt3_eog_120020_in_hf_configs(merged_hf_dir: Path) -> None:
+    """Ensure config.json and generation_config.json set bos=120000, eos=120020, and eod_token_id=120020."""
+    cfg_path = merged_hf_dir / "config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["bos_token_id"] = HY_BOS_ID
+        cfg["eos_token_id"] = HY_EOG_ID
+        cfg["eod_token_id"] = HY_EOG_ID
+        cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    gen_path = merged_hf_dir / "generation_config.json"
+    if gen_path.is_file():
+        gcfg = json.loads(gen_path.read_text(encoding="utf-8"))
+        gcfg["bos_token_id"] = HY_BOS_ID
+        gcfg["eos_token_id"] = HY_EOG_ID
+        if "eod_token_id" in gcfg:
+            gcfg["eod_token_id"] = HY_EOG_ID
+        gen_path.write_text(json.dumps(gcfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def _merge_lora_cpu_fp32(
     *,
     base_dir: Path,
@@ -346,6 +366,7 @@ def _merge_lora_cpu_fp32(
     merged_hf_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(merged_hf_dir))
     tokenizer.save_pretrained(str(merged_hf_dir))
+    _ensure_hy_mt3_eog_120020_in_hf_configs(merged_hf_dir)
     marker.write_text(f"{expected_marker}merged_layers={merged_cnt}\n", encoding="utf-8")
 
     del model
@@ -450,8 +471,15 @@ def run_stage_d3(
         alpha_eff=alpha_eff,
         winner_ckpt_sha256=winner_ckpt_sha256,
     )
+    _ensure_hy_mt3_eog_120020_in_hf_configs(merged_hf)
 
     f16_gguf = work_dir / "p19_merged_f16.gguf"
+    if f16_gguf.is_file():
+        try:
+            _verify_gguf_bos_eog(f16_gguf, llama_dir)
+        except Exception as exc:
+            print(f"[D3 REGEN] Existing F16 GGUF failed BOS/EOG check ({exc}); unlinking...", flush=True)
+            f16_gguf.unlink()
     if not f16_gguf.is_file():
         subprocess.run(
             [sys.executable, str(llama_dir / "convert_hf_to_gguf.py"), str(merged_hf), "--outfile", str(f16_gguf), "--outtype", "f16"],

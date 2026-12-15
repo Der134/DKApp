@@ -281,6 +281,30 @@ class P19M3PipelineTests(unittest.TestCase):
             else:
                 sys.modules["gguf"] = orig_gguf
 
+    def test_ensure_hy_mt3_eog_120020_in_hf_configs(self) -> None:
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            hf_dir = Path(td)
+            (hf_dir / "config.json").write_text(
+                json.dumps({"bos_token_id": 120000, "eos_token_id": 120020, "eod_token_id": 3}),
+                encoding="utf-8",
+            )
+            (hf_dir / "generation_config.json").write_text(
+                json.dumps({"bos_token_id": 120000, "eos_token_id": 3, "eod_token_id": 3}),
+                encoding="utf-8",
+            )
+            d34._ensure_hy_mt3_eog_120020_in_hf_configs(hf_dir)
+            cfg = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
+            gcfg = json.loads((hf_dir / "generation_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["bos_token_id"], 120000)
+            self.assertEqual(cfg["eos_token_id"], 120020)
+            self.assertEqual(cfg["eod_token_id"], 120020)
+            self.assertEqual(gcfg["bos_token_id"], 120000)
+            self.assertEqual(gcfg["eos_token_id"], 120020)
+            self.assertEqual(gcfg["eod_token_id"], 120020)
+
 
 if __name__ == "__main__":
     unittest.main()
