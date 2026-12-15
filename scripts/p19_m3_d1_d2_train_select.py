@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-DKApp P19 Milestone 3 — Stage D1 (Full 3-Epoch BF16 LoRA Training) & Stage D2 (Non-Blind Checkpoint Selection):
-  - D1: Trains BF16 LoRA (r=64, alpha=128.0, dropout=0.05, 7 linear projections) on M2.2b p19_train_mix.jsonl
-        with 5-end BOS [120000, 120006, ..., 120007], max_seq_len=1024, eff_bs=32, 3 epochs,
-        AdamW(lr=6e-5, wd=0.02), 7.5% warmup, cosine decay to 0.1*lr, token-normalized weighted CE loss.
-        Saves epoch 1/2/3 LoRA checkpoints (+ .sha256) and p19_loss_history.json (+ .sha256).
-  - D2: Evaluates epochs (default 2,3,1) on the 6 non-blind suites using
-        mtf.LlamaCppRepeatPenaltyProcessor(last_n=64, penalty=1.05) + 32-sample left-pad gate,
-        scores with untied MetricX-24 XXL + COMET + p19_rule_pass + glossary + floor_probe,
-        applies pre-gate on Epoch 2 & 3, writes m3_d2_checkpoint_selection.{json,md},
-        and exits with code 42 if pre_gate_passed is False.
+DKApp P19 Milestone 3.1 — Stage D1-v2 (Cooled 2-Epoch BF16 LoRA) & Stage D2-v2 (WiSE-FT Non-Blind Selection):
+  - Physical blind isolation: ZERO references to any blind test set anywhere in this file.
+  - D1-v2: Trains BF16 LoRA (r=64, alpha=128.0, dropout=0.10, 7 linear projections) on M2.2b p19_train_mix.jsonl
+           with 5-end BOS [120000, 120006, ..., 120007], max_seq_len=1024, micro_bs=8, grad_accum=8 (eff=64),
+           2 epochs (378 steps), lr=3.5e-5, wd=0.05, 8% warmup (30 steps), cosine decay to 0.08*lr,
+           token-normalized weighted CE loss. Saves ckpts at steps 189 (ep1p0), 284 (ep1p5), 378 (ep2p0).
+  - D2-v2: Evaluates 6 WiSE-FT candidates {ep1p5, ep2p0} x alpha_eff in {128.0, 96.0, 80.0}
+           (+ ep1p0_a128 reference) on the 6 non-blind suites using LlamaCppRepeatPenaltyProcessor(last_n=64, 1.05)
+           + 32-sample left-pad gate, plus p8_Q8_0 on clean_pure in the same MetricX/COMET pass.
+           Applies 5-gate pre-gate, writes m3_d2_v2/m3_d2_v2_checkpoint_selection.{json,md}, exits 42 on fail.
 """
 
 from __future__ import annotations
@@ -19,15 +19,15 @@ import gc
 import json
 import math
 import random
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-import torch
-import torch.nn as nn
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -37,7 +37,6 @@ if str(SCRIPT_DIR) not in sys.path:
 import p17_mt_eval_fixes as mtf  # noqa: E402
 import p18_common as p18c  # noqa: E402
 import p19_common as p19c  # noqa: E402
-import p19_m2_c3_ablation_2x2 as c3  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
 
 HY_BOS_ID = 120000
@@ -46,11 +45,30 @@ HY_USER_ID = 120006
 HY_ASSISTANT_ID = 120007
 HY_EOS_ID = 120020
 
+EXPECTED_M2_2B_TRAIN_SHA256 = "0dbc7dc14fb23131ae4706ff7f5560aef402427b824f3f9a5a298848585cae41"
 EXIT_PREGATE_FAILED = 42
 
+V2_CKPT_SPECS: Tuple[Tuple[int, str, float], ...] = (
+    (189, "p19_lora_v2_ep1p0.pt", 1.0),
+    (284, "p19_lora_v2_ep1p5.pt", 1.5),
+    (378, "p19_lora_v2_ep2p0.pt", 2.0),
+)
 
-def _extract_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
-    sd: Dict[str, torch.Tensor] = {}
+WISE_FT_CANDIDATES: Tuple[Tuple[str, str, float, bool], ...] = (
+    ("ep1p5_a128", "p19_lora_v2_ep1p5.pt", 128.0, True),
+    ("ep1p5_a96", "p19_lora_v2_ep1p5.pt", 96.0, True),
+    ("ep1p5_a80", "p19_lora_v2_ep1p5.pt", 80.0, True),
+    ("ep2p0_a128", "p19_lora_v2_ep2p0.pt", 128.0, True),
+    ("ep2p0_a96", "p19_lora_v2_ep2p0.pt", 96.0, True),
+    ("ep2p0_a80", "p19_lora_v2_ep2p0.pt", 80.0, True),
+    ("ep1p0_a128", "p19_lora_v2_ep1p0.pt", 128.0, False),
+)
+
+
+def _extract_lora_state_dict(model: Any) -> Dict[str, Any]:
+    import p19_m2_c3_ablation_2x2 as c3
+
+    sd: Dict[str, Any] = {}
     for name, mod in model.named_modules():
         if isinstance(mod, c3.NativeLoRALinear):
             sd[f"{name}.lora_A"] = mod.lora_A.detach().cpu().clone()
@@ -58,7 +76,10 @@ def _extract_lora_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
     return sd
 
 
-def _load_lora_state_dict(model: nn.Module, lora_sd: Mapping[str, torch.Tensor]) -> None:
+def _load_lora_state_dict(model: Any, lora_sd: Mapping[str, Any]) -> None:
+    import torch
+    import p19_m2_c3_ablation_2x2 as c3
+
     loaded = 0
     for name, mod in model.named_modules():
         if isinstance(mod, c3.NativeLoRALinear):
@@ -73,9 +94,87 @@ def _load_lora_state_dict(model: nn.Module, lora_sd: Mapping[str, torch.Tensor])
         raise RuntimeError("Loaded 0 LoRA modules from checkpoint!")
 
 
-def _all_epoch_ckpts_valid(ckpt_dir: Path, train_mix_sha: str, epochs: Sequence[int] = (1, 2, 3)) -> bool:
-    for ep in epochs:
-        p = ckpt_dir / f"p19_lora_ep{ep}.pt"
+def _set_lora_alpha_eff(model: Any, alpha_eff: float) -> int:
+    import p19_m2_c3_ablation_2x2 as c3
+
+    updated = 0
+    for _, mod in model.named_modules():
+        if isinstance(mod, c3.NativeLoRALinear):
+            mod.scale = float(alpha_eff) / float(mod.r)
+            updated += 1
+    if updated == 0:
+        raise RuntimeError("Updated 0 NativeLoRALinear modules for WiSE-FT alpha_eff!")
+    return updated
+
+
+def evaluate_d2_v2_pregate(
+    *,
+    summary_by_cand: Mapping[str, Mapping[str, Any]],
+    clean_pure_vs_p8_ci: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Evaluate 5-gate D2-v2 Pre-Gate on the 6 WiSE-FT candidates and pick unique winner."""
+    passing: List[Tuple[float, float, float, str]] = []
+    details: Dict[str, Dict[str, Any]] = {}
+
+    for tag, _, alpha_eff, is_main in WISE_FT_CANDIDATES:
+        if not is_main or tag not in summary_by_cand:
+            continue
+        se = summary_by_cand[tag]
+        fl_acc = float(se["p19_floor_probe"]["floor_acc"])
+        gl_strict = float(se["p19_glossary_eval_100"]["strict_acc"])
+        gl_lenient = float(se["p19_glossary_eval_100"]["lenient_acc"])
+        ml_eos = int(se["p19_internal_val_multiline"]["multiline_early_eos_count"])
+        zh2da_mx = float(se["p19_eval_zh2da_flores"]["metricx_mean"])
+        cp_mx = float(se["clean_pure"]["metricx_mean"])
+        ml_mx = float(se["p19_internal_val_multiline"]["metricx_mean"])
+        dev17_mx = float(se["p16_wild_dev_17"]["metricx_mean"])
+        ci_hi = float(clean_pure_vs_p8_ci[tag]["ci95_hi"])
+
+        g1 = fl_acc >= 0.90
+        g2 = (gl_strict >= 0.90) and (gl_lenient >= 0.95)
+        g3 = ml_eos == 0
+        g4 = zh2da_mx <= 3.60
+        g5 = (cp_mx <= 0.76) or (ci_hi <= 0.04)
+        ok = bool(g1 and g2 and g3 and g4 and g5)
+
+        mean_cp_ml = round((cp_mx + ml_mx) / 2.0, 4)
+        details[tag] = {
+            "passed": ok,
+            "alpha_eff": alpha_eff,
+            "g1_floor_ge_090": g1,
+            "g2_glossary_ok": g2,
+            "g3_val_ml_eos_0": g3,
+            "g4_zh2da_le_360": g4,
+            "g5_clean_pure_ok": g5,
+            "floor_acc": fl_acc,
+            "glossary_strict": gl_strict,
+            "glossary_lenient": gl_lenient,
+            "val_multiline_early_eos": ml_eos,
+            "zh2da_metricx": zh2da_mx,
+            "clean_pure_metricx": cp_mx,
+            "clean_pure_vs_p8_ci95_hi": ci_hi,
+            "mean_cp_ml_metricx": mean_cp_ml,
+        }
+        if ok:
+            passing.append((mean_cp_ml, -fl_acc, dev17_mx, tag))
+
+    passed = len(passing) > 0
+    winner_tag: Optional[str] = None
+    if passed:
+        passing.sort()
+        winner_tag = passing[0][3]
+    return {
+        "pre_gate_passed": passed,
+        "winner_tag": winner_tag,
+        "pre_gate_details": details,
+    }
+
+
+def _all_v2_ckpts_valid(ckpt_dir: Path, train_mix_sha: str) -> bool:
+    import torch
+
+    for _, fname, _ in V2_CKPT_SPECS:
+        p = ckpt_dir / fname
         if not m2.verify_sha256_sidecar(p, min_bytes=1024):
             return False
         obj = torch.load(str(p), map_location="cpu", weights_only=False)
@@ -84,23 +183,23 @@ def _all_epoch_ckpts_valid(ckpt_dir: Path, train_mix_sha: str, epochs: Sequence[
     return True
 
 
-def run_stage_d1(
+def run_stage_d1_v2(
     *,
     train_rows: Sequence[Mapping[str, Any]],
     train_mix_sha: str,
     base_dir: Path,
     ckpt_dir: Path,
-    p19_dir: Path,
     seed: int = 42,
-    epochs: int = 3,
 ) -> Dict[str, Any]:
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    loss_hist_path = p19_dir / "p19_loss_history.json"
-    if _all_epoch_ckpts_valid(ckpt_dir, train_mix_sha, tuple(range(1, epochs + 1))) and m2.verify_sha256_sidecar(loss_hist_path):
-        print("[D1 SKIP] Verified epoch 1..3 LoRA checkpoints & loss history exist for current train_mix.", flush=True)
-        return json.loads(loss_hist_path.read_text(encoding="utf-8"))
-
+    import torch
+    import p19_m2_c3_ablation_2x2 as c3
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    loss_hist_path = ckpt_dir / "p19_loss_history_v2.json"
+    if _all_v2_ckpts_valid(ckpt_dir, train_mix_sha) and m2.verify_sha256_sidecar(loss_hist_path):
+        print("[D1-v2 SKIP] Verified v2 checkpoints & loss history exist for current train_mix.", flush=True)
+        return json.loads(loss_hist_path.read_text(encoding="utf-8"))
 
     random.seed(seed)
     np.random.seed(seed)
@@ -120,20 +219,21 @@ def run_stage_d1(
         if len(p_ids) + len(t_ids) <= 1024 and len(t_ids) >= 2:
             encoded.append((p_ids + t_ids, ([-100] * len(p_ids)) + t_ids, float(r.get("sample_weight", 1.0))))
 
-    lora_params = c3._inject_lora(model, r=64, alpha=128.0)
-    opt = torch.optim.AdamW(lora_params, lr=6.0e-5, weight_decay=0.02, betas=(0.9, 0.95))
+    lora_params = c3._inject_lora(model, r=64, alpha=128.0, dropout=0.10)
+    opt = torch.optim.AdamW(lora_params, lr=3.5e-5, weight_decay=0.05, betas=(0.9, 0.95))
 
     micro_bs = 8
-    grad_accum = 4  # effective batch = 32
+    grad_accum = 8  # effective batch = 64 -> 189 steps/epoch
+    epochs = 2
     steps_per_epoch = max(1, math.ceil(math.ceil(len(encoded) / micro_bs) / grad_accum))
     total_steps = steps_per_epoch * epochs
-    warmup_steps = max(5, int(round(total_steps * 0.075)))
+    warmup_steps = max(5, int(round(total_steps * 0.08)))  # ~30 steps
 
     def _lr_lambda(st: int) -> float:
         if st < warmup_steps:
             return float(st + 1) / float(warmup_steps)
         prog = min(1.0, (st - warmup_steps) / float(max(1, total_steps - warmup_steps)))
-        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
@@ -144,14 +244,16 @@ def run_stage_d1(
     config = {
         "r": 64,
         "alpha": 128.0,
-        "dropout": 0.05,
+        "dropout": 0.10,
         "target_modules": sorted(c3.TARGET_LINEAR_NAMES),
-        "lr": 6.0e-5,
-        "weight_decay": 0.02,
+        "lr": 3.5e-5,
+        "weight_decay": 0.05,
         "betas": [0.9, 0.95],
-        "warmup_frac": 0.075,
+        "warmup_frac": 0.08,
         "warmup_steps": warmup_steps,
+        "min_lr_ratio": 0.08,
         "total_steps": total_steps,
+        "steps_per_epoch": steps_per_epoch,
         "micro_bs": micro_bs,
         "grad_accum": grad_accum,
         "epochs": epochs,
@@ -159,8 +261,10 @@ def run_stage_d1(
         "n_train": len(encoded),
     }
 
-    epoch_summaries: List[Dict[str, Any]] = []
+    step_targets = {step: (fname, ep_frac) for step, fname, ep_frac in V2_CKPT_SPECS}
+    ckpt_records: List[Dict[str, Any]] = []
     all_losses: List[float] = []
+    global_step = 0
     t_start = time.time()
 
     for ep in range(1, epochs + 1):
@@ -171,9 +275,7 @@ def run_stage_d1(
         rng_ep.shuffle(micro_batches)
 
         opt.zero_grad(set_to_none=True)
-        ep_losses: List[float] = []
         accum_loss = 0.0
-        t_ep = time.time()
 
         for m_idx, mb in enumerate(micro_batches):
             max_l = max(len(x[0]) for x in mb)
@@ -199,42 +301,42 @@ def run_stage_d1(
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                global_step += 1
                 val_l = round(accum_loss, 4)
-                ep_losses.append(val_l)
                 all_losses.append(val_l)
                 accum_loss = 0.0
 
-        ep_sec = round(time.time() - t_ep, 1)
-        ckpt_path = ckpt_dir / f"p19_lora_ep{ep}.pt"
-        tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
-        torch.save(
-            {
-                "epoch": ep,
-                "train_mix_sha256": train_mix_sha,
-                "config": config,
-                "lora_state_dict": _extract_lora_state_dict(model),
-            },
-            str(tmp_ckpt),
-        )
-        tmp_ckpt.replace(ckpt_path)
-        ckpt_sha = m2.write_sha256_sidecar(ckpt_path)
-        ep_mean = round(sum(ep_losses) / float(max(1, len(ep_losses))), 4)
-        print(f"[D1 EP{ep}] steps={len(ep_losses)} mean_loss={ep_mean} sec={ep_sec} sha={ckpt_sha[:12]}", flush=True)
-        epoch_summaries.append({
-            "epoch": ep,
-            "steps": len(ep_losses),
-            "mean_loss": ep_mean,
-            "first5": ep_losses[:5],
-            "last5": ep_losses[-5:],
-            "sec": ep_sec,
-            "ckpt_sha256": ckpt_sha,
-        })
+                if global_step in step_targets:
+                    fname, ep_frac = step_targets[global_step]
+                    ckpt_path = ckpt_dir / fname
+                    tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
+                    torch.save(
+                        {
+                            "epoch_frac": ep_frac,
+                            "global_step": global_step,
+                            "train_mix_sha256": train_mix_sha,
+                            "config": config,
+                            "lora_state_dict": _extract_lora_state_dict(model),
+                        },
+                        str(tmp_ckpt),
+                    )
+                    tmp_ckpt.replace(ckpt_path)
+                    ckpt_sha = m2.write_sha256_sidecar(ckpt_path)
+                    ckpt_records.append({
+                        "file": fname,
+                        "epoch_frac": ep_frac,
+                        "global_step": global_step,
+                        "ckpt_sha256": ckpt_sha,
+                        "loss_at_step": val_l,
+                    })
+                    print(f"[D1-v2 SAVE] step={global_step} ep={ep_frac} -> {fname} sha={ckpt_sha[:12]}", flush=True)
 
     loss_hist = {
         "train_mix_sha256": train_mix_sha,
         "total_sec": round(time.time() - t_start, 1),
+        "global_steps": global_step,
         "config": config,
-        "epochs": epoch_summaries,
+        "checkpoints": ckpt_records,
         "losses": all_losses,
     }
     m2.atomic_write_json(loss_hist_path, loss_hist, write_sha256=True)
@@ -245,77 +347,75 @@ def run_stage_d1(
     return loss_hist
 
 
-def _eval_one_epoch_d2(
+def _stage_p8_q8_0(work_dir: Path, p8_dir: Path) -> Path:
+    info = p18c.P8_ONLINE_BASELINE_MANIFEST["Q8_0"]
+    fname = str(info["filename"])
+    exp_bytes = int(info["bytes"])
+    exp_sha = str(info["sha256"])
+
+    staged_dir = work_dir / "p8_baseline"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = staged_dir / fname
+    if staged_path.is_file() and staged_path.stat().st_size == exp_bytes and m2.compute_sha256(staged_path) == exp_sha:
+        return staged_path
+
+    src_cand = p8_dir / fname
+    if not src_cand.is_file():
+        src_cand = Path("/content/drive/MyDrive/dkapp_p8_surgical") / fname
+    if not src_cand.is_file():
+        raise FileNotFoundError(f"Missing P8 Q8_0 baseline GGUF: {src_cand}")
+    tmp = staged_path.with_suffix(".gguf.tmp")
+    shutil.copy2(src_cand, tmp)
+    tmp.replace(staged_path)
+    if staged_path.stat().st_size != exp_bytes or m2.compute_sha256(staged_path) != exp_sha:
+        raise RuntimeError(f"P8 Q8_0 baseline SHA/size mismatch: {staged_path}")
+    return staged_path
+
+
+def _eval_p8_q8_0_clean_pure(
     *,
-    epoch: int,
-    ckpt_path: Path,
-    train_mix_sha: str,
-    base_dir: Path,
-    eval_suites: Mapping[str, Sequence[Mapping[str, Any]]],
+    p8_gguf: Path,
+    jni_bin: Path,
+    clean_pure_items: Sequence[Mapping[str, Any]],
+    work_dir: Path,
     out_path: Path,
 ) -> Dict[str, Any]:
-    if m2.verify_sha256_sidecar(out_path, min_bytes=512):
-        cached = json.loads(out_path.read_text(encoding="utf-8"))
-        if str(cached.get("train_mix_sha256") or "") == train_mix_sha:
-            print(f"[D2 SKIP] Verified cached predictions exist: {out_path.name}", flush=True)
-            return cached
-
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-    if str(ckpt.get("train_mix_sha256") or "") != train_mix_sha:
-        raise RuntimeError(f"Checkpoint {ckpt_path} train_mix_sha256 mismatch!")
-
-    tokenizer = AutoTokenizer.from_pretrained(str(base_dir))
-    try:
-        model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=torch.bfloat16, device_map="cuda")
-    except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(str(base_dir), torch_dtype=torch.bfloat16, device_map="cuda")
-
-    c3._inject_lora(model, r=64, alpha=128.0)
-    _load_lora_state_dict(model, ckpt["lora_state_dict"])
-    model.eval()
-
-    preds_by_suite: Dict[str, List[str]] = {}
-    leftpad_gates: Dict[str, bool] = {}
-    known_drift = False
-    for s_name, s_items in eval_suites.items():
-        prompts = [str(it["prompt"]) for it in s_items]
-        preds, lp_ok = c3._generate_bf16_with_leftpad_gate(
-            model,
-            tokenizer,
-            prompts,
-            batch_size=16,
-            max_new_tokens=384,
-            use_llamacpp_penalty=True,
-            skip_probe_if_known_drift=known_drift,
-        )
-        if not lp_ok:
-            known_drift = True
-        preds_by_suite[s_name] = preds
-        leftpad_gates[s_name] = lp_ok
-        print(f"[D2 EP{epoch}] {s_name}: n={len(preds)} leftpad_ok={lp_ok}", flush=True)
-
-    payload = {
-        "tag": f"ep{epoch}",
-        "epoch": epoch,
-        "train_mix_sha256": train_mix_sha,
-        "leftpad_gates": leftpad_gates,
-        "preds_by_suite": preds_by_suite,
-    }
+    if m2.verify_sha256_sidecar(out_path, min_bytes=256):
+        return json.loads(out_path.read_text(encoding="utf-8"))
+    in_p = work_dir / "d2_v2_p8_q8_clean_pure_in.jsonl"
+    out_p = work_dir / "d2_v2_p8_q8_clean_pure_out.jsonl"
+    in_rows = [{"id": f"cp_{i}", "prompt": str(it["prompt"])} for i, it in enumerate(clean_pure_items)]
+    m2.atomic_write_jsonl(in_p, in_rows, write_sha256=False)
+    subprocess.run(
+        [
+            str(jni_bin),
+            "--model", str(p8_gguf),
+            "--in-jsonl", str(in_p),
+            "--out-jsonl", str(out_p),
+            "--ngl", "99",
+            "--n-ctx", "2048",
+            "--n-batch", "512",
+            "--max-new-tokens", "384",
+            "--threads", "8",
+        ],
+        check=True,
+    )
+    preds = [str(r.get("pred") or r.get("output") or "").strip() for r in m2.load_jsonl_safe(out_p)]
+    payload = {"tag": "p8_Q8_0", "preds_by_suite": {"clean_pure": preds}}
     m2.atomic_write_json(out_path, payload, write_sha256=True)
-
-    del model
-    gc.collect()
-    torch.cuda.empty_cache()
     return payload
 
 
-def run_stage_d1_d2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+def run_stage_d1_d2_v2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+    import torch
+    import p19_m2_c3_ablation_2x2 as c3
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     repo_root = Path(args.repo_root).resolve()
     p19_dir = Path(args.p19_dir)
     p18_dir = Path(args.p18_dir)
     p82_dir = Path(args.p82_dir)
+    p8_dir = Path(args.p8_dir)
     work_dir = Path(args.work_dir)
     sidecar_dir = p19_dir / "sidecar_dbs"
     lexicon_db = work_dir / "dkapp_p6_lexicon" / "dk_lexicon_full_p14.db"
@@ -337,23 +437,24 @@ def run_stage_d1_d2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             raise RuntimeError(f"Missing or invalid SHA-256 sidecar for {p}")
 
     train_mix_sha = m2.compute_sha256(train_mix_path)
+    if train_mix_sha != EXPECTED_M2_2B_TRAIN_SHA256:
+        raise RuntimeError(f"Unexpected p19_train_mix.jsonl SHA={train_mix_sha} != {EXPECTED_M2_2B_TRAIN_SHA256}")
+
     all_train = m2.load_jsonl_safe(train_mix_path)
     base_dir = work_dir / "hy_mt3_1p8b_base"
     if not base_dir.is_dir():
         base_dir = Path("/content/dkapp_p18_work/hy_mt3_1p8b_base")
 
-    ckpt_dir = p19_dir / "ckpts"
-    run_stage_d1(
+    ckpt_dir = p19_dir / "ckpts_v2"
+    run_stage_d1_v2(
         train_rows=all_train,
         train_mix_sha=train_mix_sha,
         base_dir=base_dir,
         ckpt_dir=ckpt_dir,
-        p19_dir=p19_dir,
         seed=int(args.seed),
-        epochs=3,
     )
 
-    # Build ONLY the 6 non-blind evaluation suites
+    # Build ONLY the 6 non-blind evaluation suites (clean_pure uses glossary=[])
     lex_conn = sqlite3.connect(f"file:{lexicon_db.resolve()}?mode=ro", uri=True)
     try:
         with p19c.open_sqlite_exonym_lookup(core_db) as exo_lookup:
@@ -372,7 +473,7 @@ def run_stage_d1_d2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             clean_pure = m2.load_jsonl_safe(p82_dir / "p8_2_eval_clean_pure.jsonl")
             for it in clean_pure:
                 src = str(it.get("clean_src") or "")
-                it["prompt"] = _prompt_for_eval(src, str(it.get("target_lang") or "中文"))
+                it["prompt"] = mtf.build_hymt3_prompt(src, str(it.get("target_lang") or "中文"), [])
     finally:
         lex_conn.close()
 
@@ -389,28 +490,110 @@ def run_stage_d1_d2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         "p19_eval_zh2da_flores": zh2da_40,
     }
 
-    eval_epochs = [int(x.strip()) for x in str(args.eval_epochs).split(",") if x.strip()]
-    d2_dir = p19_dir / "m3_d2"
+    d2_dir = p19_dir / "m3_d2_v2"
     d2_dir.mkdir(parents=True, exist_ok=True)
     run_payloads: Dict[str, Dict[str, Any]] = {}
-    for ep in eval_epochs:
-        tag = f"ep{ep}"
-        run_payloads[tag] = _eval_one_epoch_d2(
-            epoch=ep,
-            ckpt_path=ckpt_dir / f"p19_lora_ep{ep}.pt",
-            train_mix_sha=train_mix_sha,
-            base_dir=base_dir,
-            eval_suites=eval_suites,
-            out_path=d2_dir / f"preds_bf16_ep{ep}.json",
-        )
 
+    # Group candidates by ckpt_file so each checkpoint is loaded at most once
+    by_ckpt: Dict[str, List[Tuple[str, float]]] = {}
+    for tag, ckpt_fname, alpha_eff, _ in WISE_FT_CANDIDATES:
+        ckpt_path = ckpt_dir / ckpt_fname
+        ckpt_sha = m2.compute_sha256(ckpt_path)
+        cache_path = d2_dir / f"preds_bf16_{tag}.json"
+        if m2.verify_sha256_sidecar(cache_path, min_bytes=512):
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                str(cached.get("train_mix_sha256") or "") == train_mix_sha
+                and str(cached.get("ckpt_sha256") or "") == ckpt_sha
+                and float(cached.get("alpha_eff", -1.0)) == float(alpha_eff)
+            ):
+                run_payloads[tag] = cached
+                print(f"[D2-v2 SKIP] Cached {cache_path.name}", flush=True)
+                continue
+        by_ckpt.setdefault(ckpt_fname, []).append((tag, alpha_eff))
+
+    if by_ckpt:
+        tokenizer = AutoTokenizer.from_pretrained(str(base_dir))
+        try:
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir), dtype=torch.bfloat16, device_map="cuda")
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(str(base_dir), torch_dtype=torch.bfloat16, device_map="cuda")
+        c3._inject_lora(model, r=64, alpha=128.0, dropout=0.10)
+        model.eval()
+        known_drift = False
+
+        for ckpt_fname, cand_list in by_ckpt.items():
+            ckpt_path = ckpt_dir / ckpt_fname
+            ckpt_sha = m2.compute_sha256(ckpt_path)
+            ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+            _load_lora_state_dict(model, ckpt["lora_state_dict"])
+
+            for tag, alpha_eff in cand_list:
+                _set_lora_alpha_eff(model, alpha_eff)
+                preds_by_suite: Dict[str, List[str]] = {}
+                leftpad_gates: Dict[str, bool] = {}
+                for s_name, s_items in eval_suites.items():
+                    prompts = [str(it["prompt"]) for it in s_items]
+                    preds, lp_ok = c3._generate_bf16_with_leftpad_gate(
+                        model,
+                        tokenizer,
+                        prompts,
+                        batch_size=16,
+                        max_new_tokens=384,
+                        use_llamacpp_penalty=True,
+                        skip_probe_if_known_drift=known_drift,
+                    )
+                    if not lp_ok:
+                        known_drift = True
+                    preds_by_suite[s_name] = preds
+                    leftpad_gates[s_name] = lp_ok
+                payload = {
+                    "tag": tag,
+                    "ckpt_file": ckpt_fname,
+                    "ckpt_sha256": ckpt_sha,
+                    "alpha_eff": float(alpha_eff),
+                    "train_mix_sha256": train_mix_sha,
+                    "leftpad_gates": leftpad_gates,
+                    "preds_by_suite": preds_by_suite,
+                }
+                m2.atomic_write_json(d2_dir / f"preds_bf16_{tag}.json", payload, write_sha256=True)
+                run_payloads[tag] = payload
+                print(f"[D2-v2 EVAL] {tag} done (alpha_eff={alpha_eff})", flush=True)
+
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # Also evaluate staged p8_Q8_0 on clean_pure for direct MetricX/COMET/Bootstrap comparison
+    jni_bin = work_dir / "p18_jni_batch_eval_build" / "p18_jni_batch_eval"
+    p8_gguf = _stage_p8_q8_0(work_dir, p8_dir)
+    p8_payload = _eval_p8_q8_0_clean_pure(
+        p8_gguf=p8_gguf,
+        jni_bin=jni_bin,
+        clean_pure_items=clean_pure,
+        work_dir=work_dir,
+        out_path=d2_dir / "preds_p8_Q8_0_clean_pure.json",
+    )
+
+    # Score all candidates + p8_Q8_0 in the SAME MetricX & COMET pass
+    all_for_mx = dict(run_payloads)
+    # Build dummy full-suite dict for p8_Q8_0? No, score clean_pure separately or via _score_metricx_all on clean_pure
     mx_scores = c3._score_metricx_all(eval_suites, run_payloads)
+    mx_p8_cp = c3._score_metricx_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload})["p8_Q8_0"]["clean_pure"]
+
     comet_scores = c3._score_comet_all(eval_suites, run_payloads, work_dir)
+    cm_p8_cp = c3._score_comet_all({"clean_pure": clean_pure}, {"p8_Q8_0": p8_payload}, work_dir).get("p8_Q8_0", {}).get("clean_pure", [])
 
     def _val_basic(s: str, h: str, tl: str) -> bool:
         return bool(str(h or "").strip()) and not m2.has_degenerate_repetition(h)
 
-    summary_by_epoch: Dict[str, Dict[str, Any]] = {tag: {} for tag in run_payloads}
+    summary_by_cand: Dict[str, Dict[str, Any]] = {tag: {} for tag in run_payloads}
+    clean_pure_vs_p8_ci: Dict[str, Dict[str, Any]] = {}
+    clean_pure_by_dir: Dict[str, Dict[str, Any]] = {}
+
+    zh_idxs = [i for i, it in enumerate(clean_pure) if str(it.get("target_lang") or "中文") == "中文"]
+    en_idxs = [i for i, it in enumerate(clean_pure) if str(it.get("target_lang") or "") == "English"]
+
     for s_name, s_items in eval_suites.items():
         for tag in run_payloads:
             hyps = run_payloads[tag]["preds_by_suite"][s_name]
@@ -447,111 +630,107 @@ def run_stage_d1_d2(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
             if s_name == "p19_floor_probe":
                 fl_res = p19c.score_floor_probe(s_items, hyps)
                 entry["floor_acc"] = fl_res["accuracy"]
-            summary_by_epoch[tag][s_name] = entry
+            summary_by_cand[tag][s_name] = entry
 
-    # Pre-gate check on Epoch 2 & 3
-    passing_candidates: List[Tuple[float, float, float, int]] = []
-    pre_gate_details: Dict[str, Dict[str, Any]] = {}
-    for ep in (2, 3):
-        tag = f"ep{ep}"
-        if tag not in summary_by_epoch:
-            continue
-        se = summary_by_epoch[tag]
-        fl_acc = float(se["p19_floor_probe"]["floor_acc"])
-        gl_strict = float(se["p19_glossary_eval_100"]["strict_acc"])
-        gl_lenient = float(se["p19_glossary_eval_100"]["lenient_acc"])
-        cp_mx = float(se["clean_pure"]["metricx_mean"])
-        ml_eos = int(se["p19_internal_val_multiline"]["multiline_early_eos_count"])
-        ml_mx = float(se["p19_internal_val_multiline"]["metricx_mean"])
-        dev17_mx = float(se["p16_wild_dev_17"]["metricx_mean"])
+            if s_name == "clean_pure":
+                clean_pure_vs_p8_ci[tag] = p18c.paired_bootstrap_ci(
+                    mx, mx_p8_cp, n_resamples=1000, seed=20261218, higher_is_better=False
+                )
+                clean_pure_by_dir[tag] = {
+                    "da2zh_n": len(zh_idxs),
+                    "da2zh_mx": round(float(np.mean([mx[i] for i in zh_idxs])), 4),
+                    "da2zh_comet": round(float(np.mean([cm[i] for i in zh_idxs])), 4) if cm else None,
+                    "da2en_n": len(en_idxs),
+                    "da2en_mx": round(float(np.mean([mx[i] for i in en_idxs])), 4),
+                    "da2en_comet": round(float(np.mean([cm[i] for i in en_idxs])), 4) if cm else None,
+                }
 
-        ok = (
-            fl_acc >= 0.85
-            and gl_strict >= 0.90
-            and gl_lenient >= 0.95
-            and cp_mx <= 0.76
-            and ml_eos == 0
-        )
-        pre_gate_details[tag] = {
-            "passed": ok,
-            "floor_acc": fl_acc,
-            "glossary_strict": gl_strict,
-            "glossary_lenient": gl_lenient,
-            "clean_pure_metricx": cp_mx,
-            "val_multiline_early_eos": ml_eos,
-            "mean_cp_ml_metricx": round((cp_mx + ml_mx) / 2.0, 4),
-        }
-        if ok:
-            # Lower mean_cp_ml_metricx is better, higher floor_acc is better, lower dev17_mx is better
-            passing_candidates.append(((cp_mx + ml_mx) / 2.0, -fl_acc, dev17_mx, ep))
+    p8_q8_0_clean_pure = {
+        "n": len(clean_pure),
+        "metricx_mean": round(float(np.mean(mx_p8_cp)), 4),
+        "comet_mean": round(float(np.mean(cm_p8_cp)), 4) if cm_p8_cp else None,
+        "da2zh_mx": round(float(np.mean([mx_p8_cp[i] for i in zh_idxs])), 4),
+        "da2en_mx": round(float(np.mean([mx_p8_cp[i] for i in en_idxs])), 4),
+    }
 
-    pre_gate_passed = len(passing_candidates) > 0
-    winner_epoch: Optional[int] = None
+    gate_res = evaluate_d2_v2_pregate(
+        summary_by_cand=summary_by_cand,
+        clean_pure_vs_p8_ci=clean_pure_vs_p8_ci,
+    )
+    winner_tag = gate_res["winner_tag"]
     winner_ckpt: Optional[str] = None
-    if pre_gate_passed:
-        passing_candidates.sort()
-        winner_epoch = passing_candidates[0][3]
-        winner_ckpt = str(ckpt_dir / f"p19_lora_ep{winner_epoch}.pt")
+    winner_ckpt_sha: Optional[str] = None
+    winner_alpha_eff: Optional[float] = None
+    winner_preds_path: Optional[str] = None
+    if winner_tag is not None:
+        wp = run_payloads[winner_tag]
+        winner_ckpt = str(ckpt_dir / wp["ckpt_file"])
+        winner_ckpt_sha = str(wp["ckpt_sha256"])
+        winner_alpha_eff = float(wp["alpha_eff"])
+        winner_preds_path = str(d2_dir / f"preds_bf16_{winner_tag}.json")
 
     selection = {
         "train_mix_sha256": train_mix_sha,
         "blind_eval_set_accessed": False,
-        "eval_epochs": eval_epochs,
-        "pre_gate_passed": pre_gate_passed,
-        "winner_epoch": winner_epoch,
+        "pre_gate_passed": gate_res["pre_gate_passed"],
+        "winner_tag": winner_tag,
         "winner_ckpt": winner_ckpt,
-        "pre_gate_details": pre_gate_details,
+        "winner_ckpt_sha256": winner_ckpt_sha,
+        "winner_alpha_eff": winner_alpha_eff,
+        "winner_preds_path": winner_preds_path,
+        "p8_q8_0_clean_pure": p8_q8_0_clean_pure,
+        "clean_pure_vs_p8_ci": clean_pure_vs_p8_ci,
+        "clean_pure_by_dir": clean_pure_by_dir,
+        "pre_gate_details": gate_res["pre_gate_details"],
         "leftpad_gates_all_true": all(all(run_payloads[t]["leftpad_gates"].values()) for t in run_payloads),
-        "summary_by_epoch": summary_by_epoch,
+        "summary_by_candidate": summary_by_cand,
     }
-    m2.atomic_write_json(d2_dir / "m3_d2_checkpoint_selection.json", selection, write_sha256=True)
+    m2.atomic_write_json(d2_dir / "m3_d2_v2_checkpoint_selection.json", selection, write_sha256=True)
 
     md = [
-        "# DKApp P19 M3 D2 非盲测 Checkpoint 选优报告\n",
+        "# DKApp P19 M3.1 D2-v2 WiSE-FT 非盲测选优报告\n",
         f"- **`train_mix_sha256`**: `{train_mix_sha}`",
-        f"- **`pre_gate_passed`**: `{pre_gate_passed}`",
-        f"- **`winner_epoch`**: `{winner_epoch}`",
-        f"- **`leftpad_gates_all_true`**: `{selection['leftpad_gates_all_true']}`\n",
-        "## 各 Epoch 指标摘要",
-        "| Epoch | clean_pure MX | val_ml MX (eos) | dev_17 MX | glossary (S/L) | floor_acc | zh2da MX | Pre-Gate |",
-        "|---|---:|---:|---:|---|---:|---:|---|",
+        f"- **`pre_gate_passed`**: `{gate_res['pre_gate_passed']}` | **`winner_tag`**: `{winner_tag}` (`alpha_eff={winner_alpha_eff}`)",
+        f"- **`p8_Q8_0 clean_pure`**: MX=`{p8_q8_0_clean_pure['metricx_mean']}` (DA->ZH=`{p8_q8_0_clean_pure['da2zh_mx']}`, DA->EN=`{p8_q8_0_clean_pure['da2en_mx']}`)\n",
+        "## 各候选 WiSE-FT 指标摘要",
+        "| Tag | clean_pure MX (CI95_hi vs P8) | val_ml MX (eos) | glossary (S/L) | floor_acc | zh2da MX | Pre-Gate |",
+        "|---|---:|---:|---|---:|---:|---|",
     ]
-    for ep in eval_epochs:
-        tag = f"ep{ep}"
-        se = summary_by_epoch[tag]
-        pg = pre_gate_details.get(tag, {}).get("passed", "N/A")
+    for tag, _, _, _ in WISE_FT_CANDIDATES:
+        se = summary_by_cand[tag]
+        ci_hi = clean_pure_vs_p8_ci[tag]["ci95_hi"]
+        pg = gate_res["pre_gate_details"].get(tag, {}).get("passed", "REF")
         md.append(
-            f"| `ep{ep}` | {se['clean_pure']['metricx_mean']} | "
+            f"| `{tag}` | {se['clean_pure']['metricx_mean']} ({ci_hi:+.4f}) | "
             f"{se['p19_internal_val_multiline']['metricx_mean']} ({se['p19_internal_val_multiline']['multiline_early_eos_count']}) | "
-            f"{se['p16_wild_dev_17']['metricx_mean']} | "
             f"{se['p19_glossary_eval_100']['strict_acc']}/{se['p19_glossary_eval_100']['lenient_acc']} | "
             f"{se['p19_floor_probe']['floor_acc']} | "
             f"{se['p19_eval_zh2da_flores']['metricx_mean']} | `{pg}` |"
         )
     m2.atomic_write_bytes(
-        d2_dir / "m3_d2_checkpoint_selection.md",
+        d2_dir / "m3_d2_v2_checkpoint_selection.md",
         ("\n".join(md) + "\n").encode("utf-8"),
         write_sha256=True,
     )
 
-    if not pre_gate_passed:
-        print("[D2 FAIL] Pre-gate failed on Epoch 2 & 3! Exiting with code 42.", flush=True)
+    if not gate_res["pre_gate_passed"]:
+        print("[D2-v2 FAIL] Pre-gate failed on all 6 WiSE-FT candidates! Exiting with code 42.", flush=True)
         return selection, EXIT_PREGATE_FAILED
-    print(f"[D2 PASS] Winner epoch={winner_epoch} ckpt={winner_ckpt}", flush=True)
+    print(f"[D2-v2 PASS] Winner={winner_tag} alpha_eff={winner_alpha_eff} ckpt={winner_ckpt}", flush=True)
     return selection, 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="P19 M3 Stage D1 & D2: 3-Epoch BF16 LoRA & Non-Blind Selection")
+    ap = argparse.ArgumentParser(description="P19 M3.1 Stage D1-v2 & D2-v2: Cooled 2-Epoch LoRA & WiSE-FT Selection")
     ap.add_argument("--repo-root", default="/content/DKApp")
     ap.add_argument("--p19-dir", default="/content/drive/MyDrive/dkapp_p19_surgical")
     ap.add_argument("--p18-dir", default="/content/drive/MyDrive/dkapp_p18_surgical")
     ap.add_argument("--p82-dir", default="/content/drive/MyDrive/dkapp_p8_2_surgical")
+    ap.add_argument("--p8-dir", default="/content/drive/MyDrive/dkapp_p8_hymt3_denmark")
     ap.add_argument("--work-dir", default="/content/p19_work")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--eval-epochs", default="2,3,1")
     args = ap.parse_args(argv)
-    _, rc = run_stage_d1_d2(args)
+    _, rc = run_stage_d1_d2_v2(args)
     return rc
 
 

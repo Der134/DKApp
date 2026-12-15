@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import sqlite3
 import sys
@@ -19,6 +20,7 @@ import p19_common as p19c  # noqa: E402
 import p19_m2_2_patch_mix as pm22  # noqa: E402
 import p19_m2_2b_rebalance_mix as pm22b  # noqa: E402
 import p19_m2_common as m2  # noqa: E402
+import p19_m3_d1_d2_train_select as d12  # noqa: E402
 import p19_m3_d3_d4_export_blind as d34  # noqa: E402
 
 
@@ -100,8 +102,46 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertNotIn("p16_wild_real_150", src)
         self.assertIn("EXIT_PREGATE_FAILED = 42", src)
         self.assertIn("use_llamacpp_penalty=True", src)
+        self.assertIn("dropout=0.10", src)
         c3_src = (SCRIPT_DIR / "p19_m2_c3_ablation_2x2.py").read_text(encoding="utf-8")
         self.assertIn("LlamaCppRepeatPenaltyProcessor", c3_src)
+        self.assertIn("dropout: float = 0.05", c3_src)
+        self.assertIn("dropout=dropout", c3_src)
+
+        # Test 5-gate D2-v2 pregate logic & winner selection
+        def _mk_cand(fl: float, gl_s: float, gl_l: float, eos: int, zh2da: float, cp: float, ml: float, dev17: float):
+            return {
+                "p19_floor_probe": {"floor_acc": fl},
+                "p19_glossary_eval_100": {"strict_acc": gl_s, "lenient_acc": gl_l},
+                "p19_internal_val_multiline": {"multiline_early_eos_count": eos, "metricx_mean": ml},
+                "p19_eval_zh2da_flores": {"metricx_mean": zh2da},
+                "clean_pure": {"metricx_mean": cp},
+                "p16_wild_dev_17": {"metricx_mean": dev17},
+            }
+
+        summary = {
+            "ep1p5_a128": _mk_cand(0.85, 0.94, 0.97, 0, 3.30, 0.72, 1.00, 1.10),  # fails floor < 0.90
+            "ep1p5_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.73, 1.02, 1.10),   # passes (mean=0.875)
+            "ep1p5_a80": _mk_cand(0.90, 0.94, 0.97, 0, 3.30, 0.78, 1.05, 1.10),   # passes via ci95_hi <= 0.04 (mean=0.915)
+            "ep2p0_a128": _mk_cand(0.95, 0.94, 0.97, 1, 3.30, 0.71, 0.99, 1.10),  # fails eos > 0
+            "ep2p0_a96": _mk_cand(0.95, 0.94, 0.97, 0, 3.75, 0.71, 0.99, 1.10),   # fails zh2da > 3.60
+            "ep2p0_a80": _mk_cand(0.95, 0.94, 0.97, 0, 3.30, 0.80, 1.10, 1.10),   # fails g5 (cp > 0.76 and ci > 0.04)
+        }
+        ci_map = {
+            "ep1p5_a128": {"ci95_hi": 0.02},
+            "ep1p5_a96": {"ci95_hi": 0.05},
+            "ep1p5_a80": {"ci95_hi": 0.03},
+            "ep2p0_a128": {"ci95_hi": 0.01},
+            "ep2p0_a96": {"ci95_hi": 0.01},
+            "ep2p0_a80": {"ci95_hi": 0.06},
+        }
+        res = d12.evaluate_d2_v2_pregate(summary_by_cand=summary, clean_pure_vs_p8_ci=ci_map)
+        self.assertTrue(res["pre_gate_passed"])
+        self.assertEqual(res["winner_tag"], "ep1p5_a96")
+        self.assertFalse(res["pre_gate_details"]["ep1p5_a128"]["g1_floor_ge_090"])
+        self.assertFalse(res["pre_gate_details"]["ep2p0_a128"]["g3_val_ml_eos_0"])
+        self.assertFalse(res["pre_gate_details"]["ep2p0_a96"]["g4_zh2da_le_360"])
+        self.assertFalse(res["pre_gate_details"]["ep2p0_a80"]["g5_clean_pure_ok"])
 
     def test_d3_d4_metricx_dual_prompt_and_tier_promotion(self) -> None:
         ref_p = d34.format_metricx_prompt("Hej verden", "你好世界", "你好，世界")
@@ -110,31 +150,109 @@ class P19M3PipelineTests(unittest.TestCase):
         self.assertEqual(qe_p, "source: Hej verden candidate: 你好世界")
         self.assertNotIn("reference:", qe_p)
 
+        # Static checks for all 5 bug fixes + winner_alpha_eff
+        d34_src = (SCRIPT_DIR / "p19_m3_d3_d4_export_blind.py").read_text(encoding="utf-8")
+        self.assertIn("<｜hy_place▁holder▁no▁2｜>", d34_src)
+        self.assertNotIn("<｜hy_End｜>", d34_src)
+        self.assertIn("LD_LIBRARY_PATH", d34_src)
+        self.assertIn("p19_imatrix_calib_manifest.json", d34_src)
+        self.assertIn("a100_p15_eval_p12_wild.jsonl", d34_src)
+        self.assertIn("P8_ONLINE_BASELINE_MANIFEST", d34_src)
+        self.assertIn("P82_SCRIPT_SHA256", d34_src)
+        self.assertIn("winner_alpha_eff", d34_src)
+        self.assertIn("alpha_eff", inspect.signature(d34._merge_lora_cpu_fp32).parameters)
+
+        # Holdout-160 glossary-only + NOLEAK_BLIND + |ΔchrF++| <= 0.30 test
+        class _DummyP82:
+            @staticmethod
+            def score_p8_holdout_160(items, hyps, seen_keys=None):
+                return {"zero_chatter_rate": 1.0}
+
+        ho_items = [
+            {"id": "g1", "track": "glossary", "src": "Hej", "glossary": [["Hej", "你好"]], "must_contain": ["你好"], "gold_translation": "你好", "seen_in_p8": True},
+            {"id": "n1", "track": "noleak", "src": "God dag", "gold_translation": "你好世界", "seen_in_p8": False},
+            {"id": "n2", "track": "noleak", "src": "Tak", "gold_translation": "谢谢", "seen_in_p8": False},
+        ]
+        ho_res = d34.score_holdout_160_suite(
+            holdout_items=ho_items,
+            tier_hyps=["你好", "你好世界", "谢谢"],
+            bf16_hyps=["你好", "你好世界", "谢谢"],
+            p8_hyps=["你好", "你好", "谢"],
+            seen_keys={},
+            p82_mod=_DummyP82(),
+            chrf_fn=lambda hs, rs: sum(100.0 if h == r else 50.0 for h, r in zip(hs, rs)) / float(len(rs)),
+        )
+        self.assertEqual(ho_res["glossary_n"], 1)
+        self.assertEqual(ho_res["noleak_blind_n"], 2)
+        self.assertTrue(ho_res["q8_vs_bf16_noleak_chrf_ok"])
+        self.assertGreater(ho_res["noleak_chrf_ci_vs_p8"]["ci95_lo"], -0.50)
+
+        # Full 4-tier Paired Bootstrap + quant loss promotion test
         bf16 = {
-            "clean_pure": {"metricx_mean": 0.65},
+            "clean_pure": {"metricx_mean": 0.65, "comet_mean": 0.90},
+            "p11_aligned": {"metricx_mean": 0.90, "comet_mean": 0.88},
             "p16_wild_real_150": {"metricx_mean": 1.20},
+            "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.98},
+            "p19_glossary_eval_100": {"strict_acc": 0.95, "lenient_acc": 0.98, "strict_hits": 95},
+            "p19_floor_probe": {"floor_acc": 0.90},
+            "p19_eval_zh2da_flores": {"metricx_mean": 3.20, "comet_mean": 0.85},
         }
         p8 = {
-            "clean_pure": {"metricx_mean": 0.72},
+            "clean_pure": {"metricx_mean": 0.72, "comet_mean": 0.89},
+            "p11_aligned": {"metricx_mean": 0.95, "comet_mean": 0.87},
             "p16_wild_real_150": {"metricx_mean": 1.50},
+            "p19_eval_zh2da_flores": {"metricx_mean": 3.30, "comet_mean": 0.84},
+        }
+        boot = {
+            "clean_pure": {"mean_delta": -0.05, "ci95_hi": 0.02},
+            "p11_aligned": {"mean_delta": -0.04, "ci95_hi": 0.03},
+            "p16_wild_real_150": {"mean_delta": -0.20, "ci95_hi": -0.05},
+            "p19_eval_zh2da_flores": {"mean_delta": -0.05, "ci95_hi": 0.05},
         }
         good_q4 = {
-            "clean_pure": {"metricx_mean": 0.70},
-            "p16_wild_real_150": {"metricx_mean": 1.35},
+            "clean_pure": {"metricx_mean": 0.72, "comet_mean": 0.895},
+            "p11_aligned": {"metricx_mean": 0.96, "comet_mean": 0.875},
+            "p16_wild_real_150": {"metricx_mean": 1.35, "multiline_early_eos_count": 0},
+            "p16_wild_real_150_otsl_clean": {"p19_rule_pass_rate": 0.97},
             "p19_floor_probe": {"floor_acc": 0.90},
-            "p19_glossary_eval_100": {"strict_acc": 0.94, "lenient_acc": 0.97},
+            "p19_glossary_eval_100": {"strict_acc": 0.94, "lenient_acc": 0.97, "strict_hits": 94},
+            "p19_eval_zh2da_flores": {"metricx_mean": 3.25, "comet_mean": 0.848},
         }
         res_ok = d34.evaluate_tier_promotion(
-            tier="Q4_K_M", p19_tier_summary=good_q4, p8_tier_summary=p8, p19_bf16_summary=bf16
+            tier="Q4_K_M",
+            p19_tier_summary=good_q4,
+            p8_tier_summary=p8,
+            p19_bf16_summary=bf16,
+            bootstrap_vs_p8=boot,
+            holdout_res=ho_res,
         )
         self.assertTrue(res_ok["passed"])
 
-        bad_quant = dict(good_q4, clean_pure={"metricx_mean": 0.95})  # quant loss 0.30 > 0.25
-        res_bad = d34.evaluate_tier_promotion(
-            tier="Q4_K_M", p19_tier_summary=bad_quant, p8_tier_summary=p8, p19_bf16_summary=bf16
+        # Q8_0 fails if quant loss > 0.05 on clean_pure
+        bad_q8 = dict(good_q4, clean_pure={"metricx_mean": 0.73, "comet_mean": 0.895})  # 0.73 - 0.65 = 0.08 > 0.05
+        res_q8_bad = d34.evaluate_tier_promotion(
+            tier="Q8_0",
+            p19_tier_summary=bad_q8,
+            p8_tier_summary=p8,
+            p19_bf16_summary=bf16,
+            bootstrap_vs_p8=boot,
+            holdout_res=ho_res,
         )
-        self.assertFalse(res_bad["quant_loss_ok"])
-        self.assertFalse(res_bad["passed"])
+        self.assertFalse(res_q8_bad["gates"]["quant_loss_ok"])
+        self.assertFalse(res_q8_bad["passed"])
+
+        # IQ4_NL includes delta vs p8_Q4_K_M
+        res_nl = d34.evaluate_tier_promotion(
+            tier="IQ4_NL",
+            p19_tier_summary=good_q4,
+            p8_tier_summary=p8,
+            p19_bf16_summary=bf16,
+            bootstrap_vs_p8=boot,
+            holdout_res=ho_res,
+            p8_q4km_summary=p8,
+        )
+        self.assertTrue(res_nl["passed"])
+        self.assertIn("iq4_nl_vs_p8_q4km_clean_pure_mx_delta", res_nl)
 
 
 if __name__ == "__main__":

@@ -75,14 +75,14 @@ class NativeLoRALinear(nn.Module):
         return out + lora_out * self.scale
 
 
-def _inject_lora(model: nn.Module, r: int = 64, alpha: float = 128.0) -> List[nn.Parameter]:
+def _inject_lora(model: nn.Module, r: int = 64, alpha: float = 128.0, dropout: float = 0.05) -> List[nn.Parameter]:
     for p in model.parameters():
         p.requires_grad_(False)
     params: List[nn.Parameter] = []
     for _, module in model.named_modules():
         for cname, child in list(module.named_children()):
             if cname in TARGET_LINEAR_NAMES and isinstance(child, nn.Linear):
-                w = NativeLoRALinear(child, r=r, alpha=alpha, dropout=0.05)
+                w = NativeLoRALinear(child, r=r, alpha=alpha, dropout=dropout)
                 setattr(module, cname, w)
                 params.extend([w.lora_A, w.lora_B])
     return params
