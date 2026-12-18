@@ -16,9 +16,15 @@ import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.model.ModelsOverview
+import com.dkapp.mt.EngineLease
+import com.dkapp.mt.EngineOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,6 +85,33 @@ class BenchmarkLabController(
     private val deps: BenchmarkDependencies
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var activeBenchJob: Job? = null
+
+    fun cancelAll() {
+        activeBenchJob?.cancel()
+        activeBenchJob = null
+        scope.cancel()
+    }
+
+    private fun isAnyBenchmarkBusy(): Boolean {
+        val st = _uiState.value
+        return st.isSingleRunning ||
+            st.isComparisonRunning ||
+            st.isRefine7bRunning ||
+            st.isZhEnRunning ||
+            st.isSm8850AuditRunning ||
+            StressTestCoordinator.state.value.isRunning
+    }
+
+    private fun acquireBenchmarkLeaseOrReport(): EngineLease? {
+        val lease = deps.engineArbiter.tryAcquire(EngineOwner.BENCHMARK)
+        if (lease == null) {
+            _uiState.update {
+                it.copy(lastError = "当前有实时录音、7B 精校或其他独占任务运行中，请先停止后再运行跑分")
+            }
+        }
+        return lease
+    }
 
     private val suite = SingleModelBenchmarkSuite(
         context = context,
@@ -192,10 +225,11 @@ class BenchmarkLabController(
     }
 
     fun runSingleModelSuite() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val stressCfg = StressTestCoordinator.state.value.config
         val selectedGguf = StressTestCoordinator.state.value.selectedGgufPath?.let { File(it) }
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     isSingleRunning = true,
@@ -203,7 +237,7 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            runCatching {
+            try {
                 val output = suite.runAll(
                     customAudioUri = _uiState.value.customAudioUri,
                     customImageUri = _uiState.value.customImageUri,
@@ -235,7 +269,10 @@ class BenchmarkLabController(
                         currentThermal = thermAfter
                     )
                 }
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isSingleRunning = false, singleProgressText = "体检已取消") }
+                throw ce
+            } catch (err: Throwable) {
                 _uiState.update {
                     it.copy(
                         isSingleRunning = false,
@@ -243,15 +280,18 @@ class BenchmarkLabController(
                         singleProgressText = "体检异常结束"
                     )
                 }
+            } finally {
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
 
     fun runXAsrStreamingBench() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val st = StressTestCoordinator.state.value
         val ui = _uiState.value
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     activeZhEnAction = ZhEnBenchAction.XASR,
@@ -261,7 +301,7 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            runCatching {
+            try {
                 val detail = suite.runXAsrStreamingBenchmark(
                     customZhEnAudioUri = ui.customZhEnAudioUri,
                     threads = st.config.asrThreads,
@@ -293,7 +333,10 @@ class BenchmarkLabController(
                         currentThermal = thermAfter
                     )
                 }
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(activeZhEnAction = ZhEnBenchAction.NONE, zhEnStatusText = "X-ASR 跑分已取消") }
+                throw ce
+            } catch (err: Throwable) {
                 _uiState.update {
                     it.copy(
                         activeZhEnAction = ZhEnBenchAction.NONE,
@@ -302,15 +345,18 @@ class BenchmarkLabController(
                         lastError = err.message
                     )
                 }
+            } finally {
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
 
     fun runSenseVoiceBench() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val st = StressTestCoordinator.state.value
         val ui = _uiState.value
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     activeZhEnAction = ZhEnBenchAction.SENSEVOICE,
@@ -320,7 +366,7 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            runCatching {
+            try {
                 val detail = suite.runSenseVoiceBenchmark(
                     customZhEnAudioUri = ui.customZhEnAudioUri,
                     threads = st.config.asrThreads,
@@ -341,7 +387,10 @@ class BenchmarkLabController(
                         currentThermal = thermAfter
                     )
                 }
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(activeZhEnAction = ZhEnBenchAction.NONE, zhEnStatusText = "SenseVoice 跑分已取消") }
+                throw ce
+            } catch (err: Throwable) {
                 _uiState.update {
                     it.copy(
                         activeZhEnAction = ZhEnBenchAction.NONE,
@@ -350,15 +399,18 @@ class BenchmarkLabController(
                         lastError = err.message
                     )
                 }
+            } finally {
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
 
     fun runZhEnComparison() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val st = StressTestCoordinator.state.value
         val ui = _uiState.value
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     activeZhEnAction = ZhEnBenchAction.COMPARE,
@@ -368,37 +420,43 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            val cmp = suite.runZhEnComparison(
-                customZhEnAudioUri = ui.customZhEnAudioUri,
-                threads = st.config.asrThreads,
-                chunkSizeMs = ui.zhEnChunkSizeMs,
-                senseVoiceLanguage = ui.senseVoiceLang
-            )
-            val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
-                SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
-            }
-            _uiState.update {
-                val seq = it.zhEnRunSeq + 1
-                it.copy(
-                    activeZhEnAction = ZhEnBenchAction.NONE,
-                    zhEnRunSeq = seq,
-                    zhEnComparison = cmp,
-                    zhEnStatusText = if (cmp.errorMessage == null) {
-                        "✅ [#${seq}] X-ASR vs SenseVoice 同屏对比完成"
-                    } else {
-                        "❌ 对比失败: ${cmp.errorMessage}"
-                    },
-                    singleProgressText = if (cmp.errorMessage == null) "X-ASR vs SenseVoice 对比完成" else "中英 ASR 对比失败",
-                    lastError = cmp.errorMessage,
-                    currentMemory = memAfter,
-                    currentThermal = thermAfter
+            try {
+                val cmp = suite.runZhEnComparison(
+                    customZhEnAudioUri = ui.customZhEnAudioUri,
+                    threads = st.config.asrThreads,
+                    chunkSizeMs = ui.zhEnChunkSizeMs,
+                    senseVoiceLanguage = ui.senseVoiceLang
                 )
+                val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
+                    SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
+                }
+                _uiState.update {
+                    val seq = it.zhEnRunSeq + 1
+                    it.copy(
+                        activeZhEnAction = ZhEnBenchAction.NONE,
+                        zhEnRunSeq = seq,
+                        zhEnComparison = cmp,
+                        zhEnStatusText = if (cmp.errorMessage == null) {
+                            "✅ [#${seq}] X-ASR vs SenseVoice 同屏对比完成"
+                        } else {
+                            "❌ 对比失败: ${cmp.errorMessage}"
+                        },
+                        singleProgressText = if (cmp.errorMessage == null) "X-ASR vs SenseVoice 对比完成" else "中英 ASR 对比失败",
+                        lastError = cmp.errorMessage,
+                        currentMemory = memAfter,
+                        currentThermal = thermAfter
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(activeZhEnAction = if (it.activeZhEnAction == ZhEnBenchAction.COMPARE) ZhEnBenchAction.NONE else it.activeZhEnAction) }
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
 
     fun runQ4VsQ8Comparison() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val mtThreads = StressTestCoordinator.state.value.config.mtThreads
         val sampleText = _uiState.value.singleResults
             .firstOrNull { it.moduleId == "asr" }
@@ -408,7 +466,7 @@ class BenchmarkLabController(
             ?.takeIf { it.isNotBlank() && !it.startsWith("<空输出") }
             ?: ""
 
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     isComparisonRunning = true,
@@ -416,19 +474,24 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            val cmp = suite.runQ4VsQ8Comparison(sampleText, mtThreads)
-            val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
-                SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
-            }
-            _uiState.update {
-                it.copy(
-                    isComparisonRunning = false,
-                    mtComparison = cmp,
-                    singleProgressText = if (cmp.errorMessage == null) "Q4 vs Q8 对比完成" else "对比失败",
-                    lastError = cmp.errorMessage,
-                    currentMemory = memAfter,
-                    currentThermal = thermAfter
-                )
+            try {
+                val cmp = suite.runQ4VsQ8Comparison(sampleText, mtThreads)
+                val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
+                    SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
+                }
+                _uiState.update {
+                    it.copy(
+                        isComparisonRunning = false,
+                        mtComparison = cmp,
+                        singleProgressText = if (cmp.errorMessage == null) "Q4 vs Q8 对比完成" else "对比失败",
+                        lastError = cmp.errorMessage,
+                        currentMemory = memAfter,
+                        currentThermal = thermAfter
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isComparisonRunning = false) }
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
@@ -441,9 +504,10 @@ class BenchmarkLabController(
     }
 
     fun runRefine7bSingleBench() {
-        if (_uiState.value.isSingleRunning || _uiState.value.isComparisonRunning || _uiState.value.isRefine7bRunning || _uiState.value.isZhEnRunning || _uiState.value.isSm8850AuditRunning) return
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
         val mtThreads = StressTestCoordinator.state.value.config.mtThreads
-        scope.launch {
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     isRefine7bRunning = true,
@@ -451,33 +515,38 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            val result = suite.runRefine7bSingleBench(mtThreads)
-            val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
-                SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
-            }
-            _uiState.update { st ->
-                val filtered = st.singleResults.filterNot { it.moduleId == "mt_7b" }
-                st.copy(
-                    isRefine7bRunning = false,
-                    singleResults = listOf(result) + filtered,
-                    singleProgressText = when (result.status) {
-                        com.dkapp.data.export.BenchStatus.PASSED -> "Hy-MT3-7B 单测完成 (${result.primaryMetricLabel})"
-                        com.dkapp.data.export.BenchStatus.SKIPPED -> "未导入 Hy-MT3-7B 模型"
-                        else -> "Hy-MT3-7B 单测失败"
-                    },
-                    lastError = result.errorMessage,
-                    currentMemory = memAfter,
-                    currentThermal = thermAfter
-                )
+            try {
+                val result = suite.runRefine7bSingleBench(mtThreads)
+                val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
+                    SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
+                }
+                _uiState.update { st ->
+                    val filtered = st.singleResults.filterNot { it.moduleId == "mt_7b" }
+                    st.copy(
+                        isRefine7bRunning = false,
+                        singleResults = listOf(result) + filtered,
+                        singleProgressText = when (result.status) {
+                            com.dkapp.data.export.BenchStatus.PASSED -> "Hy-MT3-7B 单测完成 (${result.primaryMetricLabel})"
+                            com.dkapp.data.export.BenchStatus.SKIPPED -> "未导入 Hy-MT3-7B 模型"
+                            else -> "Hy-MT3-7B 单测失败"
+                        },
+                        lastError = result.errorMessage,
+                        currentMemory = memAfter,
+                        currentThermal = thermAfter
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isRefine7bRunning = false) }
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }
 
     fun runSm8850FullAudit() {
-        val st = _uiState.value
-        if (st.isSingleRunning || st.isComparisonRunning || st.isRefine7bRunning || st.isZhEnRunning || st.isSm8850AuditRunning) return
-        val customAudio = st.customAudioUri
-        scope.launch {
+        if (isAnyBenchmarkBusy()) return
+        val lease = acquireBenchmarkLeaseOrReport() ?: return
+        val customAudio = _uiState.value.customAudioUri
+        activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
                     isSm8850AuditRunning = true,
@@ -485,14 +554,13 @@ class BenchmarkLabController(
                     lastError = null
                 )
             }
-            runCatching {
-                suite.runSm8850FullAuditSuite(
+            try {
+                val summary = suite.runSm8850FullAuditSuite(
                     customAudioUri = customAudio,
                     preferredPrimaryQuant = "Q8_0"
                 ) { msg ->
                     _uiState.update { cur -> cur.copy(singleProgressText = msg) }
                 }
-            }.onSuccess { summary ->
                 val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
                     SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
                 }
@@ -506,7 +574,10 @@ class BenchmarkLabController(
                     )
                 }
                 exportAndShareReport(shareAsJson = null)
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isSm8850AuditRunning = false, singleProgressText = "SM8850 审计已取消") }
+                throw ce
+            } catch (err: Throwable) {
                 _uiState.update { cur ->
                     cur.copy(
                         isSm8850AuditRunning = false,
@@ -514,6 +585,8 @@ class BenchmarkLabController(
                         lastError = err.message ?: err::class.java.simpleName
                     )
                 }
+            } finally {
+                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
         }
     }

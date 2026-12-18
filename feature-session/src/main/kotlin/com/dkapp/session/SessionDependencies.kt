@@ -14,6 +14,7 @@ import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.HyMt3Engine
 
 interface DailySessionDependenciesProvider {
@@ -38,5 +39,7 @@ data class SessionEngineDependencies(
     val onReleaseAuxiliaryEngines: suspend () -> Unit = {},
     val onReleaseOcrEngine: suspend () -> Unit = {},
     val onRecognizeGlossaryImage: (suspend (Uri) -> OfflineOcrExtraction)? = null,
-    val onSessionStoppedForIndexing: (String) -> Unit = {}
+    val onSessionStoppedForIndexing: (String) -> Unit = {},
+    val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter(),
+    val onActiveSessionChanged: (String?) -> Unit = {}
 )

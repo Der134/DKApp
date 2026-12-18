@@ -98,5 +98,26 @@ class PcmRingBuffer(
         }
     }
 
+    /**
+     * 严格区间读取：若目标区间有任意部分已滑出环形缓冲或尚未写入，则返回 null（避免静默截断造成时间轴错位）。
+     */
+    fun readExactRangeByAbsoluteSamples(startSample: Long, endSample: Long): FloatArray? {
+        if (endSample <= startSample) return null
+        synchronized(lock) {
+            val earliest = maxOf(0L, writePos - capacity.toLong())
+            if (startSample < earliest || endSample > writePos) return null
+            val count = (endSample - startSample).toInt()
+            if (count <= 0) return null
+            val out = FloatArray(count)
+            val startIdx = ((startSample % capacity) + capacity) % capacity
+            val firstPart = min(count, capacity - startIdx.toInt())
+            System.arraycopy(buffer, startIdx.toInt(), out, 0, firstPart)
+            if (firstPart < count) {
+                System.arraycopy(buffer, 0, out, firstPart, count - firstPart)
+            }
+            return out
+        }
+    }
+
     fun totalSamplesWritten(): Long = writePos
 }

@@ -10,6 +10,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -36,7 +38,8 @@ class GemmaEmbeddingEngine(
     private val idleThreadsProvider: () -> Int = { 4 },
     private val idleUnloadMs: Long = 180_000L,
     private val maxIdleThreads: Int = 6,
-    private val onBeforeLoadGuard: (suspend () -> Unit)? = null
+    private val onBeforeLoadGuard: (suspend () -> Unit)? = null,
+    private val isAllowedToRunProvider: () -> Boolean = { true }
 ) {
     private val mutex = Mutex()
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -47,20 +50,57 @@ class GemmaEmbeddingEngine(
     @Volatile
     private var loadedPath: String? = null
 
+    @Volatile
+    private var cachedIdentityPath: String? = null
+
+    @Volatile
+    private var cachedIdentityLen: Long = -1L
+
+    @Volatile
+    private var cachedIdentityValue: String = "unloaded"
+
     private var idleUnloadJob: Job? = null
 
     fun isModelAvailable(): Boolean = modelFileProvider()?.let { it.isFile && it.length() > 1024L } == true
 
     fun isLoaded(): Boolean = handle != 0L
 
+    fun currentModelIdentity(): String {
+        val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L } ?: return "unloaded"
+        val len = file.length()
+        val path = file.absolutePath
+        if (cachedIdentityPath == path && cachedIdentityLen == len) {
+            return cachedIdentityValue
+        }
+        val prefix16 = runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(1024 * 1024)
+                var read = fis.read(buf)
+                while (read != -1) {
+                    md.update(buf, 0, read)
+                    read = fis.read(buf)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) }.take(16)
+        }.getOrDefault("err")
+        val id = "${file.name}|$len|$prefix16"
+        cachedIdentityPath = path
+        cachedIdentityLen = len
+        cachedIdentityValue = id
+        return id
+    }
+
     /**
      * 确保模型已加载；返回本次加载耗时（ms），若已加载返回 0.0，文件缺失或加载失败返回 -1.0。
      */
     suspend fun ensureLoaded(): Double = withContext(Dispatchers.Default) {
+        if (!isAllowedToRunProvider()) return@withContext -1.0
         if (handle == 0L) {
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
+            if (!isAllowedToRunProvider()) return@withLock -1.0
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock -1.0
             if (handle != 0L && loadedPath == file.absolutePath) {
@@ -99,10 +139,12 @@ class GemmaEmbeddingEngine(
     }
 
     private suspend fun encodePrompt(prompt: String, dim: Int): FloatArray? = withContext(Dispatchers.Default) {
+        if (!isAllowedToRunProvider()) return@withContext null
         if (handle == 0L) {
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
+            if (!isAllowedToRunProvider()) return@withLock null
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock null
             val threads = resolveActiveThreads()

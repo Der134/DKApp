@@ -17,9 +17,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         QuickPhraseEntity::class,
         WordbookEntryEntity::class,
         DictSearchHistoryEntity::class,
-        UtteranceEmbeddingEntity::class
+        UtteranceEmbeddingEntity::class,
+        AudioSegmentEntity::class,
+        PendingAudioRangeEntity::class,
+        PendingFileDeletionEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class DkAppDatabase : RoomDatabase() {
@@ -32,6 +35,9 @@ abstract class DkAppDatabase : RoomDatabase() {
     abstract fun wordbookDao(): WordbookDao
     abstract fun dictHistoryDao(): DictHistoryDao
     abstract fun utteranceEmbeddingDao(): UtteranceEmbeddingDao
+    abstract fun audioSegmentDao(): AudioSegmentDao
+    abstract fun pendingAudioRangeDao(): PendingAudioRangeDao
+    abstract fun pendingFileDeletionDao(): PendingFileDeletionDao
 
     companion object {
         @Volatile
@@ -138,6 +144,92 @@ abstract class DkAppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * 无损升级 v4 -> v5：
+         * 1. sessions 增加 recoveryState / deleteState（默认 'NONE'）；
+         * 2. utterances 增加逐段语言归属（可空，旧记录保持 NULL 不猜测）、processingState（默认 'COMMITTED'）与 failureReason；
+         * 3. 新增 audio_segments、pending_audio_ranges、pending_file_deletions（无外键以追踪中断删除）。
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `sessions` ADD COLUMN `recoveryState` TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE `sessions` ADD COLUMN `deleteState` TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE `utterances` ADD COLUMN `sourceLang` TEXT")
+                db.execSQL("ALTER TABLE `utterances` ADD COLUMN `targetLang` TEXT")
+                db.execSQL("ALTER TABLE `utterances` ADD COLUMN `asrEngine` TEXT")
+                db.execSQL("ALTER TABLE `utterances` ADD COLUMN `processingState` TEXT NOT NULL DEFAULT 'COMMITTED'")
+                db.execSQL("ALTER TABLE `utterances` ADD COLUMN `failureReason` TEXT")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `audio_segments` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `segmentIndex` INTEGER NOT NULL,
+                        `filePath` TEXT NOT NULL,
+                        `startSample` INTEGER NOT NULL,
+                        `endSample` INTEGER NOT NULL,
+                        `startMs` INTEGER NOT NULL,
+                        `endMs` INTEGER NOT NULL,
+                        `state` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_audio_segments_sessionId_segmentIndex` ON `audio_segments` (`sessionId`, `segmentIndex`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_audio_ranges` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `seqIndex` INTEGER NOT NULL,
+                        `startSample` INTEGER NOT NULL,
+                        `endSample` INTEGER NOT NULL,
+                        `startMs` INTEGER NOT NULL,
+                        `endMs` INTEGER NOT NULL,
+                        `sourceLang` TEXT,
+                        `targetLang` TEXT,
+                        `asrEngine` TEXT,
+                        `reason` TEXT NOT NULL,
+                        `processingState` TEXT NOT NULL,
+                        `failureReason` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_audio_ranges_sessionId_startMs` ON `pending_audio_ranges` (`sessionId`, `startMs`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_file_deletions` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `targetPath` TEXT NOT NULL,
+                        `isDirectory` INTEGER NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_pending_file_deletions_sessionId` ON `pending_file_deletions` (`sessionId`)"
+                )
+            }
+        }
+
         fun getInstance(context: Context): DkAppDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -146,8 +238,7 @@ abstract class DkAppDatabase : RoomDatabase() {
                     "dkapp_offline.db"
                 )
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }

@@ -12,6 +12,9 @@ import com.dkapp.data.model.GgufVariant
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.EngineExclusiveArbiter
+import com.dkapp.mt.EngineLease
+import com.dkapp.mt.EngineOwner
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
@@ -99,7 +102,8 @@ class OfflineSessionRefiner(
     private val mtEngine: HyMt3Engine,
     private val releaseLiveEngines: suspend () -> Unit,
     private val deviceProfile: DeviceProfile? = null,
-    private val onRefinementCompleted: (String) -> Unit = {}
+    private val onRefinementCompleted: (String) -> Unit = {},
+    private val engineArbiter: EngineExclusiveArbiter? = null
 ) {
     private val appContext = context.applicationContext
 
@@ -153,6 +157,21 @@ class OfflineSessionRefiner(
 
         var abortedForThermal = false
         var completedCount = 0
+        var shouldNotifyCompleted = false
+        var lease: EngineLease? = null
+
+        if (engineArbiter != null) {
+            lease = engineArbiter.tryAcquire(EngineOwner.REFINE_7B)
+            if (lease == null) {
+                onProgress(
+                    RefinementProgress(
+                        isRunning = false,
+                        errorMessage = "当前有实时录音、压测或其他独占任务运行中，请先停止后再执行 7B 会后精校"
+                    )
+                )
+                return@withContext
+            }
+        }
 
         try {
             onProgress(
@@ -281,9 +300,9 @@ class OfflineSessionRefiner(
                 repository.markSessionRefinedBy7b(sessionId, true)
             }
             if (completedCount > 0 && coroutineContext.isActive) {
-                runCatching { onRefinementCompleted(sessionId) }
+                shouldNotifyCompleted = true
             }
-            if (!abortedForThermal) {
+            if (!abortedForThermal && coroutineContext.isActive) {
                 val (endTempC, _) = sampleThermal()
                 onProgress(
                     RefinementProgress(
@@ -309,7 +328,12 @@ class OfflineSessionRefiner(
                 runCatching { mtEngine.release() }
                 System.gc()
                 runCatching { mtEngine.trimNativeMemory() }
+                engineArbiter?.release(lease)
             }
+        }
+        // 严格在 7B 卸载与租约释放完成后再触发语义索引回调，防止竞态复用 7B 句柄
+        if (shouldNotifyCompleted && coroutineContext.isActive) {
+            runCatching { onRefinementCompleted(sessionId) }
         }
     }
 

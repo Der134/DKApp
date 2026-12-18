@@ -41,8 +41,37 @@ interface SessionDao {
     @Query("DELETE FROM sessions WHERE id = :sessionId")
     suspend fun deleteSessionById(sessionId: String)
 
-    @Query("SELECT * FROM sessions WHERE mode = 'DAILY' AND isStarred = 0 AND audioPath IS NOT NULL AND createdAt < :cutoffMs")
+    @Query(
+        "SELECT * FROM sessions WHERE mode = 'DAILY' AND isStarred = 0 AND audioPath IS NOT NULL " +
+            "AND endedAt IS NOT NULL AND endedAt < :cutoffMs " +
+            "AND recoveryState NOT IN ('PENDING_RECOVERY', 'RECOVERING') " +
+            "AND deleteState = 'NONE' AND pendingCatchUpCount = 0"
+    )
     suspend fun findExpiredUnstarredDailySessions(cutoffMs: Long): List<SessionEntity>
+
+    @Query(
+        "SELECT * FROM sessions WHERE (endedAt IS NULL OR recoveryState IN ('PENDING_RECOVERY', 'RECOVERING')) " +
+            "AND deleteState != 'PENDING_DELETE'"
+    )
+    suspend fun findOrphanOrRecoveringSessions(): List<SessionEntity>
+
+    @Query("UPDATE sessions SET recoveryState = :state WHERE id = :sessionId")
+    suspend fun updateRecoveryState(sessionId: String, state: String)
+
+    @Query("UPDATE sessions SET deleteState = :state WHERE id = :sessionId")
+    suspend fun updateDeleteState(sessionId: String, state: String)
+
+    @Query(
+        "UPDATE sessions SET endedAt = :endedAt, durationMs = :durationMs, audioPath = :audioPath, " +
+            "isRecovered = 1, recoveryState = 'RECOVERED' WHERE id = :sessionId"
+    )
+    suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?)
+
+    @Query("UPDATE sessions SET audioSource = :audioSource WHERE id = :sessionId")
+    suspend fun updateSessionAudioSource(sessionId: String, audioSource: String)
+
+    @Query("UPDATE sessions SET audioPath = :audioPath WHERE id = :sessionId")
+    suspend fun updateSessionAudioPath(sessionId: String, audioPath: String?)
 
     @Query("UPDATE sessions SET sourceLang = :sourceLang, targetLang = :targetLang WHERE id = :sessionId")
     suspend fun updateSessionLanguagePair(sessionId: String, sourceLang: String, targetLang: String)
@@ -270,4 +299,70 @@ interface UtteranceEmbeddingDao {
 
     @Query("SELECT COUNT(*) FROM utterance_embeddings")
     suspend fun count(): Int
+}
+
+@Dao
+interface AudioSegmentDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(segment: AudioSegmentEntity)
+
+    @Query("SELECT * FROM audio_segments WHERE sessionId = :sessionId ORDER BY segmentIndex ASC")
+    suspend fun listBySession(sessionId: String): List<AudioSegmentEntity>
+
+    @Query("UPDATE audio_segments SET state = :state WHERE id = :id")
+    suspend fun updateState(id: String, state: String)
+
+    @Query("DELETE FROM audio_segments WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
+}
+
+@Dao
+interface PendingAudioRangeDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(range: PendingAudioRangeEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(range: PendingAudioRangeEntity): Long
+
+    @Query("SELECT * FROM pending_audio_ranges WHERE sessionId = :sessionId ORDER BY startSample ASC, createdAt ASC")
+    suspend fun listBySession(sessionId: String): List<PendingAudioRangeEntity>
+
+    @Query(
+        "SELECT * FROM pending_audio_ranges WHERE sessionId = :sessionId " +
+            "AND processingState = 'PENDING_AUDIO' ORDER BY startSample ASC, createdAt ASC"
+    )
+    suspend fun listPendingBySession(sessionId: String): List<PendingAudioRangeEntity>
+
+    @Query(
+        "UPDATE pending_audio_ranges SET processingState = :state, failureReason = :failureReason, " +
+            "updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateState(id: String, state: String, failureReason: String?, updatedAt: Long)
+
+    @Query("SELECT COUNT(*) FROM pending_audio_ranges WHERE sessionId = :sessionId AND processingState = 'PENDING_AUDIO'")
+    suspend fun countPendingBySession(sessionId: String): Int
+
+    @Query("DELETE FROM pending_audio_ranges WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface PendingFileDeletionDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: PendingFileDeletionEntity)
+
+    @Query("SELECT * FROM pending_file_deletions ORDER BY createdAt ASC")
+    suspend fun listAll(): List<PendingFileDeletionEntity>
+
+    @Query("SELECT * FROM pending_file_deletions WHERE sessionId = :sessionId ORDER BY createdAt ASC")
+    suspend fun listBySession(sessionId: String): List<PendingFileDeletionEntity>
+
+    @Query("UPDATE pending_file_deletions SET retryCount = :retryCount, lastError = :lastError WHERE id = :id")
+    suspend fun recordFailure(id: String, retryCount: Int, lastError: String?)
+
+    @Query("DELETE FROM pending_file_deletions WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM pending_file_deletions WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
 }

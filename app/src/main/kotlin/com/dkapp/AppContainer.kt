@@ -29,6 +29,7 @@ import com.dkapp.dictionary.OfflineEnglishTtsPlayer
 import com.dkapp.dictionary.SqliteDanishLexiconLookup
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.dictionary.WordbookRepository
+import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.GlossaryHitFilter
 import com.dkapp.mt.HyMt3Engine
@@ -41,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 轻量纯 Kotlin 手动依赖容器（零 Hilt/KSP 注解摩擦，所有重型 C++ 模型均按需/懒加载）。
@@ -51,10 +53,19 @@ class AppContainer(context: Context) {
     val containerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val deviceProfile: DeviceProfile by lazy { DeviceProfileResolver.fromContext(appContext) }
 
+    val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter()
+    val activeSessionIdRef: AtomicReference<String?> = AtomicReference(null)
+
     val modelRegistry: ModelRegistry by lazy { ModelRegistry(appContext) }
     val appPreferences: AppPreferences by lazy { AppPreferences(appContext) }
     val database: DkAppDatabase by lazy { DkAppDatabase.getInstance(appContext) }
-    val sessionRepository: SessionRepository by lazy { SessionRepository(appContext, database) }
+    val sessionRepository: SessionRepository by lazy {
+        SessionRepository(appContext, database).apply {
+            activeSessionIdsProvider = {
+                activeSessionIdRef.get()?.let { setOf(it) }.orEmpty()
+            }
+        }
+    }
 
     val vadEngine: SileroVadEngine by lazy { SileroVadEngine() }
     val asrEngine: PianissimoAsrEngine by lazy { PianissimoAsrEngine() }
@@ -104,7 +115,8 @@ class AppContainer(context: Context) {
                     runCatching { xiaomiOcrEngine.unload() }
                     releaseInactivePiperIfIdle()
                 }
-            }
+            },
+            isAllowedToRunProvider = { !engineArbiter.isExclusiveNonLiveActive() }
         )
     }
 
@@ -128,7 +140,8 @@ class AppContainer(context: Context) {
                     runCatching { gemmaEmbeddingEngine.unload() }
                     releaseInactivePiperIfIdle()
                 }
-            }
+            },
+            isAllowedToRunExtraProvider = { !engineArbiter.isExclusiveNonLiveActive() }
         )
     }
 
@@ -194,7 +207,8 @@ class AppContainer(context: Context) {
             gemmaEmbeddingEngine = gemmaEmbeddingEngine,
             lexiconEngine = lexiconEngine,
             xiaomiOcrEngine = xiaomiOcrEngine,
-            vlmOcrPipeline = danishVlmOcrPipeline
+            vlmOcrPipeline = danishVlmOcrPipeline,
+            engineArbiter = engineArbiter
         )
     }
 
@@ -225,7 +239,9 @@ class AppContainer(context: Context) {
                 },
                 onSessionStoppedForIndexing = { sid ->
                     sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
-                }
+                },
+                engineArbiter = engineArbiter,
+                onActiveSessionChanged = { sid -> activeSessionIdRef.set(sid) }
             )
         )
     }
@@ -244,7 +260,8 @@ class AppContainer(context: Context) {
             isRecordingActiveProvider = {
                 val st = dailySessionCoordinator.uiState.value
                 st.isRecordingActive && !st.isPaused
-            }
+            },
+            isExclusiveTaskActiveProvider = { engineArbiter.isExclusiveNonLiveActive() }
         )
     }
     val wordbookRepository: WordbookRepository by lazy { WordbookRepository(database) }
@@ -268,7 +285,8 @@ class AppContainer(context: Context) {
             },
             onMuteAsrChanged = { muted ->
                 dailySessionCoordinator.setExternalAsrInputMuted(muted)
-            }
+            },
+            isExclusive7bActive = { engineArbiter.isExclusiveNonLiveActive() }
         )
     }
     val dictionaryAiHelper: DictionaryAiHelper by lazy {
@@ -284,7 +302,8 @@ class AppContainer(context: Context) {
             isRecordingActive = {
                 val st = dailySessionCoordinator.uiState.value
                 st.isRecordingActive && !st.isPaused
-            }
+            },
+            isExclusiveBlocked = { engineArbiter.isExclusiveNonLiveActive() }
         )
     }
 }

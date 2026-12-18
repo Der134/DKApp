@@ -960,6 +960,8 @@ class SingleModelBenchmarkSuite(
                 outputText = "模型: ${variant.file.name}\n带上下文精校译文: ${res.translatedText}",
                 extraNotes = "${variant.file.name} · ${threads}核"
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             SingleModuleBenchResult(
                 moduleId = "mt_7b",
@@ -968,9 +970,11 @@ class SingleModelBenchmarkSuite(
                 errorMessage = t.message ?: t::class.java.simpleName
             )
         } finally {
-            runCatching { mtEngine.release() }
-            System.gc()
-            runCatching { mtEngine.trimNativeMemory() }
+            withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { mtEngine.release() }
+                System.gc()
+                runCatching { mtEngine.trimNativeMemory() }
+            }
         }
     }
 
@@ -1199,7 +1203,9 @@ class SingleModelBenchmarkSuite(
                 notes = notesBuilder.toString().trim()
             )
         } finally {
-            releaseAllEnginesForAudit()
+            withContext(kotlinx.coroutines.NonCancellable) {
+                releaseAllEnginesForAudit()
+            }
         }
     }
 

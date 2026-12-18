@@ -39,6 +39,7 @@ class AudioRoutePlaybackManager(
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val activeJob = AtomicReference<Job?>(null)
     private val routingModified = AtomicBoolean(false)
+    private val muteGuard = AtomicReference<PlaybackMuteGuard?>(null)
 
     fun hasEarpiece(): Boolean {
         val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
@@ -71,6 +72,7 @@ class AudioRoutePlaybackManager(
 
     fun stopCurrentPlayback() {
         activeJob.getAndSet(null)?.cancel()
+        muteGuard.getAndSet(null)?.forceReleaseAll()
         restoreAudioRouting()
     }
 
@@ -178,12 +180,17 @@ class AudioRoutePlaybackManager(
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
-        var didMute = false
+        var localGuard: PlaybackMuteGuard? = null
+        var muteToken = 0L
         try {
             applyOutputRouting(route)
             if (shouldMuteAsr) {
-                onMuteAsrChanged(true)
-                didMute = true
+                val guard = PlaybackMuteGuard(onMuteAsrChanged)
+                localGuard = guard
+                muteGuard.set(guard)
+                muteToken = guard.acquireMute()
+            } else {
+                muteGuard.getAndSet(null)?.forceReleaseAll()
             }
 
             val written = track.write(pcmBytes, 0, pcmBytes.size)
@@ -210,6 +217,16 @@ class AudioRoutePlaybackManager(
             if (coroutineContext.isActive) {
                 delay(80)
             }
+            if (localGuard != null && coroutineContext.isActive && activeJob.get() === myJob) {
+                // 正常结束路径保留扬声器残响保护，使用 NonCancellable 确保不会跳过解除静音
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    delay(speakerEchoGuardMs.coerceAtLeast(250L))
+                }
+                if (activeJob.get() === myJob) {
+                    localGuard.releaseMute(muteToken)
+                    muteGuard.compareAndSet(localGuard, null)
+                }
+            }
             route
         } catch (ce: CancellationException) {
             throw ce
@@ -220,14 +237,21 @@ class AudioRoutePlaybackManager(
                 }
             }
             runCatching { track.release() }
-            restoreAudioRouting()
-            if (didMute) {
-                // 等待扬声器物理残响消散后再解除 ASR 输入静音，防止尾音被麦克风自录
-                delay(speakerEchoGuardMs.coerceAtLeast(250L))
-                onMuteAsrChanged(false)
+            val isStillActive = activeJob.get() === myJob
+            if (isStillActive) {
+                restoreAudioRouting()
+            }
+            if (localGuard != null) {
+                // 取消或异常路径：严禁在 finally 内挂起 delay（DK-V2-01），仅当仍是当前任务时同步解除静音
+                if (isStillActive) {
+                    localGuard.releaseMute(muteToken)
+                    muteGuard.compareAndSet(localGuard, null)
+                } else {
+                    muteGuard.compareAndSet(localGuard, null)
+                }
             }
             activeJob.compareAndSet(myJob, null)
-            onFinished()
+            runCatching { onFinished() }
         }
     }
 

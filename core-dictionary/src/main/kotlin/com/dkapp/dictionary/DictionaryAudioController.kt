@@ -7,6 +7,7 @@ import com.dkapp.audio.SessionAudioPlayer
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,7 +45,8 @@ class DictionaryAudioController(
     private val routeManager: AudioRoutePlaybackManager,
     private val sessionAudioPlayer: SessionAudioPlayer,
     private val isRecordingProvider: () -> Boolean,
-    private val onMuteAsrChanged: (Boolean) -> Unit
+    private val onMuteAsrChanged: (Boolean) -> Unit,
+    private val isExclusive7bActive: () -> Boolean = { false }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _uiState = MutableStateFlow(DictAudioUiState())
@@ -121,6 +123,10 @@ class DictionaryAudioController(
                         }
                         return@runCatching
                     }
+                    if (isExclusive7bActive()) {
+                        _uiState.update { it.copy(noticeMessage = "会后精校/独占任务运行中，暂不合成 Piper 语音") }
+                        return@runCatching
+                    }
                     if (!piperEngine.isLoaded()) {
                         piperEngine.load(ttsDir, numThreads = 2)
                     }
@@ -140,6 +146,7 @@ class DictionaryAudioController(
                     )
                     schedulePiperAutoUnload()
                 }.onFailure { err ->
+                    if (err is CancellationException) throw err
                     _uiState.update { it.copy(noticeMessage = err.message ?: "Piper TTS failed") }
                 }
             } else {
@@ -205,6 +212,7 @@ class DictionaryAudioController(
         routeManager.stopCurrentPlayback()
         englishPlayer.stop()
         sessionAudioPlayer.stop()
+        runCatching { onMuteAsrChanged(false) }
         _uiState.update { it.copy(isSpeaking = false, activeTag = null) }
     }
 

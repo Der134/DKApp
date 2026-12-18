@@ -40,6 +40,8 @@ class SessionAudioPlayer {
     private var player: MediaPlayer? = null
     private var loadedPath: String? = null
     private var tickerJob: Job? = null
+    private var unmuteDelayJob: Job? = null
+    private var muteGeneration: Long = 0L
     private var segmentJob: Job? = null
     private var activeSegmentMuteCallback: ((Boolean) -> Unit)? = null
     private var activeSegmentRouteManager: AudioRoutePlaybackManager? = null
@@ -72,6 +74,9 @@ class SessionAudioPlayer {
             return route
         }
         val targetSpeed = speed.coerceIn(0.65f, 1.5f)
+        unmuteDelayJob?.cancel()
+        unmuteDelayJob = null
+        muteGeneration++
         stopSegmentInternal(waitTail = false)
         tickerJob?.cancel()
         releaseInternal()
@@ -267,6 +272,9 @@ class SessionAudioPlayer {
     }
 
     fun stop() {
+        unmuteDelayJob?.cancel()
+        unmuteDelayJob = null
+        muteGeneration++
         stopSegmentInternal(waitTail = false)
         tickerJob?.cancel()
         releaseInternal()
@@ -301,11 +309,15 @@ class SessionAudioPlayer {
         _state.update { it.copy(isPlaying = false) }
         finishCb?.invoke()
         if (didMute && muteCb != null) {
+            unmuteDelayJob?.cancel()
+            val gen = ++muteGeneration
             if (waitTail) {
                 val guardMs = (rm?.speakerEchoGuardMs ?: 250L).coerceAtLeast(250L)
-                scope.launch {
+                unmuteDelayJob = scope.launch {
                     delay(guardMs)
-                    muteCb(false)
+                    if (gen == muteGeneration) {
+                        muteCb(false)
+                    }
                 }
             } else {
                 muteCb(false)

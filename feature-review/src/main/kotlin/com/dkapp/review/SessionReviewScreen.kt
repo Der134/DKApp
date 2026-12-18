@@ -107,6 +107,7 @@ import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
@@ -151,6 +152,7 @@ fun SessionReviewScreen(
     embeddedInDualPane: Boolean = false,
     isLiveRecordingActive: Boolean = false,
     onRefinementCompleted: (String) -> Unit = {},
+    engineArbiter: EngineExclusiveArbiter? = null,
     onLookupWord: (
         event: WordTapEvent,
         sessionId: String,
@@ -196,7 +198,7 @@ fun SessionReviewScreen(
         registry.resolvePreferredRefine7bGguf(prefRefine7b)
     }
 
-    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine, deviceProfile, onRefinementCompleted) {
+    val sessionRefiner = remember(context, repository, registry, preferences, mtEngine, deviceProfile, onRefinementCompleted, engineArbiter) {
         OfflineSessionRefiner(
             context = context,
             repository = repository,
@@ -205,7 +207,8 @@ fun SessionReviewScreen(
             mtEngine = mtEngine,
             releaseLiveEngines = onReleaseLiveEngines,
             deviceProfile = deviceProfile,
-            onRefinementCompleted = onRefinementCompleted
+            onRefinementCompleted = onRefinementCompleted,
+            engineArbiter = engineArbiter
         )
     }
 

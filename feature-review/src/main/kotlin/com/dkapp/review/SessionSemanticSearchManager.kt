@@ -3,6 +3,7 @@ package com.dkapp.review
 import com.dkapp.data.db.UtteranceEmbeddingEntity
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.mt.GemmaEmbeddingEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,7 +48,8 @@ data class HybridRrfMatch(
 class SessionSemanticSearchManager(
     private val repository: SessionRepository,
     private val embeddingEngine: GemmaEmbeddingEngine,
-    private val isRecordingActiveProvider: () -> Boolean = { false }
+    private val isRecordingActiveProvider: () -> Boolean = { false },
+    private val isExclusiveTaskActiveProvider: () -> Boolean = { false }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val indexMutex = Mutex()
@@ -57,14 +59,20 @@ class SessionSemanticSearchManager(
 
     fun triggerBackgroundIndexing(sessionIdFilter: String? = null) {
         scope.launch {
-            runCatching { indexPendingUtterancesIfIdle(sessionIdFilter) }
+            try {
+                indexPendingUtterancesIfIdle(sessionIdFilter)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // 后台增量索引失败不打断前台交互
+            }
         }
     }
 
     suspend fun indexPendingUtterancesIfIdle(sessionIdFilter: String? = null) = withContext(Dispatchers.Default) {
-        if (isRecordingActiveProvider()) return@withContext
+        if (isRecordingActiveProvider() || isExclusiveTaskActiveProvider()) return@withContext
         indexMutex.withLock {
-            if (isRecordingActiveProvider()) return@withLock
+            if (isRecordingActiveProvider() || isExclusiveTaskActiveProvider()) return@withLock
 
             val sessions = repository.listAllSessionsSnapshot().associateBy { it.id }
             val targetUtts = if (sessionIdFilter != null) {
@@ -94,12 +102,12 @@ class SessionSemanticSearchManager(
 
             // Q3 护栏：0 差异时不加载模型（0 ms / 0 MB）
             if (pending.isEmpty()) return@withLock
-            if (!embeddingEngine.isModelAvailable() || isRecordingActiveProvider()) return@withLock
+            if (!embeddingEngine.isModelAvailable() || isRecordingActiveProvider() || isExclusiveTaskActiveProvider()) return@withLock
 
             _indexingState.value = SemanticIndexingState(isIndexing = true, completed = 0, total = pending.size)
             try {
                 pending.forEachIndexed { idx, (utt, tr, hash) ->
-                    if (isRecordingActiveProvider()) return@withLock
+                    if (isRecordingActiveProvider() || isExclusiveTaskActiveProvider()) return@withLock
                     val title = sessions[utt.sessionId]?.title.orEmpty()
                     val docBody = buildString {
                         append(utt.danishCorrected.trim())
@@ -155,9 +163,9 @@ class SessionSemanticSearchManager(
             u.danishCorrected.lowercase().contains(low) || tr.lowercase().contains(low)
         }.map { it.id }
 
-        // 路 B：256d 跨语种语义检索（模型就绪时执行）
+        // 路 B：256d 跨语种语义检索（模型就绪且无独占任务时执行）
         val semanticHits = mutableListOf<Pair<String, Float>>()
-        if (embeddingEngine.isModelAvailable()) {
+        if (!isExclusiveTaskActiveProvider() && embeddingEngine.isModelAvailable()) {
             val existingVecs = repository.listAllUtteranceEmbeddings().filter { emb ->
                 allowedSessionIds == null || emb.sessionId in allowedSessionIds
             }

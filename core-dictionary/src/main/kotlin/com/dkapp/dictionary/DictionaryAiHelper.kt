@@ -24,23 +24,27 @@ class DictionaryAiHelper(
     private val preferences: AppPreferences,
     private val glossaryDao: GlossaryDao,
     private val isLiveChineseTargetActive: () -> Boolean,
-    private val isRecordingActive: () -> Boolean = { false }
+    private val isRecordingActive: () -> Boolean = { false },
+    private val isExclusiveBlocked: () -> Boolean = { false }
 ) {
 
     suspend fun ensureLoaded(): Boolean {
+        if (isExclusiveBlocked()) {
+            return false
+        }
         val recording = isRecordingActive()
         val settings = preferences.current()
         val targetThreads = if (recording) settings.mtThreads else settings.idleMtThreads
-        if (mtEngine.isLoaded()) {
+        val gguf = registry.resolvePreferredGguf(settings.preferredMtQuant) ?: return false
+        if (mtEngine.isLoaded() && mtEngine.currentModelPath() == gguf.file.absolutePath) {
             // 非实时录音态下主动刷新回空闲甜点核数，打破息屏后残留的 2 核粘死；录音中保持流式配比以护航 ASR
             if (!recording) {
                 mtEngine.setThreads(targetThreads)
             }
             return true
         }
-        val gguf = registry.resolvePreferredGguf(settings.preferredMtQuant) ?: return false
         mtEngine.load(modelFile = gguf.file, nCtx = 2048, nThreads = targetThreads)
-        return mtEngine.isLoaded()
+        return mtEngine.isLoaded() && mtEngine.currentModelPath() == gguf.file.absolutePath
     }
 
     /**

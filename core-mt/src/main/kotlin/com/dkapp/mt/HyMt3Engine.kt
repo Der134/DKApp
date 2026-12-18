@@ -4,30 +4,48 @@ import com.dkapp.nlp.DanishMtPreNormalizer
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.resume
 
-internal class LlamaBridge {
-    companion object {
-        init {
-            System.loadLibrary("llama_jni")
-        }
-    }
-
-    external fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
-    external fun nativeSetThreads(handle: Long, nThreads: Int)
-    external fun nativeWarmupPrefix(handle: Long, prefix: String): Double
-    external fun nativeTranslate(
+internal interface NativeLlamaBridge {
+    fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
+    fun nativeSetThreads(handle: Long, nThreads: Int)
+    fun nativeWarmupPrefix(handle: Long, prefix: String): Double
+    fun nativeTranslate(
         handle: Long,
         promptOrSuffix: String,
         usePrefixCache: Boolean,
         maxTokens: Int,
         sink: TranslateSink
     )
-    external fun nativeRelease(handle: Long)
-    external fun nativeTrimMemory()
+    fun nativeRelease(handle: Long)
+    fun nativeTrimMemory()
+}
+
+internal class LlamaBridge : NativeLlamaBridge {
+    companion object {
+        init {
+            System.loadLibrary("llama_jni")
+        }
+    }
+
+    external override fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
+    external override fun nativeSetThreads(handle: Long, nThreads: Int)
+    external override fun nativeWarmupPrefix(handle: Long, prefix: String): Double
+    external override fun nativeTranslate(
+        handle: Long,
+        promptOrSuffix: String,
+        usePrefixCache: Boolean,
+        maxTokens: Int,
+        sink: TranslateSink
+    )
+    external override fun nativeRelease(handle: Long)
+    external override fun nativeTrimMemory()
 }
 
 interface TranslateSink {
@@ -61,13 +79,20 @@ data class MtTranslationResult(
  * 通过 limitedParallelism(1) 隔离在独立单并发调度器，支持运行时调节 1..8 线程与 Q8_0 / Q4_K_M / IQ4_XS 模型切换。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class HyMt3Engine {
+class HyMt3Engine internal constructor(
+    private val bridge: NativeLlamaBridge
+) {
+    constructor() : this(LlamaBridge())
+
     private val dispatcher = Dispatchers.Default.limitedParallelism(1)
-    private val bridge = LlamaBridge()
     private val gate = PriorityEngineGate()
+    @Volatile
     private var handle: Long = 0L
+    @Volatile
     private var loadedPath: String? = null
+    @Volatile
     private var currentThreads: Int = 4
+    @Volatile
     private var warmedPrefix: String? = null
 
     @Volatile
@@ -102,6 +127,7 @@ class HyMt3Engine {
                 bridge.nativeRelease(handle)
                 handle = 0L
             }
+            loadedPath = null
             warmedPrefix = null
 
             val h = bridge.nativeInit(modelFile.absolutePath, nCtx, threads)
@@ -180,49 +206,53 @@ class HyMt3Engine {
 
             var result: MtTranslationResult? = null
             var nativeErr: String? = null
+            var succeeded = false
 
-            bridge.nativeTranslate(
-                handle = handle,
-                promptOrSuffix = inputToNative,
-                usePrefixCache = applyPrefixCache,
-                maxTokens = maxTokens,
-                sink = object : TranslateSink {
-                    override fun onToken(piece: String) {
-                        onTokenStream?.invoke(piece)
-                    }
+            try {
+                bridge.nativeTranslate(
+                    handle = handle,
+                    promptOrSuffix = inputToNative,
+                    usePrefixCache = applyPrefixCache,
+                    maxTokens = maxTokens,
+                    sink = object : TranslateSink {
+                        override fun onToken(piece: String) {
+                            onTokenStream?.invoke(piece)
+                        }
 
-                    override fun onMetrics(
-                        promptTokens: Int,
-                        generatedTokens: Int,
-                        prefillMs: Double,
-                        ttftMs: Double,
-                        decodeMs: Double,
-                        tokensPerSec: Double,
-                        fullText: String,
-                        error: String?
-                    ) {
-                        if (!error.isNullOrBlank()) {
-                            nativeErr = error
-                        } else {
-                            result = MtTranslationResult(
-                                translatedText = cleanOutput(fullText),
-                                promptTokens = promptTokens,
-                                generatedTokens = generatedTokens,
-                                prefillMs = prefillMs,
-                                ttftMs = ttftMs,
-                                decodeMs = decodeMs,
-                                tokensPerSec = tokensPerSec,
-                                usedPrefixCache = applyPrefixCache,
-                                injectedGlossaryTerms = effective.size
-                            )
+                        override fun onMetrics(
+                            promptTokens: Int,
+                            generatedTokens: Int,
+                            prefillMs: Double,
+                            ttftMs: Double,
+                            decodeMs: Double,
+                            tokensPerSec: Double,
+                            fullText: String,
+                            error: String?
+                        ) {
+                            if (!error.isNullOrBlank()) {
+                                nativeErr = error
+                            } else {
+                                result = MtTranslationResult(
+                                    translatedText = cleanOutput(fullText),
+                                    promptTokens = promptTokens,
+                                    generatedTokens = generatedTokens,
+                                    prefillMs = prefillMs,
+                                    ttftMs = ttftMs,
+                                    decodeMs = decodeMs,
+                                    tokensPerSec = tokensPerSec,
+                                    usedPrefixCache = applyPrefixCache,
+                                    injectedGlossaryTerms = effective.size
+                                )
+                            }
                         }
                     }
+                )
+                succeeded = (nativeErr == null && result != null)
+            } finally {
+                // 仅当成功复用有效前缀时保留 warmedPrefix；未复用、原生报错、回调抛错或取消一律清空（DK-V3-03/04）
+                if (!applyPrefixCache || !succeeded) {
+                    warmedPrefix = null
                 }
-            )
-
-            // 非前缀复用推理会清空 C++ 侧 KV-Cache，必须同步失效 Kotlin 侧前缀缓存标记
-            if (!applyPrefixCache) {
-                warmedPrefix = null
             }
 
             if (nativeErr != null) {
@@ -251,44 +281,48 @@ class HyMt3Engine {
             var result: MtTranslationResult? = null
             var nativeErr: String? = null
 
-            bridge.nativeTranslate(
-                handle = handle,
-                promptOrSuffix = cleanPrompt,
-                usePrefixCache = false,
-                maxTokens = maxTokens,
-                sink = object : TranslateSink {
-                    override fun onToken(piece: String) {
-                        onTokenStream?.invoke(piece)
-                    }
+            try {
+                bridge.nativeTranslate(
+                    handle = handle,
+                    promptOrSuffix = cleanPrompt,
+                    usePrefixCache = false,
+                    maxTokens = maxTokens,
+                    sink = object : TranslateSink {
+                        override fun onToken(piece: String) {
+                            onTokenStream?.invoke(piece)
+                        }
 
-                    override fun onMetrics(
-                        promptTokens: Int,
-                        generatedTokens: Int,
-                        prefillMs: Double,
-                        ttftMs: Double,
-                        decodeMs: Double,
-                        tokensPerSec: Double,
-                        fullText: String,
-                        error: String?
-                    ) {
-                        if (!error.isNullOrBlank()) {
-                            nativeErr = error
-                        } else {
-                            result = MtTranslationResult(
-                                translatedText = cleanOutput(fullText),
-                                promptTokens = promptTokens,
-                                generatedTokens = generatedTokens,
-                                prefillMs = prefillMs,
-                                ttftMs = ttftMs,
-                                decodeMs = decodeMs,
-                                tokensPerSec = tokensPerSec,
-                                usedPrefixCache = false
-                            )
+                        override fun onMetrics(
+                            promptTokens: Int,
+                            generatedTokens: Int,
+                            prefillMs: Double,
+                            ttftMs: Double,
+                            decodeMs: Double,
+                            tokensPerSec: Double,
+                            fullText: String,
+                            error: String?
+                        ) {
+                            if (!error.isNullOrBlank()) {
+                                nativeErr = error
+                            } else {
+                                result = MtTranslationResult(
+                                    translatedText = cleanOutput(fullText),
+                                    promptTokens = promptTokens,
+                                    generatedTokens = generatedTokens,
+                                    prefillMs = prefillMs,
+                                    ttftMs = ttftMs,
+                                    decodeMs = decodeMs,
+                                    tokensPerSec = tokensPerSec,
+                                    usedPrefixCache = false
+                                )
+                            }
                         }
                     }
-                }
-            )
-            warmedPrefix = null
+                )
+            } finally {
+                // 完整提示词路径始终清空前缀缓存标记（无论成功、原生报错或回调异常）
+                warmedPrefix = null
+            }
 
             if (nativeErr != null) {
                 error("Hy-MT3 推理异常: $nativeErr")
@@ -326,7 +360,8 @@ class HyMt3Engine {
 }
 
 /**
- * 双优先级协程互斥门：确保手动「中译丹麦语大字提词」等高优先级请求在排队时总是插队先于背景译文。
+ * 双优先级协程互斥门（严格保留高/低优先级双队列语义，禁止替换为普通 FIFO Mutex，以保障提词插队优先级）：
+ * - 修复授予与取消之间的竞态（DK-V3-02）：使用 tryResume + completeResume + onCancellation 回滚释放，避免 busy=true 永久泄漏。
  */
 internal class PriorityEngineGate {
     private val lock = Any()
@@ -344,6 +379,7 @@ internal class PriorityEngineGate {
     }
 
     private suspend fun acquire(highPriority: Boolean) {
+        currentCoroutineContext().ensureActive()
         val immediate = synchronized(lock) {
             if (!busy) {
                 busy = true
@@ -355,13 +391,12 @@ internal class PriorityEngineGate {
         if (immediate) return
 
         suspendCancellableCoroutine { cont ->
-            val grantedImmediately: Boolean
+            var grantedImmediately = false
             synchronized(lock) {
                 if (!busy) {
                     busy = true
                     grantedImmediately = true
                 } else {
-                    grantedImmediately = false
                     val queue = if (highPriority) highQueue else normalQueue
                     queue.addLast(cont)
                     cont.invokeOnCancellation {
@@ -372,9 +407,20 @@ internal class PriorityEngineGate {
                 }
             }
             if (grantedImmediately) {
-                cont.resume(Unit)
+                if (!tryGrantContinuation(cont)) {
+                    release()
+                }
             }
         }
+    }
+
+    @OptIn(InternalCoroutinesApi::class, ExperimentalCoroutinesApi::class)
+    private fun tryGrantContinuation(cont: CancellableContinuation<Unit>): Boolean {
+        val token = cont.tryResume(Unit, null) { _, _, _ ->
+            release()
+        } ?: return false
+        cont.completeResume(token)
+        return true
     }
 
     private fun release() {
@@ -395,10 +441,7 @@ internal class PriorityEngineGate {
                 picked
             }
             if (next == null) return
-            if (next.isActive) {
-                next.resume(Unit)
-                return
-            }
+            if (tryGrantContinuation(next)) return
         }
     }
 }

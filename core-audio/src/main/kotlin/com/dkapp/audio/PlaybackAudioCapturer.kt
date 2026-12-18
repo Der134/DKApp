@@ -51,6 +51,13 @@ class PlaybackAudioCapturer(
         override fun onStop() {
             if (!projectionStoppedBySelf) {
                 isCapturing = false
+                runCatching {
+                    audioRecord?.let { ar ->
+                        if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            ar.stop()
+                        }
+                    }
+                }
                 onProjectionRevoked()
             }
         }
@@ -84,11 +91,16 @@ class PlaybackAudioCapturer(
         ).coerceAtLeast(frameSize * 4 * 2)
         val bufferBytes = maxOf(minBufBytes, sampleRate / 2 * 2)
 
-        val ar = AudioRecord.Builder()
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(bufferBytes)
-            .setAudioPlaybackCaptureConfig(captureConfig)
-            .build()
+        val ar = try {
+            AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setAudioPlaybackCaptureConfig(captureConfig)
+                .build()
+        } catch (t: Throwable) {
+            runCatching { mediaProjection.unregisterCallback(projectionCallback) }
+            throw t
+        }
 
         check(ar.state == AudioRecord.STATE_INITIALIZED) {
             ar.release()
@@ -98,10 +110,17 @@ class PlaybackAudioCapturer(
 
         audioRecord = ar
         highPassFilter.reset()
+        // 保留调用方在 start() 前设置的 isPaused / asrInputMuted（DK-V2-05）
         isCapturing = true
-        isPaused = false
-        asrInputMuted = false
-        ar.startRecording()
+        try {
+            ar.startRecording()
+        } catch (t: Throwable) {
+            isCapturing = false
+            audioRecord = null
+            runCatching { ar.release() }
+            runCatching { mediaProjection.unregisterCallback(projectionCallback) }
+            throw t
+        }
 
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -146,7 +165,19 @@ class PlaybackAudioCapturer(
             }
         }, "dkapp-playback-capture")
         recordThread = t
-        t.start()
+        try {
+            t.start()
+        } catch (err: Throwable) {
+            isCapturing = false
+            recordThread = null
+            audioRecord = null
+            runCatching {
+                if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
+            }
+            runCatching { ar.release() }
+            runCatching { mediaProjection.unregisterCallback(projectionCallback) }
+            throw err
+        }
     }
 
     override fun stop() {

@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.data.db.SessionEntity
 import com.dkapp.data.db.SessionModes
+import com.dkapp.data.repo.DeleteSessionResult
 import com.dkapp.data.repo.SessionRepository
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.DkType
@@ -113,6 +114,7 @@ fun SessionHistoryScreen(
     var selectedTab by remember { mutableStateOf(HistoryFilterTab.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var sessionPendingDelete by remember { mutableStateOf<SessionEntity?>(null) }
+    var deleteErrorMessage by remember { mutableStateOf<String?>(null) }
     var semanticHits by remember { mutableStateOf<List<SemanticUtteranceHit>>(emptyList()) }
     var isSearchingSemantic by remember { mutableStateOf(false) }
 
@@ -420,8 +422,17 @@ fun SessionHistoryScreen(
                     onClick = {
                         sessionPendingDelete = null
                         scope.launch {
-                            repository.deleteSession(target.id)
-                            onSessionDeleted(target.id)
+                            when (val res = repository.deleteSession(target.id)) {
+                                DeleteSessionResult.Deleted, DeleteSessionResult.AlreadyDeleted -> {
+                                    onSessionDeleted(target.id)
+                                }
+                                is DeleteSessionResult.Refused -> {
+                                    deleteErrorMessage = res.reason
+                                }
+                                is DeleteSessionResult.Failed -> {
+                                    deleteErrorMessage = res.reason
+                                }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = c.warm, contentColor = c.onAccent)
@@ -429,6 +440,17 @@ fun SessionHistoryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { sessionPendingDelete = null }) { Text(s.cancel) }
+            }
+        )
+    }
+
+    deleteErrorMessage?.let { errText ->
+        AlertDialog(
+            onDismissRequest = { deleteErrorMessage = null },
+            title = { Text(s.historyDeleteTitle) },
+            text = { Text(errText) },
+            confirmButton = {
+                TextButton(onClick = { deleteErrorMessage = null }) { Text(s.confirm) }
             }
         )
     }

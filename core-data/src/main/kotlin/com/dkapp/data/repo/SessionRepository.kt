@@ -7,9 +7,12 @@ import com.dkapp.asr.HacRefinementResult
 import com.dkapp.asr.SpeakerClusterInput
 import com.dkapp.asr.SpeakerClusteringEngine
 import com.dkapp.asr.SpeakerMeta
+import com.dkapp.data.db.AudioSegmentEntity
 import com.dkapp.data.db.AudioSources
 import com.dkapp.data.db.DkAppDatabase
 import com.dkapp.data.db.GlossaryTermEntity
+import com.dkapp.data.db.PendingAudioRangeEntity
+import com.dkapp.data.db.PendingFileDeletionEntity
 import com.dkapp.data.db.PinnedEntityRecord
 import com.dkapp.data.db.QuickPhraseEntity
 import com.dkapp.data.db.SessionEntity
@@ -21,6 +24,7 @@ import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.nlp.DanishEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -43,6 +47,109 @@ class SessionRepository(
     private val glossaryDao = db.glossaryDao()
     private val quickPhraseDao = db.quickPhraseDao()
     private val utteranceEmbeddingDao = db.utteranceEmbeddingDao()
+    private val audioSegmentDao = db.audioSegmentDao()
+    private val pendingAudioRangeDao = db.pendingAudioRangeDao()
+    private val pendingFileDeletionDao = db.pendingFileDeletionDao()
+
+    @Volatile
+    var activeSessionIdsProvider: () -> Set<String> = { emptySet() }
+
+    private val storageMutex = Mutex()
+
+    private val storageStore = object : SessionStorageStore {
+        override val filesRoot: File get() = appContext.filesDir
+        override val storageMutex: Mutex get() = this@SessionRepository.storageMutex
+        override val fileOps: FileOps get() = DefaultFileOps
+        override val activeSessionIdsProvider: () -> Set<String>
+            get() = { this@SessionRepository.activeSessionIdsProvider() }
+
+        override suspend fun getSession(sessionId: String): SessionEntity? = sessionDao.getSessionById(sessionId)
+        override suspend fun listUtterances(sessionId: String): List<UtteranceEntity> = utteranceDao.listUtterances(sessionId)
+        override suspend fun findExpiredUnstarredDailySessions(cutoffMs: Long): List<SessionEntity> =
+            sessionDao.findExpiredUnstarredDailySessions(cutoffMs)
+        override suspend fun findOrphanOrRecoveringSessions(): List<SessionEntity> =
+            sessionDao.findOrphanOrRecoveringSessions()
+        override suspend fun listAudioSegments(sessionId: String): List<AudioSegmentEntity> =
+            audioSegmentDao.listBySession(sessionId)
+        override suspend fun upsertAudioSegment(segment: AudioSegmentEntity) = audioSegmentDao.upsert(segment)
+        override suspend fun updateAudioSegmentState(id: String, state: String) =
+            audioSegmentDao.updateState(id, state)
+        override suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
+            pendingAudioRangeDao.listBySession(sessionId)
+        override suspend fun insertPendingAudioRangeIgnore(range: PendingAudioRangeEntity): Boolean =
+            pendingAudioRangeDao.insertIgnore(range) != -1L
+        override suspend fun listPendingDeletions(): List<PendingFileDeletionEntity> =
+            pendingFileDeletionDao.listAll()
+        override suspend fun listPendingDeletionsForSession(sessionId: String): List<PendingFileDeletionEntity> =
+            pendingFileDeletionDao.listBySession(sessionId)
+        override suspend fun upsertPendingDeletion(entry: PendingFileDeletionEntity) =
+            pendingFileDeletionDao.upsert(entry)
+        override suspend fun recordPendingDeletionFailure(id: String, retryCount: Int, lastError: String?) =
+            pendingFileDeletionDao.recordFailure(id, retryCount, lastError)
+        override suspend fun deletePendingDeletionById(id: String) = pendingFileDeletionDao.deleteById(id)
+        override suspend fun deletePendingDeletionsForSession(sessionId: String) =
+            pendingFileDeletionDao.deleteBySession(sessionId)
+        override suspend fun updateRecoveryState(sessionId: String, state: String) =
+            sessionDao.updateRecoveryState(sessionId, state)
+        override suspend fun updateDeleteState(sessionId: String, state: String) =
+            sessionDao.updateDeleteState(sessionId, state)
+        override suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?) =
+            sessionDao.markSessionRecovered(sessionId, endedAt, durationMs, audioPath)
+        override suspend fun clearSessionAudioPath(sessionId: String) = sessionDao.clearSessionAudioPath(sessionId)
+        override suspend fun deleteSessionRow(sessionId: String) = sessionDao.deleteSessionById(sessionId)
+        override suspend fun updatePendingCatchUpCount(sessionId: String, count: Int) =
+            sessionDao.updatePendingCatchUpCount(sessionId, count)
+        override suspend fun <T> runInTransaction(block: suspend () -> T): T = db.withTransaction { block() }
+    }
+
+    private val storageCoordinator = SessionStorageCoordinator(
+        store = storageStore,
+        muxer = AndroidM4aProbeAndMuxer
+    )
+
+    fun sessionSegmentsDir(sessionId: String): File =
+        File(appContext.filesDir, "sessions/$sessionId/segments").apply { mkdirs() }
+
+    suspend fun upsertAudioSegment(segment: AudioSegmentEntity) = audioSegmentDao.upsert(segment)
+
+    suspend fun updateAudioSegmentState(id: String, state: String) = audioSegmentDao.updateState(id, state)
+
+    suspend fun listAudioSegments(sessionId: String): List<AudioSegmentEntity> =
+        audioSegmentDao.listBySession(sessionId)
+
+    suspend fun upsertPendingAudioRange(range: PendingAudioRangeEntity) = pendingAudioRangeDao.upsert(range)
+
+    suspend fun insertPendingAudioRangeIgnore(range: PendingAudioRangeEntity): Boolean =
+        pendingAudioRangeDao.insertIgnore(range) != -1L
+
+    suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
+        pendingAudioRangeDao.listPendingBySession(sessionId)
+
+    suspend fun updatePendingAudioRangeState(id: String, state: String, failureReason: String?) {
+        pendingAudioRangeDao.updateState(id, state, failureReason, System.currentTimeMillis())
+    }
+
+    suspend fun countPendingAudioRanges(sessionId: String): Int =
+        pendingAudioRangeDao.countPendingBySession(sessionId)
+
+    suspend fun updateSessionAudioSource(sessionId: String, audioSource: String) =
+        sessionDao.updateSessionAudioSource(sessionId, audioSource)
+
+    suspend fun updateSessionAudioPath(sessionId: String, audioPath: String?) =
+        sessionDao.updateSessionAudioPath(sessionId, audioPath)
+
+    suspend fun recoverOrphanSessions(): RecoveryReport = withContext(Dispatchers.IO) {
+        storageCoordinator.recoverAll()
+    }
+
+    suspend fun enqueueTempDeletion(entry: PendingFileDeletionEntity) {
+        pendingFileDeletionDao.upsert(entry)
+    }
+
+    fun probeAndMergeSegments(segments: List<File>, outputTmp: File): M4aProbeResult =
+        AndroidM4aProbeAndMuxer.mergeSegments(segments, outputTmp)
+
+    fun probeM4a(file: File): M4aProbeResult = AndroidM4aProbeAndMuxer.probe(file)
 
     fun recordingsDir(): File = File(appContext.filesDir, "recordings").apply { mkdirs() }
 
@@ -351,14 +458,8 @@ class SessionRepository(
         if (clean.isNotEmpty()) sessionDao.updateSessionTitle(sessionId, clean)
     }
 
-    suspend fun deleteSession(sessionId: String) = withContext(Dispatchers.IO) {
-        val session = sessionDao.getSessionById(sessionId)
-        val path = session?.audioPath
-        if (!path.isNullOrBlank()) {
-            File(path).takeIf { it.exists() }?.delete()
-        }
-        File(appContext.filesDir, "sessions/$sessionId").takeIf { it.exists() }?.deleteRecursively()
-        sessionDao.deleteSessionById(sessionId)
+    suspend fun deleteSession(sessionId: String): DeleteSessionResult = withContext(Dispatchers.IO) {
+        storageCoordinator.deleteSession(sessionId)
     }
 
     suspend fun saveCustomQuickPhrase(category: String, chineseText: String, danishText: String) {
@@ -417,21 +518,7 @@ class SessionRepository(
         utteranceEmbeddingDao.upsert(entity)
     }
 
-    suspend fun cleanupExpiredDailyAudio(retentionDays: Int = 7): Int = withContext(Dispatchers.IO) {
-        val cutoffMs = System.currentTimeMillis() - retentionDays * 24L * 60L * 60L * 1000L
-        val expired = sessionDao.findExpiredUnstarredDailySessions(cutoffMs)
-        var cleaned = 0
-        for (session in expired) {
-            val path = session.audioPath
-            if (!path.isNullOrBlank()) {
-                val f = File(path)
-                if (f.exists()) {
-                    f.delete()
-                }
-            }
-            sessionDao.clearSessionAudioPath(session.id)
-            cleaned++
-        }
-        cleaned
+    suspend fun cleanupExpiredDailyAudio(retentionDays: Int = 7): CleanupAudioResult = withContext(Dispatchers.IO) {
+        storageCoordinator.cleanupExpiredDailyAudio(retentionDays)
     }
 }

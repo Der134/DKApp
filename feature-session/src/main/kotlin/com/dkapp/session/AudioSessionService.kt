@@ -60,8 +60,13 @@ class AudioSessionService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                coordinator?.stopSession()
-                stopSelfCleanly()
+                // 由 DailySessionCoordinator 优雅排空队列、落盘并完成收尾后调用 stopService，避免提前杀服务丢尾段（DK-V2-02）
+                if (coordinator != null && coordinator.uiState.value.isSessionRunning) {
+                    coordinator.stopSession()
+                } else {
+                    coordinator?.stopSession()
+                    stopSelfCleanly()
+                }
                 return START_NOT_STICKY
             }
             ACTION_EXPAND_OVERLAY -> {
@@ -115,7 +120,9 @@ class AudioSessionService : Service() {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED
                 ) {
-                    stopSelf()
+                    ensureChannel()
+                    runCatching { startForegroundCompat(includeMediaProjection = false, state = coordinator?.uiState?.value) }
+                    stopSelfCleanly()
                     return START_NOT_STICKY
                 }
                 isProjectionForeground = false
@@ -247,6 +254,14 @@ class AudioSessionService : Service() {
             CaptureBlockReason.NONE -> null
         }
         if (blockNote != null) return blockNote
+        if (state.needsAudioSourceSelection) {
+            return if (isEn) "System audio consent unavailable — paused. Please select an audio source."
+            else "内录授权失效，已暂停收音，请手动选择音源"
+        }
+        if (state.isThermalAsrPaused) {
+            return if (isEn) "Thermal pure-record protection active (M4A recording continuing)"
+            else "温控纯录保底中（已暂停实时识别与翻译，M4A 持续录盘）"
+        }
         return state.liveDraft?.chinesePreview?.takeIf { it.isNotBlank() }
             ?: state.liveDraft?.danishPreview?.takeIf { it.isNotBlank() && it != "..." }
             ?: state.utterances.lastOrNull()?.entity?.chineseTranslation?.takeIf { it.isNotBlank() }

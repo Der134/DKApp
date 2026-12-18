@@ -70,26 +70,38 @@ class MicAudioCapturer(
         ).coerceAtLeast(frameSize * 4 * 2)
 
         val bufferBytes = maxOf(minBufBytes, sampleRate / 2 * 2) // 至少 500ms 硬件缓冲防抖
-        val ar = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferBytes
-        )
+        val ar = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferBytes
+            )
+        } catch (t: Throwable) {
+            if (speakerphoneMode) restoreAudioRouting()
+            throw t
+        }
         check(ar.state == AudioRecord.STATE_INITIALIZED) {
             ar.release()
-            restoreAudioRouting()
+            if (speakerphoneMode) restoreAudioRouting()
             "AudioRecord 初始化失败 (state=${ar.state})"
         }
 
         audioRecord = ar
         highPassFilter.reset()
+        // 保留调用方在 start() 前设置的 isPaused / asrInputMuted，严禁在暂停态切源时静默恢复收音（DK-V2-05）
         isCapturing = true
-        isPaused = false
-        asrInputMuted = false
 
-        ar.startRecording()
+        try {
+            ar.startRecording()
+        } catch (t: Throwable) {
+            isCapturing = false
+            audioRecord = null
+            runCatching { ar.release() }
+            if (speakerphoneMode) restoreAudioRouting()
+            throw t
+        }
 
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
@@ -137,7 +149,19 @@ class MicAudioCapturer(
             }
         }, if (speakerphoneMode) "dkapp-speaker-call-capture" else "dkapp-audio-capture")
         recordThread = t
-        t.start()
+        try {
+            t.start()
+        } catch (err: Throwable) {
+            isCapturing = false
+            recordThread = null
+            audioRecord = null
+            runCatching {
+                if (ar.recordingState == AudioRecord.RECORDSTATE_RECORDING) ar.stop()
+            }
+            runCatching { ar.release() }
+            if (speakerphoneMode) restoreAudioRouting()
+            throw err
+        }
     }
 
     override fun stop() {

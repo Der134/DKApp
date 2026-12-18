@@ -33,15 +33,21 @@ import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.SqliteLexiconEngine
+import com.dkapp.mt.EngineExclusiveArbiter
+import com.dkapp.mt.EngineLease
+import com.dkapp.mt.EngineOwner
 import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.XiaomiOcrEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,7 +71,8 @@ data class BenchmarkDependencies(
     val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
     val lexiconEngine: SqliteLexiconEngine? = null,
     val xiaomiOcrEngine: XiaomiOcrEngine? = null,
-    val vlmOcrPipeline: DanishVlmOcrPipeline? = null
+    val vlmOcrPipeline: DanishVlmOcrPipeline? = null,
+    val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter()
 )
 
 interface BenchmarkDependenciesProvider {
@@ -139,17 +146,28 @@ class MeetingStressTestService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED
-                ) {
+                ensureNotificationChannel()
+                val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val notification = buildNotification(
+                    if (hasMicPerm) "准备启动 15 分钟模拟会议压测..." else "缺少录音权限，正在停止压测服务"
+                )
+                if (!hasMicPerm) {
+                    runCatching {
+                        ServiceCompat.startForeground(
+                            this,
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        )
+                    }
                     StressTestCoordinator.updateLive {
                         it.copy(isRunning = false, errorMessage = "缺少 RECORD_AUDIO 权限，无法启动麦克风类型前台服务")
                     }
+                    runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                ensureNotificationChannel()
-                val notification = buildNotification("准备启动 15 分钟模拟会议压测...")
                 ServiceCompat.startForeground(
                     this,
                     NOTIFICATION_ID,
@@ -171,6 +189,18 @@ class MeetingStressTestService : Service() {
             return
         }
         val deps = provider.benchmarkDependencies
+        val lease: EngineLease? = deps.engineArbiter.tryAcquire(EngineOwner.BENCHMARK)
+        if (lease == null) {
+            StressTestCoordinator.updateLive {
+                it.copy(
+                    isRunning = false,
+                    errorMessage = "实时录音/精校或其他独占任务运行中，拒绝启动并发压测"
+                )
+            }
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
 
         stressJob = serviceScope.launch {
             var encoder: M4aMediaCodecEncoder? = null
@@ -524,6 +554,12 @@ class MeetingStressTestService : Service() {
                         statusMessage = "并发压测已完成（共 $rounds 轮，可导出报告）"
                     )
                 }
+            } catch (ce: CancellationException) {
+                runCatching { encoder?.close() }
+                StressTestCoordinator.updateLive {
+                    it.copy(isRunning = false, statusMessage = "并发压测已取消")
+                }
+                throw ce
             } catch (t: Throwable) {
                 runCatching { encoder?.close() }
                 StressTestCoordinator.updateLive {
@@ -534,6 +570,9 @@ class MeetingStressTestService : Service() {
                     )
                 }
             } finally {
+                withContext(NonCancellable) {
+                    deps.engineArbiter.release(lease)
+                }
                 releaseWakeLock()
                 ServiceCompat.stopForeground(this@MeetingStressTestService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()

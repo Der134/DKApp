@@ -58,6 +58,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -623,6 +624,7 @@ class MainActivity : ComponentActivity() {
                                 onRefinementCompleted = { sid ->
                                     container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                                 },
+                                engineArbiter = container.engineArbiter,
                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                     activeLookupRequest = ActiveLookupRequest(
                                         query = ev.tappedWord,
@@ -674,6 +676,9 @@ class MainActivity : ComponentActivity() {
                     SubRoute.BENCHMARK_LAB -> {
                         val controller = remember {
                             BenchmarkLabController(applicationContext, app.benchmarkDependencies)
+                        }
+                        DisposableEffect(controller) {
+                            onDispose { controller.cancelAll() }
                         }
                         val goBack: () -> Unit = {
                             if (benchmarkReturnSubRoute == SubRoute.MODEL_ONBOARDING && coordinator.isCoreModelsReady()) {
@@ -905,7 +910,7 @@ class MainActivity : ComponentActivity() {
                                                                 preferences = container.appPreferences,
                                                                 onReleaseLiveEngines = {
                                                                     if (coordinator.uiState.value.isSessionRunning) {
-                                                                        coordinator.stopSession()
+                                                                        coordinator.stopSessionAndAwait()
                                                                     }
                                                                     coordinator.releaseAllResidentEngines()
                                                                 },
@@ -917,6 +922,7 @@ class MainActivity : ComponentActivity() {
                                                                 onRefinementCompleted = { sid ->
                                                                     container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                                                                 },
+                                                                engineArbiter = container.engineArbiter,
                                                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                                                     activeLookupRequest = ActiveLookupRequest(
                                                                         query = ev.tappedWord,
