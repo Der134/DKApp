@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Serial,
-    [string]$SourceDir = ""
+    [string]$SourceDir = "",
+    [switch]$Include7bQ8 = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,17 +22,18 @@ if ($rootCheck -ne "OK") {
     throw "/sdcard/Android/data/com.dkapp/files missing on $Serial. Install and launch the signed APK once first so Android initializes app external storage UID."
 }
 
-# 3. Ensure paired P6 baseline lexicon DB exists locally (NEVER push dk_lexicon_full_p14.db)
-$P6DbExpectedBytes = 198836224L
-$P6DbExpectedSha = "dcd742e1115dbbaa1c065384a9539202941ec479fa95e0e5f0a368de396f2c3c"
-$p6Dir = Join-Path $RepoRoot "dkapp_p6_lexicon"
-$p6DbPath = Join-Path $p6Dir "dk_lexicon_full.db"
-$p6DbGzPath = Join-Path $p6Dir "dk_lexicon_full.db.gz"
-if (-not (Test-Path $p6DbPath) -and (Test-Path $p6DbGzPath)) {
-    Write-Host "[P6 DB] Decompressing dk_lexicon_full.db.gz -> dk_lexicon_full.db ..."
-    $inStream = [System.IO.File]::OpenRead($p6DbGzPath)
+# 3. Ensure paired P14 baseline lexicon DB exists locally (aligned with A01)
+$P14DbExpectedBytes = 198922240L
+$P14DbExpectedSha = "c6f234ad67452ca8a70aa77a759f32ba7a1a3b84e333e900917e3077c9d6023c"
+$p14Dir = Join-Path $RepoRoot "push"
+$p14DbPath = Join-Path $p14Dir "dk_lexicon_full_p14.db"
+$p14DbGzPath = Join-Path $p14Dir "dk_lexicon_full_p14.db.gz"
+if (-not (Test-Path $p14DbPath) -and (Test-Path $p14DbGzPath)) {
+    Write-Host "[P14 DB] Decompressing dk_lexicon_full_p14.db.gz -> dk_lexicon_full_p14.db ..."
+    $tmpDb = "$p14DbPath.part"
+    $inStream = [System.IO.File]::OpenRead($p14DbGzPath)
     $gzStream = New-Object System.IO.Compression.GzipStream($inStream, [System.IO.Compression.CompressionMode]::Decompress)
-    $outStream = [System.IO.File]::Create($p6DbPath)
+    $outStream = [System.IO.File]::Create($tmpDb)
     try {
         $gzStream.CopyTo($outStream)
     } finally {
@@ -39,11 +41,12 @@ if (-not (Test-Path $p6DbPath) -and (Test-Path $p6DbGzPath)) {
         $gzStream.Dispose()
         $inStream.Dispose()
     }
+    Move-Item -Path $tmpDb -Destination $p14DbPath -Force
 }
-if (Test-Path $p6DbPath) {
-    $dbSha = (Get-FileHash -Path $p6DbPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($dbSha -ne $P6DbExpectedSha) {
-        throw "Local dk_lexicon_full.db SHA-256 mismatch ($dbSha != $P6DbExpectedSha). Refusing to push mismatched P6/P7 lexicon."
+if (Test-Path $p14DbPath) {
+    $dbSha = (Get-FileHash -Path $p14DbPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($dbSha -ne $P14DbExpectedSha) {
+        throw "Local dk_lexicon_full_p14.db SHA-256 mismatch ($dbSha != $P14DbExpectedSha). Refusing to push mismatched P14 lexicon."
     }
 }
 
@@ -52,12 +55,12 @@ $SearchRoots = New-Object System.Collections.Generic.List[string]
 if (-not [string]::IsNullOrWhiteSpace($SourceDir) -and (Test-Path $SourceDir)) {
     $SearchRoots.Add($SourceDir)
 }
-foreach ($rel in @("models_staging", "dkapp_p6_lexicon", "dkapp_p11_asr_pianissimo_large", "dkapp_p12_ocr", "dkapp_p7_embeddings")) {
+foreach ($rel in @("models_staging", "push", "dkapp_p6_lexicon", "dkapp_p11_asr_pianissimo_large", "dkapp_p12_ocr", "dkapp_p7_embeddings")) {
     $p = Join-Path $RepoRoot $rel
     if (Test-Path $p) { $SearchRoots.Add($p) }
 }
 
-function Find-LocalFile([string]$fileName, [string]$expectedSha, [long]$expectedBytes, [string]$excludeSubstr = "p14") {
+function Find-LocalFile([string]$fileName, [string]$expectedSha, [long]$expectedBytes, [string]$excludeSubstr = "") {
     foreach ($root in $SearchRoots) {
         $hits = Get-ChildItem -Path $root -Filter $fileName -File -Recurse -Depth 4 -ErrorAction SilentlyContinue
         foreach ($h in $hits) {
@@ -99,21 +102,28 @@ function Push-VerifiedFile([string]$localPath, [string]$remoteSlot, [string]$rem
         return
     }
 
-    & adb -s $Serial shell "mkdir -p '$remoteDir'" | Out-Null
+    $remoteTmp = "$remotePath.tmp"
+    & adb -s $Serial shell "mkdir -p '$remoteDir' && rm -f '$remoteTmp'" | Out-Null
     Write-Host "[PUSH] $remoteSlot/$remoteRelPath ($localBytes B) ..."
-    & adb -s $Serial push "$localPath" "$remotePath"
+    & adb -s $Serial push "$localPath" "$remoteTmp"
     if ($LASTEXITCODE -ne 0) {
-        throw "adb push failed for $localPath -> $remotePath"
+        throw "adb push failed for $localPath -> $remoteTmp"
     }
 
-    $verify = Get-RemoteFileStat $remotePath
-    if (-not $verify.Exists -or $verify.Bytes -ne $localBytes -or $verify.Sha256 -ne $localSha) {
-        throw "Remote SHA-256 verification failed for $remotePath (local=$localSha, remote=$($verify.Sha256))"
+    $verifyTmp = Get-RemoteFileStat $remoteTmp
+    if (-not $verifyTmp.Exists -or $verifyTmp.Bytes -ne $localBytes -or $verifyTmp.Sha256 -ne $localSha) {
+        & adb -s $Serial shell "rm -f '$remoteTmp'" | Out-Null
+        throw "Remote SHA-256 verification failed for $remoteTmp (local=$localSha, remote=$($verifyTmp.Sha256))"
+    }
+    $walClean = if ($remoteRelPath.EndsWith(".db")) { "rm -f '$remotePath-wal' '$remotePath-shm' '$remotePath-journal' && " } else { "" }
+    & adb -s $Serial shell "${walClean}mv -f '$remoteTmp' '$remotePath' && sync" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Atomic mv swap failed for $remotePath"
     }
     Write-Host "[OK]   $remoteSlot/$remoteRelPath verified ($localBytes B, sha256=$($localSha.Substring(0,8))...)"
 }
 
-# 5. Core pinned single-file assets across all 10 slots
+# 5. Core pinned single-file assets across all 10 slots (aligned with A01 & v1.3.1 Q4)
 $PinnedAssets = @(
     @{ Slot = "asr_pianissimo_da_int8"; File = "encoder.int8.onnx";              Bytes = 880169218L;  Sha = "a4049f39323e16636d0204ef9c6e5ccb535ad7bebb5d399045d4dfae935ab6b6" },
     @{ Slot = "asr_pianissimo_da_int8"; File = "decoder.int8.onnx";              Bytes = 11845274L;   Sha = "0949d1753e9d945a82f67b6a98fec0ff84acb3a641556b1c1e1acb70bf681af6" },
@@ -123,25 +133,34 @@ $PinnedAssets = @(
     @{ Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-Q4_K_M.gguf";  Bytes = 1133082048L; Sha = "f040a4646a2810347625e55d818716c4a3f373fd5d3e0a30b439041a237e1696" },
     @{ Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf";  Bytes = 1033860544L; Sha = "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e" },
     @{ Slot = "mt_hymt3_7b";            File = "Hy-MT3-7B-Q4_K_M.gguf";          Bytes = 5145531232L; Sha = "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9" },
-    @{ Slot = "dict_da_en_zh";          File = "dk_lexicon_full.db";             Bytes = $P6DbExpectedBytes; Sha = $P6DbExpectedSha },
-    @{ Slot = "dict_da_en_zh";          File = "dk_lexicon_da_256d.emb";         Bytes = 6651648L;    Sha = "63234eed346e8ce8d50d97daba43da94edd32691ac981c77c5ba4882a72aa611" },
-    @{ Slot = "embed_gemma2_270m";      File = "embeddinggemma-2-Q8_0.gguf";     Bytes = 309855456L;  Sha = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135" },
+    @{ Slot = "dict_da_en_zh";          File = "dk_lexicon_full.db";             SourceFile = "dk_lexicon_full_p14.db"; Bytes = $P14DbExpectedBytes; Sha = $P14DbExpectedSha },
+    @{ Slot = "dict_da_en_zh";          File = "dk_lexicon_da_256d.emb";         SourceFile = "a100_dk_lexicon_da_256d_v2_b2.emb"; Bytes = 6658924L;    Sha = "b38866a6ff2bb17a07631027236172d0ae2409e3cd5f1612bff0fb64ccc30372" },
+    @{ Slot = "dict_da_en_zh";          File = "dk_ocr_aux.db";                  Bytes = 671744L;     Sha = "c0b205321d5cc234cacefddcbd294921f10417ac616278d06484b06e8e761da9" },
+    @{ Slot = "dict_da_en_zh";          File = "dk_proper_nouns_core.db";        Bytes = 1314816L;    Sha = "403ac966fdd6fdd6163af8434d82c47a65ddd315657ae20beb92f8c658476209" },
+    @{ Slot = "dict_da_en_zh";          File = "dk_proper_nouns_off_aux.db";     Bytes = 131072L;     Sha = "208c68bfdfebf4a73677b87985ba895b42517cef1f33907e9e72093a2249116a" },
+    @{ Slot = "embed_gemma2_270m";      File = "embeddinggemma-2-Q8_0.gguf";     SourceFile = "a100_embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf"; Bytes = 309855008L;  Sha = "04969e373439d2f42a8bc24c9c2645e2bb2899ee5ea29f97aeb914dd5cafa9a8" },
     @{ Slot = "ocr_xiaomi_0.8b";        File = "Xiaomi-OCR-0.Q5_K_M.gguf";       Bytes = 577999104L;  Sha = "941843ae6fd31dc62eff7619eede813e6b3df664a6eb6a25bb8406fc65641e94" },
-    @{ Slot = "ocr_xiaomi_0.8b";        File = "Xiaomi-OCR-0.mmproj-q8_0.gguf";  Bytes = 115923904L;  Sha = "" }
+    @{ Slot = "ocr_xiaomi_0.8b";        File = "Xiaomi-OCR-0.mmproj-q8_0.gguf";  Bytes = 115923904L;  Sha = "5bb1667416f8e8dd7d32cd07fa3b63c055cf66765f1aaca767e907477f3274f0" }
 )
 
 foreach ($a in $PinnedAssets) {
-    $local = Find-LocalFile $a.File $a.Sha $a.Bytes
+    $srcName = if ($a.ContainsKey("SourceFile") -and $a.SourceFile) { $a.SourceFile } else { $a.File }
+    $local = Find-LocalFile $srcName $a.Sha $a.Bytes
+    if ($null -eq $local -and $srcName -ne $a.File) {
+        $local = Find-LocalFile $a.File $a.Sha $a.Bytes
+    }
     if ($null -eq $local) {
         throw "Required local asset missing: $($a.Slot)/$($a.File)"
     }
     Push-VerifiedFile $local $a.Slot $a.File
 }
 
-# Optional Hy-MT3-7B-Q8_0.gguf if present locally
-$q8_7b = Join-Path $RepoRoot "models_staging\models\mt_hymt3_7b\Hy-MT3-7B-Q8_0.gguf"
-if (Test-Path $q8_7b) {
-    Push-VerifiedFile $q8_7b "mt_hymt3_7b" "Hy-MT3-7B-Q8_0.gguf"
+# Optional Hy-MT3-7B-Q8_0.gguf (opt-in via -Include7bQ8)
+if ($Include7bQ8) {
+    $q8_7b = Join-Path $RepoRoot "models_staging\models\mt_hymt3_7b\Hy-MT3-7B-Q8_0.gguf"
+    if (Test-Path $q8_7b) {
+        Push-VerifiedFile $q8_7b "mt_hymt3_7b" "Hy-MT3-7B-Q8_0.gguf"
+    }
 }
 
 # 6. Directory-based assets (X-ASR, SenseVoice, CAM++, Piper DA)

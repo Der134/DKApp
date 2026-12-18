@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * 只读 SQL 执行抽象：生产环境使用 Android [SQLiteDatabase.OPEN_READONLY]，JVM 单测使用 sqlite-jdbc 验证同一套 SQL & FTS5。
@@ -73,13 +76,19 @@ class SqliteLexiconEngine(
     },
     private val embFileProvider: () -> File? = { null }
 ) {
-    private val lock = Any()
+    private val rwLock = ReentrantReadWriteLock()
     @Volatile
     private var driver: LexiconSqlDriver? = null
     @Volatile
     private var openedPath: String? = null
     @Volatile
     private var vectorIndex: DkemMappedVectorIndex? = null
+
+    private fun <T> withReadDriver(block: (LexiconSqlDriver?, DkemMappedVectorIndex?) -> T): T {
+        return rwLock.read {
+            block(driver?.takeIf { it.isOpen() }, vectorIndex)
+        }
+    }
 
     private val _dbInfo = MutableStateFlow(computeInfoLocked(null, null, null))
     val dbInfo: StateFlow<LexiconDatabaseInfo> = _dbInfo.asStateFlow()
@@ -98,7 +107,7 @@ class SqliteLexiconEngine(
         embFileProvider = embFileProvider
     )
 
-    fun reload(): LexiconDatabaseInfo = synchronized(lock) {
+    fun reload(): LexiconDatabaseInfo = rwLock.write {
         driver?.let { runCatching { it.close() } }
         driver = null
         openedPath = null
@@ -119,7 +128,7 @@ class SqliteLexiconEngine(
                     driver = opened
                     openedPath = target.absolutePath
                     _dbInfo.value = info
-                    return@synchronized info
+                    return@write info
                 } else {
                     opened.close()
                 }
@@ -147,21 +156,10 @@ class SqliteLexiconEngine(
             )
         }
 
-        val activeDriver = ensureDriver()
-        if (activeDriver == null) {
-            val starterHits = starterFallback.search(q, langFilter, limit)
-            val compound = if (starterHits.none { it.matchTier == DictMatchTier.EXACT_LEMMA || it.lemma.equals(q, ignoreCase = true) }) {
-                DanishCompoundSplitter.analyze(q) { lemma -> starterFallback.lookupExactLemma(lemma) }
-            } else null
-            val ms = (System.nanoTime() - t0) / 1_000_000.0
-            return@withContext LexiconSearchOutcome(
-                query = q,
-                results = starterHits,
-                compoundAnalysis = compound,
-                elapsedMs = ms,
-                usingFullDb = false
-            )
-        }
+        val activeOutcome = withReadDriver { activeDriver, _ ->
+            if (activeDriver == null) {
+                return@withReadDriver null
+            }
 
         val resultsMap = LinkedHashMap<Long, LexiconEntry>()
         fun addResult(entry: LexiconEntry) {
@@ -340,23 +338,42 @@ class SqliteLexiconEngine(
             elapsedMs = ms,
             usingFullDb = true
         )
+        }
+        if (activeOutcome != null) {
+            return@withContext activeOutcome
+        }
+        val starterHits = starterFallback.search(q, langFilter, limit)
+        val compound = if (starterHits.none { it.matchTier == DictMatchTier.EXACT_LEMMA || it.lemma.equals(q, ignoreCase = true) }) {
+            DanishCompoundSplitter.analyze(q) { lemma -> starterFallback.lookupExactLemma(lemma) }
+        } else null
+        val ms = (System.nanoTime() - t0) / 1_000_000.0
+        LexiconSearchOutcome(
+            query = q,
+            results = starterHits,
+            compoundAnalysis = compound,
+            elapsedMs = ms,
+            usingFullDb = false
+        )
     }
 
     suspend fun getEntryById(entryId: Long): LexiconEntry? = withContext(Dispatchers.IO) {
-        val activeDriver = ensureDriver() ?: return@withContext starterFallback.getById(entryId)
-        val rows = querySafely(
-            activeDriver,
-            "SELECT * FROM entries WHERE id = ? LIMIT 1",
-            arrayOf(entryId.toString())
-        )
-        rows.firstOrNull()?.let { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
-            ?: starterFallback.getById(entryId)
+        val dbHit = withReadDriver { activeDriver, _ ->
+            if (activeDriver == null) return@withReadDriver null
+            querySafely(
+                activeDriver,
+                "SELECT * FROM entries WHERE id = ? LIMIT 1",
+                arrayOf(entryId.toString())
+            ).firstOrNull()?.let { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
+        }
+        dbHit ?: starterFallback.getById(entryId)
     }
 
     suspend fun lookupExactPhrase(phrase: String, lang: String? = null): LexiconEntry? =
         withContext(Dispatchers.IO) {
-            val activeDriver = ensureDriver() ?: return@withContext starterFallback.lookupExactLemma(phrase)
-            findExactLemmaSync(activeDriver, phrase, lang)
+            withReadDriver { activeDriver, _ ->
+                if (activeDriver == null) starterFallback.lookupExactLemma(phrase)
+                else findExactLemmaSync(activeDriver, phrase, lang)
+            }
         }
 
     /**
@@ -366,83 +383,85 @@ class SqliteLexiconEngine(
         withContext(Dispatchers.IO) {
             val low = lemma.trim().lowercase()
             if (low.isEmpty()) return@withContext emptyList()
-            val activeDriver = ensureDriver()
-            if (activeDriver == null) {
-                val single = starterFallback.lookupExactLemma(low)?.takeIf { it.lang.equals(lang, ignoreCase = true) }
-                return@withContext listOfNotNull(single)
+            withReadDriver { activeDriver, _ ->
+                if (activeDriver == null) {
+                    val single = starterFallback.lookupExactLemma(low)?.takeIf { it.lang.equals(lang, ignoreCase = true) }
+                    return@withReadDriver listOfNotNull(single)
+                }
+                querySafely(
+                    activeDriver,
+                    "SELECT * FROM entries WHERE lang = ? AND lemma_lower = ? ORDER BY freq_rank ASC, id ASC LIMIT 8",
+                    arrayOf(lang.lowercase(), low)
+                ).map { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
             }
-            querySafely(
-                activeDriver,
-                "SELECT * FROM entries WHERE lang = ? AND lemma_lower = ? ORDER BY freq_rank ASC, id ASC LIMIT 8",
-                arrayOf(lang.lowercase(), low)
-            ).map { mapEntry(it, DictMatchTier.EXACT_LEMMA) }
         }
 
     suspend fun listTopicItems(topic: SurvivalTopic): List<TopicWordItem> =
         withContext(Dispatchers.IO) {
-            val activeDriver = ensureDriver() ?: return@withContext starterFallback.listTopicItems(topic)
-            val rows = querySafely(
-                activeDriver,
-                """
-                SELECT t.topic_key, t.sort_order, t.scene_note_zh, t.scene_note_en,
-                       e.id, e.lemma, e.pos, e.gender, e.ipa, e.zh_summary, e.en_summary
-                FROM topic_items t
-                JOIN entries e ON e.id = t.entry_id
-                WHERE t.topic_key = ?
-                ORDER BY t.sort_order ASC
-                """.trimIndent(),
-                arrayOf(topic.key)
-            )
-            if (rows.isEmpty()) {
-                return@withContext starterFallback.listTopicItems(topic)
-            }
-            rows.map { r ->
-                TopicWordItem(
-                    topic = topic,
-                    sortOrder = intVal(r["sort_order"], 0),
-                    entryId = longVal(r["id"], 0L),
-                    lemma = str(r["lemma"]).orEmpty(),
-                    pos = str(r["pos"]).orEmpty(),
-                    gender = str(r["gender"]),
-                    ipa = str(r["ipa"]),
-                    zhSummary = str(r["zh_summary"]).orEmpty(),
-                    enSummary = str(r["en_summary"]).orEmpty(),
-                    sceneNoteZh = str(r["scene_note_zh"]).orEmpty(),
-                    sceneNoteEn = str(r["scene_note_en"]).orEmpty(),
-                    isFromStarterFallback = false
+            withReadDriver { activeDriver, _ ->
+                if (activeDriver == null) return@withReadDriver starterFallback.listTopicItems(topic)
+                val rows = querySafely(
+                    activeDriver,
+                    """
+                    SELECT t.topic_key, t.sort_order, t.scene_note_zh, t.scene_note_en,
+                           e.id, e.lemma, e.pos, e.gender, e.ipa, e.zh_summary, e.en_summary
+                    FROM topic_items t
+                    JOIN entries e ON e.id = t.entry_id
+                    WHERE t.topic_key = ?
+                    ORDER BY t.sort_order ASC
+                    """.trimIndent(),
+                    arrayOf(topic.key)
                 )
+                if (rows.isEmpty()) {
+                    return@withReadDriver starterFallback.listTopicItems(topic)
+                }
+                rows.map { r ->
+                    TopicWordItem(
+                        topic = topic,
+                        sortOrder = intVal(r["sort_order"], 0),
+                        entryId = longVal(r["id"], 0L),
+                        lemma = str(r["lemma"]).orEmpty(),
+                        pos = str(r["pos"]).orEmpty(),
+                        gender = str(r["gender"]),
+                        ipa = str(r["ipa"]),
+                        zhSummary = str(r["zh_summary"]).orEmpty(),
+                        enSummary = str(r["en_summary"]).orEmpty(),
+                        sceneNoteZh = str(r["scene_note_zh"]).orEmpty(),
+                        sceneNoteEn = str(r["scene_note_en"]).orEmpty(),
+                        isFromStarterFallback = false
+                    )
+                }
             }
         }
 
-    fun analyzeCompoundSync(word: String): CompoundAnalysis? {
-        val activeDriver = ensureDriver()
-        return if (activeDriver == null) {
+    fun analyzeCompoundSync(word: String): CompoundAnalysis? = withReadDriver { activeDriver, _ ->
+        if (activeDriver == null) {
             DanishCompoundSplitter.analyze(word) { starterFallback.lookupExactLemma(it) }
         } else {
             DanishCompoundSplitter.analyze(word) { findExactLemmaSync(activeDriver, it, "da") }
         }
     }
 
-    fun detectPhraseCandidatesSync(tappedWord: String, context: LookupContext): List<PhraseCandidate> {
-        val activeDriver = ensureDriver()
-        return PhraseSnapper.detectCandidates(tappedWord, context) { phrase ->
-            if (activeDriver == null) {
-                starterFallback.lookupExactLemma(phrase)
-            } else {
-                findExactLemmaSync(activeDriver, phrase, null)
+    fun detectPhraseCandidatesSync(tappedWord: String, context: LookupContext): List<PhraseCandidate> =
+        withReadDriver { activeDriver, _ ->
+            PhraseSnapper.detectCandidates(tappedWord, context) { phrase ->
+                if (activeDriver == null) {
+                    starterFallback.lookupExactLemma(phrase)
+                } else {
+                    findExactLemmaSync(activeDriver, phrase, null)
+                }
             }
         }
-    }
 
-    fun isFullDbLoaded(): Boolean = ensureDriver() != null
+    fun isFullDbLoaded(): Boolean = withReadDriver { d, _ -> d != null }
 
     /**
      * 按词条主键批量反查（供 DKEM 256d 语义检索与 Benchmark 校验复用）。
      */
-    fun lookupEntriesByIds(ids: List<Long>): Map<Long, LexiconEntry> {
-        val activeDriver = ensureDriver() ?: return emptyMap()
+    fun lookupEntriesByIds(ids: List<Long>): Map<Long, LexiconEntry> = withReadDriver { activeDriver, _ ->
+        if (activeDriver == null) return@withReadDriver emptyMap()
         val distinct = ids.distinct()
-        if (distinct.isEmpty()) return emptyMap()
+        if (distinct.isEmpty()) return@withReadDriver emptyMap()
         val map = LinkedHashMap<Long, LexiconEntry>(distinct.size)
         distinct.chunked(200).forEach { chunk ->
             val placeholders = chunk.joinToString(",") { "?" }
@@ -456,7 +475,7 @@ class SqliteLexiconEngine(
                 map[entry.id] = entry
             }
         }
-        return map
+        map
     }
 
     /**
@@ -471,20 +490,17 @@ class SqliteLexiconEngine(
         if (langFilter == DictLangFilter.EN || langFilter == DictLangFilter.SAVED) {
             return@withContext emptyList()
         }
-        val idx = vectorIndex ?: return@withContext emptyList()
-        if (ensureDriver() == null) return@withContext emptyList()
-
-        val hits = idx.searchTopK(queryUnitVec, topK = limit.coerceAtLeast(1), minCosine = minCosine)
-        if (hits.isEmpty()) return@withContext emptyList()
-
-        val entryMap = withContext(Dispatchers.IO) {
-            lookupEntriesByIds(hits.map { it.entryId })
-        }
-        hits.mapNotNull { hit ->
-            entryMap[hit.entryId]?.copy(
-                matchTier = DictMatchTier.SEMANTIC_CONCEPT,
-                semanticScore = hit.cosine
-            )
+        withReadDriver { activeDriver, idx ->
+            if (activeDriver == null || idx == null) return@withReadDriver emptyList()
+            val hits = idx.searchTopK(queryUnitVec, topK = limit.coerceAtLeast(1), minCosine = minCosine)
+            if (hits.isEmpty()) return@withReadDriver emptyList()
+            val entryMap = lookupEntriesByIds(hits.map { it.entryId })
+            hits.mapNotNull { hit ->
+                entryMap[hit.entryId]?.copy(
+                    matchTier = DictMatchTier.SEMANTIC_CONCEPT,
+                    semanticScore = hit.cosine
+                )
+            }
         }
     }
 
@@ -492,10 +508,10 @@ class SqliteLexiconEngine(
      * P12 OCR 词库吸附：批量查询丹麦语精确词头/屈折形最低 freq_rank（零常驻堆内存，复用现有索引）。
      * 若词形以 -s 结尾且去掉 s 后在词库存在以 -e 结尾的丹麦语动词，则作为合法被动式授予 rank + 1500。
      */
-    fun findDanishExactRanksSync(wordsLower: Set<String>): Map<String, Int> {
-        val activeDriver = ensureDriver() ?: return emptyMap()
+    fun findDanishExactRanksSync(wordsLower: Set<String>): Map<String, Int> = withReadDriver { activeDriver, _ ->
+        if (activeDriver == null) return@withReadDriver emptyMap()
         val clean = wordsLower.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
-        if (clean.isEmpty()) return emptyMap()
+        if (clean.isEmpty()) return@withReadDriver emptyMap()
 
         val ranks = HashMap<String, Int>(clean.size)
         fun recordRank(word: String, rank: Int) {
@@ -555,83 +571,85 @@ class SqliteLexiconEngine(
                 }
             }
         }
-        return ranks
+        ranks
     }
 
     /**
      * P12 OCR 词库吸附：按规范化 search_ascii / form_ascii 键批量检索含 æ/ø/å 的丹麦语候选词与 freq_rank。
      */
-    fun findDanishDiacriticCandidatesByAsciiSync(asciiKeys: Set<String>): List<Pair<String, Int>> {
-        val activeDriver = ensureDriver() ?: return emptyList()
-        val clean = asciiKeys.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
-        if (clean.isEmpty()) return emptyList()
+    fun findDanishDiacriticCandidatesByAsciiSync(asciiKeys: Set<String>): List<Pair<String, Int>> =
+        withReadDriver { activeDriver, _ ->
+            if (activeDriver == null) return@withReadDriver emptyList()
+            val clean = asciiKeys.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            if (clean.isEmpty()) return@withReadDriver emptyList()
 
-        val bestByWord = HashMap<String, Int>()
-        fun accept(word: String, rank: Int) {
-            if (word.any { it == 'æ' || it == 'ø' || it == 'å' }) {
-                val prev = bestByWord[word]
-                if (prev == null || rank < prev) {
-                    bestByWord[word] = rank
+            val bestByWord = HashMap<String, Int>()
+            fun accept(word: String, rank: Int) {
+                if (word.any { it == 'æ' || it == 'ø' || it == 'å' }) {
+                    val prev = bestByWord[word]
+                    if (prev == null || rank < prev) {
+                        bestByWord[word] = rank
+                    }
                 }
             }
-        }
 
-        clean.chunked(180).forEach { chunk ->
-            val ph = chunk.joinToString(",") { "?" }
-            val args = chunk.toTypedArray()
-            querySafely(
-                activeDriver,
-                "SELECT lemma_lower AS w, freq_rank AS rk FROM entries " +
-                    "WHERE lang = 'da' AND search_ascii IN ($ph)",
-                args
-            ).forEach { row ->
-                val w = str(row["w"]) ?: return@forEach
-                accept(w, intVal(row["rk"], 999_999))
+            clean.chunked(180).forEach { chunk ->
+                val ph = chunk.joinToString(",") { "?" }
+                val args = chunk.toTypedArray()
+                querySafely(
+                    activeDriver,
+                    "SELECT lemma_lower AS w, freq_rank AS rk FROM entries " +
+                        "WHERE lang = 'da' AND search_ascii IN ($ph)",
+                    args
+                ).forEach { row ->
+                    val w = str(row["w"]) ?: return@forEach
+                    accept(w, intVal(row["rk"], 999_999))
+                }
+                querySafely(
+                    activeDriver,
+                    "SELECT i.form_lower AS w, e.freq_rank AS rk FROM inflections i " +
+                        "JOIN entries e ON e.id = i.entry_id " +
+                        "WHERE i.lang = 'da' AND i.form_ascii IN ($ph)",
+                    args
+                ).forEach { row ->
+                    val w = str(row["w"]) ?: return@forEach
+                    accept(w, intVal(row["rk"], 999_999))
+                }
             }
-            querySafely(
-                activeDriver,
-                "SELECT i.form_lower AS w, e.freq_rank AS rk FROM inflections i " +
-                    "JOIN entries e ON e.id = i.entry_id " +
-                    "WHERE i.lang = 'da' AND i.form_ascii IN ($ph)",
-                args
-            ).forEach { row ->
-                val w = str(row["w"]) ?: return@forEach
-                accept(w, intVal(row["rk"], 999_999))
-            }
-        }
 
-        return bestByWord.entries.map { it.key to it.value }
-    }
+            bestByWord.entries.map { it.key to it.value }
+        }
 
     /**
      * P17 术语动态命中词形还原：批量将丹麦语屈折词形映射回词库主词头集合（供 MT 术语过滤器使用）。
      */
-    fun findDanishLemmasForFormsSync(formsLower: Set<String>): Map<String, Set<String>> {
-        val activeDriver = ensureDriver() ?: return emptyMap()
-        val clean = formsLower.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
-        if (clean.isEmpty()) return emptyMap()
+    fun findDanishLemmasForFormsSync(formsLower: Set<String>): Map<String, Set<String>> =
+        withReadDriver { activeDriver, _ ->
+            if (activeDriver == null) return@withReadDriver emptyMap()
+            val clean = formsLower.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            if (clean.isEmpty()) return@withReadDriver emptyMap()
 
-        val result = HashMap<String, MutableSet<String>>(clean.size)
-        clean.chunked(500).forEach { chunk ->
-            val ph = chunk.joinToString(",") { "?" }
-            querySafely(
-                activeDriver,
-                "SELECT i.form_lower AS f, e.lemma_lower AS l FROM inflections i " +
-                    "JOIN entries e ON e.id = i.entry_id " +
-                    "WHERE i.lang = 'da' AND i.form_lower IN ($ph)",
-                chunk.toTypedArray()
-            ).forEach { row ->
-                val form = str(row["f"])?.trim()?.lowercase() ?: return@forEach
-                val lemma = str(row["l"])?.trim()?.lowercase() ?: return@forEach
-                if (form.isNotEmpty() && lemma.isNotEmpty()) {
-                    result.getOrPut(form) { HashSet() }.add(lemma)
+            val result = HashMap<String, MutableSet<String>>(clean.size)
+            clean.chunked(500).forEach { chunk ->
+                val ph = chunk.joinToString(",") { "?" }
+                querySafely(
+                    activeDriver,
+                    "SELECT i.form_lower AS f, e.lemma_lower AS l FROM inflections i " +
+                        "JOIN entries e ON e.id = i.entry_id " +
+                        "WHERE i.lang = 'da' AND i.form_lower IN ($ph)",
+                    chunk.toTypedArray()
+                ).forEach { row ->
+                    val form = str(row["f"])?.trim()?.lowercase() ?: return@forEach
+                    val lemma = str(row["l"])?.trim()?.lowercase() ?: return@forEach
+                    if (form.isNotEmpty() && lemma.isNotEmpty()) {
+                        result.getOrPut(form) { HashSet() }.add(lemma)
+                    }
                 }
             }
+            result
         }
-        return result
-    }
 
-    fun close() = synchronized(lock) {
+    fun close() = rwLock.write {
         driver?.let { runCatching { it.close() } }
         driver = null
         openedPath = null
@@ -639,13 +657,8 @@ class SqliteLexiconEngine(
         vectorIndex = null
     }
 
-    private fun ensureDriver(): LexiconSqlDriver? {
-        val cur = driver
-        if (cur != null && cur.isOpen()) return cur
-        return synchronized(lock) {
-            val recheck = driver
-            if (recheck != null && recheck.isOpen()) recheck else null
-        }
+    private fun ensureDriver(): LexiconSqlDriver? = rwLock.read {
+        driver?.takeIf { it.isOpen() }
     }
 
     private fun findExactLemmaSync(

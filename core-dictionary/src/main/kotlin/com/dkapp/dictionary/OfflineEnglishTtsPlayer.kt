@@ -10,9 +10,11 @@ import android.speech.tts.Voice
 import android.util.Log
 import com.dkapp.audio.AudioRoutePlaybackManager
 import com.dkapp.audio.OutputRoute
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -23,6 +25,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 enum class EnglishAccent(val locale: Locale) {
@@ -55,6 +59,32 @@ class OfflineEnglishTtsPlayer(
             val secondary = if (accent == EnglishAccent.UK) Locale.US else Locale.UK
             return listOf(accent.locale, secondary, Locale.ENGLISH)
         }
+
+        /**
+         * 纯逻辑离线语音选型校验（fail-closed）：
+         * 严格排除 isNetworkConnectionRequired == true 或未知离线状态的候选。
+         */
+        data class VoiceCandidate(
+            val id: String,
+            val language: String,
+            val country: String,
+            val isNetworkConnectionRequired: Boolean
+        )
+
+        fun pickStrictOfflineEnglishVoiceId(
+            voices: List<VoiceCandidate>,
+            targetCountry: String
+        ): String? {
+            if (voices.isEmpty()) return null
+            val offlineEn = voices.filter {
+                !it.isNetworkConnectionRequired && it.language.equals("en", ignoreCase = true)
+            }
+            if (offlineEn.isEmpty()) return null
+            return offlineEn.firstOrNull { it.country.equals(targetCountry, ignoreCase = true) }?.id
+                ?: offlineEn.first().id
+        }
+
+        fun resolveTimeoutOutcome(): EnglishTtsOutcome = EnglishTtsOutcome.Error("TTS timeout")
     }
 
     private val appContext = context.applicationContext
@@ -72,6 +102,8 @@ class OfflineEnglishTtsPlayer(
     private var activeMuted = false
     @Volatile
     private var activeMuteCallback: ((Boolean) -> Unit)? = null
+    private var delayedUnmuteJob: Job? = null
+    private val muteGeneration = AtomicLong(0L)
 
     private suspend fun ensureReady(): Boolean {
         if (tts != null && initSuccess) return true
@@ -137,66 +169,43 @@ class OfflineEnglishTtsPlayer(
     }
 
     private fun configureEnglishLocaleAndVoice(engine: TextToSpeech, accent: EnglishAccent): Pair<Boolean, Boolean> {
-        val voices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptyList())
+        val voices = runCatching { engine.voices.orEmpty().toList() }.getOrDefault(emptyList())
+        if (voices.isEmpty()) {
+            // fail-closed：无法确认存在离线语音包时拒绝播放，严防静默走云端合成
+            return false to false
+        }
         val fallbackOrder = buildLocaleFallbackOrder(accent)
-
-        var selectedLocale: Locale? = null
+        var targetCountry = accent.locale.country
         for (loc in fallbackOrder) {
             val avail = runCatching { engine.isLanguageAvailable(loc) }.getOrDefault(TextToSpeech.LANG_MISSING_DATA)
             if (avail >= TextToSpeech.LANG_AVAILABLE) {
-                selectedLocale = loc
+                targetCountry = loc.country.ifBlank { accent.locale.country }
                 break
             }
         }
 
-        if (selectedLocale != null) {
-            runCatching { engine.language = selectedLocale }
-        } else {
-            val enVoice = voices.firstOrNull { !it.isNetworkConnectionRequired && it.locale.language.equals("en", true) }
-                ?: voices.firstOrNull { it.locale.language.equals("en", true) }
-            if (enVoice != null) {
-                runCatching { engine.voice = enVoice }
-                selectedLocale = enVoice.locale
-            } else {
-                // 国产双语 TTS 引擎（如 ColorOS 小布语音）在英文 locale 报未安装时，通常可通过 defaultVoice/中文引擎直接读英文单词
-                val hasDefaultVoice = runCatching { engine.defaultVoice != null }.getOrDefault(false)
-                val zhAvail = runCatching { engine.isLanguageAvailable(Locale.CHINA) }
-                    .getOrDefault(TextToSpeech.LANG_MISSING_DATA) >= TextToSpeech.LANG_AVAILABLE
-                if (hasDefaultVoice || zhAvail || voices.isNotEmpty()) {
-                    runCatching {
-                        val fallbackVoice = engine.defaultVoice ?: voices.firstOrNull()
-                        if (fallbackVoice != null) engine.voice = fallbackVoice else engine.language = Locale.CHINA
-                    }
-                    Log.i(TAG, "Using bilingual OEM fallback voice=${runCatching { engine.voice?.name }.getOrNull()}")
-                    val offline = runCatching { engine.voice?.isNetworkConnectionRequired == false }.getOrDefault(true)
-                    return true to offline
-                }
-                return false to false
-            }
+        val candidates = voices.map { v ->
+            VoiceCandidate(
+                id = v.name,
+                language = v.locale?.language.orEmpty(),
+                country = v.locale?.country.orEmpty(),
+                isNetworkConnectionRequired = v.isNetworkConnectionRequired
+            )
         }
+        val chosenId = pickStrictOfflineEnglishVoiceId(candidates, targetCountry)
+            ?: return false to false
+        val chosenVoice = voices.firstOrNull { it.name == chosenId && !it.isNetworkConnectionRequired }
+            ?: return false to false
 
-        val targetCountry = selectedLocale?.country ?: accent.locale.country
-        val offlineMatch = voices.firstOrNull { v: Voice ->
-            !v.isNetworkConnectionRequired &&
-                v.locale.language.equals("en", ignoreCase = true) &&
-                v.locale.country.equals(targetCountry, ignoreCase = true)
-        } ?: voices.firstOrNull { v: Voice ->
-            !v.isNetworkConnectionRequired && v.locale.language.equals("en", ignoreCase = true)
+        val setVoiceRc = runCatching { engine.setVoice(chosenVoice) }.getOrDefault(TextToSpeech.ERROR)
+        if (setVoiceRc != TextToSpeech.SUCCESS) {
+            return false to false
         }
-        val anyEnMatch = offlineMatch ?: voices.firstOrNull { v: Voice ->
-            v.locale.language.equals("en", ignoreCase = true)
+        val actualVoice = runCatching { engine.voice }.getOrNull()
+        if (actualVoice == null || actualVoice.isNetworkConnectionRequired) {
+            return false to false
         }
-
-        val usedOfflineVoice = if (offlineMatch != null) {
-            runCatching { engine.voice = offlineMatch }
-            true
-        } else if (anyEnMatch != null) {
-            runCatching { engine.voice = anyEnMatch }
-            !anyEnMatch.isNetworkConnectionRequired
-        } else {
-            runCatching { engine.voice?.isNetworkConnectionRequired == false }.getOrDefault(true)
-        }
-        return true to usedOfflineVoice
+        return true to true
     }
 
     suspend fun speak(
@@ -220,10 +229,10 @@ class OfflineEnglishTtsPlayer(
         val (localeOk, usedOfflineVoice) = withContext(Dispatchers.Main.immediate) {
             configureEnglishLocaleAndVoice(engine, accent)
         }
-        if (!localeOk) {
+        if (!localeOk || !usedOfflineVoice) {
             return EnglishTtsOutcome.MissingVoicePack(
-                messageZh = "系统尚未下载离线英语语音包（${accent.name}），请前往系统设置下载",
-                messageEn = "Offline English TTS pack (${accent.name}) missing. Install in Android TTS settings."
+                messageZh = "未检测到确认离线的英语语音包（${accent.name}），已拦截在线回退；请在系统 TTS 设置中下载离线英语语音包",
+                messageEn = "Verified offline English TTS pack (${accent.name}) missing. Network fallback blocked; install offline voice in Android TTS settings."
             )
         }
 
@@ -236,21 +245,28 @@ class OfflineEnglishTtsPlayer(
         val speakResult = withTimeoutOrNull(SPEAK_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val uttId = "dk_en_${UUID.randomUUID().toString().take(8)}"
-                var finished = false
+                val finished = AtomicBoolean(false)
 
-                fun finishOnce(outcome: EnglishTtsOutcome) {
-                    if (finished) return
-                    finished = true
+                fun finishOnce(outcome: EnglishTtsOutcome, immediateUnmute: Boolean = false) {
+                    if (!finished.compareAndSet(false, true)) return
                     routeManager.restoreExternalOutputRoute()
                     val cb = activeMuteCallback
                     val wasMuted = activeMuted
                     activeMuteCallback = null
                     activeMuted = false
                     if (wasMuted && cb != null) {
-                        val guardMs = routeManager.speakerEchoGuardMs.coerceAtLeast(250L)
-                        scope.launch {
-                            delay(guardMs)
+                        delayedUnmuteJob?.cancel()
+                        val gen = muteGeneration.incrementAndGet()
+                        if (immediateUnmute) {
                             cb(false)
+                        } else {
+                            val guardMs = routeManager.speakerEchoGuardMs.coerceAtLeast(250L)
+                            delayedUnmuteJob = scope.launch {
+                                delay(guardMs)
+                                if (muteGeneration.get() == gen) {
+                                    cb(false)
+                                }
+                            }
                         }
                     }
                     if (cont.isActive) cont.resume(outcome)
@@ -264,16 +280,22 @@ class OfflineEnglishTtsPlayer(
                         }
                     }
 
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        if (utteranceId == uttId) {
+                            finishOnce(EnglishTtsOutcome.Error("Cancelled"), immediateUnmute = true)
+                        }
+                    }
+
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         if (utteranceId == uttId) {
-                            finishOnce(EnglishTtsOutcome.Error("TTS error"))
+                            finishOnce(EnglishTtsOutcome.Error("TTS error"), immediateUnmute = true)
                         }
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
                         if (utteranceId == uttId) {
-                            finishOnce(EnglishTtsOutcome.Error("TTS error ($errorCode)"))
+                            finishOnce(EnglishTtsOutcome.Error("TTS error ($errorCode)"), immediateUnmute = true)
                         }
                     }
                 })
@@ -281,6 +303,9 @@ class OfflineEnglishTtsPlayer(
                 try {
                     routeManager.applyExternalOutputRoute(route)
                     if (shouldMute) {
+                        delayedUnmuteJob?.cancel()
+                        delayedUnmuteJob = null
+                        muteGeneration.incrementAndGet()
                         onMuteAsrChanged(true)
                         activeMuted = true
                         activeMuteCallback = onMuteAsrChanged
@@ -297,22 +322,28 @@ class OfflineEnglishTtsPlayer(
                     }
                     val rc = engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, uttId)
                     if (rc != TextToSpeech.SUCCESS) {
-                        finishOnce(EnglishTtsOutcome.Error("TTS speak rejected ($rc)"))
+                        finishOnce(EnglishTtsOutcome.Error("TTS speak rejected ($rc)"), immediateUnmute = true)
                     }
+                } catch (ce: CancellationException) {
+                    finishOnce(EnglishTtsOutcome.Error("Cancelled"), immediateUnmute = true)
+                    throw ce
                 } catch (t: Throwable) {
-                    finishOnce(EnglishTtsOutcome.Error(t.message ?: "TTS exception"))
+                    finishOnce(EnglishTtsOutcome.Error(t.message ?: "TTS exception"), immediateUnmute = true)
                 }
 
                 cont.invokeOnCancellation {
                     runCatching { engine.stop() }
-                    finishOnce(EnglishTtsOutcome.Error("Cancelled"))
+                    finishOnce(EnglishTtsOutcome.Error("Cancelled"), immediateUnmute = true)
                 }
             }
         }
-        return speakResult ?: EnglishTtsOutcome.Played(route, usedOfflineVoice)
+        return speakResult ?: resolveTimeoutOutcome()
     }
 
     fun stop() {
+        delayedUnmuteJob?.cancel()
+        delayedUnmuteJob = null
+        muteGeneration.incrementAndGet()
         runCatching { tts?.stop() }
         routeManager.restoreExternalOutputRoute()
         if (activeMuted) {

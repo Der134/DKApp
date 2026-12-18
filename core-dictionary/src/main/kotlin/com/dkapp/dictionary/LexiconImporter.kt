@@ -9,6 +9,9 @@ import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
@@ -124,11 +127,7 @@ class LexiconImporter(
         }
 
         engine.close()
-        if (finalFile.exists()) finalFile.delete()
-        if (!tempFile.renameTo(finalFile)) {
-            tempFile.copyTo(finalFile, overwrite = true)
-            tempFile.delete()
-        }
+        moveAtomically(tempFile, finalFile)
 
         val info = engine.reload()
         val sha = digest.digest().joinToString("") { "%02x".format(it) }
@@ -195,11 +194,7 @@ class LexiconImporter(
         }
 
         engine.close()
-        if (finalFile.exists()) finalFile.delete()
-        if (!tempFile.renameTo(finalFile)) {
-            tempFile.copyTo(finalFile, overwrite = true)
-            tempFile.delete()
-        }
+        moveAtomically(tempFile, finalFile)
 
         val info = engine.reload()
         val sha = digest.digest().joinToString("") { "%02x".format(it) }
@@ -211,5 +206,22 @@ class LexiconImporter(
             vectorCount = vecCount,
             info = info
         )
+    }
+
+    private fun moveAtomically(src: File, dst: File) {
+        try {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        }
     }
 }

@@ -89,9 +89,11 @@ class SessionSemanticSearchManager(
                 repository.listAllUtteranceEmbeddings().associateBy { it.utteranceId }
             }
 
+            val modelIdentity = embeddingEngine.currentModelIdentity()
             val pending = targetUtts.mapNotNull { u ->
                 val tr = bestTranslation(u.refinedTranslation, u.chineseTranslation)
-                val hash = computeTextHash(u.danishCorrected, tr)
+                val title = sessions[u.sessionId]?.title.orEmpty()
+                val hash = computeTextHash(u.danishCorrected, tr, title, modelIdentity)
                 val cur = existingById[u.id]
                 if (cur != null && cur.textHash == hash && cur.quantVec.size == GemmaEmbeddingEngine.DEFAULT_DIM) {
                     null
@@ -216,8 +218,13 @@ class SessionSemanticSearchManager(
         fun bestTranslation(refined: String, initial: String): String =
             refined.trim().ifEmpty { initial.trim() }
 
-        fun computeTextHash(danish: String, bestTranslation: String): String {
-            val payload = "${danish.trim()}\n${bestTranslation.trim()}"
+        fun computeTextHash(
+            danish: String,
+            bestTranslation: String,
+            sessionTitle: String = "",
+            modelIdentity: String = "unloaded"
+        ): String {
+            val payload = "v2|${modelIdentity.trim()}|${sessionTitle.trim()}\n${danish.trim()}\n${bestTranslation.trim()}"
             val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }

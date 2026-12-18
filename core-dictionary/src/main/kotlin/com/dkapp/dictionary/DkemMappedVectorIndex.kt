@@ -7,6 +7,7 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -39,6 +40,8 @@ class DkemMappedVectorIndex private constructor(
     private val buffer: MappedByteBuffer
 ) : Closeable {
 
+    private val closed = AtomicBoolean(false)
+
     val count: Int get() = header.count
     val dim: Int get() = header.dim
 
@@ -47,7 +50,7 @@ class DkemMappedVectorIndex private constructor(
         topK: Int = 20,
         minCosine: Float = 0.34f
     ): List<DkemScoredHit> {
-        if (queryUnitVec.size < header.dim || topK <= 0 || header.count <= 0) {
+        if (closed.get() || queryUnitVec.size < header.dim || topK <= 0 || header.count <= 0) {
             return emptyList()
         }
         val d = header.dim
@@ -108,6 +111,15 @@ class DkemMappedVectorIndex private constructor(
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        // Best-effort 主动释放 MappedByteBuffer，避免 Windows/Android 上覆盖或删除 .emb 文件受阻
+        runCatching {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            val f = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+            val unsafe = f.get(null)
+            val invokeCleaner = unsafeClass.getMethod("invokeCleaner", ByteBuffer::class.java)
+            invokeCleaner.invoke(unsafe, buffer)
+        }
         runCatching { channel.close() }
     }
 

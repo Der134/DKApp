@@ -4,6 +4,9 @@ import android.database.sqlite.SQLiteDatabase
 import com.dkapp.mt.MtGlossaryPair
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 data class ProperNounMatch(
     val keyLower: String,
@@ -39,30 +42,70 @@ class DanishProperNounSidecar(
         private val driverOpener: (File) -> LexiconSqlDriver,
         private val allowMtExonym: Boolean
     ) {
-        private val lock = Any()
+        private val rwLock = ReentrantReadWriteLock()
         @Volatile
         private var driver: LexiconSqlDriver? = null
         @Volatile
         private var openedPath: String? = null
+        @Volatile
+        private var openedLastModified: Long = -1L
+        @Volatile
+        private var openedLength: Long = -1L
 
-        fun ensureDriver(): LexiconSqlDriver? = synchronized(lock) {
+        fun <T> withReadDriver(block: (LexiconSqlDriver?) -> T): T {
+            val file = runCatching { fileProvider() }.getOrNull()
+                ?.takeIf { it.isFile && it.length() > 1024L }
+            val needsRefresh = rwLock.read {
+                if (file == null) {
+                    driver != null
+                } else {
+                    val cur = driver
+                    cur == null || !cur.isOpen() ||
+                        openedPath != file.absolutePath ||
+                        openedLastModified != file.lastModified() ||
+                        openedLength != file.length()
+                }
+            }
+            if (needsRefresh) {
+                rwLock.write { ensureDriverWriteLocked() }
+            }
+            return rwLock.read {
+                block(driver?.takeIf { it.isOpen() })
+            }
+        }
+
+        fun reload() {
+            rwLock.write { ensureDriverWriteLocked() }
+        }
+
+        private fun closeWriteLocked() {
+            runCatching { driver?.close() }
+            driver = null
+            openedPath = null
+            openedLastModified = -1L
+            openedLength = -1L
+        }
+
+        private fun ensureDriverWriteLocked(): LexiconSqlDriver? {
             val file = runCatching { fileProvider() }.getOrNull()
                 ?.takeIf { it.isFile && it.length() > 1024L }
             if (file == null) {
-                runCatching { driver?.close() }
-                driver = null
-                openedPath = null
-                return@synchronized null
+                closeWriteLocked()
+                return null
             }
             val current = driver
-            if (current != null && current.isOpen() && openedPath == file.absolutePath) {
-                return@synchronized current
+            val mod = file.lastModified()
+            val len = file.length()
+            if (current != null && current.isOpen() &&
+                openedPath == file.absolutePath &&
+                openedLastModified == mod &&
+                openedLength == len
+            ) {
+                return current
             }
-            runCatching { current?.close() }
-            driver = null
-            openedPath = null
+            closeWriteLocked()
 
-            val opened = runCatching { driverOpener(file) }.getOrNull() ?: return@synchronized null
+            val opened = runCatching { driverOpener(file) }.getOrNull() ?: return null
             val schema = runCatching {
                 opened.rawQuery("SELECT value FROM meta WHERE key = 'schema' LIMIT 1", emptyArray())
                     .firstOrNull()?.get("value")?.toString()
@@ -70,7 +113,7 @@ class DanishProperNounSidecar(
 
             if (schema != EXPECTED_SCHEMA) {
                 runCatching { opened.close() }
-                return@synchronized null
+                return null
             }
 
             if (!allowMtExonym) {
@@ -80,27 +123,32 @@ class DanishProperNounSidecar(
                 }.getOrNull()
                 if (allowMeta == "1") {
                     runCatching { opened.close() }
-                    return@synchronized null
+                    return null
                 }
             }
 
             driver = opened
             openedPath = file.absolutePath
-            opened
+            openedLastModified = mod
+            openedLength = len
+            return opened
         }
 
-        fun close() = synchronized(lock) {
-            runCatching { driver?.close() }
-            driver = null
-            openedPath = null
+        fun close() = rwLock.write {
+            closeWriteLocked()
         }
     }
 
     private val coreSlot = SidecarSlot(coreFileProvider, driverOpener, allowMtExonym = true)
     private val offAuxSlot = SidecarSlot(offAuxFileProvider, driverOpener, allowMtExonym = false)
 
-    fun isCoreAvailable(): Boolean = coreSlot.ensureDriver() != null
-    fun isOffAuxAvailable(): Boolean = offAuxSlot.ensureDriver() != null
+    fun isCoreAvailable(): Boolean = coreSlot.withReadDriver { it != null }
+    fun isOffAuxAvailable(): Boolean = offAuxSlot.withReadDriver { it != null }
+
+    fun reload() {
+        coreSlot.reload()
+        offAuxSlot.reload()
+    }
 
     /**
      * 路径 1（全量）：Snapper v2 抗误吸白名单批量主键查询（core + 可选 off_aux）。
@@ -111,18 +159,20 @@ class DanishProperNounSidecar(
 
         val out = HashSet<String>(clean.size)
         for (slot in listOf(coreSlot, offAuxSlot)) {
-            val active = slot.ensureDriver() ?: continue
-            for (chunk in clean.chunked(400)) {
-                val ph = chunk.joinToString(",") { "?" }
-                val rows = runCatching {
-                    active.rawQuery(
-                        "SELECT key_lower FROM proper_nouns WHERE key_lower IN ($ph)",
-                        chunk.toTypedArray()
-                    )
-                }.getOrNull() ?: continue
-                for (row in rows) {
-                    val k = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
-                    if (k.isNotEmpty()) out.add(k)
+            slot.withReadDriver { active ->
+                if (active == null) return@withReadDriver
+                for (chunk in clean.chunked(400)) {
+                    val ph = chunk.joinToString(",") { "?" }
+                    val rows = runCatching {
+                        active.rawQuery(
+                            "SELECT key_lower FROM proper_nouns WHERE key_lower IN ($ph)",
+                            chunk.toTypedArray()
+                        )
+                    }.getOrNull() ?: continue
+                    for (row in rows) {
+                        val k = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
+                        if (k.isNotEmpty()) out.add(k)
+                    }
                 }
             }
         }
@@ -157,31 +207,33 @@ class DanishProperNounSidecar(
         val out = ArrayList<ProperNounMatch>()
         val seen = HashSet<String>()
         for (slot in listOf(coreSlot, offAuxSlot)) {
-            val active = slot.ensureDriver() ?: continue
-            val rows = runCatching { active.rawQuery(sql, keys.toTypedArray()) }.getOrNull() ?: continue
-            for (row in rows) {
-                val keyLower = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
-                if (!seen.add(keyLower)) continue
-                val displayName = row["display_name"]?.toString()?.trim().orEmpty()
-                val categoryEn = row["category_en"]?.toString()?.trim().orEmpty()
-                val categoryZh = row["category_zh"]?.toString()?.trim().orEmpty()
-                val zhExonym = row["zh_exonym"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                val sourceLicense = row["source_license"]?.toString()?.trim().orEmpty()
-                val useInMt = ((row["use_in_mt_glossary"] as? Number)?.toInt()
-                    ?: row["use_in_mt_glossary"]?.toString()?.toIntOrNull()
-                    ?: 0) == 1
-                out.add(
-                    ProperNounMatch(
-                        keyLower = keyLower,
-                        displayName = displayName,
-                        categoryEn = categoryEn,
-                        categoryZh = categoryZh,
-                        zhExonym = zhExonym,
-                        sourceLicense = sourceLicense,
-                        useInMtGlossary = useInMt,
-                        matchedGenitiveFallback = genitiveFallback
+            slot.withReadDriver { active ->
+                if (active == null) return@withReadDriver
+                val rows = runCatching { active.rawQuery(sql, keys.toTypedArray()) }.getOrNull() ?: return@withReadDriver
+                for (row in rows) {
+                    val keyLower = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
+                    if (!seen.add(keyLower)) continue
+                    val displayName = row["display_name"]?.toString()?.trim().orEmpty()
+                    val categoryEn = row["category_en"]?.toString()?.trim().orEmpty()
+                    val categoryZh = row["category_zh"]?.toString()?.trim().orEmpty()
+                    val zhExonym = row["zh_exonym"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    val sourceLicense = row["source_license"]?.toString()?.trim().orEmpty()
+                    val useInMt = ((row["use_in_mt_glossary"] as? Number)?.toInt()
+                        ?: row["use_in_mt_glossary"]?.toString()?.toIntOrNull()
+                        ?: 0) == 1
+                    out.add(
+                        ProperNounMatch(
+                            keyLower = keyLower,
+                            displayName = displayName,
+                            categoryEn = categoryEn,
+                            categoryZh = categoryZh,
+                            zhExonym = zhExonym,
+                            sourceLicense = sourceLicense,
+                            useInMtGlossary = useInMt,
+                            matchedGenitiveFallback = genitiveFallback
+                        )
                     )
-                )
+                }
             }
         }
         return out
@@ -192,31 +244,33 @@ class DanishProperNounSidecar(
      * 按句提取的 1–3 gram（含去属格 `-s` 词干）走单次 SQLite IN 索引查询，绝不触碰 `off_aux`。
      */
     fun findMtExonymsSync(ngramsLower: Set<String>): Map<String, MtGlossaryPair> {
-        val active = coreSlot.ensureDriver() ?: return emptyMap()
         val clean = ngramsLower.map { normalizeQueryKey(it) }.filter { it.isNotEmpty() }.distinct()
         if (clean.isEmpty()) return emptyMap()
 
-        val out = LinkedHashMap<String, MtGlossaryPair>()
-        for (chunk in clean.chunked(400)) {
-            val ph = chunk.joinToString(",") { "?" }
-            val rows = runCatching {
-                active.rawQuery(
-                    "SELECT key_lower, display_name, zh_exonym " +
-                        "FROM proper_nouns " +
-                        "WHERE use_in_mt_glossary = 1 AND key_lower IN ($ph)",
-                    chunk.toTypedArray()
-                )
-            }.getOrNull() ?: continue
-            for (row in rows) {
-                val keyLower = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
-                val display = row["display_name"]?.toString()?.trim().orEmpty()
-                val zh = row["zh_exonym"]?.toString()?.trim().orEmpty()
-                if (display.isNotEmpty() && zh.isNotEmpty()) {
-                    out[keyLower] = MtGlossaryPair(sourceDanish = display, targetChinese = zh)
+        return coreSlot.withReadDriver { active ->
+            if (active == null) return@withReadDriver emptyMap()
+            val out = LinkedHashMap<String, MtGlossaryPair>()
+            for (chunk in clean.chunked(400)) {
+                val ph = chunk.joinToString(",") { "?" }
+                val rows = runCatching {
+                    active.rawQuery(
+                        "SELECT key_lower, display_name, zh_exonym " +
+                            "FROM proper_nouns " +
+                            "WHERE use_in_mt_glossary = 1 AND key_lower IN ($ph)",
+                        chunk.toTypedArray()
+                    )
+                }.getOrNull() ?: continue
+                for (row in rows) {
+                    val keyLower = row["key_lower"]?.toString()?.trim()?.lowercase(Locale.ROOT) ?: continue
+                    val display = row["display_name"]?.toString()?.trim().orEmpty()
+                    val zh = row["zh_exonym"]?.toString()?.trim().orEmpty()
+                    if (display.isNotEmpty() && zh.isNotEmpty()) {
+                        out[keyLower] = MtGlossaryPair(sourceDanish = display, targetChinese = zh)
+                    }
                 }
             }
+            out
         }
-        return out
     }
 
     fun close() {

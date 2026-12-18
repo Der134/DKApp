@@ -8,11 +8,15 @@ import org.junit.Test
 class SessionSemanticRrfSearchTest {
 
     @Test
-    fun `computeTextHash changes when refined translation updates`() {
-        val h1 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "十点见")
-        val h2 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "我们十点整见面")
+    fun `computeTextHash changes when refined translation, title or model identity updates`() {
+        val h1 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "十点见", "晨会", "modelA|100|abc")
+        val h2 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "我们十点整见面", "晨会", "modelA|100|abc")
+        val h3 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "十点见", "周会", "modelA|100|abc")
+        val h4 = SessionSemanticSearchManager.computeTextHash("Vi mødes kl. 10", "十点见", "晨会", "modelB|200|def")
         assertTrue(h1.length == 64)
         assertTrue(h1 != h2)
+        assertTrue(h1 != h3)
+        assertTrue(h1 != h4)
     }
 
     @Test

@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "jni_utf8_utils.h"
 #include "llama.h"
 
 #define LOG_TAG "DKAppLlamaJNI"
@@ -35,6 +36,10 @@ struct LlamaSession {
     int32_t prefix_tokens = 0;
     ChatTemplateKind chat_template_kind = ChatTemplateKind::LLAMA_DEFAULT;
 };
+
+using dkapp_jni_utf8::jstring_to_utf8;
+using dkapp_jni_utf8::pop_complete_utf8_prefix;
+using dkapp_jni_utf8::utf8_to_jstring;
 
 static double ms_since(const std::chrono::steady_clock::time_point & t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -176,19 +181,34 @@ static void report_metrics(
     const std::string & error_msg
 ) {
     if (sink == nullptr) return;
+    if (env->ExceptionCheck()) return;
     jclass cls = env->GetObjectClass(sink);
-    if (cls == nullptr) return;
+    if (cls == nullptr || env->ExceptionCheck()) {
+        if (cls != nullptr) env->DeleteLocalRef(cls);
+        return;
+    }
     jmethodID mid = env->GetMethodID(
         cls,
         "onMetrics",
         "(IIDDDDLjava/lang/String;Ljava/lang/String;)V"
     );
-    if (mid == nullptr) {
+    if (mid == nullptr || env->ExceptionCheck()) {
         env->DeleteLocalRef(cls);
         return;
     }
-    jstring j_text = env->NewStringUTF(full_text.c_str());
-    jstring j_err = error_msg.empty() ? nullptr : env->NewStringUTF(error_msg.c_str());
+    jstring j_text = utf8_to_jstring(env, full_text);
+    if (env->ExceptionCheck()) {
+        if (j_text != nullptr) env->DeleteLocalRef(j_text);
+        env->DeleteLocalRef(cls);
+        return;
+    }
+    jstring j_err = error_msg.empty() ? nullptr : utf8_to_jstring(env, error_msg);
+    if (env->ExceptionCheck()) {
+        if (j_text != nullptr) env->DeleteLocalRef(j_text);
+        if (j_err != nullptr) env->DeleteLocalRef(j_err);
+        env->DeleteLocalRef(cls);
+        return;
+    }
     env->CallVoidMethod(
         sink,
         mid,
@@ -204,6 +224,10 @@ static void report_metrics(
     if (j_text != nullptr) env->DeleteLocalRef(j_text);
     if (j_err != nullptr) env->DeleteLocalRef(j_err);
     env->DeleteLocalRef(cls);
+    // 遇指标回调异常时保留挂起异常并直接传播给调用方
+    if (env->ExceptionCheck()) {
+        LOGE("Exception thrown inside TranslateSink.onMetrics callback");
+    }
 }
 
 static void purge_native_heap() {
@@ -322,10 +346,8 @@ Java_com_dkapp_mt_LlamaBridge_nativeWarmupPrefix(
     auto * s = reinterpret_cast<LlamaSession *>(handle);
     if (s == nullptr || s->ctx == nullptr || j_prefix == nullptr) return -1.0;
 
-    const char * prefix_c = env->GetStringUTFChars(j_prefix, nullptr);
-    if (prefix_c == nullptr) return -1.0;
-    std::string prefix_raw(prefix_c);
-    env->ReleaseStringUTFChars(j_prefix, prefix_c);
+    std::string prefix_raw;
+    if (!jstring_to_utf8(env, j_prefix, prefix_raw)) return -1.0;
 
     const std::string wrapped = wrap_user_prefix(s, prefix_raw);
     const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
@@ -363,13 +385,12 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         return;
     }
 
-    const char * input_c = env->GetStringUTFChars(j_prompt_or_suffix, nullptr);
-    if (input_c == nullptr) {
+    std::string input_text;
+    if (!jstring_to_utf8(env, j_prompt_or_suffix, input_text)) {
+        if (env->ExceptionCheck()) return;
         report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "输入字符串转换失败");
         return;
     }
-    std::string input_text(input_c);
-    env->ReleaseStringUTFChars(j_prompt_or_suffix, input_c);
 
     const auto t_start = std::chrono::steady_clock::now();
 
@@ -404,13 +425,17 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
     }
 
     const int32_t prompt_token_count = static_cast<int32_t>(tokens.size());
-    const int32_t max_predict = std::max(16, std::min(static_cast<int32_t>(max_tokens), s->n_ctx - start_pos - prompt_token_count - 2));
-    if (max_predict <= 0) {
+    const int32_t remaining = s->n_ctx - start_pos - prompt_token_count - 2;
+    if (remaining <= 0 || max_tokens <= 0) {
+        llama_memory_clear(llama_get_memory(s->ctx), false);
+        s->prefix_tokens = 0;
         report_metrics(env, sink, prompt_token_count, 0, 0.0, 0.0, 0.0, 0.0, "", "上下文长度不足");
         return;
     }
+    const int32_t max_predict = std::min(static_cast<int32_t>(max_tokens), remaining);
 
     if (!eval_tokens_chunked(s, tokens, start_pos, true)) {
+        s->prefix_tokens = 0;
         report_metrics(env, sink, prompt_token_count, 0, 0.0, 0.0, 0.0, 0.0, "", "Prefill 解码失败");
         return;
     }
@@ -430,6 +455,9 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         : nullptr;
 
     std::string full_output;
+    std::string pending_utf8;
+    std::string decode_error;
+    bool had_callback_exception = false;
     int32_t generated = 0;
     double ttft_ms = prefill_ms;
     llama_pos cur_pos = start_pos + prompt_token_count;
@@ -446,16 +474,30 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
             s->vocab, next_id, piece_buf, sizeof(piece_buf), 0, false
         );
         if (piece_len > 0) {
-            std::string piece(piece_buf, static_cast<size_t>(piece_len));
-            full_output.append(piece);
+            full_output.append(piece_buf, static_cast<size_t>(piece_len));
+            pending_utf8.append(piece_buf, static_cast<size_t>(piece_len));
             if (generated == 0) {
                 ttft_ms = ms_since(t_start);
             }
             if (on_token_mid != nullptr && sink != nullptr) {
-                jstring j_piece = env->NewStringUTF(piece.c_str());
-                if (j_piece != nullptr) {
-                    env->CallVoidMethod(sink, on_token_mid, j_piece);
-                    env->DeleteLocalRef(j_piece);
+                const std::string ready = pop_complete_utf8_prefix(pending_utf8);
+                if (!ready.empty()) {
+                    jstring j_piece = utf8_to_jstring(env, ready);
+                    if (j_piece != nullptr) {
+                        env->CallVoidMethod(sink, on_token_mid, j_piece);
+                        env->DeleteLocalRef(j_piece);
+                        if (env->ExceptionCheck()) {
+                            had_callback_exception = true;
+                            s->prefix_tokens = 0;
+                            llama_memory_clear(llama_get_memory(s->ctx), false);
+                            break;
+                        }
+                    } else if (env->ExceptionCheck()) {
+                        had_callback_exception = true;
+                        s->prefix_tokens = 0;
+                        llama_memory_clear(llama_get_memory(s->ctx), false);
+                        break;
+                    }
                 }
             }
         } else if (generated == 0) {
@@ -467,10 +509,31 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         const int32_t idx = llama_batch_ext_add_token(s->batch, 0, next_id);
         llama_batch_ext_set_pos(s->batch, idx, &cur_pos);
         llama_batch_ext_set_output_logits(s->batch, 0, true);
-        if (llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch) != 0) {
+        const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
+        if (rc != 0) {
+            decode_error = std::string("Decode 解码失败 (rc=") + std::to_string(rc) + ")";
+            s->prefix_tokens = 0;
+            llama_memory_clear(llama_get_memory(s->ctx), false);
             break;
         }
         cur_pos++;
+    }
+
+    if (!had_callback_exception && !pending_utf8.empty() && on_token_mid != nullptr && sink != nullptr) {
+        jstring j_tail = utf8_to_jstring(env, pending_utf8);
+        if (j_tail != nullptr) {
+            env->CallVoidMethod(sink, on_token_mid, j_tail);
+            env->DeleteLocalRef(j_tail);
+            if (env->ExceptionCheck()) {
+                had_callback_exception = true;
+                s->prefix_tokens = 0;
+                llama_memory_clear(llama_get_memory(s->ctx), false);
+            }
+        } else if (env->ExceptionCheck()) {
+            had_callback_exception = true;
+            s->prefix_tokens = 0;
+            llama_memory_clear(llama_get_memory(s->ctx), false);
+        }
     }
 
     const double decode_ms = ms_since(t_decode_start);
@@ -478,6 +541,11 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
 
     if (sink_cls != nullptr) env->DeleteLocalRef(sink_cls);
     llama_sampler_free(smpl);
+
+    if (had_callback_exception) {
+        // 保留并传播原始 Java/Kotlin 回调异常，绝不静默上报成功
+        return;
+    }
 
     report_metrics(
         env,
@@ -489,7 +557,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         decode_ms,
         tps,
         full_output,
-        ""
+        decode_error
     );
 }
 

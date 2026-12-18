@@ -13,6 +13,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 enum class ModelSlot(val dirName: String, val displayName: String, val requiredForCore: Boolean) {
@@ -294,18 +299,26 @@ class ModelRegistry(private val context: Context) {
     }
 
     /**
-     * 解析离线视觉投影器（mmproj），优先级 q8_0 > f16 > bf16。
+     * 解析离线视觉投影器（mmproj）：跨外部/内部目录统一按 q8_0 > f16 > bf16 排序，
+     * 确保内部已冻结的 Q8_0 基线不会被外部对照 BF16 静默覆盖，且完整区分 f16 与 bf16。
      */
     fun resolveOcrMmprojFile(): File? {
         val dirs = listOfNotNull(
             externalModelsRoot()?.let { File(it, ModelSlot.OCR_VLM.dirName) },
             File(internalModelsRoot(), ModelSlot.OCR_VLM.dirName)
         )
-        for (dir in dirs) {
-            resolveOcrMmprojFileInDir(dir)?.let { return it }
-        }
-        return null
+        val candidates = dirs.flatMap { listOcrMmprojCandidatesInDir(it) }
+        return selectOcrMmproj(candidates)
     }
+
+    private fun listOcrMmprojCandidatesInDir(dir: File): List<File> =
+        dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.name.endsWith(".gguf", ignoreCase = true) &&
+                    it.name.contains("mmproj", ignoreCase = true) &&
+                    it.length() > 1024L
+            }.orEmpty()
 
     private fun resolveOcrModelFileInDir(dir: File): File? {
         val files = dir.listFiles()
@@ -322,20 +335,8 @@ class ModelRegistry(private val context: Context) {
             ?: files.sortedBy { it.name }.first()
     }
 
-    private fun resolveOcrMmprojFileInDir(dir: File): File? {
-        val files = dir.listFiles()
-            ?.filter {
-                it.isFile &&
-                    it.name.endsWith(".gguf", ignoreCase = true) &&
-                    it.name.contains("mmproj", ignoreCase = true) &&
-                    it.length() > 1024L
-            }.orEmpty()
-        if (files.isEmpty()) return null
-        return files.firstOrNull { it.name.contains("q8_0", ignoreCase = true) }
-            ?: files.firstOrNull { it.name.contains("f16", ignoreCase = true) }
-            ?: files.firstOrNull { it.name.contains("bf16", ignoreCase = true) }
-            ?: files.sortedBy { it.name }.first()
-    }
+    private fun resolveOcrMmprojFileInDir(dir: File): File? =
+        selectOcrMmproj(listOcrMmprojCandidatesInDir(dir))
 
     private fun isSlotDirReady(slot: ModelSlot, dir: File): Boolean {
         return when (slot) {
@@ -389,15 +390,16 @@ class ModelRegistry(private val context: Context) {
             ?: File(internalModelsRoot(), slot.dirName)).apply { mkdirs() }
         var imported = 0
         for (uri in uris) {
-            val name = queryDisplayName(uri) ?: continue
-            onProgress("正在导入 $name ...")
-            val dst = File(targetDir, name)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                dst.outputStream().use { out ->
-                    input.copyTo(out, bufferSize = 256 * 1024)
-                }
+            val rawName = queryDisplayName(uri) ?: continue
+            val dst = sanitizeAndResolveChild(targetDir, rawName)
+                ?: throw SecurityException("拒绝导入非法文件名: $rawName")
+            onProgress("正在导入 ${dst.name} ...")
+            val stream = context.contentResolver.openInputStream(uri) ?: continue
+            val expectedSha = PINNED_ASSET_SHA256[dst.name]
+            val ok = stream.use { input ->
+                atomicWriteStream(input, dst, expectedSha256 = expectedSha)
             }
-            if (dst.exists() && dst.length() > 0L) imported++
+            if (ok && dst.exists() && dst.length() > 0L) imported++
         }
         imported
     }
@@ -407,7 +409,7 @@ class ModelRegistry(private val context: Context) {
         onProgress: (String) -> Unit = {}
     ): Int = withContext(Dispatchers.IO) {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val rootDir = externalModelsRoot() ?: internalModelsRoot()
+        val rootDir = (externalModelsRoot() ?: internalModelsRoot()).apply { mkdirs() }
         var count = 0
 
         fun copyTreeRecursive(parentDocId: String, targetDir: File) {
@@ -424,20 +426,21 @@ class ModelRegistry(private val context: Context) {
                 val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 while (cursor.moveToNext()) {
                     val docId = cursor.getString(idCol)
-                    val name = cursor.getString(nameCol) ?: continue
+                    val rawName = cursor.getString(nameCol) ?: continue
                     val mime = cursor.getString(mimeCol)
+                    val safeChild = sanitizeAndResolveChild(targetDir, rawName)
+                        ?: throw SecurityException("拒绝导入越界或非法路径项: $rawName")
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        copyTreeRecursive(docId, File(targetDir, name))
+                        copyTreeRecursive(docId, safeChild)
                     } else {
-                        onProgress("导入 $name ...")
+                        onProgress("导入 ${safeChild.name} ...")
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        val dst = File(targetDir, name)
-                        context.contentResolver.openInputStream(fileUri)?.use { input ->
-                            dst.outputStream().use { out ->
-                                input.copyTo(out, bufferSize = 256 * 1024)
-                            }
+                        val stream = context.contentResolver.openInputStream(fileUri) ?: continue
+                        val expectedSha = PINNED_ASSET_SHA256[safeChild.name]
+                        val ok = stream.use { input ->
+                            atomicWriteStream(input, safeChild, expectedSha256 = expectedSha)
                         }
-                        count++
+                        if (ok && safeChild.exists() && safeChild.length() > 0L) count++
                     }
                 }
             }
@@ -475,6 +478,147 @@ class ModelRegistry(private val context: Context) {
     }
 
     companion object {
+        private val PINNED_BASELINE_GGUF_NAMES = setOf(
+            "Hy-MT3-1.8B-DKApp-Q8_0.gguf",
+            "Hy-MT3-1.8B-DKApp-Q4_K_M.gguf",
+            "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf"
+        )
+
+        val PINNED_ASSET_SHA256: Map<String, String> = mapOf(
+            "encoder.int8.onnx" to "a4049f39323e16636d0204ef9c6e5ccb535ad7bebb5d399045d4dfae935ab6b6",
+            "decoder.int8.onnx" to "0949d1753e9d945a82f67b6a98fec0ff84acb3a641556b1c1e1acb70bf681af6",
+            "joiner.int8.onnx" to "c0143316840cee98c5e0a94369580d062057e88d81d46687ad17a05f60336849",
+            "tokens.txt" to "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            "Hy-MT3-1.8B-DKApp-Q8_0.gguf" to "733c30887d6d71105b934626d52a0842b785f81e01b52a319248da1937a9d822",
+            "Hy-MT3-1.8B-DKApp-Q4_K_M.gguf" to "f040a4646a2810347625e55d818716c4a3f373fd5d3e0a30b439041a237e1696",
+            "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf" to "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e",
+            "dk_lexicon_full_p14.db" to "c6f234ad67452ca8a70aa77a759f32ba7a1a3b84e333e900917e3077c9d6023c",
+            "a100_dk_lexicon_da_256d_v2_b2.emb" to "b38866a6ff2bb17a07631027236172d0ae2409e3cd5f1612bff0fb64ccc30372",
+            "a100_embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf" to "04969e373439d2f42a8bc24c9c2645e2bb2899ee5ea29f97aeb914dd5cafa9a8",
+            "dk_ocr_aux.db" to "c0b205321d5cc234cacefddcbd294921f10417ac616278d06484b06e8e761da9",
+            "dk_proper_nouns_core.db" to "403ac966fdd6fdd6163af8434d82c47a65ddd315657ae20beb92f8c658476209",
+            "dk_proper_nouns_off_aux.db" to "208c68bfdfebf4a73677b87985ba895b42517cef1f33907e9e72093a2249116a",
+            "Xiaomi-OCR-0.Q5_K_M.gguf" to "941843ae6fd31dc62eff7619eede813e6b3df664a6eb6a25bb8406fc65641e94",
+            "Xiaomi-OCR-0.mmproj-q8_0.gguf" to "5bb1667416f8e8dd7d32cd07fa3b63c055cf66765f1aaca767e907477f3274f0",
+            "Xiaomi-OCR-0.mmproj-bf16.gguf" to "634d6bc95781ebf4a3f06570a59859fa5082d488db540fd474bc6b4061aec90e"
+        )
+
+        /**
+         * SAF 文件/目录名防穿越校验（DK-V4-03）：拒绝 . / .. / 路径分隔符 / NUL 及越出 slotDir 的规范路径。
+         */
+        fun sanitizeAndResolveChild(slotDir: File, rawName: String): File? {
+            val trimmed = rawName.trim()
+            if (trimmed.isEmpty() || trimmed == "." || trimmed == "..") return null
+            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\u0000') || trimmed.contains("..")) {
+                return null
+            }
+            val cleaned = trimmed.replace(Regex("""[^A-Za-z0-9._+\-]"""), "_")
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return null
+            val rootCanon = runCatching { slotDir.canonicalFile.path }.getOrNull() ?: return null
+            val candidate = File(slotDir, cleaned)
+            val candCanon = runCatching { candidate.canonicalFile.path }.getOrNull() ?: return null
+            val prefix = rootCanon.trimEnd(File.separatorChar) + File.separatorChar
+            return if (candCanon.startsWith(prefix)) candidate else null
+        }
+
+        /**
+         * 同文件系统 `.tmp` 暂存 + SHA-256 校验（若有预期）+ fsync + 原子重命名。
+         * 失败时删除 `.tmp` 且绝不破坏已有目标文件。
+         */
+        fun atomicWriteStream(
+            input: InputStream,
+            dst: File,
+            expectedSha256: String? = null
+        ): Boolean {
+            val parent = dst.parentFile ?: return false
+            parent.mkdirs()
+            val tmp = File(parent, "${dst.name}.tmp")
+            if (tmp.exists()) tmp.delete()
+            val digest = MessageDigest.getInstance("SHA-256")
+            var written = 0L
+            try {
+                FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        written += read
+                    }
+                    out.fd.sync()
+                }
+                if (written <= 0L) {
+                    tmp.delete()
+                    return false
+                }
+                if (!expectedSha256.isNullOrBlank()) {
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                        tmp.delete()
+                        throw IllegalStateException(
+                            "文件 ${dst.name} SHA-256 校验失败: actual=$actualSha expected=$expectedSha256"
+                        )
+                    }
+                }
+                return try {
+                    Files.move(
+                        tmp.toPath(),
+                        dst.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                    true
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmp.toPath(),
+                        dst.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                    true
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
+        }
+
+        /**
+         * 完整区分 OCR 视觉投影量化精度：先判 bf16 再判 f16，避免 f16 子串误命中 bf16。
+         */
+        fun ocrMmprojRank(fileName: String): Int {
+            val lower = fileName.lowercase()
+            return when {
+                lower.contains("q8_0") -> 0
+                lower.contains("bf16") -> 2
+                lower.contains("f16") -> 1
+                else -> 3
+            }
+        }
+
+        fun selectOcrMmproj(candidates: List<File>): File? {
+            if (candidates.isEmpty()) return null
+            return candidates.sortedWith(
+                compareBy<File> { ocrMmprojRank(it.name) }
+                    .thenBy { if (it.name == "Xiaomi-OCR-0.mmproj-q8_0.gguf") 0 else 1 }
+                    .thenBy { it.name }
+            ).first()
+        }
+
+        /**
+         * 探测同档位下多个 DKApp GGUF 文件的歧义告警（绝不自动删除文件）。
+         */
+        fun detectGgufAmbiguities(items: Collection<GgufVariant>): List<String> {
+            val warnings = mutableListOf<String>()
+            items.groupBy { it.quantizationTag }.forEach { (quant, list) ->
+                val dkappMatches = list.filter { it.file.name.contains("DKApp", ignoreCase = true) }
+                if (dkappMatches.size >= 2) {
+                    warnings += "同档位 $quant 存在多个 DKApp 文件 (${dkappMatches.joinToString { it.file.name }})，请人工核验基线 SHA-256"
+                }
+            }
+            return warnings
+        }
+
         fun inferQuantizationTag(fileName: String): String = when {
             fileName.contains("Q4_K_M", ignoreCase = true) -> "Q4_K_M"
             fileName.contains("IQ4_NL", ignoreCase = true) -> "IQ4_NL"
@@ -495,7 +639,8 @@ class ModelRegistry(private val context: Context) {
                         "IQ4_XS" -> 3
                         else -> 4
                     }
-                }.thenByDescending { it.file.name.contains("DKApp", ignoreCase = true) }
+                }.thenBy { if (it.file.name in PINNED_BASELINE_GGUF_NAMES) 0 else 1 }
+                    .thenByDescending { it.file.name.contains("DKApp", ignoreCase = true) }
                     .thenBy { it.file.name }
             )
 

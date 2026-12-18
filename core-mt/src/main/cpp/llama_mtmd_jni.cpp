@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "jni_utf8_utils.h"
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -152,47 +153,7 @@ static std::string strip_think_tags(const std::string & input) {
     return out;
 }
 
-static jstring utf8_to_jstring(JNIEnv * env, const std::string & utf8) {
-    std::vector<jchar> utf16;
-    utf16.reserve(utf8.size());
-    const unsigned char * bytes = reinterpret_cast<const unsigned char *>(utf8.data());
-    const size_t len = utf8.size();
-    size_t i = 0;
-    while (i < len) {
-        uint32_t cp = 0xFFFD;
-        const unsigned char c0 = bytes[i];
-        if (c0 < 0x80) {
-            cp = c0;
-            i += 1;
-        } else if ((c0 & 0xE0) == 0xC0 && i + 1 < len && (bytes[i + 1] & 0xC0) == 0x80) {
-            cp = ((c0 & 0x1F) << 6) | (bytes[i + 1] & 0x3F);
-            if (cp < 0x80) cp = 0xFFFD;
-            i += 2;
-        } else if ((c0 & 0xF0) == 0xE0 && i + 2 < len &&
-                   (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80) {
-            cp = ((c0 & 0x0F) << 12) | ((bytes[i + 1] & 0x3F) << 6) | (bytes[i + 2] & 0x3F);
-            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-            i += 3;
-        } else if ((c0 & 0xF8) == 0xF0 && i + 3 < len &&
-                   (bytes[i + 1] & 0xC0) == 0x80 && (bytes[i + 2] & 0xC0) == 0x80 &&
-                   (bytes[i + 3] & 0xC0) == 0x80) {
-            cp = ((c0 & 0x07) << 18) | ((bytes[i + 1] & 0x3F) << 12) |
-                 ((bytes[i + 2] & 0x3F) << 6) | (bytes[i + 3] & 0x3F);
-            if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
-            i += 4;
-        } else {
-            i += 1;
-        }
-        if (cp <= 0xFFFF) {
-            utf16.push_back(static_cast<jchar>(cp));
-        } else {
-            cp -= 0x10000;
-            utf16.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
-            utf16.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
-        }
-    }
-    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
-}
+using dkapp_jni_utf8::utf8_to_jstring;
 
 } // namespace
 

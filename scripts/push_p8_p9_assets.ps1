@@ -5,7 +5,9 @@
     [switch]$DownloadP7GgufOnly = $false,
     [switch]$IncludeP12Ocr = $true,
     [switch]$DownloadMissingP12Gguf = $true,
-    [switch]$PrepareP12Only = $false
+    [switch]$PrepareP12Only = $false,
+    [switch]$PruneRedundantMmproj = $false,
+    [switch]$Include7bQ8 = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,8 +15,8 @@ $ErrorActionPreference = "Stop"
 $RemoteModelsRoot = "/sdcard/Android/data/com.dkapp/files/models"
 $LegacyBackupRoot = "/sdcard/Android/data/com.dkapp/files/models_legacy_backup/mt_hymt3_1.8b"
 $P7GgufUrl = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf"
-$P7GgufBytes = 309855456L
-$P7GgufSha = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+$P7GgufBytes = 309855008L
+$P7GgufSha = "04969e373439d2f42a8bc24c9c2645e2bb2899ee5ea29f97aeb914dd5cafa9a8"
 
 $P12MainFile = "Xiaomi-OCR-0.Q5_K_M.gguf"
 $P12MainUrl = "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/resolve/main/Xiaomi-OCR-0.Q5_K_M.gguf"
@@ -26,6 +28,8 @@ $P12MmprojBf16Url = "https://huggingface.co/prithivMLmods/Xiaomi-OCR-0-GGUF/reso
 $P12MmprojBf16Bytes = 207346624L
 $P12MmprojBf16Sha = "634d6bc95781ebf4a3f06570a59859fa5082d488db540fd474bc6b4061aec90e"
 $P12MmprojQ8File = "Xiaomi-OCR-0.mmproj-q8_0.gguf"
+$P12MmprojQ8Bytes = 115923904L
+$P12MmprojQ8Sha = "5bb1667416f8e8dd7d32cd07fa3b63c055cf66765f1aaca767e907477f3274f0"
 
 $Assets = @(
     @{ Milestone = "P11 ASR 编码器";    Slot = "asr_pianissimo_da_int8"; File = "encoder.int8.onnx";              ExpectedBytes = 880169218L;  ExpectedSha = "a4049f39323e16636d0204ef9c6e5ccb535ad7bebb5d399045d4dfae935ab6b6"; PushIfMismatch = $true },
@@ -34,10 +38,13 @@ $Assets = @(
     @{ Milestone = "P11 ASR 词表";      Slot = "asr_pianissimo_da_int8"; File = "tokens.txt";                     ExpectedBytes = 93939L;      ExpectedSha = "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"; PushIfMismatch = $true },
     @{ Milestone = "P8 MT 主力档";      Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-Q8_0.gguf";    ExpectedBytes = 1908529824L; ExpectedSha = "733c30887d6d71105b934626d52a0842b785f81e01b52a319248da1937a9d822"; PushIfMismatch = $true },
     @{ Milestone = "P8 MT 均衡高速档";  Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-Q4_K_M.gguf";  ExpectedBytes = 1133082048L; ExpectedSha = "f040a4646a2810347625e55d818716c4a3f373fd5d3e0a30b439041a237e1696"; PushIfMismatch = $true },
-    @{ Milestone = "P8 MT 超轻极速档";  Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf";  ExpectedBytes = 1033860544L; ExpectedSha = "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e"; PushIfMismatch = $true },
-    @{ Milestone = "P6 词库只读核验";   Slot = "dict_da_en_zh";          File = "dk_lexicon_full.db";             ExpectedBytes = 198836224L;  ExpectedSha = "dcd742e1115dbbaa1c065384a9539202941ec479fa95e0e5f0a368de396f2c3c"; PushIfMismatch = $false },
-    @{ Milestone = "P7 向量索引";       Slot = "dict_da_en_zh";          File = "dk_lexicon_da_256d.emb";         ExpectedBytes = 6651648L;    ExpectedSha = "63234eed346e8ce8d50d97daba43da94edd32691ac981c77c5ba4882a72aa611"; PushIfMismatch = $true },
-    @{ Milestone = "P7 语义向量模型";   Slot = "embed_gemma2_270m";      File = "embeddinggemma-2-Q8_0.gguf";     ExpectedBytes = 309855456L;  ExpectedSha = "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"; PushIfMismatch = $true }
+    @{ Milestone = "P8 MT 超轻对照档";  Slot = "mt_hymt3_1.8b";          File = "Hy-MT3-1.8B-DKApp-IQ4_XS.gguf";  ExpectedBytes = 1033860544L; ExpectedSha = "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e"; PushIfMismatch = $true },
+    @{ Milestone = "P14 词库主库";      Slot = "dict_da_en_zh";          File = "dk_lexicon_full.db";             SourceFile = "dk_lexicon_full_p14.db"; ExpectedBytes = 198922240L;  ExpectedSha = "c6f234ad67452ca8a70aa77a759f32ba7a1a3b84e333e900917e3077c9d6023c"; PushIfMismatch = $true; AtomicSwap = $true },
+    @{ Milestone = "P14-B2 向量索引";   Slot = "dict_da_en_zh";          File = "dk_lexicon_da_256d.emb";         SourceFile = "a100_dk_lexicon_da_256d_v2_b2.emb"; ExpectedBytes = 6658924L;    ExpectedSha = "b38866a6ff2bb17a07631027236172d0ae2409e3cd5f1612bff0fb64ccc30372"; PushIfMismatch = $true; AtomicSwap = $true },
+    @{ Milestone = "P17 OCR 辅助词库";  Slot = "dict_da_en_zh";          File = "dk_ocr_aux.db";                  ExpectedBytes = 671744L;     ExpectedSha = "c0b205321d5cc234cacefddcbd294921f10417ac616278d06484b06e8e761da9"; PushIfMismatch = $true; AtomicSwap = $true },
+    @{ Milestone = "M1.1 核心专名库";   Slot = "dict_da_en_zh";          File = "dk_proper_nouns_core.db";        ExpectedBytes = 1314816L;    ExpectedSha = "403ac966fdd6fdd6163af8434d82c47a65ddd315657ae20beb92f8c658476209"; PushIfMismatch = $true; AtomicSwap = $true },
+    @{ Milestone = "M1.1 商超专名副库"; Slot = "dict_da_en_zh";          File = "dk_proper_nouns_off_aux.db";     ExpectedBytes = 131072L;     ExpectedSha = "208c68bfdfebf4a73677b87985ba895b42517cef1f33907e9e72093a2249116a"; PushIfMismatch = $true; AtomicSwap = $true },
+    @{ Milestone = "P14-B2 向量模型";   Slot = "embed_gemma2_270m";      File = "embeddinggemma-2-Q8_0.gguf";     SourceFile = "a100_embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf"; ExpectedBytes = 309855008L;  ExpectedSha = "04969e373439d2f42a8bc24c9c2645e2bb2899ee5ea29f97aeb914dd5cafa9a8"; PushIfMismatch = $true; AtomicSwap = $true }
 )
 
 function Get-SearchRoots() {
@@ -51,6 +58,7 @@ function Get-SearchRoots() {
         (Join-Path $repoRoot "dkapp_p12_ocr"),
         (Join-Path $repoRoot "dkapp_p7_embeddings"),
         (Join-Path $repoRoot "models_staging"),
+        (Join-Path $repoRoot "push"),
         (Join-Path $repoRoot "dkapp_p6_lexicon"),
         (Join-Path $env:USERPROFILE "Downloads\dkapp_p11_asr_pianissimo_large"),
         (Join-Path $env:USERPROFILE "Downloads\asr_pianissimo_da_int8"),
@@ -85,38 +93,19 @@ function Find-LocalAsset([string]$fileName, [long]$expectedBytes, [string]$expec
 }
 
 function Ensure-LocalP7Gguf() {
-    $existing = Find-LocalAsset "embeddinggemma-2-Q8_0.gguf" $P7GgufBytes $P7GgufSha
-    if ($null -ne $existing) {
-        Write-Host "[P7 GGUF] Verified local source: $existing"
-        return $existing
+    foreach ($candName in @(
+        "a100_embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf",
+        "embeddinggemma-2-DKApp-P14-B2-Q8_0.gguf",
+        "embeddinggemma-2-Q8_0.gguf"
+    )) {
+        $existing = Find-LocalAsset $candName $P7GgufBytes $P7GgufSha
+        if ($null -ne $existing) {
+            Write-Host "[P14-B2 GGUF] Verified local source: $existing"
+            return $existing
+        }
     }
-    if (-not $DownloadMissingP7Gguf) {
-        return $null
-    }
-
-    $repoRoot = Split-Path -Parent $PSScriptRoot
-    $dstDir = Join-Path $repoRoot "models_staging\embed_gemma2_270m"
-    New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
-    $dstFile = Join-Path $dstDir "embeddinggemma-2-Q8_0.gguf"
-    $tmpFile = "$dstFile.tmp"
-    if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
-
-    Write-Host "[DOWNLOAD] Fetching embeddinggemma-2-Q8_0.gguf (295.50 MiB) from Hugging Face..."
-    & curl.exe -L --fail --retry 3 -o "$tmpFile" "$P7GgufUrl"
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmpFile)) {
-        if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
-        throw "Failed to download embeddinggemma-2-Q8_0.gguf from $P7GgufUrl"
-    }
-
-    $len = (Get-Item $tmpFile).Length
-    $sha = (Get-FileHash -Path $tmpFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($len -ne $P7GgufBytes -or $sha -ne $P7GgufSha) {
-        Remove-Item -Force $tmpFile
-        throw "Downloaded embeddinggemma-2-Q8_0.gguf mismatch: bytes=$len (expected $P7GgufBytes), sha256=$sha (expected $P7GgufSha)"
-    }
-    Move-Item -Force -Path $tmpFile -Destination $dstFile
-    Write-Host "[DOWNLOAD] Verified OK: $dstFile ($len B, $sha)"
-    return $dstFile
+    Write-Warning "Missing fine-tuned P14-B2 EmbeddingGemma GGUF (expected $P7GgufBytes B, sha256=$P7GgufSha). Refusing to download mismatched upstream base model; place verified file in push/ or pass -SourceDir."
+    return $null
 }
 
 if ($DownloadP7GgufOnly) {
@@ -176,22 +165,31 @@ function Ensure-LocalP12Assets() {
 
     $q8Out = Join-Path $stagingDir $P12MmprojQ8File
     $manifestOut = Join-Path $stagingDir "mmproj_q8_0_manifest.json"
-    $selectedMmproj = $bf16Path
-    $selectedFile = $P12MmprojBf16File
+    $selectedMmproj = Find-LocalAsset $P12MmprojQ8File $P12MmprojQ8Bytes $P12MmprojQ8Sha
+    $selectedFile = $P12MmprojQ8File
 
-    $quantScript = Join-Path $PSScriptRoot "quantize_p12_mmproj.py"
-    if (Test-Path $quantScript) {
-        try {
-            $jsonLine = & python "$quantScript" --input "$bf16Path" --output "$q8Out" --mode q8_0 --min-cos 0.9995 --manifest-json "$manifestOut"
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $q8Out)) {
-                Write-Host "[P12 QUANT] mmproj Q8_0 ready: $jsonLine"
-                $selectedMmproj = $q8Out
-                $selectedFile = $P12MmprojQ8File
-            } else {
-                Write-Warning "quantize_p12_mmproj.py exited with $LASTEXITCODE; falling back to verified BF16 mmproj."
+    if ($null -eq $selectedMmproj) {
+        $quantScript = Join-Path $PSScriptRoot "quantize_p12_mmproj.py"
+        if (Test-Path $quantScript) {
+            try {
+                $jsonLine = & python "$quantScript" --input "$bf16Path" --output "$q8Out" --mode q8_0 --min-cos 0.9995 --manifest-json "$manifestOut"
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $q8Out)) {
+                    $q8ShaActual = (Get-FileHash -Path $q8Out -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $q8LenActual = (Get-Item $q8Out).Length
+                    if ($q8LenActual -ne $P12MmprojQ8Bytes -or $q8ShaActual -ne $P12MmprojQ8Sha) {
+                        throw "Quantized mmproj-q8_0 SHA mismatch ($q8LenActual B, $q8ShaActual)"
+                    }
+                    Write-Host "[P12 QUANT] mmproj Q8_0 ready: $jsonLine"
+                    $selectedMmproj = $q8Out
+                    $selectedFile = $P12MmprojQ8File
+                } else {
+                    throw "quantize_p12_mmproj.py exited with $LASTEXITCODE"
+                }
+            } catch {
+                throw "Failed to prepare pinned mmproj Q8_0 baseline ($P12MmprojQ8Sha): $_"
             }
-        } catch {
-            Write-Warning "Python mmproj quantization failed ($_); falling back to verified BF16 mmproj."
+        } else {
+            throw "Missing pinned mmproj Q8_0 baseline ($P12MmprojQ8Bytes B, $P12MmprojQ8Sha) and quantizer script."
         }
     }
 
@@ -243,6 +241,17 @@ if ($devicesOut -notmatch [regex]::Escape($Serial)) {
 $EffectiveAssets = New-Object System.Collections.Generic.List[hashtable]
 foreach ($a in $Assets) { $EffectiveAssets.Add($a) }
 
+if ($Include7bQ8) {
+    $EffectiveAssets.Add(@{
+        Milestone = "7B Q8_0 对照档（显式启用）"
+        Slot = "mt_hymt3_7b"
+        File = "Hy-MT3-7B-Q8_0.gguf"
+        ExpectedBytes = 8725748608L
+        ExpectedSha = "f116ef733c802630375183ba5f6c8f92506f2d354ed708f5b2b9efb7cf621849"
+        PushIfMismatch = $true
+    })
+}
+
 $selectedP12MmprojName = $null
 if ($IncludeP12Ocr) {
     $p12Info = Ensure-LocalP12Assets
@@ -284,13 +293,32 @@ foreach ($a in $EffectiveAssets) {
             } elseif ($a.File -eq "embeddinggemma-2-Q8_0.gguf") {
                 $localPath = Ensure-LocalP7Gguf
             } else {
-                $localPath = Find-LocalAsset $a.File $a.ExpectedBytes $a.ExpectedSha
+                $srcName = if ($a.ContainsKey("SourceFile") -and $a.SourceFile) { $a.SourceFile } else { $a.File }
+                $localPath = Find-LocalAsset $srcName $a.ExpectedBytes $a.ExpectedSha
+                if ($null -eq $localPath -and $srcName -ne $a.File) {
+                    $localPath = Find-LocalAsset $a.File $a.ExpectedBytes $a.ExpectedSha
+                }
             }
             if ($null -ne $localPath) {
                 & adb -s $Serial shell "mkdir -p '$RemoteModelsRoot/$($a.Slot)'" | Out-Null
-                Write-Host "[PUSH] $localPath -> $remotePath"
-                & adb -s $Serial push "$localPath" "$remotePath"
-                if ($LASTEXITCODE -ne 0) { throw "adb push failed for $($a.File)" }
+                if ($a.ContainsKey("AtomicSwap") -and $a.AtomicSwap) {
+                    $remoteTmp = "$remotePath.tmp"
+                    Write-Host "[PUSH-ATOMIC] $localPath -> $remoteTmp"
+                    & adb -s $Serial push "$localPath" "$remoteTmp"
+                    if ($LASTEXITCODE -ne 0) { throw "adb push failed for $($a.File)" }
+                    $statTmp = Get-RemoteFileStat $remoteTmp
+                    if (-not ($statTmp.Exists -and (($a.ExpectedBytes -le 0L) -or ($statTmp.Bytes -eq $a.ExpectedBytes)) -and ($statTmp.Sha256 -eq $a.ExpectedSha.ToLowerInvariant()))) {
+                        & adb -s $Serial shell "rm -f '$remoteTmp'" | Out-Null
+                        throw "Staged SHA-256 mismatch for $($a.File)"
+                    }
+                    $walClean = if ($a.File.EndsWith(".db")) { "rm -f '$remotePath-wal' '$remotePath-shm' '$remotePath-journal' && " } else { "" }
+                    & adb -s $Serial shell "${walClean}mv -f '$remoteTmp' '$remotePath' && sync" | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "Atomic swap failed for $($a.File)" }
+                } else {
+                    Write-Host "[PUSH] $localPath -> $remotePath"
+                    & adb -s $Serial push "$localPath" "$remotePath"
+                    if ($LASTEXITCODE -ne 0) { throw "adb push failed for $($a.File)" }
+                }
                 $stat = Get-RemoteFileStat $remotePath
                 $shaMatch = $stat.Sha256 -eq $a.ExpectedSha.ToLowerInvariant()
                 $sizeMatch = ($a.ExpectedBytes -le 0L) -or ($stat.Bytes -eq $a.ExpectedBytes)
@@ -339,8 +367,8 @@ if ($verifiedDkappMtFiles.Count -gt 0) {
     }
 }
 
-# P12 防冗余：确保 ocr_xiaomi_0.8b/ 下仅保留当前优先选定的单个 mmproj 文件
-if ($IncludeP12Ocr -and $selectedP12MmprojName) {
+# P12 防冗余（仅在显式传入 -PruneRedundantMmproj 时清理，默认保留既有对照/恢复文件）
+if ($PruneRedundantMmproj -and $IncludeP12Ocr -and $selectedP12MmprojName) {
     $ocrDir = "$RemoteModelsRoot/ocr_xiaomi_0.8b"
     $ocrRaw = & adb -s $Serial shell "ls $ocrDir" 2>$null
     $oldMmprojs = ($ocrRaw -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($_ -match "mmproj.*\.gguf$") -and ($_ -ne $selectedP12MmprojName) }
