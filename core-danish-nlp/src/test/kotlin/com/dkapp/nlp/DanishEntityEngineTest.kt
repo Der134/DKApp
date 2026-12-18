@@ -131,4 +131,66 @@ class DanishEntityEngineTest {
         // 无关句不误触发
         assertEquals(null, KeywordAlertMatcher.findFirstMatch("Godmorgen alle sammen", "大家早上好", kws))
     }
+
+    @Test
+    fun `parses hundrede og en halv as 100 point 5 and validates iso week 53 and decimals`() {
+        assertEquals(100.5, DanishNumberParser.parsePhrase("hundrede og en halv")!!, 1e-6)
+        assertEquals(100.5, DanishNumberParser.parsePhrase("et hundrede og et halvt")!!, 1e-6)
+        // MT 预归一化保持原串不改写
+        assertEquals(
+            "Prisen er hundrede og en halv krone.",
+            DanishMtPreNormalizer.normalizeForMt("Prisen er hundrede og en halv krone.", "中文")
+        )
+        assertEquals(
+            "Huset blev bygget i nitten hundrede og treogfirs.",
+            DanishMtPreNormalizer.normalizeForMt("Huset blev bygget i nitten hundrede og treogfirs.", "中文")
+        )
+
+        // uge halvanden 不得截断为第 1 周
+        val halvandenWeeks = DanishEntityEngine.extractEntities("Vi ses i uge halvanden")
+            .filter { it.type == EntityType.WEEK_UGE }
+        assertTrue(halvandenWeeks.isEmpty())
+
+        // ISO 53 周：2026 年有 53 周（2026-12-28..2027-01-03）；2025 与 2027 仅有 52 周
+        val w53y2026 = DanishEntityEngine.resolveIsoWeekRange(53, LocalDate.of(2026, 6, 1), explicitYear = 2026)
+        assertNotNull(w53y2026)
+        assertEquals(LocalDate.of(2026, 12, 28) to LocalDate.of(2027, 1, 3), w53y2026)
+
+        assertEquals(null, DanishEntityEngine.resolveIsoWeekRange(53, LocalDate.of(2026, 6, 1), explicitYear = 2025))
+        assertEquals(null, DanishEntityEngine.resolveIsoWeekRange(53, LocalDate.of(2026, 6, 1), explicitYear = 2027))
+        assertEquals(null, DanishEntityEngine.resolveIsoWeekRange(53, LocalDate.of(2023, 6, 1)))
+
+        val badUge2025 = DanishEntityEngine.extractEntities("Levering i uge 53 i 2025", referenceDate = LocalDate.of(2025, 6, 1))
+            .filter { it.type == EntityType.WEEK_UGE }
+        assertTrue(badUge2025.isEmpty())
+
+        val goodUge2026 = DanishEntityEngine.extractEntities("Levering i uge 53 i 2026", referenceDate = LocalDate.of(2026, 6, 1))
+            .filter { it.type == EntityType.WEEK_UGE }
+        assertEquals(1, goodUge2026.size)
+        assertTrue(goodUge2026[0].normalizedDisplay.contains("2026"))
+    }
+
+    @Test
+    fun `guards non-clock halv and preserves nbsp and multiline rules`() {
+        val untouched = listOf(
+            "Douglas firs",
+            "en halv tre-værelses lejlighed",
+            "halv fem procent",
+            "halv to liter",
+            "halv 1/2 liter",
+            "halv 1 og halv 2",
+            "Mødet er halv\notte."
+        )
+        for (s in untouched) {
+            assertEquals("Should stay untouched: $s", s, DanishMtPreNormalizer.normalizeForMt(s, "中文"))
+            assertTrue(
+                "No clock trap expected for: $s",
+                DanishEntityEngine.extractEntities(s).none { it.type == EntityType.TIME }
+            )
+        }
+        assertEquals("Cykl kl. 07:30", DanishMtPreNormalizer.normalizeForMt("Cykl halv otte", "中文"))
+        assertEquals("kl. 04:45", DanishMtPreNormalizer.normalizeForMt("en kvart i fem", "中文"))
+        assertEquals("kl. 07:30", DanishMtPreNormalizer.normalizeForMt("klokken\u00A0halv\u00A0otte", "中文"))
+        assertEquals("Linje\nkl. 07:30", DanishMtPreNormalizer.normalizeForMt("Linje\nkl. halv otte", "中文"))
+    }
 }

@@ -20,7 +20,7 @@ import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
-import com.dkapp.nlp.DanishEntityEngine
+import com.dkapp.nlp.DanishMtPreNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -74,6 +74,25 @@ object RefinementContextBuilder {
                     add(MtGlossaryPair(da, zh))
                 }
             }
+        }
+    }
+
+    /**
+     * 按片段自身语向预处理 7B 精校源句副本（D04）：
+     * 仅明确为丹麦语（DA）且目标为中文/英语时执行唯一一次统一预处理（时钟、二十进制与百位）；
+     * 背景窗口、术语表及 UI 原文均保持原样。
+     */
+    fun prepareSourceForRefinement(
+        sourceText: String,
+        sourceLang: SpokenLanguage?,
+        targetLang: SpokenLanguage
+    ): String {
+        return if (sourceLang == SpokenLanguage.DA &&
+            (targetLang == SpokenLanguage.ZH || targetLang == SpokenLanguage.EN)
+        ) {
+            DanishMtPreNormalizer.normalizeForMt(sourceText, targetLang.mtTargetName)
+        } else {
+            sourceText
         }
     }
 }
@@ -244,13 +263,25 @@ class OfflineSessionRefiner(
 
                 val u = allUtterances[uttIdx]
                 val cleanText = u.danishCorrected.trim()
-                val route = TrilingualLanguageRouter.resolveTranslationDecision(cleanText, srcLang, dstLang)
-                if (cleanText.isNotEmpty() && !route.shouldSkipSameLang) {
-                    val preparedSource = if (srcLang == SpokenLanguage.DA) {
-                        DanishEntityEngine.normalizeClockTrapsForMt(cleanText)
-                    } else {
-                        cleanText
-                    }
+                val segSrc = SpokenLanguage.fromCodeOrNull(u.sourceLang)
+                val segDst = SpokenLanguage.fromCodeOrNull(u.targetLang) ?: dstLang
+                val shouldSkipSameLang: Boolean
+                val effectiveTarget: SpokenLanguage
+                if (segSrc != null) {
+                    val route = TrilingualLanguageRouter.resolveTranslationDecision(cleanText, segSrc, segDst)
+                    shouldSkipSameLang = route.shouldSkipSameLang
+                    effectiveTarget = route.effectiveTarget
+                } else {
+                    // D04：历史旧记录缺少可靠语向时保留未知状态，不猜测为丹麦语
+                    shouldSkipSameLang = false
+                    effectiveTarget = segDst
+                }
+                if (cleanText.isNotEmpty() && !shouldSkipSameLang) {
+                    val preparedSource = RefinementContextBuilder.prepareSourceForRefinement(
+                        sourceText = cleanText,
+                        sourceLang = segSrc,
+                        targetLang = effectiveTarget
+                    )
                     val bgWindow = RefinementContextBuilder.buildBackgroundWindow(
                         utterances = allUtterances,
                         targetIndex = uttIdx,
@@ -260,7 +291,7 @@ class OfflineSessionRefiner(
                     val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
                         sourceText = preparedSource,
                         backgroundContext = bgWindow,
-                        targetLang = route.effectiveTarget.mtTargetName,
+                        targetLang = effectiveTarget.mtTargetName,
                         glossary = glossary
                     )
                     val res = mtEngine.translateWithRawPrompt(

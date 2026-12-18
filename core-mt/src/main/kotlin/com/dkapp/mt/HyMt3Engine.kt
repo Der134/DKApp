@@ -169,6 +169,7 @@ class HyMt3Engine internal constructor(
     suspend fun translate(
         sourceText: String,
         targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
+        sourceLang: SpokenLanguage?,
         glossary: List<MtGlossaryPair> = emptyList(),
         usePrefixCache: Boolean = true,
         maxTokens: Int = 512,
@@ -182,12 +183,14 @@ class HyMt3Engine internal constructor(
                 return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
             }
 
+            // 仅明确源语种为丹麦语（DA）时才启用丹麦语词形归一、外名反查与 MT 预归一化（D04）
+            val isDanishSource = (sourceLang == SpokenLanguage.DA)
             val effective = GlossaryHitFilter.select(
                 source = cleanSource,
                 glossary = glossary,
                 targetLang = targetLang,
-                resolver = glossaryLemmaResolver,
-                exonymLookup = exonymLookup
+                resolver = if (isDanishSource) glossaryLemmaResolver else null,
+                exonymLookup = if (isDanishSource) exonymLookup else null
             )
             val wantCache = usePrefixCache && effective.isEmpty()
             val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)
@@ -197,7 +200,11 @@ class HyMt3Engine internal constructor(
             }
 
             val applyPrefixCache = wantCache && (warmedPrefix == expectedPrefix)
-            val mtSource = DanishMtPreNormalizer.normalizeForMt(cleanSource, targetLang)
+            val mtSource = if (isDanishSource) {
+                DanishMtPreNormalizer.normalizeForMt(cleanSource, targetLang)
+            } else {
+                cleanSource
+            }
             val inputToNative = if (applyPrefixCache) {
                 mtSource
             } else {
@@ -355,6 +362,24 @@ class HyMt3Engine internal constructor(
     suspend fun trimNativeMemory() = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
             bridge.nativeTrimMemory()
+        }
+    }
+
+    companion object {
+        /**
+         * 统一 MT 源句预归一化入口（D04）：仅明确为丹麦语（DA）时调用 [DanishMtPreNormalizer.normalizeForMt]。
+         * 供 [DictionaryAiHelper] 等无法直接依赖 `core-danish-nlp` 的模块复用同一规则，不改动模块依赖图。
+         */
+        fun prepareMtSource(
+            sourceText: String,
+            targetLang: String,
+            sourceLang: SpokenLanguage?
+        ): String {
+            return if (sourceLang == SpokenLanguage.DA) {
+                DanishMtPreNormalizer.normalizeForMt(sourceText, targetLang)
+            } else {
+                sourceText
+            }
         }
     }
 }

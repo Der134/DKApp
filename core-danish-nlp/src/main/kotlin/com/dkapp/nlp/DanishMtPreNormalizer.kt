@@ -11,6 +11,8 @@ package com.dkapp.nlp
  */
 object DanishMtPreNormalizer {
 
+    private const val HWS = "[ \\t\\u00A0]"
+
     private val activeTargetLangs = setOf("中文", "英语", "Chinese", "English")
 
     private val hundredMultiplierWords = mapOf(
@@ -18,13 +20,23 @@ object DanishMtPreNormalizer {
         "seks" to 6, "syv" to 7, "otte" to 8, "ni" to 9
     )
 
+    private val teenMultiplierWords = setOf(
+        "elleve", "tolv", "tretten", "fjorten", "femten", "seksten", "sytten", "atten", "nitten"
+    )
+
     private val hundredeOgRegex = Regex(
-        """(?<![a-zæøåé0-9_])(?:(et|ét|to|tre|fire|fem|seks|syv|otte|ni)\s+)?hundrede\s+og\s+([a-zæøåé]+)(?![a-zæøåé0-9_])(?!\s+(?:halv|kvart)(?![a-zæøåé0-9_]))""",
+        """(?<![a-zæøåé0-9_])(?:(et|ét|to|tre|fire|fem|seks|syv|otte|ni)${HWS}+)?hundrede${HWS}+og${HWS}+([a-zæøåé]+)(?![a-zæøåé0-9_])(?!${HWS}+(?:halv|halvt|halve|kvart)(?![a-zæøåé0-9_]))""",
         RegexOption.IGNORE_CASE
     )
 
     private val vigesimalWordRegex = Regex(
         """(?<![a-zæøåé0-9_])((?:(?:en|én|et|ét|to|tre|fire|fem|seks|syv|otte|ni)og)?(?:halvtreds|tres|halvfjerds|firs|halvfems)(?:indstyve)?)(?![a-zæøåé0-9_])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val prevWordRegex = Regex("""([a-zæøåé]+)${HWS}+$""", RegexOption.IGNORE_CASE)
+    private val teenHundredYearPrefixRegex = Regex(
+        """(?<![a-zæøåé0-9_])(?:elleve|tolv|tretten|fjorten|femten|seksten|sytten|atten|nitten)${HWS}+hundrede${HWS}+og${HWS}+$""",
         RegexOption.IGNORE_CASE
     )
 
@@ -36,6 +48,14 @@ object DanishMtPreNormalizer {
         out = hundredeOgRegex.replace(out) { m ->
             val multWord = m.groupValues[1].lowercase()
             val tailWord = m.groupValues[2].lowercase()
+            // 保护年份表达（如 "i nitten hundrede og treogfirs"），避免截断为 "i nitten 183"
+            if (multWord.isEmpty()) {
+                val prefix = out.substring(0, m.range.first)
+                val prevWord = prevWordRegex.find(prefix)?.groupValues?.get(1)?.lowercase()
+                if (prevWord != null && prevWord in teenMultiplierWords) {
+                    return@replace m.value
+                }
+            }
             val multVal = if (multWord.isEmpty()) 1 else hundredMultiplierWords[multWord]
             val tailVal = DanishNumberParser.parseSingleDanishWord(tailWord)
             if (multVal != null && tailVal != null && tailVal >= 1.0 && tailVal <= 99.0 && tailVal % 1.0 == 0.0) {
@@ -46,7 +66,20 @@ object DanishMtPreNormalizer {
         }
 
         out = vigesimalWordRegex.replace(out) { m ->
-            val v = DanishNumberParser.parseSingleDanishWord(m.groupValues[1])
+            val word = m.groupValues[1]
+            val prefix = out.substring(0, m.range.first)
+            // 保护完整年份表达（如 "i nitten hundrede og treogfirs"），禁止尾词单独变为 "83"
+            if (teenHundredYearPrefixRegex.containsMatchIn(prefix)) {
+                return@replace m.value
+            }
+            // 保护英语树种名 "Douglas firs"
+            if (word.equals("firs", ignoreCase = true)) {
+                val prevWord = prevWordRegex.find(prefix)?.groupValues?.get(1)?.lowercase()
+                if (prevWord == "douglas") {
+                    return@replace m.value
+                }
+            }
+            val v = DanishNumberParser.parseSingleDanishWord(word)
             if (v != null && v in 50.0..99.0 && v % 1.0 == 0.0) {
                 v.toInt().toString()
             } else {

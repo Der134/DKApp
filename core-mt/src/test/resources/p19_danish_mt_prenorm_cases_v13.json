@@ -1,0 +1,98 @@
+[
+  {
+    "name": "nbsp_u00a0_halv_otte",
+    "target_lang": "中文",
+    "raw": "Toget afgår klokken\u00A0halv\u00A0otte i morgen tidlig.",
+    "expected": "Toget afgår kl. 07:30 i morgen tidlig."
+  },
+  {
+    "name": "multiline_halv_newline_otte_preserved",
+    "target_lang": "中文",
+    "raw": "Mødet er klokken halv\notte i morgen.",
+    "expected": "Mødet er klokken halv\notte i morgen."
+  },
+  {
+    "name": "year_1983_nitten_hundrede_og_treogfirs_untouched",
+    "target_lang": "中文",
+    "raw": "Huset blev bygget i nitten hundrede og treogfirs.",
+    "expected": "Huset blev bygget i nitten hundrede og treogfirs."
+  },
+  {
+    "name": "hundrede_og_en_halv_untouched",
+    "target_lang": "中文",
+    "raw": "Prisen er hundrede og en halv krone.",
+    "expected": "Prisen er hundrede og en halv krone."
+  },
+  {
+    "name": "et_hundrede_og_et_halvt_untouched",
+    "target_lang": "中文",
+    "raw": "Vægten er et hundrede og et halvt kilo.",
+    "expected": "Vægten er et hundrede og et halvt kilo."
+  },
+  {
+    "name": "douglas_firs_untouched",
+    "target_lang": "中文",
+    "raw": "Douglas firs grow tall in Oregon.",
+    "expected": "Douglas firs grow tall in Oregon."
+  },
+  {
+    "name": "en_halv_tre_vaerelses_lejlighed_untouched",
+    "target_lang": "中文",
+    "raw": "De købte en halv tre-værelses lejlighed.",
+    "expected": "De købte en halv tre-værelses lejlighed."
+  },
+  {
+    "name": "halv_fem_procent_untouched",
+    "target_lang": "中文",
+    "raw": "Renten steg med halv fem procent i år.",
+    "expected": "Renten steg med halv fem procent i år."
+  },
+  {
+    "name": "halv_to_liter_untouched",
+    "target_lang": "中文",
+    "raw": "Vi skal bruge halv to liter mælk.",
+    "expected": "Vi skal bruge halv to liter mælk."
+  },
+  {
+    "name": "halv_fraction_half_liter_untouched",
+    "target_lang": "中文",
+    "raw": "Tilsæt halv 1/2 liter vand.",
+    "expected": "Tilsæt halv 1/2 liter vand."
+  },
+  {
+    "name": "ambiguous_halv_1_og_halv_2_untouched",
+    "target_lang": "中文",
+    "raw": "halv 1 og halv 2",
+    "expected": "halv 1 og halv 2"
+  },
+  {
+    "name": "cykl_halv_otte_word_boundary",
+    "target_lang": "中文",
+    "raw": "Cykl halv otte",
+    "expected": "Cykl kl. 07:30"
+  },
+  {
+    "name": "en_kvart_i_fem_no_orphan_article",
+    "target_lang": "中文",
+    "raw": "Jeg kommer en kvart i fem.",
+    "expected": "Jeg kommer kl. 04:45."
+  },
+  {
+    "name": "newline_before_kl_halv_otte",
+    "target_lang": "中文",
+    "raw": "Første linje\nkl. halv otte",
+    "expected": "Første linje\nkl. 07:30"
+  },
+  {
+    "name": "floors_stuen_st_1_sal_untouched",
+    "target_lang": "中文",
+    "raw": "Vi bor i stuen, naboen i st. th., og kontoret på 1. sal.",
+    "expected": "Vi bor i stuen, naboen i st. th., og kontoret på 1. sal."
+  },
+  {
+    "name": "uppercase_tres_unicode_case",
+    "target_lang": "中文",
+    "raw": "PRISEN ER TRES KRONER OG HALV ÉT.",
+    "expected": "PRISEN ER 60 KRONER OG kl. 12:30."
+  }
+]

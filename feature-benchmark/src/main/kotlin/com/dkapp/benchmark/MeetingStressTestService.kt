@@ -40,6 +40,7 @@ import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.XiaomiOcrEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -412,24 +413,29 @@ class MeetingStressTestService : Service() {
                             fallbackSentences[rounds % fallbackSentences.size]
                         }
                         val src = recognizedText.ifBlank { fallbackText }
+                        val sourceLangForRound: SpokenLanguage
                         val targetLangForRound: String
                         val useWarmCache: Boolean
                         if (isZhEnMode) {
                             val hasCjk = src.any { it.code in 0x4E00..0x9FFF }
                             if (hasCjk) {
+                                sourceLangForRound = SpokenLanguage.ZH
                                 targetLangForRound = HyMt3PromptBuilder.TARGET_ENGLISH
                                 useWarmCache = true
                             } else {
+                                sourceLangForRound = SpokenLanguage.EN
                                 targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
                                 useWarmCache = false
                             }
                         } else {
+                            sourceLangForRound = SpokenLanguage.DA
                             targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
                             useWarmCache = true
                         }
                         val mtOut = deps.mtEngine.translate(
                             sourceText = src,
                             targetLang = targetLangForRound,
+                            sourceLang = sourceLangForRound,
                             glossary = glossary,
                             usePrefixCache = useWarmCache,
                             maxTokens = 160

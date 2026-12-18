@@ -26,6 +26,7 @@ import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.XiaomiOcrEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -850,13 +851,13 @@ class SingleModelBenchmarkSuite(
             MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥"),
             MtGlossaryPair("MitID", "丹麦数字身份")
         )
-        val normalizedDanish = DanishEntityEngine.normalizeClockTrapsForMt(sampleDanish)
         val mem0 = SystemTelemetryCollector.sampleMemory()
         val loadMs = mtEngine.load(ggufFile, nCtx = 2048, nThreads = mtThreads)
 
         val coldRes = mtEngine.translate(
-            sourceText = normalizedDanish,
+            sourceText = sampleDanish,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = SpokenLanguage.DA,
             glossary = glossary,
             usePrefixCache = false,
             maxTokens = 256
@@ -864,8 +865,9 @@ class SingleModelBenchmarkSuite(
 
         mtEngine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary)
         val warmRes = mtEngine.translate(
-            sourceText = normalizedDanish,
+            sourceText = sampleDanish,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = SpokenLanguage.DA,
             glossary = glossary,
             usePrefixCache = true,
             maxTokens = 256
@@ -874,6 +876,7 @@ class SingleModelBenchmarkSuite(
         val zhToDa = mtEngine.translate(
             sourceText = "请问去哥本哈根中央车站怎么走？",
             targetLang = HyMt3PromptBuilder.TARGET_DANISH,
+            sourceLang = SpokenLanguage.ZH,
             glossary = emptyList(),
             usePrefixCache = false,
             maxTokens = 128
@@ -1135,14 +1138,13 @@ class SingleModelBenchmarkSuite(
                         decoded.samples
                     }
                     val decOut = asrEngine.decode(asrDir, pcm, decoded.sampleRate, asrThreads)
-                    val mtInput = if (decOut.text.isNotBlank()) {
-                        DanishEntityEngine.normalizeClockTrapsForMt(decOut.text)
-                    } else {
+                    val mtInput = decOut.text.ifBlank {
                         "Vi mødes klokken halv ti ved Aarhus Universitet."
                     }
                     val mtRes = mtEngine.translate(
                         sourceText = mtInput,
                         targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                        sourceLang = SpokenLanguage.DA,
                         glossary = emptyList(),
                         usePrefixCache = true,
                         maxTokens = 256,
@@ -1226,10 +1228,10 @@ class SingleModelBenchmarkSuite(
         var dollarOut = ""
 
         sentences.forEachIndexed { idx, s ->
-            val normalized = DanishEntityEngine.normalizeClockTrapsForMt(s)
             val res = mtEngine.translate(
-                sourceText = normalized,
+                sourceText = s,
                 targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                sourceLang = SpokenLanguage.DA,
                 glossary = emptyList(),
                 usePrefixCache = true,
                 maxTokens = 192,

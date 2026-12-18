@@ -1716,6 +1716,7 @@ class DailySessionCoordinator(
                 val res = deps.mtEngine.translate(
                     sourceText = zh,
                     targetLang = promptTargetLang.mtTargetName,
+                    sourceLang = SpokenLanguage.ZH,
                     glossary = emptyList(),
                     usePrefixCache = false,
                     maxTokens = 128,
@@ -1886,17 +1887,21 @@ class DailySessionCoordinator(
 
                 val settings = deps.preferences.current()
                 val stSnapshot = _uiState.value
-                val srcLang = stSnapshot.sourceLang
-                val dstLang = stSnapshot.targetLang
-                val asrKind = stSnapshot.activeAsrKind
-                val decodeRes = decodeWithActiveAsr(asrKind, srcLang, audioForDecode, settings.asrThreads)
+                // D04：严格读取该句落库时的语向与引擎归属；历史旧记录缺可靠语向保留 null（不臆断为 DA）
+                val segSrc = SpokenLanguage.fromCodeOrNull(currentItem.entity.sourceLang)
+                val segDst = SpokenLanguage.fromCodeOrNull(currentItem.entity.targetLang) ?: stSnapshot.targetLang
+                val decodeSrc = segSrc ?: stSnapshot.sourceLang
+                val decodeAsr = currentItem.entity.asrEngine
+                    ?.let { runCatching { ActiveAsrKind.valueOf(it) }.getOrNull() }
+                    ?: stSnapshot.activeAsrKind
+                val decodeRes = decodeWithActiveAsr(decodeAsr, decodeSrc, audioForDecode, settings.asrThreads)
                 val rawText = decodeRes.text.ifBlank { currentItem.entity.danishRaw }
-                val corrText = if (srcLang == SpokenLanguage.DA) {
+                val corrText = if (segSrc == SpokenLanguage.DA) {
                     GlossaryFuzzyCorrector.correct(rawText, activeGlossaryEntries).correctedText
                 } else {
                     rawText
                 }
-                val entities = if (srcLang == SpokenLanguage.DA) {
+                val entities = if (segSrc == SpokenLanguage.DA) {
                     DanishEntityEngine.extractEntities(
                         corrText,
                         dkkToCnyRate = settings.dkkToCnyRate,
@@ -1905,25 +1910,30 @@ class DailySessionCoordinator(
                 } else {
                     emptyList()
                 }
-                val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
+                val shouldSkipSameLang: Boolean
+                val effectiveTarget: SpokenLanguage
+                if (segSrc != null) {
+                    val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, segSrc, segDst)
+                    shouldSkipSameLang = route.shouldSkipSameLang
+                    effectiveTarget = route.effectiveTarget
+                } else {
+                    shouldSkipSameLang = false
+                    effectiveTarget = segDst
+                }
                 val finalState: String
                 val finalTranslation: String
-                if (route.shouldSkipSameLang) {
+                if (shouldSkipSameLang) {
                     finalState = TranslationStates.SAME_LANG
                     finalTranslation = ""
                 } else {
-                    val mtSourceCopy = if (srcLang == SpokenLanguage.DA) {
-                        DanishEntityEngine.normalizeClockTrapsForMt(corrText, entities)
-                    } else {
-                        corrText
-                    }
-                    val activeGlossary = if (route.effectiveTarget == SpokenLanguage.ZH) {
+                    val activeGlossary = if (effectiveTarget == SpokenLanguage.ZH) {
                         activeMtGlossary
                     } else emptyList()
                     ensureMtEngineLoaded()
                     val mtRes = deps.mtEngine.translate(
-                        sourceText = mtSourceCopy,
-                        targetLang = route.effectiveTarget.mtTargetName,
+                        sourceText = corrText,
+                        targetLang = effectiveTarget.mtTargetName,
+                        sourceLang = segSrc,
                         glossary = activeGlossary,
                         usePrefixCache = true,
                         maxTokens = 320,
@@ -2255,15 +2265,13 @@ class DailySessionCoordinator(
                     )
                 }
                 if (doTempMt && isActive) {
-                    val mtSource = if (srcLang == SpokenLanguage.DA) {
-                        DanishEntityEngine.normalizeClockTrapsForMt(corrText)
-                    } else corrText
                     val g = if (route.effectiveTarget == SpokenLanguage.ZH) {
                         activeMtGlossary
                     } else emptyList()
                     val mtRes = deps.mtEngine.translate(
-                        sourceText = mtSource,
+                        sourceText = corrText,
                         targetLang = route.effectiveTarget.mtTargetName,
+                        sourceLang = srcLang,
                         glossary = g,
                         usePrefixCache = true,
                         maxTokens = 160,
@@ -2508,20 +2516,16 @@ class DailySessionCoordinator(
                     if (!isActive) break
                     if (!mtWaitOk || pauseLiveMt) continue
 
-                    // 丹麦语保留时钟陷阱零延迟 MT 预归一化；中英文直接送入 Hy-MT3
-                    val mtSourceCopy = if (srcLang == SpokenLanguage.DA) {
-                        DanishEntityEngine.normalizeClockTrapsForMt(corrText, entities)
-                    } else {
-                        corrText
-                    }
+                    // 由 HyMt3Engine 按 seg.sourceLang 统一执行至多一次丹麦语 MT 预归一化
                     val mtGlossary = if (route.effectiveTarget == SpokenLanguage.ZH) {
                         activeMtGlossary
                     } else {
                         emptyList()
                     }
                     val mtRes = deps.mtEngine.translate(
-                        sourceText = mtSourceCopy,
+                        sourceText = corrText,
                         targetLang = route.effectiveTarget.mtTargetName,
+                        sourceLang = srcLang,
                         glossary = mtGlossary,
                         usePrefixCache = true,
                         maxTokens = 280,
@@ -2920,17 +2924,27 @@ class DailySessionCoordinator(
                 var remaining = pendingList.size
                 for (u in pendingList) {
                     if (!isActive || pauseLiveMt) break
-                    val route = TrilingualLanguageRouter.resolveTranslationDecision(u.danishCorrected, st.sourceLang, st.targetLang)
-                    if (route.shouldSkipSameLang) {
+                    // D04：补译严格按逐句归属语向路由；历史旧记录缺可靠语向保留 null
+                    val segSrc = SpokenLanguage.fromCodeOrNull(u.sourceLang)
+                    val segDst = SpokenLanguage.fromCodeOrNull(u.targetLang) ?: st.targetLang
+                    val shouldSkipSameLang: Boolean
+                    val effectiveTarget: SpokenLanguage
+                    if (segSrc != null) {
+                        val route = TrilingualLanguageRouter.resolveTranslationDecision(u.danishCorrected, segSrc, segDst)
+                        shouldSkipSameLang = route.shouldSkipSameLang
+                        effectiveTarget = route.effectiveTarget
+                    } else {
+                        shouldSkipSameLang = false
+                        effectiveTarget = segDst
+                    }
+                    if (shouldSkipSameLang) {
                         deps.repository.upsertUtterance(u.copy(translationState = TranslationStates.SAME_LANG))
                     } else {
-                        val srcCopy = if (st.sourceLang == SpokenLanguage.DA) {
-                            DanishEntityEngine.normalizeClockTrapsForMt(u.danishCorrected)
-                        } else u.danishCorrected
-                        val g = if (route.effectiveTarget == SpokenLanguage.ZH) activeMtGlossary else emptyList()
+                        val g = if (effectiveTarget == SpokenLanguage.ZH) activeMtGlossary else emptyList()
                         val res = deps.mtEngine.translate(
-                            sourceText = srcCopy,
-                            targetLang = route.effectiveTarget.mtTargetName,
+                            sourceText = u.danishCorrected,
+                            targetLang = effectiveTarget.mtTargetName,
+                            sourceLang = segSrc,
                             glossary = g,
                             usePrefixCache = true,
                             maxTokens = 280,

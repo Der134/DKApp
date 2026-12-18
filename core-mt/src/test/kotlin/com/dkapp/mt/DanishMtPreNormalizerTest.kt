@@ -9,15 +9,24 @@ class DanishMtPreNormalizerTest {
 
     @Test
     fun `matches shared P19 DanishMtPreNormalizer golden parity cases`() {
-        val stream = checkNotNull(javaClass.classLoader?.getResourceAsStream("p19_danish_mt_prenorm_cases.json")) {
-            "Missing shared fixture p19_danish_mt_prenorm_cases.json"
+        verifyFixture("p19_danish_mt_prenorm_cases.json", minCases = 20)
+    }
+
+    @Test
+    fun `matches v13 boundary DanishMtPreNormalizer parity cases`() {
+        verifyFixture("p19_danish_mt_prenorm_cases_v13.json", minCases = 15)
+    }
+
+    private fun verifyFixture(resourceName: String, minCases: Int) {
+        val stream = checkNotNull(javaClass.classLoader?.getResourceAsStream(resourceName)) {
+            "Missing shared fixture $resourceName"
         }
         val jsonText = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         val cases = parseJsonCases(jsonText)
-        assertTrue("Expected >= 20 parity cases", cases.size >= 20)
+        assertTrue("Expected >= $minCases parity cases in $resourceName", cases.size >= minCases)
         for (c in cases) {
             val actual = DanishMtPreNormalizer.normalizeForMt(c.raw, c.targetLang)
-            assertEquals("PreNormalizer parity failed for case '${c.name}'", c.expected, actual)
+            assertEquals("PreNormalizer parity failed for '$resourceName:${c.name}'", c.expected, actual)
         }
     }
 

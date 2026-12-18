@@ -103,8 +103,22 @@ object DanishNumberParser {
                 idx++
                 continue
             }
-            // 处理 "en halv" 等出现在末尾的小数
-            if (tok == "halv" && idx == tokens.lastIndex && parsedAny) {
+            // 处理 "en halv" / "et halvt" 作为单一 0.5 消费（避免 "hundrede og en halv" 误累加为 101.5）
+            if ((tok == "en" || tok == "én") && idx + 1 < tokens.size &&
+                (tokens[idx + 1] == "halv" || tokens[idx + 1] == "halve") && parsedAny
+            ) {
+                current += 0.5
+                idx += 2
+                continue
+            }
+            if ((tok == "et" || tok == "ét") && idx + 1 < tokens.size &&
+                tokens[idx + 1] == "halvt" && parsedAny
+            ) {
+                current += 0.5
+                idx += 2
+                continue
+            }
+            if ((tok == "halv" || tok == "halvt") && idx == tokens.lastIndex && parsedAny) {
                 current += 0.5
                 idx++
                 continue

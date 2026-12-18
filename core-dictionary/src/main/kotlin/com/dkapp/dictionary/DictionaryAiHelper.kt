@@ -3,9 +3,11 @@ package com.dkapp.dictionary
 import com.dkapp.data.db.GlossaryDao
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
+import com.dkapp.mt.GlossaryHitFilter
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.SpokenLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -50,7 +52,10 @@ class DictionaryAiHelper(
     /**
      * 离线翻译单个例句或英文摘要为地道中文。
      */
-    suspend fun translateExampleOrGlossToZh(sourceText: String): String {
+    suspend fun translateExampleOrGlossToZh(
+        sourceText: String,
+        sourceLang: SpokenLanguage? = null
+    ): String {
         val clean = sourceText.trim()
         if (clean.isEmpty()) return ""
         if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
@@ -58,6 +63,7 @@ class DictionaryAiHelper(
         val res = mtEngine.translate(
             sourceText = clean,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = sourceLang,
             glossary = glossary,
             usePrefixCache = isLiveChineseTargetActive(),
             maxTokens = 256,
@@ -68,21 +74,39 @@ class DictionaryAiHelper(
 
     /**
      * 结合字幕或拍图原句上下文，精准译出该词在句中的含义（使用官方背景信息精校模板）。
+     * 默认保留原文与背景；仅在明确为丹麦语（DA）时对当前待译词条执行一次预处理，绝不改动背景句。
      */
     suspend fun translateWordInContextToZh(
         wordOrPhrase: String,
-        contextSentence: String
+        contextSentence: String,
+        sourceLang: SpokenLanguage? = null
     ): String {
         val cleanWord = wordOrPhrase.trim()
         val cleanCtx = contextSentence.trim()
         if (cleanWord.isEmpty()) return ""
         if (!ensureLoaded()) error("Hy-MT3 模型尚未导入")
         val glossary = loadActiveGlossaryPairs()
-        val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+        val preparedWord = HyMt3Engine.prepareMtSource(
             sourceText = cleanWord,
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = sourceLang
+        )
+        val filteredGlossary = if (sourceLang == SpokenLanguage.DA) {
+            GlossaryHitFilter.select(
+                source = cleanWord,
+                glossary = glossary,
+                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                resolver = null,
+                exonymLookup = null
+            )
+        } else {
+            emptyList()
+        }
+        val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+            sourceText = preparedWord,
             backgroundContext = cleanCtx,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
-            glossary = glossary
+            glossary = filteredGlossary
         )
         val res = mtEngine.translateWithRawPrompt(
             fullPrompt = prompt,
@@ -97,7 +121,8 @@ class DictionaryAiHelper(
      */
     fun streamSentenceTranslation(
         text: String,
-        targetLangLabel: String = HyMt3PromptBuilder.TARGET_CHINESE
+        targetLangLabel: String = HyMt3PromptBuilder.TARGET_CHINESE,
+        sourceLang: SpokenLanguage? = null
     ): Flow<String> = callbackFlow {
         val clean = text.trim()
         if (clean.isEmpty()) {
@@ -113,6 +138,7 @@ class DictionaryAiHelper(
                 val res = mtEngine.translate(
                     sourceText = clean,
                     targetLang = targetLangLabel,
+                    sourceLang = sourceLang,
                     glossary = glossary,
                     usePrefixCache = canReusePrefix,
                     maxTokens = 320,
@@ -140,6 +166,7 @@ class DictionaryAiHelper(
         fullText: String,
         targetLangLabel: String = HyMt3PromptBuilder.TARGET_CHINESE,
         maxChunkChars: Int = 260,
+        sourceLang: SpokenLanguage? = null,
         onBeforeLoadMt: suspend () -> Unit = {}
     ): Flow<String> = callbackFlow {
         val clean = fullText.trim()
@@ -160,6 +187,7 @@ class DictionaryAiHelper(
                     val res = mtEngine.translate(
                         sourceText = chunk,
                         targetLang = targetLangLabel,
+                        sourceLang = sourceLang,
                         glossary = glossary,
                         usePrefixCache = false,
                         maxTokens = 384,

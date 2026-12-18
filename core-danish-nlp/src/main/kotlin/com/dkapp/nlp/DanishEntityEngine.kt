@@ -74,27 +74,48 @@ object DanishEntityEngine {
         "grader", "grad", "sal", "etage"
     )
 
-    // 1. ISO 周数：uge 42 / uge toogfyrre
+    // 仅匹配水平空白（空格、Tab、U+00A0 NBSP），防止跨换行误合
+    private const val HWS = "[ \\t\\u00A0]"
+
+    private val nonClockUnitSuffixes = setOf(
+        "procent", "liter", "l", "ml", "dl", "cl",
+        "kg", "g", "mg", "meter", "m", "cm", "mm", "km",
+        "kr", "kroner", "dkk", "øre", "euro", "stk", "styk", "stykker",
+        "gang", "gange", "år", "måned", "måneder", "uge", "uger", "dag", "dage",
+        "time", "timer", "minut", "minutter", "sekund", "sekunder",
+        "flaske", "flasker", "glas", "kop", "kopper", "pose", "poser",
+        "pakke", "pakker", "kasse", "kasser", "værelses", "værelse",
+        "side", "sider", "person", "personer", "point", "grader", "grad"
+    )
+
+    private val precedingWordRegex = Regex("""(?<![a-zæøåé0-9_])([a-zæøåé]+)${HWS}+$""", RegexOption.IGNORE_CASE)
+    private val trailingWordRegex = Regex("""^${HWS}+([a-zæøåé%]+)(?![a-zæøåé0-9_])""", RegexOption.IGNORE_CASE)
+    private val trailingFractionRegex = Regex("""^/\d+""")
+    private val ambiguousHalvCoordAfterRegex = Regex("""^${HWS}+og${HWS}+halv${HWS}+\d+(?![a-zæøåé0-9_])""", RegexOption.IGNORE_CASE)
+    private val ambiguousHalvCoordBeforeRegex = Regex("""(?<![a-zæøåé0-9_])halv${HWS}+\d+${HWS}+og${HWS}+$""", RegexOption.IGNORE_CASE)
+    private val klPrefixBoundaryRegex = Regex("""(?<![a-zæøåé0-9_])(?:kl\.?|klokken)$""", RegexOption.IGNORE_CASE)
+
+    // 1. ISO 周数：uge 42 / uge toogfyrre / uge 53 i 2026
     private val ugeRegex = Regex(
-        """\buge\s+(\d{1,2}|[a-zæøåé]+(?:og[a-zæøå]+)?)\b""",
+        """(?<![a-zæøåé0-9_])uge${HWS}+(\d{1,2}|[a-zæøåé]+(?:og[a-zæøå]+)?)(?:${HWS}+i${HWS}+(\d{4}))?(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
 
     // 2. 丹麦式时钟陷阱：fem i halv fem / fem over halv fire / halv fire / halvotte / kvart i tre / kvart over to / kl. 14.30
     private val minuteAroundHalfRegex = Regex(
-        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?(fem|ti|5|10)\s+(i|over)\s+halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)${HWS}+)?(fem|ti|5|10)${HWS}+(i|over)${HWS}+halv(?:${HWS}+(et|ét|1[0-2]|[1-9])|${HWS}*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val halvClockRegex = Regex(
-        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?halv(?:\s+(et|ét|1[0-2]|[1-9])|\s*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)${HWS}+)?halv(?:${HWS}+(et|ét|1[0-2]|[1-9])|${HWS}*(to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv))(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val kvartClockRegex = Regex(
-        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken)\s+)?kvart\s+(i|over)\s+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])(?![a-zæøåé0-9_])""",
+        """(?<![a-zæøåé0-9_])(?:(kl\.?|klokken|en|et|én|ét)${HWS}+)?kvart${HWS}+(i|over)${HWS}+(et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|1[0-2]|[1-9])(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
     private val explicitClockRegex = Regex(
-        """\b(?:kl\.?|klokken)\s*(\d{1,2})[:.](\d{2})\b|\b([01]?\d|2[0-3]):([0-5]\d)\b""",
+        """(?<![a-zæøåé0-9_])(?:kl\.?|klokken)${HWS}*(\d{1,2})[:.](\d{2})(?![a-zæøåé0-9_])|(?<![a-zæøåé0-9_])([01]?\d|2[0-3]):([0-5]\d)(?![a-zæøåé0-9_])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -155,29 +176,41 @@ object DanishEntityEngine {
             }
         }
 
-        // A. ISO 周数
+        // A. ISO 周数（拒绝小数截断如 uge halvanden；支持显式年份 uge 53 i 2026，非法周返回 null）
         ugeRegex.findAll(danishText).forEach { m ->
             val rawNum = m.groupValues[1]
-            val parsed = DanishNumberParser.parsePhrase(rawNum)?.toInt()
-            if (parsed != null && parsed in 1..53) {
-                val (monday, sunday) = resolveIsoWeekRange(parsed, referenceDate)
-                val display = "uge $parsed (${monday.format(shortDateFmt)}–${sunday.format(shortDateFmt)})"
-                addEntity(
-                    DanishEntity(
-                        type = EntityType.WEEK_UGE,
-                        rawDanish = m.value,
-                        normalizedDisplay = display,
-                        numericValue = parsed.toDouble(),
-                        startIndex = m.range.first,
-                        endIndex = m.range.last + 1,
-                        shouldPin = true
-                    )
-                )
+            val explicitYear = m.groupValues[2].toIntOrNull()
+            val parsedDouble = DanishNumberParser.parsePhrase(rawNum)
+            if (parsedDouble != null && parsedDouble % 1.0 == 0.0) {
+                val parsed = parsedDouble.toInt()
+                if (parsed in 1..53) {
+                    val range = resolveIsoWeekRange(parsed, referenceDate, explicitYear)
+                    if (range != null) {
+                        val (monday, sunday) = range
+                        val display = if (explicitYear != null) {
+                            "uge $parsed ($explicitYear ${monday.format(shortDateFmt)}–${sunday.format(shortDateFmt)})"
+                        } else {
+                            "uge $parsed (${monday.format(shortDateFmt)}–${sunday.format(shortDateFmt)})"
+                        }
+                        addEntity(
+                            DanishEntity(
+                                type = EntityType.WEEK_UGE,
+                                rawDanish = m.value,
+                                normalizedDisplay = display,
+                                numericValue = parsed.toDouble(),
+                                startIndex = m.range.first,
+                                endIndex = m.range.last + 1,
+                                shouldPin = true
+                            )
+                        )
+                    }
+                }
             }
         }
 
         // B. 时钟陷阱（按精确度从长到短匹配）
         minuteAroundHalfRegex.findAll(danishText).forEach { m ->
+            val hasKlPrefix = m.groupValues[1].isNotEmpty()
             val minWord = m.groupValues[2].lowercase()
             val dir = m.groupValues[3].lowercase()
             val hourToken = m.groupValues[4].ifEmpty { m.groupValues[5] }.lowercase()
@@ -188,6 +221,9 @@ object DanishEntityEngine {
             }
             val hour = hourWords[hourToken]
             if (minVal != null && hour != null) {
+                if (!hasKlPrefix && isNonClockHalvMatch(danishText, m.range.first, m.range.last + 1)) {
+                    return@forEach
+                }
                 val prevHour = if (hour == 1) 12 else hour - 1
                 val minute = if (dir == "i") 30 - minVal else 30 + minVal
                 val display = String.format(Locale.US, "%02d:%02d", prevHour, minute)
@@ -206,9 +242,13 @@ object DanishEntityEngine {
         }
 
         halvClockRegex.findAll(danishText).forEach { m ->
+            val hasKlPrefix = m.groupValues[1].isNotEmpty()
             val hourToken = m.groupValues[2].ifEmpty { m.groupValues[3] }.lowercase()
             val hour = hourWords[hourToken]
             if (hour != null) {
+                if (!hasKlPrefix && isNonClockHalvMatch(danishText, m.range.first, m.range.last + 1)) {
+                    return@forEach
+                }
                 val prevHour = if (hour == 1) 12 else hour - 1
                 val display = String.format(Locale.US, "%02d:30", prevHour)
                 addEntity(
@@ -444,10 +484,8 @@ object DanishEntityEngine {
         for (entity in clockTraps.sortedByDescending { it.startIndex }) {
             val start = entity.startIndex.coerceIn(0, sb.length)
             val end = entity.endIndex.coerceIn(start, sb.length)
-            val prefixBeforeMatch = sb.substring(0, start).trimEnd().lowercase()
-            val alreadyHasKlPrefix = prefixBeforeMatch.endsWith("kl.") ||
-                prefixBeforeMatch.endsWith("kl") ||
-                prefixBeforeMatch.endsWith("klokken")
+            val prefixBeforeMatch = sb.substring(0, start).trimEnd { it == ' ' || it == '\t' || it == '\u00A0' }
+            val alreadyHasKlPrefix = klPrefixBoundaryRegex.containsMatchIn(prefixBeforeMatch)
             val replacement = if (alreadyHasKlPrefix) {
                 entity.normalizedDisplay
             } else {
@@ -482,11 +520,28 @@ object DanishEntityEngine {
     }
 
     /**
-     * 基于 ISO-8601 周规则，以 referenceDate 为基准计算最近对应的周一至周日区间。
-     * 跨年时（如 12 月提及 `uge 2`，或 1 月提及 `uge 51`）自动选择距离当前日期最近的年份。
+     * 基于 ISO-8601 周规则计算周一至周日区间。
+     * - 指定 [explicitYear] 时仅校验该年份（无合法 ISO 53 周时返回 null，严禁回落为 referenceDate..referenceDate+6）。
+     * - 未指定年份时，在 referenceDate 所在周历年 ±1 年范围内选取最近合法候选，无候选返回 null。
      */
-    fun resolveIsoWeekRange(isoWeek: Int, referenceDate: LocalDate = LocalDate.now()): Pair<LocalDate, LocalDate> {
+    fun resolveIsoWeekRange(
+        isoWeek: Int,
+        referenceDate: LocalDate = LocalDate.now(),
+        explicitYear: Int? = null
+    ): Pair<LocalDate, LocalDate>? {
+        if (isoWeek !in 1..53) return null
         val weekFields = WeekFields.ISO
+        if (explicitYear != null) {
+            return runCatching {
+                val jan4 = LocalDate.of(explicitYear, 1, 4)
+                val maxWeeks = jan4.range(weekFields.weekOfWeekBasedYear()).maximum.toInt()
+                if (isoWeek > maxWeeks) return@runCatching null
+                val monday = jan4
+                    .with(weekFields.weekOfWeekBasedYear(), isoWeek.toLong())
+                    .with(weekFields.dayOfWeek(), 1L)
+                monday to monday.plusDays(6)
+            }.getOrNull()
+        }
         val baseYear = referenceDate.get(weekFields.weekBasedYear())
         val candidates = (-1..1).mapNotNull { yearOffset ->
             val targetYear = baseYear + yearOffset
@@ -503,7 +558,27 @@ object DanishEntityEngine {
         }
         return candidates.minByOrNull { (mon, _) ->
             abs(java.time.temporal.ChronoUnit.DAYS.between(referenceDate, mon))
-        } ?: (referenceDate to referenceDate.plusDays(6))
+        }
+    }
+
+    private fun isNonClockHalvMatch(text: String, start: Int, end: Int): Boolean {
+        val before = text.substring(0, start)
+        val after = text.substring(end)
+        // 连字符复合词（如 "en halv tre-værelses lejlighed"）
+        if (after.startsWith("-")) return true
+        // 分数（如 "halv 1/2 liter"）
+        if (trailingFractionRegex.containsMatchIn(after)) return true
+        // 前置冠词（如 "en halv ..." / "et halv ..."）
+        val prevWord = precedingWordRegex.find(before)?.groupValues?.get(1)?.lowercase()
+        if (prevWord == "en" || prevWord == "et" || prevWord == "én" || prevWord == "ét") return true
+        // 紧跟百分比或度量单位（如 "halv fem procent" / "halv to liter"）
+        val nextWord = trailingWordRegex.find(after)?.groupValues?.get(1)?.lowercase()
+        if (nextWord == "%" || (nextWord != null && nextWord in nonClockUnitSuffixes)) return true
+        // 孤立歧义并列数字（如 "halv 1 og halv 2"）
+        if (ambiguousHalvCoordAfterRegex.containsMatchIn(after) ||
+            ambiguousHalvCoordBeforeRegex.containsMatchIn(before)
+        ) return true
+        return false
     }
 
     private data class TrailingNumber(val raw: String, val value: Double, val startOffset: Int)

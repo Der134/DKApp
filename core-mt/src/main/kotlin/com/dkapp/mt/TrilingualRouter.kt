@@ -20,8 +20,15 @@ enum class SpokenLanguage(
         val targetOptions: List<SpokenLanguage> = listOf(ZH, EN, DA)
 
         fun fromCode(code: String?, fallback: SpokenLanguage = DA): SpokenLanguage {
-            if (code.isNullOrBlank()) return fallback
-            return entries.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) } ?: fallback
+            return fromCodeOrNull(code) ?: fallback
+        }
+
+        /**
+         * 严格解析语种代码；缺失或未知返回 null（旧记录不得臆断为丹麦语，见 D04）。
+         */
+        fun fromCodeOrNull(code: String?): SpokenLanguage? {
+            if (code.isNullOrBlank()) return null
+            return entries.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) }
         }
     }
 }
