@@ -1,0 +1,89 @@
+# A03：语言分离与丹麦语规则修复报告（阶段 1C / G15–G16）
+
+> 对应提交：`677dbcd`（`fix(nlp,mt,session,review,dictionary,benchmark): implement Stage 1C language separation and Danish rule fixes`）
+
+---
+
+## 1. 逐段独立语言归属（D04 / G15）
+
+1. **`SpokenLanguage.fromCodeOrNull`**（`core-mt/src/main/kotlin/com/dkapp/mt/TrilingualRouter.kt`）：
+   - 新增严格解析接口，缺失/空白/未知语种返回 **`null`**，杜绝旧记录被臆断为 `DA`。
+   - `fromCode` 委托 `fromCodeOrNull(code) ?: fallback` 保持向后兼容。
+2. **采集与入队时间轴**（`DailySessionCoordinator.kt` / `SessionReliabilityHelpers.kt`）：
+   - `CommittedAudioSegment` 与 Room v5 `UtteranceEntity` 均携带 `sourceLang`、`targetLang`、`asrEngine`、`processingState`。
+   - 会中切换语向保持 `sessionId` 不变、录音不断流，以 `LanguageTimelineRegistry.recordSwitch(switchSample, ...)` 精确划界。
+3. **定稿 / 重解 / 补译 / 7B 精校全链路按段归属**：
+   - `commitCh` 消费循环读取冻结字段 `seg.sourceLang` / `seg.targetLang` / `seg.asrEngine`。
+   - `redecodeUtterance()` 与 `launchPendingCatchUp()` 改读 `SpokenLanguage.fromCodeOrNull(u.sourceLang)` 与 `u.targetLang`；历史旧记录为 `null` 时**不执行**丹麦语纠错、实体提取与 MT 预归一化，也不调用 `detectDominantLanguage` 猜测为 `DA`。
+   - `SessionRefiner.kt` 按每句 `u.sourceLang` / `u.targetLang` 独立路由与预处理；仅 `segSrc == SpokenLanguage.DA` 且目标为 `ZH`/`EN` 时调用 `RefinementContextBuilder.prepareSourceForRefinement`（内部调用 `DanishMtPreNormalizer.normalizeForMt`），背景窗口、术语表与 UI 原文完全不变。
+
+---
+
+## 2. 9 处原 `normalizeClockTrapsForMt` 外部调用逐项核对
+
+| # | 原位置 | 处理方式 | 现状态 |
+|---|---|---|---|
+| 1 | `DailySessionCoordinator.kt`（`redecodeUtterance`, 原 L1916） | 移除重复调用，改为传递 `sourceLang = segSrc` 由 `HyMt3Engine.translate` 统一处理 | 已移除 |
+| 2 | `DailySessionCoordinator.kt`（`launchConflatedPreview`, 原 L2259） | 移除重复调用，改为传递 `sourceLang = srcLang` | 已移除 |
+| 3 | `DailySessionCoordinator.kt`（`commitCh` 消费循环, 原 L2513） | 移除重复调用，改为传递冻结 `sourceLang = srcLang` | 已移除 |
+| 4 | `DailySessionCoordinator.kt`（`launchPendingCatchUp`, 原 L2928） | 移除重复调用，改为传递逐句 `sourceLang = segSrc` | 已移除 |
+| 5 | `SingleModelBenchmarkSuite.kt`（L217 → 现 L218） | 仅用于评测卡片展示预归一化效果，不进入 `mtEngine.translate` | 保留展示 |
+| 6 | `SingleModelBenchmarkSuite.kt`（`benchmarkSingleGguf`, 原 L853） | 移除重复调用，`coldRes`/`warmRes` 传 `sourceLang = DA`，`zhToDa` 传 `sourceLang = ZH` | 已移除 |
+| 7 | `SingleModelBenchmarkSuite.kt`（P9+P8 串联, 原 L1139） | 移除重复调用，改为传递 `sourceLang = SpokenLanguage.DA` | 已移除 |
+| 8 | `SingleModelBenchmarkSuite.kt`（`benchmarkMtMatrixRow`, 原 L1229） | 移除重复调用，改为传递 `sourceLang = SpokenLanguage.DA` | 已移除 |
+| 9 | `SessionRefiner.kt`（原 L250） | 升级为 `RefinementContextBuilder.prepareSourceForRefinement`（覆盖时钟、二十进制、百位，仅处理 `DA → ZH/EN` 当前源句一次） | 已升级 |
+
+> 全仓 `git grep -n "normalizeClockTrapsForMt" -- "*.kt"` 仅余定义处（`DanishEntityEngine.kt:476`）、`DanishMtPreNormalizer.kt:46` 内部调用、单测 `DanishEntityEngineTest.kt:107/113/117` 及上述 #5 展示行 `SingleModelBenchmarkSuite.kt:218`。
+
+---
+
+## 3. 3 处 `translateWithRawPrompt` 调用方核对
+
+| # | 位置 | 处理与隔离策略 |
+|---|---|---|
+| 1 | `SessionRefiner.kt:297` | 构造提示词前按 `u.sourceLang` 仅对当前源句副本调用一次 `DanishMtPreNormalizer.normalizeForMt`（仅 `DA → ZH/EN`）；背景窗口 `bgWindow`、术语表及 UI 原文原样保留。 |
+| 2 | `DictionaryAiHelper.kt:111` | 新增可选 `sourceLang: SpokenLanguage? = null`，默认保留原文与背景；仅 `sourceLang == DA` 时通过 `HyMt3Engine.prepareMtSource` 处理 `cleanWord` 并用 `GlossaryHitFilter.select` 过滤术语，绝不改动 `cleanCtx`。 |
+| 3 | `SingleModelBenchmarkSuite.kt:938` | 保留 7B 固定上下文提示词原样，用于复现历史成绩。 |
+
+---
+
+## 4. 全仓 14 处生产 `.translate(` 调用核对
+
+`HyMt3Engine.translate(...)` 已新增必填可空参数 `sourceLang: SpokenLanguage?`；仅 `sourceLang == SpokenLanguage.DA` 时启用 `DanishMtPreNormalizer`（且仅目标 `中文`/`英语`）、`glossaryLemmaResolver` 与 `exonymLookup`。
+
+| # | 文件与行号 | `sourceLang` 传入 |
+|---|---|---|
+| 1 | `DictionaryAiHelper.kt:63` | 可选参数 `sourceLang`（默认 `null`） |
+| 2 | `DictionaryAiHelper.kt:138` | 可选参数 `sourceLang`（默认 `null`） |
+| 3 | `DictionaryAiHelper.kt:187` | 可选参数 `sourceLang`（默认 `null`） |
+| 4 | `MeetingStressTestService.kt:435` | 中英混说按 `hasCjk` 传 `ZH`/`EN`，否则 `DA` |
+| 5 | `SingleModelBenchmarkSuite.kt:857` | `SpokenLanguage.DA`（冷启） |
+| 6 | `SingleModelBenchmarkSuite.kt:867` | `SpokenLanguage.DA`（预热） |
+| 7 | `SingleModelBenchmarkSuite.kt:876` | `SpokenLanguage.ZH`（中→丹） |
+| 8 | `SingleModelBenchmarkSuite.kt:1144` | `SpokenLanguage.DA` |
+| 9 | `SingleModelBenchmarkSuite.kt:1231` | `SpokenLanguage.DA` |
+| 10 | `DailySessionCoordinator.kt:1716` | `SpokenLanguage.ZH`（中→丹提词） |
+| 11 | `DailySessionCoordinator.kt:1933` | `segSrc`（`fromCodeOrNull`，旧记录 `null`） |
+| 12 | `DailySessionCoordinator.kt:2271` | `srcLang`（实时灰字预览） |
+| 13 | `DailySessionCoordinator.kt:2525` | `srcLang`（`seg.sourceLang` 冻结归属） |
+| 14 | `DailySessionCoordinator.kt:2944` | `segSrc`（补译逐句 `fromCodeOrNull`） |
+
+---
+
+## 5. 丹麦语规则边界修复与跨端对齐
+
+- **水平空白 `HWS = "[ \t\u00A0]"`**：消除 `U+00A0` NBSP 在 JVM 与 Python 间的唯一差异；禁止跨 `\n` 合并多行 OCR（不盲加内联 `(?u)`）。
+- **年份防截断**：`i nitten hundrede og treogfirs` 前置 `teen` 乘数与 `<teen> hundrede og` 保护，避免变为 `i nitten 183` 或 `i nitten hundrede og 83`。
+- **`hundrede og en halv` 双层职责**：`DanishNumberParser.parsePhrase` 将 `en halv` / `et halvt` 作为单一 `0.5` 消费 → **`100.5`**；`DanishMtPreNormalizer` 保持原串不改写。
+- **非时间负例与词边界**：
+  - `Douglas firs`、`en halv tre-værelses lejlighed`、`halv fem procent`、`halv to liter`、`halv 1/2 liter`、`halv 1 og halv 2`、`halv\notte` 全部原样保留。
+  - `Cykl halv otte` → `Cykl kl. 07:30`（修复 `endsWith("kl")` 误判）。
+  - `en kvart i fem` → `kl. 04:45`（消除孤立 `en` 残留）。
+  - `\nkl. halv otte` → `\nkl. 07:30`（边界兼容换行符）。
+  - 保留 `stuen` / `st.` / `1. sal` 原样不动。
+- **ISO 周数与年份**：拒绝 `uge halvanden` 小数截断；支持显式年份（`uge 53 i 2026` 合法返回 `2026-12-28..2027-01-03`；`uge 53 i 2025` / `2027` 及无合法候选年份返回 `null`，不再回落为 `referenceDate..referenceDate+6`）。
+- **跨端夹具与新增单测**：
+  - 原 `core-mt/src/test/resources/p19_danish_mt_prenorm_cases.json` 保持未改；
+  - 新增 `core-mt/src/test/resources/p19_danish_mt_prenorm_cases_v13.json`（16 项边界用例）；
+  - 与 `scripts/p19_common_v13.py` 双向逐项 `100%` 一致；
+  - 新增 `LanguageBoundaryTest.kt` 与 `SessionRefinerLanguageIsolationTest.kt` 并扩充 `HyMt3EngineTest.kt` 与 `DanishEntityEngineTest.kt`。

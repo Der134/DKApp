@@ -1,0 +1,267 @@
+{
+  "evaluator_version": "p19_common_v13.1",
+  "legacy_evaluator_sha256": "1e59783737f4357c594700af9a0add606f09bb13279c3a2f6ad67f6ba8e5dc56",
+  "new_evaluator_sha256": "c52be266daab06b312961078e184c2cd1e39435845edfcaf44470f371c7ed1c8",
+  "old_probe_sha256": "d2a79e23b53d82595f6b44764db1eb4d102becebeab9882e09cccfac5315075d",
+  "new_probe_sha256": "1b8ed23b5837115f4d657a8d7428dfae7d3372e7c1e1b4e3cd559842d2aadc0b",
+  "p8_nc40_per_item_predictions_available": false,
+  "m3_3_audit_preds_available": false,
+  "notes": "本地仓库及 local_readonly_cache 中不存在 P8 的 p19_num_clock_probe (nc_40) 逐题预测文件，亦不存在 scratch/m3_3_audit 归档目录。下方对比基于本地仅存的 P19.2 v3 BF16 (ep1p5_a128 / ep2p0_a128) 裸模 nc_40 预测；m3_per_item_preds_and_scores.json 仅盘点非盲集 (clean_pure, p11_aligned, p16_wild_dev_17)，严格排除盲测集 p16_wild_real_150*。",
+  "p19_2_v3_bf16_nc40_rescore": {
+    "ep1p5_a128": {
+      "source_file": "local_readonly_cache/p19_m3_2_review/preds_bf16_ep1p5_a128.json",
+      "source_sha256": "cedbf4a67f40f7e6071e6912106fc22a0b646031c19da8fbf66458b704d17479",
+      "old_hits": 34,
+      "old_total": 40,
+      "old_accuracy": 0.85,
+      "new_full_hits": 31,
+      "new_full_total": 40,
+      "new_full_accuracy": 0.775,
+      "new_full_manual_review_count": 0,
+      "new_numeric_probe_hits": 34,
+      "new_numeric_probe_total": 40,
+      "new_numeric_probe_accuracy": 0.85,
+      "new_full_by_category": {
+        "vigesimal": {
+          "hits": 10,
+          "total": 12,
+          "manual_review": 0,
+          "accuracy": 0.8333
+        },
+        "half_hour": {
+          "hits": 9,
+          "total": 12,
+          "manual_review": 0,
+          "accuracy": 0.75
+        },
+        "quarter_hour": {
+          "hits": 4,
+          "total": 6,
+          "manual_review": 0,
+          "accuracy": 0.6667
+        },
+        "week_num": {
+          "hits": 3,
+          "total": 5,
+          "manual_review": 0,
+          "accuracy": 0.6
+        },
+        "currency": {
+          "hits": 5,
+          "total": 5,
+          "manual_review": 0,
+          "accuracy": 1.0
+        }
+      },
+      "per_item_diffs": [
+        {
+          "id": "nc_15",
+          "category": "half_hour",
+          "src": "Tandlægetiden er klokken halv tre.",
+          "pred": "牙科诊所的营业时间是下午两点半。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        },
+        {
+          "id": "nc_16",
+          "category": "half_hour",
+          "src": "Skolen slutter klokken halv fire om fredagen.",
+          "pred": "学校星期五下午三点半关门。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        },
+        {
+          "id": "nc_17",
+          "category": "half_hour",
+          "src": "Butikken lukker klokken halv fem i dag.",
+          "pred": "商店今天下午四点半关门。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        }
+      ]
+    },
+    "ep2p0_a128": {
+      "source_file": "local_readonly_cache/p19_m3_2_review/preds_bf16_ep2p0_a128.json",
+      "source_sha256": "7f73e16f53b7b9fe17a6c77737c6524d6d94671bbd79580b5d0377985172f551",
+      "old_hits": 34,
+      "old_total": 40,
+      "old_accuracy": 0.85,
+      "new_full_hits": 30,
+      "new_full_total": 40,
+      "new_full_accuracy": 0.75,
+      "new_full_manual_review_count": 0,
+      "new_numeric_probe_hits": 34,
+      "new_numeric_probe_total": 40,
+      "new_numeric_probe_accuracy": 0.85,
+      "new_full_by_category": {
+        "vigesimal": {
+          "hits": 10,
+          "total": 12,
+          "manual_review": 0,
+          "accuracy": 0.8333
+        },
+        "half_hour": {
+          "hits": 8,
+          "total": 12,
+          "manual_review": 0,
+          "accuracy": 0.6667
+        },
+        "quarter_hour": {
+          "hits": 4,
+          "total": 6,
+          "manual_review": 0,
+          "accuracy": 0.6667
+        },
+        "week_num": {
+          "hits": 3,
+          "total": 5,
+          "manual_review": 0,
+          "accuracy": 0.6
+        },
+        "currency": {
+          "hits": 5,
+          "total": 5,
+          "manual_review": 0,
+          "accuracy": 1.0
+        }
+      },
+      "per_item_diffs": [
+        {
+          "id": "nc_14",
+          "category": "half_hour",
+          "src": "Vi mødes ved indgangen klokken halv to.",
+          "pred": "我们下午一点半在入口处见面。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        },
+        {
+          "id": "nc_15",
+          "category": "half_hour",
+          "src": "Tandlægetiden er klokken halv tre.",
+          "pred": "牙科诊所的营业时间是下午两点半。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        },
+        {
+          "id": "nc_16",
+          "category": "half_hour",
+          "src": "Skolen slutter klokken halv fire om fredagen.",
+          "pred": "学校星期五下午三点半关门。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        },
+        {
+          "id": "nc_17",
+          "category": "half_hour",
+          "src": "Butikken lukker klokken halv fem i dag.",
+          "pred": "商店今天下午四点半关门。",
+          "old_ok": true,
+          "new_full_status": "FAIL",
+          "new_full_reasons": [
+            "unrequested_time_period:['afternoon']"
+          ],
+          "new_numeric_probe_status": "PASS",
+          "new_numeric_probe_reasons": []
+        }
+      ]
+    }
+  },
+  "p8_non_blind_m3_inventory": {
+    "p8_Q8_0": {
+      "gguf_sha256": "733c30887d6d71105b934626d52a0842b785f81e01b52a319248da1937a9d822",
+      "has_p19_num_clock_probe": false,
+      "excluded_blind_suites": [
+        "p16_wild_real_150",
+        "p16_wild_real_150_otsl_clean"
+      ],
+      "non_blind_suites_checked": {
+        "clean_pure": {
+          "count": 109,
+          "non_empty_count": 109
+        },
+        "p11_aligned": {
+          "count": 75,
+          "non_empty_count": 75
+        },
+        "p16_wild_dev_17": {
+          "count": 17,
+          "non_empty_count": 17
+        }
+      }
+    },
+    "p8_Q4_K_M": {
+      "gguf_sha256": "f040a4646a2810347625e55d818716c4a3f373fd5d3e0a30b439041a237e1696",
+      "has_p19_num_clock_probe": false,
+      "excluded_blind_suites": [
+        "p16_wild_real_150",
+        "p16_wild_real_150_otsl_clean"
+      ],
+      "non_blind_suites_checked": {
+        "clean_pure": {
+          "count": 109,
+          "non_empty_count": 109
+        },
+        "p11_aligned": {
+          "count": 75,
+          "non_empty_count": 75
+        },
+        "p16_wild_dev_17": {
+          "count": 17,
+          "non_empty_count": 17
+        }
+      }
+    },
+    "p8_IQ4_XS": {
+      "gguf_sha256": "efca89dd1e79419f3a143bdf46050d42bbad788ea9e3372f38b241f8df29499e",
+      "has_p19_num_clock_probe": false,
+      "excluded_blind_suites": [
+        "p16_wild_real_150",
+        "p16_wild_real_150_otsl_clean"
+      ],
+      "non_blind_suites_checked": {
+        "clean_pure": {
+          "count": 109,
+          "non_empty_count": 109
+        },
+        "p11_aligned": {
+          "count": 75,
+          "non_empty_count": 75
+        },
+        "p16_wild_dev_17": {
+          "count": 17,
+          "non_empty_count": 17
+        }
+      }
+    }
+  }
+}
