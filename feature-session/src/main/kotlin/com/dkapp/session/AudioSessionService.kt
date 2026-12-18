@@ -258,7 +258,7 @@ class AudioSessionService : Service() {
             return if (isEn) "System audio consent unavailable — paused. Please select an audio source."
             else "内录授权失效，已暂停收音，请手动选择音源"
         }
-        if (state.isThermalAsrPaused) {
+        if (state.isThermalAsrPaused && !state.isPaused) {
             return if (isEn) "Thermal pure-record protection active (M4A recording continuing)"
             else "温控纯录保底中（已暂停实时识别与翻译，M4A 持续录盘）"
         }

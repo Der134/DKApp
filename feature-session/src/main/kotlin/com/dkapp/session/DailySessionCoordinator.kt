@@ -12,6 +12,7 @@ import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -311,10 +312,25 @@ class DailySessionCoordinator(
     private var currentThermalStatus: Int = powerManager.currentThermalStatus
 
     @Volatile
+    private var currentBatteryTempTenthsC: Int? = null
+
+    @Volatile
     private var allowLivePreview: Boolean = true
 
     @Volatile
     private var pauseLiveMt: Boolean = false
+
+    @Volatile
+    private var pauseLiveAsr: Boolean = false
+
+    @Volatile
+    private var allowVoiceprint: Boolean = true
+
+    private val l3RangeLock = Any()
+    private var l3RangeStartSample: Long? = null
+    private var l3RangeSourceLang: SpokenLanguage = SpokenLanguage.DA
+    private var l3RangeTargetLang: SpokenLanguage = SpokenLanguage.ZH
+    private var l3RangeAsrEngine: ActiveAsrKind = ActiveAsrKind.PIANISSIMO_DA
 
     private val engineLifecycleMutex = Mutex()
     private val stopMutex = Mutex()
@@ -455,7 +471,20 @@ class DailySessionCoordinator(
         val sid = activeSession?.id ?: _uiState.value.sessionId
         if (sid != null) {
             // D04：按当前采样点记录语向切换边界，保持 sessionId 不变、录音不断流
-            languageTimeline.recordSwitch(audioTimeline.totalSamplesWritten(), normSrc, normDst, nextAsr)
+            val switchSample = audioTimeline.totalSamplesWritten()
+            languageTimeline.recordSwitch(switchSample, normSrc, normDst, nextAsr)
+            if (pauseLiveAsr) {
+                flushOpenThermalL3Range(switchSample)
+                if (ThermalPureRecordGuard.shouldRecordPureAudio(
+                        tier = if (pauseLiveAsr) ThermalTier.L3_SEVERE else ThermalTier.L0_NORMAL,
+                        isSessionRunning = _uiState.value.isSessionRunning,
+                        isPaused = _uiState.value.isPaused,
+                        needsAudioSourceSelection = _uiState.value.needsAudioSourceSelection
+                    )
+                ) {
+                    openThermalL3RangeIfNeeded(switchSample, normSrc, normDst, nextAsr)
+                }
+            }
             scope.launch {
                 runCatching { deps.repository.updateSessionLanguagePair(sid, normSrc.code, normDst.code) }
             }
@@ -839,6 +868,7 @@ class DailySessionCoordinator(
         if (!nextPaused) {
             scope.launch { runCatching { deps.onReleaseOcrEngine() } }
         } else {
+            flushOpenThermalL3Range(audioTimeline.totalSamplesWritten())
             scope.launch {
                 val flushed = vadMutex.withLock {
                     runCatching { deps.vadEngine.flushStreaming(16_000) }.getOrDefault(emptyList())
@@ -991,6 +1021,7 @@ class DailySessionCoordinator(
         pinnedCollectJob?.cancel()
 
         // 5. 合并已定稿 2s 分段至会话主 M4A（原子 .merge.tmp + fsync + rename）
+        flushOpenThermalL3RangeSync(audioTimeline.totalSamplesWritten(), currentSession?.id)
         val finalDurationMs = maxOf(elapsedMs, audioTimeline.sampleToMs(audioTimeline.totalSamplesWritten()))
         if (currentSession != null) {
             mergeFinalizedSegmentsOnStop(currentSession, recordedMetas)
@@ -2068,6 +2099,41 @@ class DailySessionCoordinator(
                     replayRingBuffer.write(samples)
                     archiveRingBuffer.write(samples)
 
+                    // 阶段 2 L3 温控纯录保底：保持 M4A 持续录盘，跳过实时 VAD/ASR/预览并记录待处理音频区间
+                    if (pauseLiveAsr) {
+                        val stL3 = _uiState.value
+                        if (ThermalPureRecordGuard.shouldRecordPureAudio(
+                                tier = ThermalTier.L3_SEVERE,
+                                isSessionRunning = stL3.isSessionRunning,
+                                isPaused = stL3.isPaused,
+                                needsAudioSourceSelection = stL3.needsAudioSourceSelection
+                            )
+                        ) {
+                            openThermalL3RangeIfNeeded(
+                                startSample = (totalArchNow - samples.size).coerceAtLeast(0L),
+                                sourceLang = stL3.sourceLang,
+                                targetLang = stL3.targetLang,
+                                asrEngine = stL3.activeAsrKind
+                            )
+                        }
+                        if (wasSpeaking) {
+                            activeSpeechChunks.clear()
+                            xAsrChunkBuf.clear()
+                            xLiveCh.trySend(null)
+                            wasSpeaking = false
+                            speechStartSessionMs = -1L
+                            speechStartArchiveSample = -1L
+                            vadMutex.withLock {
+                                deps.vadEngine.resetStreaming()
+                            }
+                            vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
+                            _uiState.update { it.copy(liveDraft = null) }
+                        } else {
+                            vadEpochArchiveSample.addAndGet(samples.size.toLong())
+                        }
+                        continue
+                    }
+
                     val vadRes = vadMutex.withLock {
                         deps.vadEngine.acceptStreamingChunk(samples, 16_000)
                     }
@@ -2313,6 +2379,23 @@ class DailySessionCoordinator(
                 var handled = false
                 var savedUtterance: UtteranceEntity? = null
                 try {
+                    if (pauseLiveAsr) {
+                        persistPendingAudioRange(
+                            sessionId = session.id,
+                            seqIndex = seg.seqIndex,
+                            startSample = seg.archiveStartSample,
+                            endSample = seg.archiveEndSample,
+                            startMs = seg.startMs,
+                            endMs = seg.endMs,
+                            sourceLang = srcLang.code,
+                            targetLang = dstLang.code,
+                            asrEngine = asrKind.name,
+                            reason = PendingAudioReasons.THERMAL_L3
+                        )
+                        segmentReconciler.markPendingAudio(session.id, seg.seqIndex, PendingAudioReasons.THERMAL_L3)
+                        handled = true
+                        continue
+                    }
                     // 有界等待 ASR 就绪（15s），超时转入 PendingAudioRangeEntity 而不无限挂起
                     val asrWaitOk = withTimeoutOrNull(15_000L) {
                         while (!asrReady.get() && isActive) {
@@ -2393,7 +2476,7 @@ class DailySessionCoordinator(
                     val selfVec = selfVoiceVector
                     val needCampp = stSnapshot.isMeetingUpgraded ||
                         (activeSrcSnapshot == AudioSources.CALL_SPEAKER && selfVec != null)
-                    if (needCampp && camppReady.get()) {
+                    if (allowVoiceprint && needCampp && camppReady.get()) {
                         // P13: 绕过 GTCRN 降噪直喂原始未降噪语音，并经 20ms 帧能量剥离首尾静音且过滤 <1.25s 短句
                         val trimmed = VoiceprintAudioTrimmer.trimLeadingTrailingSilence(
                             samples = seg.samples,
@@ -2764,7 +2847,9 @@ class DailySessionCoordinator(
         val decision = SessionPowerThermalPolicy.evaluate(
             isScreenOff = isScreenOffState,
             thermalStatus = currentThermalStatus,
-            configuredMtThreads = settings.mtThreads
+            configuredMtThreads = settings.mtThreads,
+            profile = thermalProfile(),
+            batteryTempTenthsC = currentBatteryTempTenthsC
         )
         val targetLangName = st.targetLang.mtTargetName
         if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
@@ -2784,6 +2869,11 @@ class DailySessionCoordinator(
         isScreenOffState = !powerManager.isInteractive
         currentThermalStatus = runCatching { powerManager.currentThermalStatus }
             .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        currentBatteryTempTenthsC = runCatching {
+            val sticky = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeIf { it != Int.MIN_VALUE }
+        }.getOrNull()
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -2796,6 +2886,13 @@ class DailySessionCoordinator(
                         isScreenOffState = false
                         applyPowerThermalPolicy()
                     }
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        val temp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                        if (temp != Int.MIN_VALUE && temp != currentBatteryTempTenthsC) {
+                            currentBatteryTempTenthsC = temp
+                            applyPowerThermalPolicy()
+                        }
+                    }
                 }
             }
         }
@@ -2803,6 +2900,7 @@ class DailySessionCoordinator(
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
         }
         ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
 
@@ -2868,33 +2966,122 @@ class DailySessionCoordinator(
         )
     }
 
+    private fun openThermalL3RangeIfNeeded(
+        startSample: Long,
+        sourceLang: SpokenLanguage,
+        targetLang: SpokenLanguage,
+        asrEngine: ActiveAsrKind
+    ) {
+        synchronized(l3RangeLock) {
+            if (l3RangeStartSample == null) {
+                l3RangeStartSample = startSample.coerceAtLeast(0L)
+                l3RangeSourceLang = sourceLang
+                l3RangeTargetLang = targetLang
+                l3RangeAsrEngine = asrEngine
+            }
+        }
+    }
+
+    private suspend fun flushOpenThermalL3RangeSync(
+        endSample: Long,
+        sessionId: String? = activeSession?.id
+    ) {
+        val snap = synchronized(l3RangeLock) {
+            val start = l3RangeStartSample ?: return
+            l3RangeStartSample = null
+            Triple(start, endSample.coerceAtLeast(start + 1L), Triple(l3RangeSourceLang, l3RangeTargetLang, l3RangeAsrEngine))
+        }
+        val sid = sessionId ?: return
+        val (startArch, endArch, meta) = snap
+        val (srcLang, dstLang, asrKind) = meta
+        val startMs = audioTimeline.sampleToMs(startArch)
+        val endMs = audioTimeline.sampleToMs(endArch).coerceAtLeast(startMs + 1L)
+        val seq = currentUtteranceSeq.incrementAndGet()
+        runCatching {
+            persistPendingAudioRange(
+                sessionId = sid,
+                seqIndex = seq,
+                startSample = startArch,
+                endSample = endArch,
+                startMs = startMs,
+                endMs = endMs,
+                sourceLang = srcLang.code,
+                targetLang = dstLang.code,
+                asrEngine = asrKind.name,
+                reason = PendingAudioReasons.THERMAL_L3
+            )
+            val pendingTotal = deps.repository.listPendingUtterances(sid).size +
+                deps.repository.countPendingAudioRanges(sid)
+            deps.repository.updatePendingCatchUpCount(sid, pendingTotal)
+            _uiState.update { it.copy(pendingCatchUpCount = pendingTotal) }
+        }
+    }
+
+    private fun flushOpenThermalL3Range(endSample: Long) {
+        val sid = activeSession?.id
+        scope.launch {
+            flushOpenThermalL3RangeSync(endSample, sid)
+        }
+    }
+
     private fun applyPowerThermalPolicy() {
         val settings = deps.preferences.current()
         val dec = SessionPowerThermalPolicy.evaluate(
             isScreenOff = isScreenOffState,
             thermalStatus = currentThermalStatus,
             configuredMtThreads = settings.mtThreads,
-            profile = thermalProfile()
+            profile = thermalProfile(),
+            batteryTempTenthsC = currentBatteryTempTenthsC
         )
         val wasPausedMt = pauseLiveMt
+        val wasPausedAsr = pauseLiveAsr
         allowLivePreview = dec.allowLivePreview
+        allowVoiceprint = dec.allowVoiceprint
         pauseLiveMt = dec.pauseLiveMt
+        pauseLiveAsr = dec.pauseLiveAsr
 
         if (!dec.allowLivePreview) {
             previewJob?.cancel()
             xAsrLiveChannel?.trySend(null)
         }
+
+        val stBefore = _uiState.value
+        val pureRecordActive = ThermalPureRecordGuard.shouldRecordPureAudio(
+            tier = dec.tier,
+            isSessionRunning = stBefore.isSessionRunning,
+            isPaused = stBefore.isPaused,
+            needsAudioSourceSelection = stBefore.needsAudioSourceSelection
+        )
+        if (!wasPausedAsr && dec.pauseLiveAsr && pureRecordActive) {
+            openThermalL3RangeIfNeeded(
+                startSample = audioTimeline.totalSamplesWritten(),
+                sourceLang = stBefore.sourceLang,
+                targetLang = stBefore.targetLang,
+                asrEngine = stBefore.activeAsrKind
+            )
+        } else if (wasPausedAsr && (!dec.pauseLiveAsr || !pureRecordActive)) {
+            flushOpenThermalL3Range(audioTimeline.totalSamplesWritten())
+        }
+
         _uiState.update { st ->
+            val userPausedOrConsentLost = st.isPaused || st.needsAudioSourceSelection
+            val statusMsg = when {
+                userPausedOrConsentLost -> st.engineReadyStatus
+                pureRecordActive -> "温控纯录保底中（暂停实时识别与翻译，M4A 持续录音）"
+                dec.tier == ThermalTier.L2_LIGHT_MODERATE && st.isSessionRunning ->
+                    "轻中度温控保护：已关闭预览并限 ${dec.effectiveMtThreads} 核翻译，声纹暂缓"
+                isScreenOffState && st.isSessionRunning ->
+                    "息屏保录态：暂停灰字预览，Hy-MT3 降 ${dec.effectiveMtThreads} 核补译"
+                wasPausedMt && !dec.pauseLiveMt && st.isSessionRunning ->
+                    "温度回落：正在补译高温期间暂缓语句..."
+                else -> st.engineReadyStatus
+            }
             st.copy(
                 isScreenOff = isScreenOffState,
-                isThermalMtPaused = dec.pauseLiveMt,
+                isThermalMtPaused = dec.pauseLiveMt && st.isSessionRunning && !userPausedOrConsentLost,
+                isThermalAsrPaused = pureRecordActive,
                 liveDraft = if (!dec.allowLivePreview) null else st.liveDraft,
-                engineReadyStatus = when {
-                    dec.pauseLiveMt -> "高温保护：暂停实时翻译，M4A 录音持续保底"
-                    isScreenOffState && st.isSessionRunning -> "息屏保录态：暂停灰字预览，Hy-MT3 降 ${dec.effectiveMtThreads} 核补译"
-                    wasPausedMt && !dec.pauseLiveMt && st.isSessionRunning -> "温度回落：正在补译高温期间暂缓语句..."
-                    else -> st.engineReadyStatus
-                }
+                engineReadyStatus = statusMsg
             )
         }
 
@@ -2903,7 +3090,15 @@ class DailySessionCoordinator(
                 runCatching { deps.mtEngine.setThreads(dec.effectiveMtThreads) }
             }
         }
-        if (wasPausedMt && !dec.pauseLiveMt) {
+        val stAfter = _uiState.value
+        if (wasPausedMt && !dec.pauseLiveMt && ThermalPureRecordGuard.shouldAllowCatchUp(
+                isSessionRunning = stAfter.isSessionRunning,
+                isPaused = stAfter.isPaused,
+                needsAudioSourceSelection = stAfter.needsAudioSourceSelection,
+                pauseLiveMt = dec.pauseLiveMt
+            )
+        ) {
+            // 注意：降温仅恢复符合条件的补译任务，绝不自动切回麦克风或自动恢复用户暂停的采集
             launchPendingCatchUp()
         }
     }
@@ -3298,6 +3493,7 @@ class DailySessionCoordinator(
     }
 
     private fun pauseAndPromptSourceSelection(reason: String) {
+        flushOpenThermalL3Range(audioTimeline.totalSamplesWritten())
         activeCapturer?.stop()
         activeCapturer = null
         AudioSessionService.downgradeToMic(appContext)
@@ -3306,6 +3502,7 @@ class DailySessionCoordinator(
             it.copy(
                 isPaused = true,
                 isRecordingActive = false,
+                isThermalAsrPaused = false,
                 needsAudioSourceSelection = true,
                 waveformRms = 0f,
                 liveDraft = null,
