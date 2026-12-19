@@ -624,6 +624,12 @@ class MainActivity : ComponentActivity() {
                                 onRefinementCompleted = { sid ->
                                     container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                                 },
+                                onRetryPendingCatchUp = { targetSid ->
+                                    coordinator.retryPendingCatchUp(targetSid)
+                                },
+                                onAssignPendingRangeLanguage = { targetSid, rangeId, lang ->
+                                    coordinator.assignPendingRangeLanguageAndRetry(targetSid, rangeId, lang)
+                                },
                                 engineArbiter = container.engineArbiter,
                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                     activeLookupRequest = ActiveLookupRequest(
@@ -921,6 +927,12 @@ class MainActivity : ComponentActivity() {
                                                                 isLiveRecordingActive = isLiveSessionRunning,
                                                                 onRefinementCompleted = { sid ->
                                                                     container.sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
+                                                                },
+                                                                onRetryPendingCatchUp = { targetSid ->
+                                                                    coordinator.retryPendingCatchUp(targetSid)
+                                                                },
+                                                                onAssignPendingRangeLanguage = { targetSid, rangeId, lang ->
+                                                                    coordinator.assignPendingRangeLanguageAndRetry(targetSid, rangeId, lang)
                                                                 },
                                                                 engineArbiter = container.engineArbiter,
                                                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->

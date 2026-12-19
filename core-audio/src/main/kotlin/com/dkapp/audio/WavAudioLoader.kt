@@ -233,70 +233,111 @@ object WavAudioLoader {
     }
 
     /**
-     * 从本地 M4A/音频文件解码指定时间窗口 `[startMs, endMs]` 为 16kHz 单声道 FloatArray（用于扩窗 ±2s 重新精解）。
+     * 按严格左闭右开 `[startSample, endSample)`（16 kHz 单声道采样索引）解码音频文件窗口（R03）：
+     * - `.wav` 直接走纯 Kotlin WAV 解码与精确裁切；
+     * - 压缩容器（M4A 等）使用 `SEEK_TO_PREVIOUS_SYNC` 预读并通过 [AudioWindowSlicer] 精确裁切与报告覆盖完整性；
+     * - `MediaExtractor` 与 `MediaCodec` 全路径在 `try/finally` 中释放，并设空闲迭代上限防死循环。
      */
-    fun decodeFileWindowTo16kMono(file: File, startMs: Long, endMs: Long): FloatArray {
-        if (!file.exists() || file.length() <= 0L || endMs <= startMs) return FloatArray(0)
+    fun decodeFileSampleWindowTo16kMono(file: File, startSample: Long, endSample: Long): SlicedAudioWindow {
+        val safeStart = startSample.coerceAtLeast(0L)
+        val safeEnd = endSample.coerceAtLeast(safeStart)
+        val expected = (safeEnd - safeStart).toInt()
+        if (!file.exists() || file.length() <= 0L || expected <= 0) {
+            return SlicedAudioWindow(
+                samples = FloatArray(0),
+                expectedSamples = expected.coerceAtLeast(0),
+                coveredStartSample = safeStart,
+                coveredEndSample = safeStart,
+                isComplete = false,
+                truncatedAtEof = expected > 0
+            )
+        }
+        if (file.name.endsWith(".wav", ignoreCase = true)) {
+            val wav = file.inputStream().use { decodeWavStream(it) }
+            return AudioWindowSlicer.sliceHalfOpen(
+                chunks = listOf(PcmFrameChunk(ptsUs = 0L, monoSamples = wav.samples, sampleRate = wav.sampleRate)),
+                targetStartSample = safeStart,
+                targetEndSample = safeEnd,
+                targetSampleRate = TARGET_SAMPLE_RATE
+            )
+        }
+
         val extractor = MediaExtractor()
-        extractor.setDataSource(file.absolutePath)
-
-        var audioTrackIdx = -1
-        var trackFormat: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val fmt = extractor.getTrackFormat(i)
-            val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-            if (trackMime.startsWith("audio/")) {
-                audioTrackIdx = i
-                trackFormat = fmt
-                break
-            }
-        }
-        if (audioTrackIdx < 0 || trackFormat == null) {
-            extractor.release()
-            return FloatArray(0)
-        }
-
-        extractor.selectTrack(audioTrackIdx)
-        val trackMime = trackFormat.getString(MediaFormat.KEY_MIME)!!
-        var srcSampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-
-        val seekTargetUs = (startMs.coerceAtLeast(0L)) * 1000L
-        extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-
-        val codec = MediaCodec.createDecoderByType(trackMime)
-        val pcmOut = ByteArrayOutputStream()
-        val endUs = endMs * 1000L
+        var codec: MediaCodec? = null
+        val chunks = mutableListOf<PcmFrameChunk>()
+        var encoderDelay = 0
+        var encoderPadding = 0
         try {
-            codec.configure(trackFormat, null, null, 0)
-            codec.start()
+            extractor.setDataSource(file.absolutePath)
+
+            var audioTrackIdx = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (trackMime.startsWith("audio/")) {
+                    audioTrackIdx = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIdx < 0 || trackFormat == null) {
+                return SlicedAudioWindow(FloatArray(0), expected, safeStart, safeStart, isComplete = false, truncatedAtEof = true)
+            }
+
+            if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_DELAY)) {
+                encoderDelay = trackFormat.getInteger(MediaFormat.KEY_ENCODER_DELAY).coerceAtLeast(0)
+            }
+            if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_PADDING)) {
+                encoderPadding = trackFormat.getInteger(MediaFormat.KEY_ENCODER_PADDING).coerceAtLeast(0)
+            }
+
+            extractor.selectTrack(audioTrackIdx)
+            val trackMime = trackFormat.getString(MediaFormat.KEY_MIME)!!
+            var srcSampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            val startUs = (safeStart * 1_000_000L) / TARGET_SAMPLE_RATE
+            val endUs = (safeEnd * 1_000_000L) / TARGET_SAMPLE_RATE
+            val seekTargetUs = (startUs - 100_000L).coerceAtLeast(0L)
+            extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            val mc = MediaCodec.createDecoderByType(trackMime)
+            codec = mc
+            mc.configure(trackFormat, null, null, 0)
+            mc.start()
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var idleIterations = 0
+            val maxIdleIterations = 200
             val timeoutUs = 10_000L
 
             while (!outputDone) {
+                var madeProgress = false
                 if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(timeoutUs)
+                    val inIdx = mc.dequeueInputBuffer(timeoutUs)
                     if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)!!
+                        madeProgress = true
+                        val inBuf = mc.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
                         val sampleTimeUs = extractor.sampleTime
-                        if (sampleSize < 0 || sampleTimeUs > endUs + 200_000L) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        if (sampleSize < 0 || sampleTimeUs > endUs + 250_000L) {
+                            mc.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
+                            mc.queueInputBuffer(inIdx, 0, sampleSize, sampleTimeUs, 0)
                             extractor.advance()
                         }
                     }
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(info, timeoutUs)
+                val outIdx = mc.dequeueOutputBuffer(info, timeoutUs)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
+                        madeProgress = true
+                        val outFmt = mc.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
@@ -305,33 +346,59 @@ object WavAudioLoader {
                         }
                     }
                     outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0 && info.presentationTimeUs >= seekTargetUs) {
+                        madeProgress = true
+                        val outBuf = mc.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            val chunk = ByteArray(info.size)
-                            outBuf.get(chunk)
-                            pcmOut.write(chunk)
+                            val chunkBytes = ByteArray(info.size)
+                            outBuf.get(chunkBytes)
+                            val monoChunk = pcm16BytesToMonoFloat(chunkBytes, srcChannels)
+                            chunks += PcmFrameChunk(
+                                ptsUs = info.presentationTimeUs.coerceAtLeast(0L),
+                                monoSamples = monoChunk,
+                                sampleRate = srcSampleRate
+                            )
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || info.presentationTimeUs > endUs) {
+                        mc.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 ||
+                            info.presentationTimeUs > endUs + 150_000L
+                        ) {
                             outputDone = true
                         }
                     }
                 }
+
+                if (madeProgress) {
+                    idleIterations = 0
+                } else if (++idleIterations >= maxIdleIterations) {
+                    throw java.io.IOException("音频窗口解码器超时未产出帧 (${file.name})")
+                }
             }
         } finally {
-            runCatching { codec.stop() }
-            runCatching { codec.release() }
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
             runCatching { extractor.release() }
         }
 
-        val mono = pcm16BytesToMonoFloat(pcmOut.toByteArray(), srcChannels)
-        return if (srcSampleRate == TARGET_SAMPLE_RATE) {
-            mono
-        } else {
-            linearResample(mono, srcSampleRate, TARGET_SAMPLE_RATE)
-        }
+        return AudioWindowSlicer.sliceHalfOpen(
+            chunks = chunks,
+            targetStartSample = safeStart,
+            targetEndSample = safeEnd,
+            targetSampleRate = TARGET_SAMPLE_RATE,
+            encoderDelaySamples = encoderDelay,
+            encoderPaddingSamples = encoderPadding
+        )
+    }
+
+    /**
+     * 从本地 M4A/音频文件解码指定时间窗口 `[startMs, endMs)` 为 16kHz 单声道 FloatArray（委托精确采样窗口裁切）。
+     */
+    fun decodeFileWindowTo16kMono(file: File, startMs: Long, endMs: Long): FloatArray {
+        if (!file.exists() || file.length() <= 0L || endMs <= startMs) return FloatArray(0)
+        val startSample = (startMs.coerceAtLeast(0L) * TARGET_SAMPLE_RATE) / 1_000L
+        val endSample = (endMs.coerceAtLeast(0L) * TARGET_SAMPLE_RATE) / 1_000L
+        return decodeFileSampleWindowTo16kMono(file, startSample, endSample).samples
     }
 
     internal fun pcm16BytesToMonoFloat(bytes: ByteArray, channels: Int): FloatArray {

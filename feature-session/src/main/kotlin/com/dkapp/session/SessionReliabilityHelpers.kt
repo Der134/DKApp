@@ -291,9 +291,26 @@ internal class ThermalL3RangeTracker {
 }
 
 internal sealed class MergeStopResult {
-    data class Merged(val durationMs: Long, val segmentCount: Int) : MergeStopResult()
-    data object NoAudioRecorded : MergeStopResult()
-    data class Failed(val reason: String, val retainedSegmentCount: Int) : MergeStopResult()
+    data class Complete(val durationMs: Long, val segmentCount: Int) : MergeStopResult()
+    data class Partial(
+        val durationMs: Long,
+        val segmentCount: Int,
+        val gaps: List<com.dkapp.data.repo.SampleSpan>,
+        val anomalies: List<String>
+    ) : MergeStopResult()
+    data class PendingRecovery(val reason: String, val retainedSegmentCount: Int) : MergeStopResult()
+    data object NoAudio : MergeStopResult()
+}
+
+/**
+ * 会话代际守卫（R05）：防止异步分段回调跨越会话重启污染新会话的语向、序号或状态。
+ */
+internal class SessionGenerationGuard {
+    private val generation = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun nextSessionGeneration(): Long = generation.incrementAndGet()
+    fun current(): Long = generation.get()
+    fun isCurrent(capturedGeneration: Long): Boolean = generation.get() == capturedGeneration
 }
 
 /**

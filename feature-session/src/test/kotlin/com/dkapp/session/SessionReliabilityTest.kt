@@ -213,4 +213,15 @@ class SessionReliabilityTest {
         val c3 = tracker.close(35_000L)
         assertEquals(ThermalL3RangeTracker.ClosedL3Range(30_000L, 35_000L), c3)
     }
+
+    @Test
+    fun `SessionGenerationGuard invalidates delayed callbacks from previous session`() {
+        val guard = SessionGenerationGuard()
+        val g1 = guard.nextSessionGeneration()
+        assertTrue(guard.isCurrent(g1))
+
+        val g2 = guard.nextSessionGeneration()
+        assertFalse("旧会话延迟回调不得通过代际校验", guard.isCurrent(g1))
+        assertTrue(guard.isCurrent(g2))
+    }
 }

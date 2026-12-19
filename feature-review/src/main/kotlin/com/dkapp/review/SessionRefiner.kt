@@ -151,7 +151,8 @@ class OfflineSessionRefiner(
             return@withContext
         }
 
-        val allUtterances = repository.listUtterances(sessionId).sortedBy { it.seqIndex }
+        val allUtterances = repository.listUtterances(sessionId)
+            .sortedWith(compareBy<UtteranceEntity> { it.seqIndex }.thenBy { it.startMs }.thenBy { it.id })
         if (allUtterances.isEmpty()) {
             onProgress(RefinementProgress(isRunning = false, statusMessage = "当前会话暂无可精校语句"))
             return@withContext

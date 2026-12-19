@@ -96,7 +96,10 @@ import com.dkapp.audio.AudioPlaybackState
 import com.dkapp.audio.SessionAudioPlayer
 import com.dkapp.audio.VoiceprintAudioTrimmer
 import com.dkapp.audio.WavAudioLoader
+import com.dkapp.data.db.PendingAudioRangeEntity
 import com.dkapp.data.db.PinnedEntityRecord
+import com.dkapp.data.db.ProcessingStates
+import com.dkapp.data.db.RecoveryStates
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.TranslationStates
 import com.dkapp.data.device.DeviceProfile
@@ -152,6 +155,8 @@ fun SessionReviewScreen(
     embeddedInDualPane: Boolean = false,
     isLiveRecordingActive: Boolean = false,
     onRefinementCompleted: (String) -> Unit = {},
+    onRetryPendingCatchUp: (String) -> Unit = {},
+    onAssignPendingRangeLanguage: (sessionId: String, rangeId: String, sourceLang: SpokenLanguage) -> Unit = { _, _, _ -> },
     engineArbiter: EngineExclusiveArbiter? = null,
     onLookupWord: (
         event: WordTapEvent,
@@ -174,6 +179,7 @@ fun SessionReviewScreen(
     val utterances by repository.observeUtterances(sessionId).collectAsState(initial = emptyList())
     val speakers by repository.observeSpeakers(sessionId).collectAsState(initial = emptyList())
     val pinnedEntities by repository.observePinnedEntities(sessionId).collectAsState(initial = emptyList())
+    val allPendingRanges by repository.observePendingAudioRanges(sessionId).collectAsState(initial = emptyList())
     val playback by audioPlayer.state.collectAsState()
 
     var selectedSpeakerFilter by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -512,6 +518,95 @@ fun SessionReviewScreen(
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = c.accent)
                     Text(reclusterProgressText ?: s.reviewReclusteringNotice, fontSize = 12.sp, color = c.inkSecondary)
+                }
+            }
+
+            // R04 复盘页轻量内联入口：仅在存在待处理/缺口区间或非完整恢复态时展示，不改动正常会话界面
+            val pendingAudioItems = allPendingRanges.filter { it.processingState == ProcessingStates.PENDING_AUDIO }
+            val gapItems = allPendingRanges.filter { it.processingState == ProcessingStates.BLANK_OR_FAILED }
+            val recoveryStateNow = session?.recoveryState
+            val showRecoveryCard = pendingAudioItems.isNotEmpty() || gapItems.isNotEmpty() ||
+                recoveryStateNow == RecoveryStates.RECOVERED_PARTIAL ||
+                recoveryStateNow == RecoveryStates.PENDING_RECOVERY ||
+                recoveryStateNow == RecoveryStates.FAILED
+            if (showRecoveryCard) {
+                Surface(
+                    color = c.s2,
+                    border = BorderStroke(0.5.dp, c.divider),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val titleText = when (recoveryStateNow) {
+                                RecoveryStates.RECOVERED_PARTIAL -> "部分录音已恢复（存在缺口 ${gapItems.size} 处）"
+                                RecoveryStates.PENDING_RECOVERY -> "录音等待恢复（分段已保留）"
+                                RecoveryStates.FAILED -> "录音恢复失败（既有字幕已保留）"
+                                else -> "待补识别音频 ${pendingAudioItems.size} 段" + if (gapItems.isNotEmpty()) " · 缺口 ${gapItems.size} 处" else ""
+                            }
+                            Text(
+                                text = titleText,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = c.ink,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (pendingAudioItems.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onRetryPendingCatchUp(sessionId)
+                                        statusBanner = "已登记待处理音频补识别任务"
+                                    },
+                                    enabled = !isLiveRecordingActive,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 34.dp)
+                                ) {
+                                    Text("重试补处理", fontSize = 11.5.sp, color = c.accent)
+                                }
+                            }
+                        }
+                        val unknownLangItems = pendingAudioItems.filter { SpokenLanguage.fromCodeOrNull(it.sourceLang) == null }
+                        if (unknownLangItems.isNotEmpty()) {
+                            Text(
+                                text = "以下 ${unknownLangItems.size} 段语向未知，请手动指定后自动补识别（不会影响其他已确认片段）：",
+                                fontSize = 11.5.sp,
+                                color = c.inkMuted
+                            )
+                            unknownLangItems.take(5).forEach { r ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)}",
+                                        style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                                        color = c.inkSecondary
+                                    )
+                                    listOf(SpokenLanguage.DA to "DA", SpokenLanguage.EN to "EN", SpokenLanguage.ZH to "ZH").forEach { (lang, label) ->
+                                        FilterChip(
+                                            selected = false,
+                                            enabled = !isLiveRecordingActive,
+                                            onClick = {
+                                                onAssignPendingRangeLanguage(sessionId, r.id, lang)
+                                                statusBanner = "已将 ${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)} 设为 $label 并入队补识别"
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
