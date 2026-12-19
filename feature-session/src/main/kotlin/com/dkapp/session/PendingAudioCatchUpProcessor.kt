@@ -57,6 +57,8 @@ internal interface PendingAudioLoader {
 internal interface PendingAudioDecoder {
     fun canDecodeNow(asrKind: ActiveAsrKind): Boolean
     suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput
+    /** S04：可选空闲 VAD 语音活动筛查。返回 false 确认纯静音、true 有语音、null 不可判定。 */
+    suspend fun containsSpeech(samples: FloatArray): Boolean? = null
 }
 
 internal interface PendingTextTranslator {
@@ -81,7 +83,9 @@ internal data class PendingCatchUpSummary(
 internal data class CatchUpRequest(
     val sessionId: String,
     val rangeOverrides: Map<String, Pair<SpokenLanguage, SpokenLanguage?>> = emptyMap(),
-    val rescanRequested: Boolean = false
+    val rescanRequested: Boolean = false,
+    val overrideSourceLang: SpokenLanguage? = null,
+    val overrideTargetLang: SpokenLanguage? = null
 )
 
 internal class CatchUpRequestQueue {
@@ -91,7 +95,9 @@ internal class CatchUpRequestQueue {
     fun enqueue(
         sessionId: String,
         rangeOverrides: Map<String, Pair<SpokenLanguage, SpokenLanguage?>> = emptyMap(),
-        rescan: Boolean = true
+        rescan: Boolean = true,
+        overrideSourceLang: SpokenLanguage? = null,
+        overrideTargetLang: SpokenLanguage? = null
     ) {
         if (sessionId.isBlank()) return
         synchronized(lock) {
@@ -100,12 +106,16 @@ internal class CatchUpRequestQueue {
                 queue[sessionId] = CatchUpRequest(
                     sessionId = sessionId,
                     rangeOverrides = rangeOverrides.toMap(),
-                    rescanRequested = rescan
+                    rescanRequested = rescan,
+                    overrideSourceLang = overrideSourceLang,
+                    overrideTargetLang = overrideTargetLang
                 )
             } else {
                 queue[sessionId] = existing.copy(
                     rangeOverrides = existing.rangeOverrides + rangeOverrides,
-                    rescanRequested = existing.rescanRequested || rescan
+                    rescanRequested = existing.rescanRequested || rescan,
+                    overrideSourceLang = overrideSourceLang ?: existing.overrideSourceLang,
+                    overrideTargetLang = overrideTargetLang ?: existing.overrideTargetLang
                 )
             }
         }
@@ -116,6 +126,18 @@ internal class CatchUpRequestQueue {
             val key = queue.keys.firstOrNull { it != excludeSessionId } ?: return null
             return queue.remove(key)
         }
+    }
+
+    fun pollNextEligible(predicate: (CatchUpRequest) -> Boolean): CatchUpRequest? {
+        synchronized(lock) {
+            val entry = queue.entries.firstOrNull { predicate(it.value) } ?: return null
+            queue.remove(entry.key)
+            return entry.value
+        }
+    }
+
+    fun hasEligible(predicate: (CatchUpRequest) -> Boolean): Boolean = synchronized(lock) {
+        queue.values.any(predicate)
     }
 
     fun hasPending(sessionId: String): Boolean = synchronized(lock) { sessionId in queue }
@@ -179,7 +201,72 @@ internal class PendingAudioCatchUpProcessor(
                 // R04：严禁 override 覆盖已可靠保存的语向；仅对确实缺失语向的区间生效
                 val storedSrc = SpokenLanguage.fromCodeOrNull(range.sourceLang)
                 val segSrc = storedSrc ?: explicitRangeOverrides[range.id]?.first ?: overrideSourceLang
+                val storedDst = SpokenLanguage.fromCodeOrNull(range.targetLang)
+                val needsSpeechScreen = range.reason == PendingAudioReasons.RECOVERY_UNVERIFIED ||
+                    range.failureReason == RECOVERY_NEEDS_VAD_SCREEN_REASON
+                var preloaded: LoadedRangeAudio? = null
+
                 if (segSrc == null) {
+                    if (needsSpeechScreen) {
+                        when (val loaded = loader.loadRangeAudio(sessionId, range)) {
+                            LoadedRangeAudio.PendingFinalization -> {
+                                deferredRanges++
+                                continue
+                            }
+                            is LoadedRangeAudio.RetryableError -> {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.PENDING_AUDIO,
+                                    failureReason = "RETRYABLE_READ_ERROR: ${loaded.reason}"
+                                )
+                                deferredRanges++
+                                continue
+                            }
+                            is LoadedRangeAudio.Unavailable -> {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.BLANK_OR_FAILED,
+                                    failureReason = loaded.reason
+                                )
+                                blankOrFailedRanges++
+                                continue
+                            }
+                            is LoadedRangeAudio.Partial -> {
+                                val splitOk = persistPartialSplit(
+                                    sessionId = sessionId,
+                                    range = range,
+                                    loaded = loaded,
+                                    segSrc = null,
+                                    segDst = storedDst,
+                                    asrKind = null,
+                                    nowMs = nowMs
+                                )
+                                if (splitOk == true) partialSplitRanges++
+                                else if (splitOk == null) blankOrFailedRanges++
+                                else deferredRanges++
+                                continue
+                            }
+                            is LoadedRangeAudio.Ready -> {
+                                val hasSpeech = try {
+                                    decoder.containsSpeech(loaded.samples)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                if (hasSpeech == false) {
+                                    store.updatePendingAudioRangeState(
+                                        id = range.id,
+                                        state = ProcessingStates.BLANK_OR_FAILED,
+                                        failureReason = SILENCE_NO_SPEECH_REASON
+                                    )
+                                    blankOrFailedRanges++
+                                    continue
+                                }
+                                preloaded = loaded
+                            }
+                        }
+                    }
                     store.updatePendingAudioRangeState(
                         id = range.id,
                         state = ProcessingStates.PENDING_AUDIO,
@@ -188,7 +275,6 @@ internal class PendingAudioCatchUpProcessor(
                     deferredRanges++
                     continue
                 }
-                val storedDst = SpokenLanguage.fromCodeOrNull(range.targetLang)
                 val segDst = storedDst ?: explicitRangeOverrides[range.id]?.second ?: overrideTargetLang ?: fallbackTarget
                 val asrKind = range.asrEngine
                     ?.let { runCatching { ActiveAsrKind.valueOf(it) }.getOrNull() }
@@ -204,7 +290,8 @@ internal class PendingAudioCatchUpProcessor(
                     continue
                 }
 
-                when (val loaded = loader.loadRangeAudio(sessionId, range)) {
+                val loaded = preloaded ?: loader.loadRangeAudio(sessionId, range)
+                when (loaded) {
                     LoadedRangeAudio.PendingFinalization -> {
                         deferredRanges++
                         continue
@@ -228,84 +315,18 @@ internal class PendingAudioCatchUpProcessor(
                         continue
                     }
                     is LoadedRangeAudio.Partial -> {
-                        // R02：仅拆分提交真正可验证的可用子区间与缺失区间，父区间绝不标记为 COMMITTED
-                        var allPersisted = true
-                        var childIdx = 0
-                        for (slice in loaded.available) {
-                            val subId = "rng_sub_${range.id}_${slice.startSample}_${slice.endSample}"
-                            val pr = store.insertChildRange(
-                                PendingAudioRangeEntity(
-                                    id = subId,
-                                    sessionId = sessionId,
-                                    seqIndex = range.seqIndex,
-                                    startSample = slice.startSample,
-                                    endSample = slice.endSample,
-                                    startMs = (slice.startSample * 1000L) / sampleRate,
-                                    endMs = AudioSegmentBounds.safeEndMs(
-                                        (slice.startSample * 1000L) / sampleRate,
-                                        (slice.endSample * 1000L) / sampleRate,
-                                        minDurationMs = 1L
-                                    ),
-                                    sourceLang = segSrc.code,
-                                    targetLang = segDst.code,
-                                    asrEngine = asrKind.name,
-                                    reason = range.reason,
-                                    processingState = ProcessingStates.PENDING_AUDIO,
-                                    failureReason = null,
-                                    createdAt = nowMs() + childIdx,
-                                    updatedAt = nowMs() + childIdx
-                                )
-                            )
-                            if (!pr.isPersisted) {
-                                allPersisted = false
-                                break
-                            }
-                            childIdx++
-                        }
-                        if (allPersisted) {
-                            for (miss in loaded.missing) {
-                                val missId = "gap_sub_${range.id}_${miss.startSample}_${miss.endSample}"
-                                val pr = store.insertChildRange(
-                                    PendingAudioRangeEntity(
-                                        id = missId,
-                                        sessionId = sessionId,
-                                        seqIndex = range.seqIndex,
-                                        startSample = miss.startSample,
-                                        endSample = miss.endSample,
-                                        startMs = (miss.startSample * 1000L) / sampleRate,
-                                        endMs = (miss.endSample * 1000L) / sampleRate,
-                                        sourceLang = segSrc.code,
-                                        targetLang = segDst.code,
-                                        asrEngine = asrKind.name,
-                                        reason = PendingAudioReasons.AUDIO_GAP_MISSING,
-                                        processingState = ProcessingStates.BLANK_OR_FAILED,
-                                        failureReason = miss.reason,
-                                        createdAt = nowMs() + childIdx,
-                                        updatedAt = nowMs() + childIdx
-                                    )
-                                )
-                                if (!pr.isPersisted) {
-                                    allPersisted = false
-                                    break
-                                }
-                                childIdx++
-                            }
-                        }
-                        if (allPersisted) {
-                            store.updatePendingAudioRangeState(
-                                id = range.id,
-                                state = ProcessingStates.BLANK_OR_FAILED,
-                                failureReason = SPLIT_PARTIAL_REASON
-                            )
-                            partialSplitRanges++
-                        } else {
-                            store.updatePendingAudioRangeState(
-                                id = range.id,
-                                state = ProcessingStates.PENDING_AUDIO,
-                                failureReason = PARTIAL_SPLIT_PERSIST_FAILED_REASON
-                            )
-                            deferredRanges++
-                        }
+                        val splitOk = persistPartialSplit(
+                            sessionId = sessionId,
+                            range = range,
+                            loaded = loaded,
+                            segSrc = segSrc,
+                            segDst = segDst,
+                            asrKind = asrKind,
+                            nowMs = nowMs
+                        )
+                        if (splitOk == true) partialSplitRanges++
+                        else if (splitOk == null) blankOrFailedRanges++
+                        else deferredRanges++
                         continue
                     }
                     is LoadedRangeAudio.Ready -> {
@@ -318,6 +339,24 @@ internal class PendingAudioCatchUpProcessor(
                             )
                             blankOrFailedRanges++
                             continue
+                        }
+                        if (needsSpeechScreen) {
+                            val hasSpeech = try {
+                                decoder.containsSpeech(samples)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (hasSpeech == false) {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.BLANK_OR_FAILED,
+                                    failureReason = SILENCE_NO_SPEECH_REASON
+                                )
+                                blankOrFailedRanges++
+                                continue
+                            }
                         }
 
                         val chunkSize = maxChunkSamples.coerceAtLeast(1_600)
@@ -566,10 +605,134 @@ internal class PendingAudioCatchUpProcessor(
         )
     }
 
+    /**
+     * S01 严格进展保护：返回 `true`（拆分成功）、`false`（持久化失败可重试）、`null`（无进展或达最大深度已终止）。
+     */
+    private suspend fun persistPartialSplit(
+        sessionId: String,
+        range: PendingAudioRangeEntity,
+        loaded: LoadedRangeAudio.Partial,
+        segSrc: SpokenLanguage?,
+        segDst: SpokenLanguage?,
+        asrKind: ActiveAsrKind?,
+        nowMs: () -> Long
+    ): Boolean? {
+        val parentLen = range.endSample - range.startSample
+        val splitDepth = range.id.split("rng_sub_").size - 1
+        val validAvailable = loaded.available.filter {
+            it.startSample >= range.startSample &&
+                it.endSample <= range.endSample &&
+                it.endSample > it.startSample &&
+                (it.endSample - it.startSample) < parentLen
+        }
+        val validMissing = loaded.missing.mapNotNull { m ->
+            val s = maxOf(m.startSample, range.startSample)
+            val e = minOf(m.endSample, range.endSample)
+            if (e > s) SampleSpan(s, e, m.reason) else null
+        }
+        if (splitDepth >= MAX_PARTIAL_SPLIT_DEPTH || (validAvailable.isEmpty() && validMissing.isEmpty())) {
+            store.updatePendingAudioRangeState(
+                id = range.id,
+                state = ProcessingStates.BLANK_OR_FAILED,
+                failureReason = PARTIAL_NO_PROGRESS_REASON
+            )
+            return null
+        }
+        var allPersisted = true
+        var childIdx = 0
+        for (slice in validAvailable) {
+            val subId = "rng_sub_${range.id}_${slice.startSample}_${slice.endSample}"
+            if (subId == range.id) {
+                store.updatePendingAudioRangeState(
+                    id = range.id,
+                    state = ProcessingStates.BLANK_OR_FAILED,
+                    failureReason = PARTIAL_NO_PROGRESS_REASON
+                )
+                return null
+            }
+            val pr = store.insertChildRange(
+                PendingAudioRangeEntity(
+                    id = subId,
+                    sessionId = sessionId,
+                    seqIndex = range.seqIndex,
+                    startSample = slice.startSample,
+                    endSample = slice.endSample,
+                    startMs = (slice.startSample * 1000L) / sampleRate,
+                    endMs = AudioSegmentBounds.safeEndMs(
+                        (slice.startSample * 1000L) / sampleRate,
+                        (slice.endSample * 1000L) / sampleRate,
+                        minDurationMs = 1L
+                    ),
+                    sourceLang = segSrc?.code,
+                    targetLang = segDst?.code,
+                    asrEngine = asrKind?.name,
+                    reason = range.reason,
+                    processingState = ProcessingStates.PENDING_AUDIO,
+                    failureReason = null,
+                    createdAt = nowMs() + childIdx,
+                    updatedAt = nowMs() + childIdx
+                )
+            )
+            if (!pr.isPersisted) {
+                allPersisted = false
+                break
+            }
+            childIdx++
+        }
+        if (allPersisted) {
+            for (miss in validMissing) {
+                val missId = "gap_sub_${range.id}_${miss.startSample}_${miss.endSample}"
+                val pr = store.insertChildRange(
+                    PendingAudioRangeEntity(
+                        id = missId,
+                        sessionId = sessionId,
+                        seqIndex = range.seqIndex,
+                        startSample = miss.startSample,
+                        endSample = miss.endSample,
+                        startMs = (miss.startSample * 1000L) / sampleRate,
+                        endMs = (miss.endSample * 1000L) / sampleRate,
+                        sourceLang = segSrc?.code,
+                        targetLang = segDst?.code,
+                        asrEngine = asrKind?.name,
+                        reason = miss.reason,
+                        processingState = ProcessingStates.BLANK_OR_FAILED,
+                        failureReason = miss.reason,
+                        createdAt = nowMs() + childIdx,
+                        updatedAt = nowMs() + childIdx
+                    )
+                )
+                if (!pr.isPersisted) {
+                    allPersisted = false
+                    break
+                }
+                childIdx++
+            }
+        }
+        return if (allPersisted) {
+            store.updatePendingAudioRangeState(
+                id = range.id,
+                state = ProcessingStates.BLANK_OR_FAILED,
+                failureReason = SPLIT_PARTIAL_REASON
+            )
+            true
+        } else {
+            store.updatePendingAudioRangeState(
+                id = range.id,
+                state = ProcessingStates.PENDING_AUDIO,
+                failureReason = PARTIAL_SPLIT_PERSIST_FAILED_REASON
+            )
+            false
+        }
+    }
+
     companion object {
         const val UNKNOWN_SOURCE_LANG_REASON = "UNKNOWN_SOURCE_LANG_REQUIRES_USER"
         const val PAUSED_FOR_THERMAL_REASON = "PAUSED_FOR_THERMAL"
         const val SPLIT_PARTIAL_REASON = "SPLIT_PARTIAL_COVERAGE"
         const val PARTIAL_SPLIT_PERSIST_FAILED_REASON = "PARTIAL_SPLIT_PERSIST_FAILED"
+        const val PARTIAL_NO_PROGRESS_REASON = "PARTIAL_NO_PROGRESS"
+        const val SILENCE_NO_SPEECH_REASON = "SILENCE_NO_SPEECH"
+        const val RECOVERY_NEEDS_VAD_SCREEN_REASON = "RECOVERY_NEEDS_VAD_SCREEN"
+        const val MAX_PARTIAL_SPLIT_DEPTH = 16
     }
 }

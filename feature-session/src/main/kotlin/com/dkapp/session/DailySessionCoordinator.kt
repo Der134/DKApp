@@ -61,6 +61,7 @@ import com.dkapp.data.repo.M4aMergeSegment
 import com.dkapp.data.repo.PendingRangePersistResult
 import com.dkapp.data.repo.RecordingSegmentAuditor
 import com.dkapp.data.repo.SampleSpan
+import com.dkapp.data.repo.SampleSpanOps
 import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.EngineLease
 import com.dkapp.mt.EngineOwner
@@ -302,7 +303,6 @@ class DailySessionCoordinator(
     private var utterancesCollectJob: Job? = null
     private var speakersCollectJob: Job? = null
     private var pinnedCollectJob: Job? = null
-    private var catchUpJob: Job? = null
 
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -347,11 +347,43 @@ class DailySessionCoordinator(
     private val vadDroppedSamples = AtomicLong(0L)
     private val lastEncodedEndSampleAtomic = AtomicLong(0L)
     private val encodeLossGaps = CopyOnWriteArrayList<SampleSpan>()
+    private val vadLossGaps = CopyOnWriteArrayList<SampleSpan>()
     private val sessionGenerationGuard = SessionGenerationGuard()
     private val pendingMetadataJobs = CopyOnWriteArrayList<Job>()
     private val metadataPersistFailures = AtomicInteger(0)
     private val pendingRangePersistFailures = AtomicInteger(0)
-    private val catchUpQueue = CatchUpRequestQueue()
+    private val catchUpScheduler: CatchUpScheduler by lazy {
+        CatchUpScheduler(
+            scope = scope,
+            dispatcher = Dispatchers.IO,
+            canRunAny = {
+                !pauseLiveMt &&
+                    currentThermalTier != ThermalTier.L3_SEVERE &&
+                    !deps.engineArbiter.isExclusiveNonLiveActive()
+            },
+            isEligible = { req ->
+                val act = activeSession?.id
+                act == null || act == req.sessionId
+            },
+            runRequest = { token, req ->
+                runCatchUpRequest(token, req)
+            },
+            onError = { sid, token, t ->
+                if (!catchUpScheduler.isTokenDetached(token) &&
+                    (activeSession == null || activeSession?.id == sid)
+                ) {
+                    _uiState.update { it.copy(errorMessage = "待处理音频补识别中断: ${t.message}") }
+                }
+            },
+            onDetachedDrained = {
+                if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                    if (activeSession == null || asrReady.get()) {
+                        catchUpScheduler.kickIfEligible()
+                    }
+                }
+            }
+        )
+    }
 
     private val engineLifecycleMutex = Mutex()
     private val stopMutex = Mutex()
@@ -589,6 +621,8 @@ class DailySessionCoordinator(
         if (_uiState.value.isSessionRunning || activeSession != null) {
             stopSessionAndAwait(statusMessage = "已释放实时引擎（为 Hy-MT3-7B 让出内存）")
         }
+        catchUpScheduler.cancelAndAwait(timeoutMs = 3_000L)
+        catchUpScheduler.awaitAllDetached()
         engineLifecycleMutex.withLock {
             asrReady.set(false)
             mtReady.set(false)
@@ -696,10 +730,11 @@ class DailySessionCoordinator(
                 return@launch
             }
             activeEngineLease = lease
-            val prevCatchUp = catchUpJob
-            catchUpJob = null
-            if (prevCatchUp != null) {
-                withTimeoutOrNull(3_000L) { prevCatchUp.cancelAndJoin() }
+            val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
+            if (cancelRes is CatchUpCancelResult.TimedOutStillBusy || catchUpScheduler.hasDetachedBusy()) {
+                // 旧补处理仍在原生调用中：绝不阻塞正式开录，但标记实时引擎暂未就绪，禁止无保护释放/重载
+                asrReady.set(false)
+                mtReady.set(false)
             }
             runCatching { deps.onReleaseOcrEngine() }
             try {
@@ -738,6 +773,7 @@ class DailySessionCoordinator(
                 pendingRangePersistFailures.set(0)
                 lastEncodedEndSampleAtomic.set(0L)
                 encodeLossGaps.clear()
+                vadLossGaps.clear()
                 deps.onActiveSessionChanged(session.id)
                 currentUtteranceSeq.set(0)
                 sessionAudioSamplesWritten = 0L
@@ -977,6 +1013,9 @@ class DailySessionCoordinator(
         }
         if (!nextPaused) {
             scope.launch { runCatching { deps.onReleaseOcrEngine() } }
+            if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                catchUpScheduler.kickIfEligible()
+            }
         } else {
             flushOpenThermalL3Range(audioTimeline.totalSamplesWritten())
             scope.launch {
@@ -1049,11 +1088,18 @@ class DailySessionCoordinator(
             _uiState.update { it.copy(errorMessage = "停录等待编码队列排空超时，保留分段待恢复") }
         }
         encodeLoopJob = null
-        // 末尾丢帧检查：若生产者端已推进超过编码队列最后处理采样点，显式记录缺口
+        // 末尾丢帧检查：若生产者端已推进超过编码队列最后处理采样点，显式记录并异步落盘缺口
         val totalProducedSamples = audioTimeline.totalSamplesWritten()
         val lastEncodedSample = lastEncodedEndSampleAtomic.get()
         if (totalProducedSamples > lastEncodedSample) {
             encodeLossGaps += SampleSpan(lastEncodedSample, totalProducedSamples, PendingAudioReasons.ENCODE_QUEUE_DROP)
+            persistRecordingLossGapAsync(
+                sessionId = currentSession?.id,
+                sessionGen = sessionGenerationGuard.current(),
+                startSample = lastEncodedSample,
+                endSample = totalProducedSamples,
+                reason = PendingAudioReasons.ENCODE_QUEUE_DROP
+            )
         }
         val rec = segmentedRecorder
         segmentedRecorder = null
@@ -1612,9 +1658,15 @@ class DailySessionCoordinator(
                     deps.repository.countPendingAudioRanges(finishedId) +
                         deps.repository.listPendingUtterances(finishedId).size
                 }.getOrDefault(0)
-                if (pending > 0 && currentThermalTier != ThermalTier.L3_SEVERE) {
-                    launchPendingCatchUp(targetSessionId = finishedId)
+                if (pending > 0) {
+                    catchUpScheduler.enqueue(finishedId, rescan = true)
                 }
+            }
+            runCatching { deps.repository.listPendingAudioSessionIds() }.getOrNull()?.forEach { sid ->
+                catchUpScheduler.enqueue(sid, rescan = true)
+            }
+            if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                catchUpScheduler.kickIfEligible()
             }
             currentSession?.id
         }
@@ -2450,25 +2502,47 @@ class DailySessionCoordinator(
         encodeCh: Channel<AudioFrameEvent>,
         recorder: SegmentedM4aRecorder
     ) {
+        val loopSessionId = activeSession?.id
+        val loopSessionGen = sessionGenerationGuard.current()
         encodeLoopJob?.cancel()
         encodeLoopJob = scope.launch(Dispatchers.IO) {
             var lastEncodedEndSample = 0L
             for (frame in encodeCh) {
                 if (!isActive) break
                 try {
-                    // 按生产者端采样戳记检测队列丢帧：以等长静音填补间隙保持 M4A 与字幕时间轴对齐
+                    // 按生产者端采样戳记检测队列丢帧：显式记录与落盘缺口，超 60s 直接推进游标保持真实时间轴
                     // 注：encodeDroppedSamples 已在采集生产者端按真实丢帧累加，此处不再重复累加
                     val gap = frame.startSample - lastEncodedEndSample
                     if (gap > 0L) {
-                        // R01：显式记录丢帧缺口，静音填充仅用于保留时间轴，不得当作原始语音完整成功
-                        encodeLossGaps += SampleSpan(lastEncodedEndSample, frame.startSample, PendingAudioReasons.ENCODE_QUEUE_DROP)
-                        var rem = minOf(gap, 16_000L * 60L)
-                        val chunk = FloatArray(1_600)
-                        while (rem > 0L) {
-                            val n = minOf(rem, chunk.size.toLong()).toInt()
-                            val pad = if (n == chunk.size) chunk else FloatArray(n)
-                            recorder.writeFloatSamples(pad)
-                            rem -= n
+                        val gapStart = lastEncodedEndSample
+                        val gapEnd = frame.startSample
+                        // R01/S01：显式记录并持久化丢帧缺口，静音填充仅用于保留时间轴，不得当作原始语音完整成功
+                        encodeLossGaps += SampleSpan(gapStart, gapEnd, PendingAudioReasons.ENCODE_QUEUE_DROP)
+                        persistRecordingLossGapAsync(
+                            sessionId = loopSessionId,
+                            sessionGen = loopSessionGen,
+                            startSample = gapStart,
+                            endSample = gapEnd,
+                            reason = PendingAudioReasons.ENCODE_QUEUE_DROP
+                        )
+                        val effectiveGap = gapEnd - maxOf(gapStart, recorder.getTimelineSampleCursor())
+                        if (effectiveGap > 0L) {
+                            if (effectiveGap <= 16_000L * 60L) {
+                                var rem = effectiveGap
+                                val chunk = FloatArray(1_600)
+                                while (rem > 0L) {
+                                    val n = minOf(rem, chunk.size.toLong()).toInt()
+                                    val pad = if (n == chunk.size) chunk else FloatArray(n)
+                                    recorder.writeFloatSamples(pad)
+                                    rem -= n
+                                }
+                            } else {
+                                // 超长缺口（> 60s）：保持真实采样起点，拒绝截断或写入巨量静音
+                                recorder.advanceTimelineTo(gapEnd)
+                                _uiState.update {
+                                    it.copy(errorMessage = "录音编码超长丢帧缺口（${effectiveGap * 1000L / 16_000L} ms），已保持采样时间轴对齐")
+                                }
+                            }
                         }
                     }
                     val toWrite = if (frame.inputMuted) FloatArray(frame.samples.size) else frame.samples
@@ -2535,15 +2609,10 @@ class DailySessionCoordinator(
                     if (gap > 0L) {
                         val gapStart = expectedNextSample
                         val gapEnd = frame.startSample
-                        val padLen = minOf(gap, 16_000L * 60L)
-                        var rem = padLen
-                        while (rem > 0L) {
-                            val n = minOf(rem, 4_000L).toInt()
-                            val sil = FloatArray(n)
-                            replayRingBuffer.write(sil)
-                            archiveRingBuffer.write(sil)
-                            rem -= n
-                        }
+                        // S01：先记录环缓丢帧缺口再零分配推进静音，确保 > 60s 缺口绝对采样对齐且不误读合成静音
+                        vadLossGaps += SampleSpan(gapStart, gapEnd, PendingAudioReasons.FRAME_QUEUE_DROP)
+                        replayRingBuffer.advanceSilence(gap)
+                        archiveRingBuffer.advanceSilence(gap)
                         if (wasSpeaking) {
                             activeSpeechChunks.clear()
                             xAsrChunkBuf.clear()
@@ -2944,8 +3013,9 @@ class DailySessionCoordinator(
                         handled = true
                         continue
                     }
-                    // 有界等待 ASR 就绪（15s），超时转入 PendingAudioRangeEntity 而不无限挂起
-                    val asrWaitOk = withTimeoutOrNull(15_000L) {
+                    // 有界等待 ASR 就绪（若旧补识别原生调用未退出则缩短至 1.5s，优先持久化待处理保录音）
+                    val asrWaitMs = if (catchUpScheduler.hasDetachedBusy()) 1_500L else 15_000L
+                    val asrWaitOk = withTimeoutOrNull(asrWaitMs) {
                         while (!asrReady.get() && isActive) {
                             delay(50)
                         }
@@ -3311,6 +3381,18 @@ class DailySessionCoordinator(
             val badge = TrilingualLanguageRouter.pairBadge(source, target)
             if (forceReloadAsr) {
                 asrReady.set(false)
+                val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
+                if (cancelRes is CatchUpCancelResult.TimedOutStillBusy || catchUpScheduler.hasDetachedBusy()) {
+                    mtReady.set(false)
+                    _uiState.update {
+                        it.copy(
+                            isWarmingModels = true,
+                            engineReadyStatus = "已开始录音 · 等待旧补识别安全退出后恢复实时识别..."
+                        )
+                    }
+                    // S03：旧任务仍在原生推理中，严禁无保护 release/load 共享 ASR/MT 引擎
+                    catchUpScheduler.awaitAllDetached()
+                }
                 _uiState.update {
                     it.copy(
                         isWarmingModels = true,
@@ -3382,6 +3464,18 @@ class DailySessionCoordinator(
                     }
                 )
             }
+            activeSession?.id?.let { sid ->
+                if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                    val hasPend = runCatching {
+                        deps.repository.countPendingAudioRanges(sid) +
+                            deps.repository.listPendingUtterances(sid).size
+                    }.getOrDefault(0) > 0
+                    if (hasPend) {
+                        catchUpScheduler.enqueue(sid, rescan = true)
+                    }
+                    catchUpScheduler.kickIfEligible()
+                }
+            }
         }.onFailure { err ->
             if (err is CancellationException) throw err
             _uiState.update {
@@ -3394,12 +3488,17 @@ class DailySessionCoordinator(
         }
     }
 
-    private suspend fun ensureMtEngineLoaded() {
+    private suspend fun ensureMtEngineLoaded(
+        updateUiState: Boolean = true,
+        overrideTargetLang: SpokenLanguage? = null,
+        overrideMtGlossary: List<MtGlossaryPair>? = null
+    ) {
         val settings = deps.preferences.current()
         val gguf = deps.registry.resolvePreferredGguf(settings.preferredMtQuant)
             ?: error("未找到 Hy-MT3-1.8B *.gguf 模型")
         val st = _uiState.value
-        val activeGlossary = if (st.targetLang == SpokenLanguage.ZH) {
+        val effectiveTarget = overrideTargetLang ?: st.targetLang
+        val activeGlossary = overrideMtGlossary ?: if (effectiveTarget == SpokenLanguage.ZH) {
             activeMtGlossary
         } else {
             emptyList()
@@ -3411,12 +3510,14 @@ class DailySessionCoordinator(
             profile = thermalProfile(),
             batteryTempTenthsC = currentBatteryTempTenthsC
         )
-        val targetLangName = st.targetLang.mtTargetName
+        val targetLangName = effectiveTarget.mtTargetName
         if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
             deps.mtEngine.load(gguf.file, nCtx = 2048, nThreads = decision.effectiveMtThreads)
             deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
             mtReady.set(true)
-            _uiState.update { it.copy(activeQuantTag = gguf.quantizationTag) }
+            if (updateUiState) {
+                _uiState.update { it.copy(activeQuantTag = gguf.quantizationTag) }
+            }
         } else {
             deps.mtEngine.setThreads(decision.effectiveMtThreads)
             deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
@@ -3493,8 +3594,7 @@ class DailySessionCoordinator(
     }
 
     private fun unregisterPowerAndThermalMonitors() {
-        catchUpJob?.cancel()
-        catchUpJob = null
+        catchUpScheduler.requestCancel()
         thermalDebounceJob?.cancel()
         thermalDebounceJob = null
         recordingCallback?.let { cb ->
@@ -3709,15 +3809,26 @@ class DailySessionCoordinator(
             }
         }
         val stAfter = _uiState.value
-        if (wasPausedMt && !dec.pauseLiveMt && ThermalPureRecordGuard.shouldAllowCatchUp(
-                isSessionRunning = stAfter.isSessionRunning,
-                isPaused = stAfter.isPaused,
-                needsAudioSourceSelection = stAfter.needsAudioSourceSelection,
-                pauseLiveMt = dec.pauseLiveMt
-            )
-        ) {
-            // 注意：降温仅恢复符合条件的限速补处理任务，绝不自动切回麦克风或自动恢复用户暂停的采集
-            launchPendingCatchUp()
+        if (wasPausedMt && !dec.pauseLiveMt) {
+            if (stAfter.isSessionRunning) {
+                if (ThermalPureRecordGuard.shouldAllowCatchUp(
+                        isSessionRunning = stAfter.isSessionRunning,
+                        isPaused = stAfter.isPaused,
+                        needsAudioSourceSelection = stAfter.needsAudioSourceSelection,
+                        pauseLiveMt = dec.pauseLiveMt
+                    )
+                ) {
+                    // 注意：降温仅恢复符合条件的限速补处理任务，绝不自动切回麦克风或自动恢复用户暂停的采集
+                    launchPendingCatchUp()
+                }
+            } else {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { deps.repository.listPendingAudioSessionIds() }.getOrNull()?.forEach { sid ->
+                        catchUpScheduler.enqueue(sid, rescan = true)
+                    }
+                    catchUpScheduler.kickIfEligible()
+                }
+            }
         }
     }
 
@@ -3756,6 +3867,46 @@ class DailySessionCoordinator(
         }
     }
 
+    private fun persistRecordingLossGapAsync(
+        sessionId: String?,
+        sessionGen: Long,
+        startSample: Long,
+        endSample: Long,
+        reason: String
+    ) {
+        val sid = sessionId ?: return
+        if (endSample <= startSample) return
+        val startMs = audioTimeline.sampleToMs(startSample)
+        val endMs = AudioSegmentBounds.safeEndMs(startMs, audioTimeline.sampleToMs(endSample), minDurationMs = 1L)
+        val now = System.currentTimeMillis()
+        val entity = PendingAudioRangeEntity(
+            id = "gap_${sid}_${startSample}_${endSample}",
+            sessionId = sid,
+            seqIndex = currentUtteranceSeq.incrementAndGet(),
+            startSample = startSample,
+            endSample = endSample,
+            startMs = startMs,
+            endMs = endMs,
+            sourceLang = null,
+            targetLang = null,
+            asrEngine = null,
+            reason = reason,
+            processingState = ProcessingStates.BLANK_OR_FAILED,
+            failureReason = "RECORDING_GAP_DETECTED",
+            createdAt = now,
+            updatedAt = now
+        )
+        val job = scope.launch(Dispatchers.IO) {
+            if (!sessionGenerationGuard.isCurrent(sessionGen)) return@launch
+            val pr = deps.repository.persistPendingAudioRangeChecked(entity)
+            if (!pr.isPersisted) {
+                pendingRangePersistFailures.incrementAndGet()
+            }
+        }
+        pendingMetadataJobs.add(job)
+        job.invokeOnCompletion { pendingMetadataJobs.remove(job) }
+    }
+
     private fun launchPendingCatchUp(
         targetSessionId: String? = null,
         targetSessionIds: List<String>? = null,
@@ -3766,71 +3917,83 @@ class DailySessionCoordinator(
         val sids = targetSessionIds?.filter { it.isNotBlank() }?.distinct()
             ?: listOfNotNull(targetSessionId ?: activeSession?.id ?: _uiState.value.sessionId)
         if (sids.isEmpty()) return
-        // R04：任务运行期间新增请求一律入队，绝不静默丢弃
         for (sid in sids) {
-            catchUpQueue.enqueue(sid, explicitRangeOverrides, rescan = true)
+            catchUpScheduler.enqueue(
+                sessionId = sid,
+                rangeOverrides = explicitRangeOverrides,
+                rescan = true,
+                overrideSourceLang = overrideSourceLang,
+                overrideTargetLang = overrideTargetLang
+            )
         }
-        if (catchUpJob?.isActive == true) return
-        catchUpJob = scope.launch(Dispatchers.IO) {
-            val processor = buildPendingAudioCatchUpProcessor()
-            try {
-                while (isActive && !pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
-                    val req = catchUpQueue.pollNext() ?: break
-                    val sid = req.sessionId
-                    if (activeSession != null && activeSession?.id != sid) {
-                        // 活跃正式录音期间不处理其他历史会话，留待录音结束后重试
-                        catchUpQueue.enqueue(sid, req.rangeOverrides, rescan = true)
-                        break
-                    }
-                    val summary = processor.processSession(
-                        sessionId = sid,
-                        fallbackTarget = _uiState.value.targetLang,
-                        defaultAsrResolver = { src ->
-                            resolveCurrentAsrKind(src, deps.preferences.current().preferredZhEnAsr)
-                        },
-                        overrideSourceLang = overrideSourceLang,
-                        overrideTargetLang = overrideTargetLang,
-                        explicitRangeOverrides = req.rangeOverrides,
-                        currentTier = { currentThermalTier },
-                        shouldContinue = {
-                            isActive && !pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE &&
-                                (activeSession == null || activeSession?.id == sid)
-                        },
-                        rateLimiter = catchUpRateLimiter,
-                        nowMs = { System.currentTimeMillis() },
-                        delayFn = { ms -> delay(ms) },
-                        correctDanish = { text ->
-                            GlossaryFuzzyCorrector.correct(text, activeGlossaryEntries).correctedText
-                        },
-                        extractDanishEntities = { text ->
-                            DanishEntityEngine.extractEntities(
-                                text,
-                                dkkToCnyRate = deps.preferences.current().dkkToCnyRate,
-                                includeCnyApprox = true
-                            )
-                        }
-                    )
-                    val rem = runCatching {
-                        deps.repository.countPendingAudioRanges(sid) +
-                            deps.repository.listPendingUtterances(sid).size
-                    }.getOrDefault(0)
-                    if (activeSession?.id == sid || _uiState.value.sessionId == sid) {
-                        _uiState.update { it.copy(pendingCatchUpCount = rem) }
-                    }
-                    if (summary.pausedForThermal) {
-                        catchUpQueue.enqueue(sid, req.rangeOverrides, rescan = true)
-                        break
-                    }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                _uiState.update { it.copy(errorMessage = "待处理音频补识别中断: ${t.message}") }
+        catchUpScheduler.kickIfEligible()
+    }
+
+    private suspend fun runCatchUpRequest(token: Long, req: CatchUpRequest): CatchUpRunOutcome {
+        val sid = req.sessionId
+        val session = deps.repository.getSession(sid)
+        val processor = buildPendingAudioCatchUpProcessor(token, session)
+        val sessionGlossary = if (session != null && activeSession?.id != session.id) {
+            parseGlossarySnapshotForCatchUp(session.glossarySnapshotJson).entries
+        } else {
+            activeGlossaryEntries
+        }
+        val fallbackTarget = if (session != null && activeSession?.id != session.id) {
+            SpokenLanguage.fromCodeOrNull(session.targetLang) ?: SpokenLanguage.ZH
+        } else {
+            _uiState.value.targetLang
+        }
+        val summary = processor.processSession(
+            sessionId = sid,
+            fallbackTarget = fallbackTarget,
+            defaultAsrResolver = { src ->
+                resolveCurrentAsrKind(src, deps.preferences.current().preferredZhEnAsr)
+            },
+            overrideSourceLang = req.overrideSourceLang,
+            overrideTargetLang = req.overrideTargetLang,
+            explicitRangeOverrides = req.rangeOverrides,
+            currentTier = { currentThermalTier },
+            shouldContinue = {
+                !catchUpScheduler.isTokenDetached(token) &&
+                    !pauseLiveMt &&
+                    currentThermalTier != ThermalTier.L3_SEVERE &&
+                    !deps.engineArbiter.isExclusiveNonLiveActive() &&
+                    (activeSession == null || activeSession?.id == sid)
+            },
+            rateLimiter = catchUpRateLimiter,
+            nowMs = { System.currentTimeMillis() },
+            delayFn = { ms -> delay(ms) },
+            correctDanish = { text ->
+                GlossaryFuzzyCorrector.correct(text, sessionGlossary).correctedText
+            },
+            extractDanishEntities = { text ->
+                DanishEntityEngine.extractEntities(
+                    text,
+                    dkkToCnyRate = deps.preferences.current().dkkToCnyRate,
+                    includeCnyApprox = true
+                )
             }
+        )
+        val rem = runCatching {
+            deps.repository.countPendingAudioRanges(sid) +
+                deps.repository.listPendingUtterances(sid).size
+        }.getOrDefault(0)
+        if (!catchUpScheduler.isTokenDetached(token) &&
+            (activeSession?.id == sid || _uiState.value.sessionId == sid)
+        ) {
+            _uiState.update { it.copy(pendingCatchUpCount = rem) }
+        }
+        return if (summary.pausedForThermal) {
+            CatchUpRunOutcome.PAUSED_OR_DEFERRED
+        } else {
+            CatchUpRunOutcome.DONE
         }
     }
 
-    private fun buildPendingAudioCatchUpProcessor(): PendingAudioCatchUpProcessor {
+    private fun buildPendingAudioCatchUpProcessor(
+        token: Long,
+        targetSession: SessionEntity?
+    ): PendingAudioCatchUpProcessor {
         val store = object : PendingAudioCatchUpStore {
             override suspend fun getSession(sessionId: String): SessionEntity? =
                 deps.repository.getSession(sessionId)
@@ -3858,16 +4021,32 @@ class DailySessionCoordinator(
             override fun isMergeInProgress(sessionId: String): Boolean = deps.repository.isSessionMerging(sessionId)
             override fun hasVadDroppedFrames(sessionId: String): Boolean =
                 activeSession?.id == sessionId && vadDroppedSamples.get() > 0L
+            override fun isRingBufferCleanForRange(sessionId: String, startSample: Long, endSample: Long): Boolean =
+                activeSession?.id == sessionId &&
+                    vadLossGaps.none { SampleSpanOps.overlaps(it.startSample, it.endSample, startSample, endSample) }
             override fun readExactRingBuffer(startSample: Long, endSample: Long): FloatArray? =
                 archiveRingBuffer.readExactRangeByAbsoluteSamples(startSample, endSample)
             override suspend fun getSession(sessionId: String): SessionEntity? =
                 deps.repository.getSession(sessionId)
             override suspend fun listAudioSegments(sessionId: String): List<AudioSegmentEntity> =
                 deps.repository.listAudioSegments(sessionId)
-            override suspend fun listRecordedLossGaps(sessionId: String): List<SampleSpan> =
-                deps.repository.listAllPendingAudioRanges(sessionId)
+            override suspend fun listRecordedLossGaps(sessionId: String): List<SampleSpan> {
+                val dbGaps = deps.repository.listAllPendingAudioRanges(sessionId)
                     .filter { RecordingSegmentAuditor.isLossGapReason(it.reason) }
                     .map { SampleSpan(it.startSample, it.endSample, it.reason) }
+                return if (activeSession?.id == sessionId) {
+                    val liveAborts = segmentedRecorder?.getAbortedSegments().orEmpty().map {
+                        SampleSpan(
+                            it.startSample,
+                            it.attemptedEndSample.coerceAtLeast(it.startSample + 1L),
+                            PendingAudioReasons.SEGMENT_ABORT
+                        )
+                    }
+                    dbGaps + encodeLossGaps.toList() + liveAborts
+                } else {
+                    dbGaps
+                }
+            }
             override fun fileExists(path: String): Boolean = File(path).let { it.exists() && it.length() > 0L }
             override fun decodeSampleWindow(path: String, startSample: Long, endSample: Long) =
                 WavAudioLoader.decodeFileSampleWindowTo16kMono(File(path), startSample, endSample)
@@ -3880,24 +4059,56 @@ class DailySessionCoordinator(
                 return asrReady.get() && _uiState.value.activeAsrKind == asrKind
             }
             override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
-                val res = decodeWithActiveAsr(asrKind, sourceLang, samples, deps.preferences.current().asrThreads)
-                return PendingDecodeOutput(text = res.text, confidence = res.estimatedConfidence)
+                catchUpScheduler.setActiveNativeEngine(token, asrKind, usingMt = false)
+                try {
+                    val res = decodeWithActiveAsr(asrKind, sourceLang, samples, deps.preferences.current().asrThreads)
+                    return PendingDecodeOutput(text = res.text, confidence = res.estimatedConfidence)
+                } finally {
+                    catchUpScheduler.setActiveNativeEngine(token, null, usingMt = false)
+                }
             }
+            override suspend fun containsSpeech(samples: FloatArray): Boolean? {
+                if (activeSession != null) return null
+                return vadMutex.withLock {
+                    if (activeSession != null) return@withLock null
+                    try {
+                        deps.vadEngine.detectSegments(appContext.assets, samples, 16_000).segments.isNotEmpty()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+            }
+        }
+        val sessionMtGlossary = if (targetSession != null && activeSession?.id != targetSession.id) {
+            parseGlossarySnapshotForCatchUp(targetSession.glossarySnapshotJson).mtPairs
+        } else {
+            activeMtGlossary
         }
         val translator = object : PendingTextTranslator {
             override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String? {
-                ensureMtEngineLoaded()
-                val g = if (targetLang == SpokenLanguage.ZH) activeMtGlossary else emptyList()
-                val res = deps.mtEngine.translate(
-                    sourceText = text,
-                    targetLang = targetLang.mtTargetName,
-                    sourceLang = sourceLang,
-                    glossary = g,
-                    usePrefixCache = true,
-                    maxTokens = 280,
-                    priorityHigh = false
-                )
-                return res.translatedText
+                catchUpScheduler.setActiveNativeEngine(token, null, usingMt = true)
+                try {
+                    val g = if (targetLang == SpokenLanguage.ZH) sessionMtGlossary else emptyList()
+                    ensureMtEngineLoaded(
+                        updateUiState = activeSession?.id == targetSession?.id && !catchUpScheduler.isTokenDetached(token),
+                        overrideTargetLang = targetLang,
+                        overrideMtGlossary = g
+                    )
+                    val res = deps.mtEngine.translate(
+                        sourceText = text,
+                        targetLang = targetLang.mtTargetName,
+                        sourceLang = sourceLang,
+                        glossary = g,
+                        usePrefixCache = true,
+                        maxTokens = 280,
+                        priorityHigh = false
+                    )
+                    return res.translatedText
+                } finally {
+                    catchUpScheduler.setActiveNativeEngine(token, null, usingMt = false)
+                }
             }
         }
         return PendingAudioCatchUpProcessor(store, loader, decoder, translator)

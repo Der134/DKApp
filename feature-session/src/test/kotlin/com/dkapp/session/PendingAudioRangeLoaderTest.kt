@@ -21,6 +21,8 @@ class PendingAudioRangeLoaderTest {
         var active: Boolean = false,
         var merging: Boolean = false,
         var vadDropped: Boolean = false,
+        var ringClean: Boolean = true,
+        var ringBufferFn: ((Long, Long) -> FloatArray?)? = null,
         var session: SessionEntity? = SessionEntity("s1", "DAILY", "MIC", "t", 1_000L, endedAt = 20_000L, durationMs = 10_000L, audioPath = "/main.m4a"),
         var segments: List<AudioSegmentEntity> = emptyList(),
         var lossGaps: List<SampleSpan> = emptyList(),
@@ -41,7 +43,9 @@ class PendingAudioRangeLoaderTest {
         override fun isSessionActive(sessionId: String): Boolean = active
         override fun isMergeInProgress(sessionId: String): Boolean = merging
         override fun hasVadDroppedFrames(sessionId: String): Boolean = vadDropped
-        override fun readExactRingBuffer(startSample: Long, endSample: Long): FloatArray? = null
+        override fun isRingBufferCleanForRange(sessionId: String, startSample: Long, endSample: Long): Boolean = ringClean && !vadDropped
+        override fun readExactRingBuffer(startSample: Long, endSample: Long): FloatArray? =
+            ringBufferFn?.invoke(startSample, endSample)
         override suspend fun getSession(sessionId: String): SessionEntity? = session
         override suspend fun listAudioSegments(sessionId: String): List<AudioSegmentEntity> = segments
         override suspend fun listRecordedLossGaps(sessionId: String): List<SampleSpan> = lossGaps
@@ -194,5 +198,116 @@ class PendingAudioRangeLoaderTest {
         )
         val res = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10))
         assertTrue(res is LoadedRangeAudio.RetryableError)
+    }
+
+    @Test
+    fun `subtracts known ENCODE_QUEUE_DROP loss gap even when main M4A and segments are full length`() = runBlocking {
+        // 1. 主 M4A 时长与采样点均完整（10s），但 4-6s 是已知编码丢帧填充静音
+        val mainPort = FakePort(
+            existingFiles = mutableSetOf("/main.m4a"),
+            lossGaps = listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)),
+            decodeFn = { _, s, e ->
+                val len = (e - s).toInt()
+                SlicedAudioWindow(FloatArray(len) { 0.4f }, len, s, e, isComplete = true, truncatedAtEof = false)
+            }
+        )
+        val mainRes = PendingAudioRangeLoader(mainPort).loadRangeAudio("s1", range(0, 10)) as LoadedRangeAudio.Partial
+        assertEquals(listOf(0L to 4 * 16_000L, 6 * 16_000L to 10 * 16_000L), mainRes.available.map { it.startSample to it.endSample })
+        assertEquals(listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)), mainRes.missing)
+
+        // 2. 分段同样完整（0-2,2-4,4-6,6-8,8-10），但 4-6s 为占位静音
+        val segPort = FakePort(
+            segments = listOf(seg(0, 0, 2), seg(1, 2, 4), seg(2, 4, 6), seg(3, 6, 8), seg(4, 8, 10)),
+            existingFiles = mutableSetOf("/seg_0.m4a", "/seg_1.m4a", "/seg_2.m4a", "/seg_3.m4a", "/seg_4.m4a"),
+            lossGaps = listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP))
+        )
+        val segRes = PendingAudioRangeLoader(segPort).loadRangeAudio("s1", range(0, 10)) as LoadedRangeAudio.Partial
+        assertEquals(listOf(0L to 4 * 16_000L, 6 * 16_000L to 10 * 16_000L), segRes.available.map { it.startSample to it.endSample })
+        assertEquals(listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)), segRes.missing)
+    }
+
+    @Test
+    fun `handles head middle tail placeholder silence, overlapping gaps, and cross-segment boundary gap`() = runBlocking {
+        // 首部、中间、尾部占位静音 + 重叠/相邻缺口去重
+        val port = FakePort(
+            segments = listOf(seg(0, 0, 2), seg(1, 2, 4), seg(2, 4, 6), seg(3, 6, 8), seg(4, 8, 10)),
+            existingFiles = mutableSetOf("/seg_0.m4a", "/seg_1.m4a", "/seg_2.m4a", "/seg_3.m4a", "/seg_4.m4a"),
+            lossGaps = listOf(
+                SampleSpan(0L, 1 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP),
+                SampleSpan(24_000L, 40_000L, PendingAudioReasons.ENCODE_QUEUE_DROP), // 跨 seg_0/seg_1 边界
+                SampleSpan(32_000L, 48_000L, PendingAudioReasons.ENCODE_QUEUE_DROP), // 重叠
+                SampleSpan(9 * 16_000L, 10 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)
+            )
+        )
+        val res = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10)) as LoadedRangeAudio.Partial
+        assertEquals(
+            listOf(16_000L to 24_000L, 48_000L to 144_000L),
+            res.available.map { it.startSample to it.endSample }
+        )
+        assertEquals(
+            listOf(
+                SampleSpan(0L, 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP),
+                SampleSpan(24_000L, 48_000L, PendingAudioReasons.ENCODE_QUEUE_DROP),
+                SampleSpan(144_000L, 160_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)
+            ),
+            res.missing
+        )
+    }
+
+    @Test
+    fun `ring buffer recovers raw audio when disk has loss gap but rejects dirty ring buffer`() = runBlocking {
+        val raw = FloatArray(10 * 16_000) { 0.33f }
+        val port = FakePort(
+            active = true,
+            ringClean = true,
+            ringBufferFn = { s, e -> raw.copyOfRange(s.toInt(), e.toInt()) },
+            segments = listOf(seg(0, 0, 10)),
+            existingFiles = mutableSetOf("/seg_0.m4a"),
+            lossGaps = listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP))
+        )
+        // 环缓可靠 -> 可用于补识别，同时不修改 lossGaps 记录
+        val ok = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10))
+        assertTrue(ok is LoadedRangeAudio.Ready)
+        assertEquals(1, port.lossGaps.size)
+
+        // 环缓被 VAD 丢帧污染 -> 必须跳过环缓并扣除磁盘缺口返回 Partial
+        port.ringClean = false
+        val part = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10)) as LoadedRangeAudio.Partial
+        assertEquals(1, part.missing.size)
+        assertEquals(4 * 16_000L, part.missing.single().startSample)
+    }
+
+    @Test
+    fun `normal ambient silence and PLAYBACK_MUTE_SILENCE are not treated as recording loss`() = runBlocking {
+        val port = FakePort(
+            existingFiles = mutableSetOf("/main.m4a"),
+            lossGaps = listOf(SampleSpan(2 * 16_000L, 5 * 16_000L, PendingAudioReasons.PLAYBACK_MUTE_SILENCE)),
+            decodeFn = { _, s, e ->
+                SlicedAudioWindow(FloatArray((e - s).toInt()) { 0f }, (e - s).toInt(), s, e, isComplete = true, truncatedAtEof = false)
+            }
+        )
+        val res = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10))
+        assertTrue(res is LoadedRangeAudio.Ready)
+    }
+
+    @Test
+    fun `cold start RECOVERED_PARTIAL with main M4A only subtracts persisted loss gap`() = runBlocking {
+        val port = FakePort(
+            session = SessionEntity(
+                "s1", "DAILY", "MIC", "t", 1_000L,
+                endedAt = 20_000L, durationMs = 10_000L, audioPath = "/main.m4a",
+                recoveryState = RecoveryStates.RECOVERED_PARTIAL
+            ),
+            segments = emptyList(),
+            existingFiles = mutableSetOf("/main.m4a"),
+            lossGaps = listOf(SampleSpan(4 * 16_000L, 6 * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)),
+            decodeFn = { _, s, e ->
+                val len = (e - s).toInt()
+                SlicedAudioWindow(FloatArray(len) { 0.5f }, len, s, e, isComplete = true, truncatedAtEof = false)
+            }
+        )
+        val res = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 10)) as LoadedRangeAudio.Partial
+        assertEquals(listOf(0L to 4 * 16_000L, 6 * 16_000L to 10 * 16_000L), res.available.map { it.startSample to it.endSample })
+        assertEquals(1, res.missing.size)
     }
 }
