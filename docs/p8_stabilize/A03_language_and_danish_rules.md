@@ -102,4 +102,8 @@
   - 冷启动恢复按集合差生成的中间未对账区间（`RECOVERY_UNVERIFIED`）绝不跨已确认语向或语言边界合并，且 `sourceLang` / `targetLang` / `asrEngine` 一律保持 `null`；空闲 VAD 筛查判定纯静音时直接标 `SILENCE_NO_SPEECH`，有语音仍保留待人工指定语向。
 - **第四轮补修联动（T01/T03，`c5a387a`）**：
   - 有界 15 s 窗口补识别保持每窗独立 `[winStart, winEnd)` 左闭右开语义与原区间语言归属（不跨区间拼接或篡改已确认语向）；未知语向长区间 VAD 筛查命中首段语音即短路，仍保持 `sourceLang = null` / `UNKNOWN_SOURCE_LANG_REQUIRES_USER`。
-  - 短未对账区间（`RECOVERY_SHORT_UNVERIFIED`，`< 200 ms` 历史工程参考分界）在冷启动恢复中一律保留 `sourceLang = null`；经人工指定语向后，`ShortIntervalContextPlanner` 仅在同语种、非丢失缺口、非未知语向边界内最多扩窗 `250 ms`（工程实现参数），严禁跨越 `DA`/`EN`/`ZH` 已确认边界或未知语向区间，并在命中相邻已提交语句同文时去重（`SHORT_DUPLICATE_ADJACENT_UTTERANCE`）。
+  - 短未对账区间（`RECOVERY_SHORT_UNVERIFIED`，`< 200 ms` 历史工程参考分界）在冷启动恢复中一律保留 `sourceLang = null`（第四轮曾尝试用 `ShortIntervalContextPlanner` 扩窗与相邻同文去重，已于第五轮修正收敛，详见下文）。
+- **第五轮限定补修联动（U01/U02，`07d5742`）**：
+  - `ShortIntervalContextPlanner.computeSafeWindow` 改为严格正白名单：仅向直接邻接且连续的可靠已提交（`COMMITTED`）同语向记录计算参考上下文；覆盖全部处理态的未知语向、异语向、真实丢音缺口及部分重叠边界；人工为短区间指定语言绝不推断相邻无归属区间语向。
+  - 因 `PendingDecodeOutput` 不含词级对齐时间戳，`ShortContextWindow` 在 `expanded == true` 时强制 `autoCommitAllowed = false`（`NO_WORD_ALIGNMENT_IN_DECODE_OUTPUT`）；`PendingAudioCatchUpProcessor` 禁用扩窗识别结果自动提交，仅解码精确原始目标区间 `[winStart, winEnd)` 并移除原相邻同文去重与 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 常量，防止邻句部分/混合文本泄漏，同时保留真实重复发言与用户人工修订。
+  - 短未对账区间在未知语向且 VAD 检测条件不足时停泊于 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:*`（`sourceLang` 保持 `null`），不误标 `SILENCE_NO_SPEECH` 亦不猜测语向；检测异常（`VAD_ERROR:*`）与不可用（`VAD_UNAVAILABLE:*`）独立留痕并可重试。
