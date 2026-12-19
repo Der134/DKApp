@@ -136,6 +136,46 @@ class AudioWindowSlicerTest {
         assertTrue(w2.samples.drop(100).all { it < -0.4f })
     }
 
+    @Test
+    fun `decodes exact bounded WAV windows via RandomAccessFile and guards Long overflow`() {
+        val wavFile = File(tempFolder.newFolder("wav_bounded"), "mono_16k_4s.wav")
+        val sampleRate = 16_000
+        val totalFrames = sampleRate * 4
+        val pcmBytes = ByteArray(totalFrames * 2)
+        val bb = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalFrames) {
+            val sec = i / sampleRate
+            val v: Short = ((sec + 1) * 4_000).toShort()
+            bb.putShort(v)
+        }
+        wavFile.writeBytes(buildWavHeader(pcmBytes.size, sampleRate, 1, 16) + pcmBytes)
+
+        // 读取中间跨秒边界窗口 [1.5s, 2.5s)
+        val mid = WavAudioLoader.decodeFileSampleWindowTo16kMono(wavFile, 24_000L, 40_000L)
+        assertTrue(mid.isComplete)
+        assertFalse(mid.truncatedAtEof)
+        assertEquals(16_000, mid.samples.size)
+        assertEquals(8_000f / 32_768f, mid.samples.first(), 1e-4f)
+        assertEquals(12_000f / 32_768f, mid.samples.last(), 1e-4f)
+
+        // 越过文件尾：精确报告 EOF 截断
+        val tail = WavAudioLoader.decodeFileSampleWindowTo16kMono(wavFile, 60_000L, 70_000L)
+        assertFalse(tail.isComplete)
+        assertTrue(tail.truncatedAtEof)
+        assertEquals(4_000, tail.samples.size)
+
+        // Long 超过 Int.MAX_VALUE：安全返回空不完整窗口，不发生溢出或 OOM
+        val overflow = WavAudioLoader.decodeFileSampleWindowTo16kMono(wavFile, 0L, Int.MAX_VALUE.toLong() + 1_000L)
+        assertFalse(overflow.isComplete)
+        assertTrue(overflow.truncatedAtEof)
+        assertEquals(0, overflow.samples.size)
+
+        val slicerOverflow = AudioWindowSlicer.sliceHalfOpen(emptyList(), 0L, Int.MAX_VALUE.toLong() + 1_000L)
+        assertFalse(slicerOverflow.isComplete)
+        assertTrue(slicerOverflow.truncatedAtEof)
+        assertEquals(0, slicerOverflow.samples.size)
+    }
+
     private fun buildWavHeader(dataSize: Int, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
         val out = ByteArrayOutputStream(44)
         val bb = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)

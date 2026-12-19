@@ -310,4 +310,60 @@ class PendingAudioRangeLoaderTest {
         assertEquals(listOf(0L to 4 * 16_000L, 6 * 16_000L to 10 * 16_000L), res.available.map { it.startSample to it.endSample })
         assertEquals(1, res.missing.size)
     }
+
+    @Test
+    fun `rejects oversized single-window load requests without decoding and bounds 120m logical scan`() = runBlocking {
+        var decodeCalls = 0
+        var maxDecodeSamples = 0L
+        val port = FakePort(
+            existingFiles = mutableSetOf("/main.m4a"),
+            decodeFn = { _, s, e ->
+                decodeCalls++
+                maxDecodeSamples = maxOf(maxDecodeSamples, e - s)
+                val len = (e - s).toInt()
+                SlicedAudioWindow(FloatArray(len) { 0.1f }, len, s, e, isComplete = true, truncatedAtEof = false)
+            }
+        )
+        val loader = PendingAudioRangeLoader(port, maxWindowSamples = 16_000 * 30)
+
+        // 120 分钟整段直调必须被拒绝，且不得触发任何解码
+        val tooBig = loader.loadRangeAudio("s1", range(0, 7_200))
+        assertTrue(tooBig is LoadedRangeAudio.Unavailable)
+        assertTrue((tooBig as LoadedRangeAudio.Unavailable).reason.startsWith("WINDOW_EXCEEDS_MAX_BOUND:"))
+        assertEquals(0, decodeCalls)
+
+        // 超过 Int.MAX_VALUE 同样安全拒绝
+        val extreme = range(0, 1).copy(startSample = 0L, endSample = Int.MAX_VALUE.toLong() + 10_000L)
+        val extRes = loader.loadRangeAudio("s1", extreme)
+        assertTrue(extRes is LoadedRangeAudio.Unavailable)
+        assertEquals(0, decodeCalls)
+
+        // 120 分钟按 15 s 有界窗口顺序扫描（逻辑段表，不分配 460 MB PCM），仅第 60 分钟存在已知丢音
+        val segList = (0 until 3_600).map { i -> seg(i, i * 2, (i + 1) * 2) }
+        val segPort = FakePort(
+            segments = segList,
+            existingFiles = segList.map { it.filePath }.toMutableSet(),
+            lossGaps = listOf(SampleSpan(3_600L * 16_000L, 3_602L * 16_000L, PendingAudioReasons.ENCODE_QUEUE_DROP)),
+            decodeFn = { _, s, e ->
+                decodeCalls++
+                maxDecodeSamples = maxOf(maxDecodeSamples, e - s)
+                val len = (e - s).toInt()
+                SlicedAudioWindow(FloatArray(len) { 0.2f }, len, s, e, isComplete = true, truncatedAtEof = false)
+            }
+        )
+        val boundedLoader = PendingAudioRangeLoader(segPort, maxWindowSamples = 16_000 * 15)
+        var readyCount = 0
+        var partialCount = 0
+        for (sec in 0 until 7_200 step 15) {
+            val res = boundedLoader.loadRangeAudio("s1", range(sec, sec + 15))
+            when (res) {
+                is LoadedRangeAudio.Ready -> readyCount++
+                is LoadedRangeAudio.Partial -> partialCount++
+                else -> error("unexpected load result at sec=$sec: $res")
+            }
+        }
+        assertEquals(479, readyCount)
+        assertEquals(1, partialCount)
+        assertTrue("单次分段解码上限应 <= 2s，实际=$maxDecodeSamples", maxDecodeSamples <= 32_000L)
+    }
 }

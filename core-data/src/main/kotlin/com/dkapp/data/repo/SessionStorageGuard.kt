@@ -235,15 +235,35 @@ object RecordingSegmentAuditor {
     fun isIntentionalSilenceReason(reason: String): Boolean =
         reason.substringBefore(':') == PendingAudioReasons.PLAYBACK_MUTE_SILENCE
 
+    /** 历史沿用自 31d7757 (`finalDurationMs > coveredEndMs + 200L`) 的短区间工程参考分界，非产品验收阈值，不再用于静默丢弃。 */
+    const val LEGACY_SHORT_SPAN_REF_MS = 200L
+
+    enum class UnreconciledSpanKind {
+        SUB_MS_ROUNDING,       // < 1 ms（小于 utterances 整数毫秒时间戳分辨率）
+        SHORT_NEEDS_SCREEN,    // [1 ms, 200 ms) 短区间，留痕并待空闲 VAD 筛查
+        STANDARD_NEEDS_SCREEN  // >= 200 ms 标准未对账区间，待空闲 VAD 筛查
+    }
+
+    fun classifyUnreconciledSpan(span: SampleSpan, sampleRate: Int = 16_000): UnreconciledSpanKind {
+        val len = (span.endSample - span.startSample).coerceAtLeast(0L)
+        val oneMsSamples = (sampleRate.toLong() / 1_000L).coerceAtLeast(1L)
+        val shortRefSamples = (sampleRate.toLong() * LEGACY_SHORT_SPAN_REF_MS) / 1_000L
+        return when {
+            len < oneMsSamples -> UnreconciledSpanKind.SUB_MS_ROUNDING
+            len < shortRefSamples -> UnreconciledSpanKind.SHORT_NEEDS_SCREEN
+            else -> UnreconciledSpanKind.STANDARD_NEEDS_SCREEN
+        }
+    }
+
     /**
-     * 基于集合差计算冷启动恢复中尚未对账的可恢复采样区间（S04）：
-     * 严禁仅用 max(endMs) 推断中间全部已完成。
+     * 基于集合差计算冷启动恢复中尚未对账的可恢复采样区间（S04 / T03）：
+     * 严禁仅用 max(endMs) 推断中间全部已完成，也不再静默过滤 `< 200 ms` 未对账短区间。
      */
     fun computeUnreconciledSpans(
         recoverableSpans: List<SampleSpan>,
         lossGaps: List<SampleSpan>,
         accountedSpans: List<SampleSpan>,
-        minSpanSamples: Long = 3_200L
+        minSpanSamples: Long = 1L
     ): List<SampleSpan> {
         val validRecoverable = SampleSpanOps.normalize(recoverableSpans, mergeAdjacent = true)
         val cleanRecoverable = SampleSpanOps.subtract(validRecoverable, lossGaps)
@@ -1099,12 +1119,12 @@ class SessionStorageCoordinator(
         val rangeSpans = existingAllRanges
             .filter { it.endSample > it.startSample && it.failureReason != "SPLIT_PARTIAL_COVERAGE" }
             .map { SampleSpan(it.startSample, it.endSample) }
-        val minUnreconciledSamples = (sampleRate.toLong() * 200L) / 1000L
+        // T03：保留全部未对账区间（含 < 200 ms 短区间与 < 1 ms 毫秒取整残差），不再静默过滤
         val unreconciledSpans = RecordingSegmentAuditor.computeUnreconciledSpans(
             recoverableSpans = recoverableSpans,
             lossGaps = effectiveGaps + existingLossGaps,
             accountedSpans = uttSpans + rangeSpans,
-            minSpanSamples = minUnreconciledSamples
+            minSpanSamples = 1L
         )
         var addedPending = 0
         val endedAt = session.endedAt ?: maxOf(session.createdAt + finalDurationMs, nowMs())
@@ -1141,6 +1161,24 @@ class SessionStorageCoordinator(
                     // 依时间顺序锚定 seqIndex，使 (seqIndex, startMs, id) 自然将中间未对账区间排在相邻语句之间
                     val seqIdx = utts.filter { it.endMs <= spStartMs }.maxOfOrNull { it.seqIndex } ?: 0
                     val deterministicId = "rec_${sid}_${spStart}_${spEnd}"
+                    val spanKind = RecordingSegmentAuditor.classifyUnreconciledSpan(span, sampleRate)
+                    val (rowReason, rowState, rowFailureReason) = when (spanKind) {
+                        RecordingSegmentAuditor.UnreconciledSpanKind.SUB_MS_ROUNDING -> Triple(
+                            PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED,
+                            ProcessingStates.BLANK_OR_FAILED,
+                            "SUB_MS_TIMESTAMP_ROUNDING"
+                        )
+                        RecordingSegmentAuditor.UnreconciledSpanKind.SHORT_NEEDS_SCREEN -> Triple(
+                            PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED,
+                            ProcessingStates.PENDING_AUDIO,
+                            "RECOVERY_SHORT_NEEDS_VAD_SCREEN"
+                        )
+                        RecordingSegmentAuditor.UnreconciledSpanKind.STANDARD_NEEDS_SCREEN -> Triple(
+                            PendingAudioReasons.RECOVERY_UNVERIFIED,
+                            ProcessingStates.PENDING_AUDIO,
+                            "RECOVERY_NEEDS_VAD_SCREEN"
+                        )
+                    }
                     val inserted = store.insertPendingAudioRangeIgnore(
                         PendingAudioRangeEntity(
                             id = deterministicId,
@@ -1153,14 +1191,14 @@ class SessionStorageCoordinator(
                             sourceLang = null, // 未知历史分段语向保持 NULL，不猜测、不跨语合并
                             targetLang = null,
                             asrEngine = null,
-                            reason = PendingAudioReasons.RECOVERY_UNVERIFIED,
-                            processingState = ProcessingStates.PENDING_AUDIO,
-                            failureReason = "RECOVERY_NEEDS_VAD_SCREEN",
+                            reason = rowReason,
+                            processingState = rowState,
+                            failureReason = rowFailureReason,
                             createdAt = nowMs(),
                             updatedAt = nowMs()
                         )
                     )
-                    if (inserted) addedPending++
+                    if (inserted && rowState == ProcessingStates.PENDING_AUDIO) addedPending++
                 }
                 if (targetStatus == RecoveryStatus.COMPLETE) {
                     for (seg in audit.validSegments) {

@@ -801,4 +801,103 @@ class SessionStorageAndRecoveryTest {
         assertEquals(0, coord.recoverSession(sidUnk)!!.pendingRangeCount)
         assertEquals(1, store.pendingRanges.values.count { it.sessionId == sidUnk })
     }
+
+    @Test
+    fun `T03 short unreconciled spans below 200ms are classified, preserved, and idempotent across cold-start recovery`() = runBlocking {
+        val root = tempFolder.newFolder("files_t03_short")
+        val muxer = FakeMuxer()
+        val store = InMemoryStore(root)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 70_000L })
+
+        // 覆盖: <1ms(0.5ms=8样本)、head [0,120ms)、中间 [2000,2150ms) 位于 DA/EN 切换之间、
+        // 恰好 200ms [4000,4200ms)、大于 200ms [6000,6250ms)、紧邻 ENCODE_QUEUE_DROP、tail [9880,10000ms)
+        val sid = "t03_spans"
+        val f = File(root, "recordings/t03_10s.m4a").apply { parentFile?.mkdirs(); writeText("ok10") }
+        muxer.validFiles += f.name
+        muxer.durationsMs[f.name] = 10_000L
+        store.sessions[sid] = SessionEntity(sid, "DAILY", "MIC", "t03", 1_000L, endedAt = null, durationMs = 10_000L, audioPath = f.absolutePath)
+        store.utterances += listOf(
+            UtteranceEntity("u1", sid, 1, 120L, 2_000L, "A", "a", "a", "a", TranslationStates.DONE, 0.9f, false, false, null, "da", processingState = ProcessingStates.COMMITTED),
+            UtteranceEntity("u2", sid, 2, 2_150L, 4_000L, "A", "b", "b", "b", TranslationStates.DONE, 0.9f, false, false, null, "en", processingState = ProcessingStates.COMMITTED),
+            UtteranceEntity("u3", sid, 3, 4_200L, 6_000L, "A", "c", "c", "c", TranslationStates.DONE, 0.9f, false, false, null, "da", processingState = ProcessingStates.COMMITTED),
+            UtteranceEntity("u4", sid, 4, 6_250L, 9_500L, "A", "d", "d", "d", TranslationStates.DONE, 0.9f, false, false, null, "da", processingState = ProcessingStates.COMMITTED)
+        )
+        // 真实丢失区间 [9500, 9880ms) 与尾部 120ms [9880, 10000ms) 相邻，另有 0.5ms 残差测试
+        store.pendingRanges["gap_9500_9880"] = PendingAudioRangeEntity(
+            "gap_9500_9880", sid, 9, 9_500L * 16L, 9_880L * 16L, 9_500L, 9_880L,
+            null, null, null, PendingAudioReasons.ENCODE_QUEUE_DROP,
+            ProcessingStates.BLANK_OR_FAILED, "RECORDING_GAP_DETECTED", 1_000L, 1_000L
+        )
+
+        val out1 = coord.recoverSession(sid)!!
+        assertEquals(RecoveryStatus.PARTIAL, out1.status)
+        val rows = store.pendingRanges.values
+            .filter { it.sessionId == sid && !RecordingSegmentAuditor.isLossGapReason(it.reason) }
+            .sortedBy { it.startSample }
+        assertEquals(5, rows.size)
+        assertTrue(store.pendingRanges.values.any { it.sessionId == sid && RecordingSegmentAuditor.isLossGapReason(it.reason) && it.startSample == 9_500L * 16L && it.endSample == 9_880L * 16L })
+
+        // head [0, 120ms) -> SHORT
+        assertEquals(0L, rows[0].startSample)
+        assertEquals(120L * 16L, rows[0].endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, rows[0].reason)
+        assertEquals(ProcessingStates.PENDING_AUDIO, rows[0].processingState)
+        assertEquals("RECOVERY_SHORT_NEEDS_VAD_SCREEN", rows[0].failureReason)
+        assertTrue(!RecordingSegmentAuditor.isLossGapReason(rows[0].reason))
+        assertNull(rows[0].sourceLang)
+
+        // mid [2000, 2150ms) between DA & EN -> SHORT, sourceLang = null
+        assertEquals(2_000L * 16L, rows[1].startSample)
+        assertEquals(2_150L * 16L, rows[1].endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, rows[1].reason)
+        assertNull(rows[1].sourceLang)
+
+        // exact 200ms [4000, 4200ms) -> STANDARD RECOVERY_UNVERIFIED
+        assertEquals(4_000L * 16L, rows[2].startSample)
+        assertEquals(4_200L * 16L, rows[2].endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_UNVERIFIED, rows[2].reason)
+        assertEquals("RECOVERY_NEEDS_VAD_SCREEN", rows[2].failureReason)
+
+        // > 200ms [6000, 6250ms) -> STANDARD RECOVERY_UNVERIFIED
+        assertEquals(6_000L * 16L, rows[3].startSample)
+        assertEquals(6_250L * 16L, rows[3].endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_UNVERIFIED, rows[3].reason)
+
+        // tail [9880, 10000ms) adjacent to loss gap -> SHORT, kept separate from gap
+        assertEquals(9_880L * 16L, rows[4].startSample)
+        assertEquals(10_000L * 16L, rows[4].endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, rows[4].reason)
+
+        // 模拟短区间被筛查为纯静音后重复冷启动恢复 -> 幂等，不重复生成行
+        store.pendingRanges[rows[0].id] = rows[0].copy(
+            processingState = ProcessingStates.BLANK_OR_FAILED,
+            failureReason = "SILENCE_NO_SPEECH"
+        )
+        val out2 = coord.recoverSession(sid)!!
+        assertEquals(0, out2.pendingRangeCount)
+        assertEquals(
+            5,
+            store.pendingRanges.values.count { it.sessionId == sid && !RecordingSegmentAuditor.isLossGapReason(it.reason) }
+        )
+
+        // 验证 < 1 ms (8 样本 = 0.5 ms) 残差同样留痕且不虚增 PENDING_AUDIO 计数
+        val sidSub = "t03_sub_ms"
+        val fSub = File(root, "recordings/t03_sub.m4a").apply { writeText("oksub") }
+        muxer.validFiles += fSub.name
+        muxer.durationsMs[fSub.name] = 1_000L
+        store.sessions[sidSub] = SessionEntity(sidSub, "DAILY", "MIC", "sub", 1_000L, endedAt = null, durationMs = 1_000L, audioPath = fSub.absolutePath)
+        store.pendingRanges["r_cov_0_15992"] = PendingAudioRangeEntity(
+            "r_cov_0_15992", sidSub, 0, 0L, 15_992L, 0L, 999L,
+            "da", "zh", "PIANISSIMO_DA", PendingAudioReasons.THERMAL_L3,
+            ProcessingStates.COMMITTED, null, 1_000L, 1_000L
+        )
+        val outSub = coord.recoverSession(sidSub)!!
+        assertEquals(0, outSub.pendingRangeCount)
+        val subRow = store.pendingRanges.values.single { it.sessionId == sidSub && it.id != "r_cov_0_15992" }
+        assertEquals(15_992L, subRow.startSample)
+        assertEquals(16_000L, subRow.endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, subRow.reason)
+        assertEquals(ProcessingStates.BLANK_OR_FAILED, subRow.processingState)
+        assertEquals("SUB_MS_TIMESTAMP_ROUNDING", subRow.failureReason)
+    }
 }

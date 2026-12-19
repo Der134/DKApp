@@ -4012,6 +4012,12 @@ class DailySessionCoordinator(
                 deps.repository.getSession(sessionId)
             override suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
                 deps.repository.listPendingAudioRanges(sessionId)
+            override suspend fun getPendingAudioRangeById(id: String): PendingAudioRangeEntity? =
+                deps.repository.getPendingAudioRangeById(id)
+            override suspend fun listAllPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
+                deps.repository.listAllPendingAudioRanges(sessionId)
+            override suspend fun listUtterances(sessionId: String): List<UtteranceEntity> =
+                deps.repository.listUtterances(sessionId)
             override suspend fun updatePendingAudioRangeState(id: String, state: String, failureReason: String?) =
                 deps.repository.updatePendingAudioRangeState(id, state, failureReason)
             override suspend fun countPendingAudioRanges(sessionId: String): Int =
@@ -4081,9 +4087,10 @@ class DailySessionCoordinator(
                 }
             }
             override suspend fun containsSpeech(samples: FloatArray): Boolean? {
-                if (activeSession != null) return null
+                if (activeSession != null || catchUpScheduler.isTokenDetached(token)) return null
+                if (samples.size < PendingAudioCatchUpProcessor.MIN_VAD_FRAME_SAMPLES) return null
                 return vadMutex.withLock {
-                    if (activeSession != null) return@withLock null
+                    if (activeSession != null || catchUpScheduler.isTokenDetached(token)) return@withLock null
                     try {
                         deps.vadEngine.detectSegments(appContext.assets, samples, 16_000).segments.isNotEmpty()
                     } catch (ce: CancellationException) {

@@ -8,9 +8,12 @@ import android.net.Uri
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToLong
 
 data class DecodedAudio(
     val samples: FloatArray,
@@ -241,25 +244,20 @@ object WavAudioLoader {
     fun decodeFileSampleWindowTo16kMono(file: File, startSample: Long, endSample: Long): SlicedAudioWindow {
         val safeStart = startSample.coerceAtLeast(0L)
         val safeEnd = endSample.coerceAtLeast(safeStart)
-        val expected = (safeEnd - safeStart).toInt()
-        if (!file.exists() || file.length() <= 0L || expected <= 0) {
+        val expectedLong = safeEnd - safeStart
+        if (!file.exists() || file.length() <= 0L || expectedLong <= 0L || expectedLong > Int.MAX_VALUE) {
             return SlicedAudioWindow(
                 samples = FloatArray(0),
-                expectedSamples = expected.coerceAtLeast(0),
+                expectedSamples = expectedLong.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
                 coveredStartSample = safeStart,
                 coveredEndSample = safeStart,
                 isComplete = false,
-                truncatedAtEof = expected > 0
+                truncatedAtEof = expectedLong > 0L
             )
         }
+        val expected = expectedLong.toInt()
         if (file.name.endsWith(".wav", ignoreCase = true)) {
-            val wav = file.inputStream().use { decodeWavStream(it) }
-            return AudioWindowSlicer.sliceHalfOpen(
-                chunks = listOf(PcmFrameChunk(ptsUs = 0L, monoSamples = wav.samples, sampleRate = wav.sampleRate)),
-                targetStartSample = safeStart,
-                targetEndSample = safeEnd,
-                targetSampleRate = TARGET_SAMPLE_RATE
-            )
+            return decodeWavFileSampleWindow(file, safeStart, safeEnd)
         }
 
         val extractor = MediaExtractor()
@@ -349,16 +347,23 @@ object WavAudioLoader {
                         madeProgress = true
                         val outBuf = mc.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val chunkBytes = ByteArray(info.size)
-                            outBuf.get(chunkBytes)
-                            val monoChunk = pcm16BytesToMonoFloat(chunkBytes, srcChannels)
-                            chunks += PcmFrameChunk(
-                                ptsUs = info.presentationTimeUs.coerceAtLeast(0L),
-                                monoSamples = monoChunk,
-                                sampleRate = srcSampleRate
-                            )
+                            val chunkPtsUs = info.presentationTimeUs.coerceAtLeast(0L)
+                            val frameBytes = srcChannels.coerceAtLeast(1) * 2
+                            val chunkFrames = info.size / frameBytes
+                            val chunkDurUs = (chunkFrames.toLong() * 1_000_000L) / srcSampleRate.coerceAtLeast(1)
+                            val keepFromUs = (startUs - 100_000L).coerceAtLeast(0L)
+                            if (chunkPtsUs + chunkDurUs >= keepFromUs) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                val chunkBytes = ByteArray(info.size)
+                                outBuf.get(chunkBytes)
+                                val monoChunk = pcm16BytesToMonoFloat(chunkBytes, srcChannels)
+                                chunks += PcmFrameChunk(
+                                    ptsUs = chunkPtsUs,
+                                    monoSamples = monoChunk,
+                                    sampleRate = srcSampleRate
+                                )
+                            }
                         }
                         mc.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 ||
@@ -389,6 +394,100 @@ object WavAudioLoader {
             encoderDelaySamples = encoderDelay,
             encoderPaddingSamples = encoderPadding
         )
+    }
+
+    private fun decodeWavFileSampleWindow(file: File, safeStart: Long, safeEnd: Long): SlicedAudioWindow {
+        val expected = (safeEnd - safeStart).toInt()
+        fun emptyIncomplete() = SlicedAudioWindow(
+            samples = FloatArray(0),
+            expectedSamples = expected,
+            coveredStartSample = safeStart,
+            coveredEndSample = safeStart,
+            isComplete = false,
+            truncatedAtEof = true
+        )
+        RandomAccessFile(file, "r").use { raf ->
+            val fileLen = raf.length()
+            if (fileLen < 44L) return emptyIncomplete()
+            val header = ByteArray(12)
+            raf.readFully(header)
+            val riff = header.copyOfRange(0, 4).decodeToString()
+            val wave = header.copyOfRange(8, 12).decodeToString()
+            if (riff != "RIFF" || wave != "WAVE") {
+                throw IllegalArgumentException("非法的 WAV 头: $riff/$wave")
+            }
+
+            var channels = 1
+            var sampleRate = TARGET_SAMPLE_RATE
+            var bitsPerSample = 16
+            var audioFormat = 1
+            var foundFmt = false
+            var dataOffset = -1L
+            var dataSize = 0L
+
+            val chunkHdr = ByteArray(8)
+            val bbHdr = ByteBuffer.wrap(chunkHdr).order(ByteOrder.LITTLE_ENDIAN)
+            while (raf.filePointer + 8L <= fileLen) {
+                raf.readFully(chunkHdr)
+                val chunkId = chunkHdr.copyOfRange(0, 4).decodeToString()
+                val rawChunkSize = bbHdr.getInt(4).toLong() and 0xFFFF_FFFFL
+                val payloadPos = raf.filePointer
+                if (payloadPos + rawChunkSize > fileLen && chunkId != "data") break
+                when (chunkId) {
+                    "fmt " -> {
+                        if (rawChunkSize < 16L) break
+                        val fmtBytes = ByteArray(16)
+                        raf.readFully(fmtBytes)
+                        val fmtBb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
+                        audioFormat = fmtBb.short.toInt() and 0xFFFF
+                        channels = fmtBb.short.toInt() and 0xFFFF
+                        sampleRate = fmtBb.int
+                        fmtBb.int // byteRate
+                        fmtBb.short // blockAlign
+                        bitsPerSample = fmtBb.short.toInt() and 0xFFFF
+                        foundFmt = true
+                    }
+                    "data" -> {
+                        dataOffset = payloadPos
+                        dataSize = minOf(rawChunkSize, (fileLen - payloadPos).coerceAtLeast(0L))
+                        break
+                    }
+                }
+                val pad = if (rawChunkSize % 2L == 1L) 1L else 0L
+                val nextPos = payloadPos + rawChunkSize + pad
+                if (nextPos <= payloadPos || nextPos > fileLen) break
+                raf.seek(nextPos)
+            }
+
+            if (!foundFmt || dataOffset < 0L) return emptyIncomplete()
+            require(audioFormat == 1 && bitsPerSample == 16 && channels >= 1 && sampleRate > 0) {
+                "仅支持 PCM 16-bit WAV (format=$audioFormat, bits=$bitsPerSample, ch=$channels, sr=$sampleRate)"
+            }
+
+            val blockAlign = channels.toLong() * 2L
+            val totalSrcFrames = dataSize / blockAlign
+            val ratio = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+            val marginSrc = if (sampleRate == TARGET_SAMPLE_RATE) 0L else maxOf(16L, (sampleRate * 0.05).roundToLong())
+            val reqSrcStart = (safeStart * ratio).toLong().coerceAtLeast(0L)
+            val reqSrcEnd = ceil(safeEnd * ratio).toLong().coerceAtLeast(reqSrcStart)
+            val readSrcStart = (reqSrcStart - marginSrc).coerceIn(0L, totalSrcFrames)
+            val readSrcEnd = (reqSrcEnd + marginSrc).coerceIn(readSrcStart, totalSrcFrames)
+            if (readSrcEnd <= readSrcStart) return emptyIncomplete()
+            val bytesToReadLong = (readSrcEnd - readSrcStart) * blockAlign
+            if (bytesToReadLong <= 0L || bytesToReadLong > Int.MAX_VALUE) return emptyIncomplete()
+
+            val buf = ByteArray(bytesToReadLong.toInt())
+            raf.seek(dataOffset + readSrcStart * blockAlign)
+            raf.readFully(buf)
+            val mono = pcm16BytesToMonoFloat(buf, channels)
+            val ptsUs = ((readSrcStart * 1_000_000.0) / sampleRate.toDouble()).roundToLong()
+            return AudioWindowSlicer.sliceHalfOpen(
+                chunks = listOf(PcmFrameChunk(ptsUs = ptsUs, monoSamples = mono, sampleRate = sampleRate)),
+                targetStartSample = safeStart,
+                targetEndSample = safeEnd,
+                targetSampleRate = TARGET_SAMPLE_RATE
+            )
+        }
     }
 
     /**

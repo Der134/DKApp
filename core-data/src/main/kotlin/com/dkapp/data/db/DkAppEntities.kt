@@ -74,6 +74,8 @@ object PendingAudioReasons {
     const val PLAYBACK_MUTE_SILENCE = "PLAYBACK_MUTE_SILENCE"
     /** 冷启动恢复发现的未对账区间，尚无语音活动证据，待空闲 VAD 筛查 */
     const val RECOVERY_UNVERIFIED = "RECOVERY_UNVERIFIED"
+    /** 冷启动恢复发现的短未对账区间（< 200 ms 历史工程参考分界，含 < 1 ms 毫秒取整残差）；非录音丢失，必须留痕与筛查 */
+    const val RECOVERY_SHORT_UNVERIFIED = "RECOVERY_SHORT_UNVERIFIED"
 }
 
 object PendingDeletionKinds {

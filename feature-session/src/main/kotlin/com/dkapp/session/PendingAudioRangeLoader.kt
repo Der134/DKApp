@@ -36,17 +36,28 @@ internal interface AudioRangeSourcePort {
  * - 合并进行中返回 `PendingFinalization`，可恢复 I/O 异常返回 `RetryableError`。
  */
 internal class PendingAudioRangeLoader(
-    private val port: AudioRangeSourcePort
+    private val port: AudioRangeSourcePort,
+    private val maxWindowSamples: Int = DEFAULT_MAX_WINDOW_SAMPLES
 ) : PendingAudioLoader {
+
+    companion object {
+        /** 单次加载窗上限（工程实现参数，30 s @ 16 kHz ≈ 1.92 MB），防止调用方误传入整段长录音触发大数组分配。 */
+        const val DEFAULT_MAX_WINDOW_SAMPLES = 16_000 * 30
+    }
 
     override suspend fun loadRangeAudio(
         sessionId: String,
         range: PendingAudioRangeEntity
     ): LoadedRangeAudio {
-        if (range.endSample <= range.startSample) {
+        val expectedSamplesLong = range.endSample - range.startSample
+        if (expectedSamplesLong <= 0L) {
             return LoadedRangeAudio.Unavailable("INVALID_SAMPLE_RANGE")
         }
-        val expectedSamples = (range.endSample - range.startSample).toInt()
+        val bound = maxWindowSamples.coerceAtLeast(1).toLong()
+        if (expectedSamplesLong > bound || expectedSamplesLong > Int.MAX_VALUE.toLong()) {
+            return LoadedRangeAudio.Unavailable("WINDOW_EXCEEDS_MAX_BOUND:$expectedSamplesLong>$bound")
+        }
+        val expectedSamples = expectedSamplesLong.toInt()
         if (port.isMergeInProgress(sessionId)) {
             return LoadedRangeAudio.PendingFinalization
         }

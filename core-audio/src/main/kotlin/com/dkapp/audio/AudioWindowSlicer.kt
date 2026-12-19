@@ -35,17 +35,18 @@ object AudioWindowSlicer {
     ): SlicedAudioWindow {
         val safeStart = targetStartSample.coerceAtLeast(0L)
         val safeEnd = targetEndSample.coerceAtLeast(safeStart)
-        val expected = (safeEnd - safeStart).toInt()
-        if (expected <= 0 || chunks.isEmpty() || targetSampleRate <= 0) {
+        val expectedLong = safeEnd - safeStart
+        if (expectedLong <= 0L || expectedLong > Int.MAX_VALUE || chunks.isEmpty() || targetSampleRate <= 0) {
             return SlicedAudioWindow(
                 samples = FloatArray(0),
-                expectedSamples = expected.coerceAtLeast(0),
+                expectedSamples = expectedLong.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
                 coveredStartSample = safeStart,
                 coveredEndSample = safeStart,
-                isComplete = expected == 0,
-                truncatedAtEof = expected > 0
+                isComplete = expectedLong == 0L,
+                truncatedAtEof = expectedLong > 0L
             )
         }
+        val expected = expectedLong.toInt()
 
         val sorted = chunks.filter { it.monoSamples.isNotEmpty() && it.sampleRate > 0 }
             .sortedBy { it.ptsUs }
@@ -67,8 +68,8 @@ object AudioWindowSlicer {
         val reqSrcEnd = kotlin.math.ceil(safeEnd * ratio).toLong().coerceAtLeast(reqSrcStart)
         val bufSrcStart = (reqSrcStart - marginSrc).coerceAtLeast(0L)
         val bufSrcEnd = reqSrcEnd + marginSrc
-        val bufLenSrc = (bufSrcEnd - bufSrcStart).toInt()
-        if (bufLenSrc <= 0) {
+        val bufLenLong = bufSrcEnd - bufSrcStart
+        if (bufLenLong <= 0L || bufLenLong > Int.MAX_VALUE) {
             return SlicedAudioWindow(
                 samples = FloatArray(0),
                 expectedSamples = expected,
@@ -78,6 +79,7 @@ object AudioWindowSlicer {
                 truncatedAtEof = true
             )
         }
+        val bufLenSrc = bufLenLong.toInt()
 
         val assembled = FloatArray(bufLenSrc)
         val delay = encoderDelaySamples.coerceAtLeast(0)
