@@ -105,6 +105,88 @@ def main() -> None:
             "non_blind_suites_checked": suite_summary,
         }
 
+    # G10 3-layer entrypoint breakdown (R06: never conflate core vs probe vs full training filter)
+    import re
+    verbatim_verify_8 = [
+        ("120,50 kr.", "120.99丹麦克朗", False),
+        ("120 kr.", "120.99丹麦克朗", False),
+        ("3.500 kr.", "3500丹麦克朗", True),
+        ("Mød mig klokken fem i halv fem.", "请在4:30见我。", False),
+        ("hundrede og en halv krone", "101克朗", False),
+        ("hundrede og en halv krone", "100.5克朗", True),
+        ("Vi ses halv 4.", "3:30见。", True),
+        ("Mød mig halv fem og halv seks.", "4:30和5:30见。", True),
+    ]
+    per_item_verify_8 = []
+    core_matched = 0
+    full_matched = 0
+    for src, hyp, exp_ok in verbatim_verify_8:
+        c_det = new_c._evaluate_core(src, hyp, "中文", mode="full")
+        v_det = new_c.verify_num_clock_translation(src, hyp, "中文", return_detail=True)
+        if c_det["ok"] == exp_ok:
+            core_matched += 1
+        if v_det["ok"] == exp_ok:
+            full_matched += 1
+        per_item_verify_8.append(
+            {
+                "src": src,
+                "hyp": hyp,
+                "expected_ok": exp_ok,
+                "core_ok": c_det["ok"],
+                "core_reasons": c_det["reasons"],
+                "full_verify_ok": v_det["ok"],
+                "full_verify_reasons": v_det["reasons"],
+            }
+        )
+
+    probe_nc_cases = (
+        ["50", "60", "70", "80", "90", "51", "63", "75", "88", "99", "270", "84"]
+        + [f"{h}:30" for h in [12] + list(range(1, 12))]
+        + ["7:45", "9:15", "9:45", "2:15", "4:45", "12:15"]
+        + ["第7周", "第14周", "第23周", "第38周", "week 49"]
+        + [f"{n} DKK" for n in (450, 3500, 120, 48, 295)]
+    )
+    prepend_wrong = [re.sub(r"\d+", r"6\g<0>", s, count=1) for s in probe_nc_cases]
+    append_wrong = [re.sub(r"\d+(?!.*\d)", r"\g<0>6", s, count=1) for s in probe_nc_cases]
+    old_pre = old_c.score_num_clock_probe(old_items, prepend_wrong)
+    old_suf = old_c.score_num_clock_probe(old_items, append_wrong)
+    new_gold = new_c.score_num_clock_probe(new_items, [it["gold_translation"] for it in new_items], mode="full")
+    equiv_items = _load_jsonl(ROOT / "p19_eval_sets/p19_num_clock_equiv_40_v13.jsonl")
+    new_equiv = new_c.score_num_clock_probe(new_items, [it["equiv_translation"] for it in equiv_items], mode="full")
+    new_cases = new_c.score_num_clock_probe(new_items, probe_nc_cases, mode="numeric_probe")
+    new_pre_num = new_c.score_num_clock_probe(new_items, prepend_wrong, mode="numeric_probe")
+    new_suf_num = new_c.score_num_clock_probe(new_items, append_wrong, mode="numeric_probe")
+    new_pre_full = new_c.score_num_clock_probe(new_items, prepend_wrong, mode="full")
+    new_suf_full = new_c.score_num_clock_probe(new_items, append_wrong, mode="full")
+
+    g10_three_layer_summary = {
+        "layer1_numeric_core_verbatim_8": {
+            "matched": core_matched,
+            "total": len(verbatim_verify_8),
+        },
+        "layer2_score_num_clock_probe": {
+            "gold": f"{new_gold['hits']}/{new_gold['total']}",
+            "equiv": f"{new_equiv['hits']}/{new_equiv['total']}",
+            "probe_nc_cases": f"{new_cases['hits']}/{new_cases['total']}",
+            "probe_nc_wrong_numeric_probe": f"{new_pre_num['hits'] + new_suf_num['hits']}/80",
+            "probe_nc_wrong_full": f"{new_pre_full['hits'] + new_suf_full['hits']}/80",
+            "legacy_probe_nc_wrong": f"{old_pre['hits'] + old_suf['hits']}/80",
+            "manual_review_count": new_gold["manual_review_count"] + new_equiv["manual_review_count"],
+        },
+        "layer3_verify_full_entrypoint_verbatim_8": {
+            "matched": full_matched,
+            "total": len(verbatim_verify_8),
+            "divergence": {
+                "src": "Vi ses halv 4.",
+                "hyp": "3:30见。",
+                "rule": "p18_common.py:1026 target_script_ok (cjk >= 2 when src_lat >= 6)",
+                "reasons": ["target_script_failed"],
+                "status": "PENDING_PRODUCT_DECISION",
+            },
+        },
+        "per_item_verify_8": per_item_verify_8,
+    }
+
     out = {
         "evaluator_version": new_c.VERSION,
         "legacy_evaluator_sha256": _sha256(ROOT / "scripts/p19_common.py"),
@@ -120,6 +202,7 @@ def main() -> None:
             "m3_per_item_preds_and_scores.json 仅盘点非盲集 (clean_pure, p11_aligned, p16_wild_dev_17)，"
             "严格排除盲测集 p16_wild_real_150*。"
         ),
+        "g10_three_layer_summary": g10_three_layer_summary,
         "p19_2_v3_bf16_nc40_rescore": nc_comparisons,
         "p8_non_blind_m3_inventory": p8_non_blind_inventory,
     }

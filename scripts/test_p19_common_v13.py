@@ -125,8 +125,8 @@ class TestP19CommonV13(unittest.TestCase):
                 f"probe_nc append leaked ({mode}): {[r for r in r_suf['per_item'] if r['ok']]}",
             )
 
-    def test_04b_exact_probe_nc_verify_8_strings(self) -> None:
-        # Exact verbatim 8 verify cases from F:\workspace\DKApp_research_1218\probe_nc.out
+    def test_04b_exact_probe_nc_verify_core_8_of_8(self) -> None:
+        # Layer 1: numeric/clock core on exact verbatim 8 verify cases from F:\workspace\DKApp_research_1218\probe_nc.out
         checks = [
             ("120,50 kr.", "120.99丹麦克朗", False),
             ("120 kr.", "120.99丹麦克朗", False),
@@ -144,29 +144,35 @@ class TestP19CommonV13(unittest.TestCase):
                 expected_core_ok,
                 f"core verify mismatch for src={src!r} hyp={hyp!r}: got={core}",
             )
+
+    def test_04c_exact_probe_nc_verify_full_entrypoint(self) -> None:
+        # Layer 3: full verify_num_clock_translation entrypoint (includes p18_common script filter).
+        # Explicitly separates 7/7 non-divergent verbatim strings from the 1 ultra-short divergence.
+        non_divergent = [
+            ("120,50 kr.", "120.99丹麦克朗", False),
+            ("120 kr.", "120.99丹麦克朗", False),
+            ("3.500 kr.", "3500丹麦克朗", True),
+            ("Mød mig klokken fem i halv fem.", "请在4:30见我。", False),
+            ("hundrede og en halv krone", "101克朗", False),
+            ("hundrede og en halv krone", "100.5克朗", True),
+            ("Mød mig halv fem og halv seks.", "4:30和5:30见。", True),
+        ]
+        for src, hyp, expected_ok in non_divergent:
             det = v13.verify_num_clock_translation(src, hyp, "中文", return_detail=True)
-            if not expected_core_ok:
-                self.assertFalse(det["ok"], f"verify should FAIL for src={src!r} hyp={hyp!r}: got={det}")
-            elif not det["ok"]:
-                # Ultra-short verbatim strings may be rejected solely by p18_common script check, NOT numeric/clock logic
-                self.assertEqual(
-                    det["reasons"],
-                    ["target_script_failed"],
-                    f"unexpected failure reason for verbatim src={src!r} hyp={hyp!r}: got={det}",
-                )
-        # Confirm the verbatim passing cases also pass full verify when paired with normal Chinese clause context
-        for src, hyp in (
-            ("3.500 kr.", "押金是3500丹麦克朗。"),
-            ("hundrede og en halv krone", "价格是100.5克朗。"),
-            ("Vi ses halv 4.", "我们3:30见。"),
-            ("Mød mig halv fem og halv seks.", "我们4:30和5:30见。"),
-        ):
-            self.assertTrue(
-                v13.verify_num_clock_translation(src, hyp, "中文"),
-                f"full verify failed with context: src={src!r} hyp={hyp!r}",
+            self.assertEqual(
+                det["ok"],
+                expected_ok,
+                f"full verify mismatch for src={src!r} hyp={hyp!r}: got={det}",
             )
 
-    def test_04c_multi_event_amount_quantity_unit_swaps(self) -> None:
+        # Documented divergence (do NOT relax p18_common.py; awaits product confirmation)
+        div = v13.verify_num_clock_translation("Vi ses halv 4.", "3:30见。", "中文", return_detail=True)
+        self.assertFalse(div["ok"])
+        self.assertEqual(div["reasons"], ["target_script_failed"])
+        # Same sentence with normal Chinese clause context passes full verify
+        self.assertTrue(v13.verify_num_clock_translation("Vi ses halv 4.", "我们3:30见。", "中文"))
+
+    def test_04d_multi_event_amount_quantity_unit_swaps(self) -> None:
         # Multi-event ZH positives
         zh_pos = [
             ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "买2公斤苹果40克朗，买5升牛奶60克朗。", "中文"),
