@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import p19_common as legacy_c  # noqa: E402
 import p19_common_v13 as v13  # noqa: E402
 
 IMMUTABLE_EXPECTED = {
@@ -82,39 +83,135 @@ class TestP19CommonV13(unittest.TestCase):
             f"Equiv failures: {[r for r in res['per_item'] if not r['ok']]}",
         )
 
-    def test_04_constructed_wrong_80_zero_pass(self) -> None:
-        # Mirror probe_nc.out: extract minimal numeric/clock token from gold, then prefix '6' (40) & suffix '6' (40)
-        minimal_tokens = []
-        for it in self.probe_items:
-            g = it["gold_translation"]
-            m_clk = re.search(r"\d{1,2}:\d{2}", g)
-            if m_clk:
-                minimal_tokens.append(m_clk.group(0))
-                continue
-            m_num = _FIRST_ARABIC_RE.search(g)
-            if m_num:
-                minimal_tokens.append(m_num.group(0))
-                continue
-            # Fallback to expected metadata
-            exp = it["expected"]
-            if exp["clocks"]:
-                h, mn = exp["clocks"][0]
-                minimal_tokens.append(f"{h}:{mn:02d}")
-            elif exp["weeks"]:
-                minimal_tokens.append(str(exp["weeks"][0]))
-            else:
-                minimal_tokens.append(str(exp["numbers"][0]))
+    def test_04_exact_probe_nc_80_wrong_and_legacy_reproduction(self) -> None:
+        # Exact 40 cases & 80 wrong strings from F:\workspace\DKApp_research_1218\probe_nc.py
+        cases = (
+            ["50", "60", "70", "80", "90", "51", "63", "75", "88", "99", "270", "84"]
+            + [f"{h}:30" for h in [12] + list(range(1, 12))]
+            + ["7:45", "9:15", "9:45", "2:15", "4:45", "12:15"]
+            + ["第7周", "第14周", "第23周", "第38周", "week 49"]
+            + [f"{n} DKK" for n in (450, 3500, 120, 48, 295)]
+        )
+        self.assertEqual(len(cases), 40)
+        prepend_wrong = [re.sub(r"\d+", r"6\g<0>", s, count=1) for s in cases]
+        append_wrong = [re.sub(r"\d+(?!.*\d)", r"\g<0>6", s, count=1) for s in cases]
 
-        prefixed = ["6" + tok for tok in minimal_tokens]
-        suffixed = [tok + "6" for tok in minimal_tokens]
-        res_pre = v13.score_num_clock_probe(self.probe_items, prefixed, mode="numeric_probe")
-        res_suf = v13.score_num_clock_probe(self.probe_items, suffixed, mode="numeric_probe")
-        res_pre_full = v13.score_num_clock_probe(self.probe_items, prefixed, mode="full")
-        res_suf_full = v13.score_num_clock_probe(self.probe_items, suffixed, mode="full")
-        self.assertEqual(res_pre["hits"], 0, f"Prefix-6 leaked (numeric_probe): {[r for r in res_pre['per_item'] if r['ok']]}")
-        self.assertEqual(res_suf["hits"], 0, f"Suffix-6 leaked (numeric_probe): {[r for r in res_suf['per_item'] if r['ok']]}")
-        self.assertEqual(res_pre_full["hits"], 0)
-        self.assertEqual(res_suf_full["hits"], 0)
+        # Reproduce legacy p19_common false-pass baseline (27/40 + 24/40 = 51/80)
+        old_probe_items = _load_jsonl(ROOT / "p19_eval_sets/p19_num_clock_probe.jsonl")
+        old_pre = legacy_c.score_num_clock_probe(old_probe_items, prepend_wrong)
+        old_suf = legacy_c.score_num_clock_probe(old_probe_items, append_wrong)
+        self.assertEqual(old_pre["hits"], 27)
+        self.assertEqual(old_suf["hits"], 24)
+        self.assertEqual(old_pre["hits"] + old_suf["hits"], 51)
+
+        # New v13.2: exact cases = 40/40 in numeric_probe; 80 wrong = 0/80 in BOTH modes
+        new_cases = v13.score_num_clock_probe(self.probe_items, cases, mode="numeric_probe")
+        self.assertEqual(
+            new_cases["hits"],
+            40,
+            f"Exact probe_nc cases failed in numeric_probe: {[r for r in new_cases['per_item'] if not r['ok']]}",
+        )
+        for mode in ("numeric_probe", "full"):
+            r_pre = v13.score_num_clock_probe(self.probe_items, prepend_wrong, mode=mode)
+            r_suf = v13.score_num_clock_probe(self.probe_items, append_wrong, mode=mode)
+            self.assertEqual(
+                r_pre["hits"],
+                0,
+                f"probe_nc prepend leaked ({mode}): {[r for r in r_pre['per_item'] if r['ok']]}",
+            )
+            self.assertEqual(
+                r_suf["hits"],
+                0,
+                f"probe_nc append leaked ({mode}): {[r for r in r_suf['per_item'] if r['ok']]}",
+            )
+
+    def test_04b_exact_probe_nc_verify_8_strings(self) -> None:
+        # Exact verbatim 8 verify cases from F:\workspace\DKApp_research_1218\probe_nc.out
+        checks = [
+            ("120,50 kr.", "120.99丹麦克朗", False),
+            ("120 kr.", "120.99丹麦克朗", False),
+            ("3.500 kr.", "3500丹麦克朗", True),
+            ("Mød mig klokken fem i halv fem.", "请在4:30见我。", False),
+            ("hundrede og en halv krone", "101克朗", False),
+            ("hundrede og en halv krone", "100.5克朗", True),
+            ("Vi ses halv 4.", "3:30见。", True),
+            ("Mød mig halv fem og halv seks.", "4:30和5:30见。", True),
+        ]
+        for src, hyp, expected_core_ok in checks:
+            core = v13._evaluate_core(src, hyp, "中文", mode="full")
+            self.assertEqual(
+                core["ok"],
+                expected_core_ok,
+                f"core verify mismatch for src={src!r} hyp={hyp!r}: got={core}",
+            )
+            det = v13.verify_num_clock_translation(src, hyp, "中文", return_detail=True)
+            if not expected_core_ok:
+                self.assertFalse(det["ok"], f"verify should FAIL for src={src!r} hyp={hyp!r}: got={det}")
+            elif not det["ok"]:
+                # Ultra-short verbatim strings may be rejected solely by p18_common script check, NOT numeric/clock logic
+                self.assertEqual(
+                    det["reasons"],
+                    ["target_script_failed"],
+                    f"unexpected failure reason for verbatim src={src!r} hyp={hyp!r}: got={det}",
+                )
+        # Confirm the verbatim passing cases also pass full verify when paired with normal Chinese clause context
+        for src, hyp in (
+            ("3.500 kr.", "押金是3500丹麦克朗。"),
+            ("hundrede og en halv krone", "价格是100.5克朗。"),
+            ("Vi ses halv 4.", "我们3:30见。"),
+            ("Mød mig halv fem og halv seks.", "我们4:30和5:30见。"),
+        ):
+            self.assertTrue(
+                v13.verify_num_clock_translation(src, hyp, "中文"),
+                f"full verify failed with context: src={src!r} hyp={hyp!r}",
+            )
+
+    def test_04c_multi_event_amount_quantity_unit_swaps(self) -> None:
+        # Multi-event ZH positives
+        zh_pos = [
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "买2公斤苹果40克朗，买5升牛奶60克朗。", "中文"),
+            ("Køb to kg æbler for 40 kr. og fem liter mælk for 60 kr.", "买两公斤苹果40克朗，买五升牛奶60克朗。", "中文"),
+            ("Prisen er 120 kr. for 500 g kaffe og 20% rabat.", "价格是120丹麦克朗，500克咖啡，优惠20%。", "中文"),
+        ]
+        for src, hyp, tl in zh_pos:
+            det = v13.verify_num_clock_translation(src, hyp, tl, return_detail=True)
+            self.assertTrue(det["ok"], f"Multi-event ZH positive failed: {src!r} -> {hyp!r}: {det}")
+
+        # Multi-event ZH swaps (amount, quantity, unit, kg vs g, % vs DKK)
+        zh_neg = [
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "买2公斤苹果60克朗，买5升牛奶40克朗。", "中文"),
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "买5公斤苹果40克朗，买2升牛奶60克朗。", "中文"),
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "买2升苹果40克朗，买5公斤牛奶60克朗。", "中文"),
+            ("Køb to kg æbler for 40 kr. og fem liter mælk for 60 kr.", "买五公斤苹果40克朗，买两升牛奶60克朗。", "中文"),
+            ("Køb to kg æbler for 40 kr. og fem liter mælk for 60 kr.", "买两升苹果40克朗，买五公斤牛奶60克朗。", "中文"),
+            ("Prisen er 120 kr. for 500 g kaffe og 20% rabat.", "价格是120丹麦克朗，500千克咖啡，优惠20%。", "中文"),
+            ("Prisen er 120 kr. for 500 g kaffe og 20% rabat.", "价格是120%，500克咖啡，优惠20丹麦克朗。", "中文"),
+            ("Bestil 300 ml vand og 300 g sukker.", "点300克水和300毫升糖。", "中文"),
+            ("Prisen er hundrede og en halv krone.", "价格是100.5公斤。", "中文"),
+        ]
+        for src, hyp, tl in zh_neg:
+            det = v13.verify_num_clock_translation(src, hyp, tl, return_detail=True)
+            self.assertFalse(det["ok"], f"Multi-event ZH swap leaked: {src!r} -> {hyp!r}: {det}")
+
+        # Multi-event EN positives & swaps (Danish source -> English target)
+        en_pos = [
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "Buy 2 kg apples for 40 DKK and 5 liters milk for 60 DKK.", "英语"),
+            ("Køb to kg æbler for 40 kr. og fem liter mælk for 60 kr.", "Buy two kg apples for 40 kr. and five liters milk for 60 kr.", "英语"),
+        ]
+        for src, hyp, tl in en_pos:
+            det = v13.verify_num_clock_translation(src, hyp, tl, return_detail=True)
+            self.assertTrue(det["ok"], f"Multi-event EN positive failed: {src!r} -> {hyp!r}: {det}")
+
+        en_neg = [
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "Buy 2 kg apples for 60 DKK and 5 liters milk for 40 DKK.", "英语"),
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "Buy 5 kg apples for 40 DKK and 2 liters milk for 60 DKK.", "英语"),
+            ("Køb 2 kg æbler for 40 kr. og 5 liter mælk for 60 kr.", "Buy 2 liters apples for 40 DKK and 5 kg milk for 60 DKK.", "英语"),
+            ("Bestil 300 ml vand og 300 g sukker.", "Order 300 g water and 300 ml sugar.", "英语"),
+            ("Køb to kg sukker og fem liter mælk.", "Buy five kg sugar and two liters milk.", "英语"),
+        ]
+        for src, hyp, tl in en_neg:
+            det = v13.verify_num_clock_translation(src, hyp, tl, return_detail=True)
+            self.assertFalse(det["ok"], f"Multi-event EN swap leaked: {src!r} -> {hyp!r}: {det}")
 
     def test_05_nc17_and_nc20_period_rules(self) -> None:
         nc17 = next(it for it in self.probe_items if it["id"] == "nc_17")

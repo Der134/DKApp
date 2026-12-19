@@ -26,7 +26,7 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-VERSION = "p19_common_v13.1"
+VERSION = "p19_common_v13.2"
 
 HWS = r"[ \t\u00A0]"
 _MT_PRENORM_TARGETS = frozenset({"中文", "英语", "Chinese", "English"})
@@ -71,6 +71,117 @@ _NON_CLOCK_UNIT_SUFFIXES = frozenset({
     "pakke", "pakker", "kasse", "kasser", "værelses", "værelse",
     "side", "sider", "person", "personer", "point", "grader", "grad",
 })
+
+# Canonical measurement / currency / count units (v13.2)
+# Ordered from longest / most specific to shortest so "克朗" never matches "克", "千克" never matches "克".
+_UNIT_PATTERNS_DA: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("KMH", re.compile(rf"^{HWS}*(?:km/t|km/h|kilometer{HWS}+i{HWS}+timen)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("M2", re.compile(rf"^{HWS}*(?:kvadratmeter|m²|m2)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("DKK", re.compile(rf"^{HWS}*(?:danske{HWS}+kroner?|kroner?|dkk|kr\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("PERCENT", re.compile(rf"^{HWS}*(?:%|procent)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("KG", re.compile(rf"^{HWS}*(?:kilogram|kilo|kg\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("G", re.compile(rf"^{HWS}*(?:gram|g\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("ML", re.compile(rf"^{HWS}*(?:milliliter|ml\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("L", re.compile(rf"^{HWS}*(?:liter|l\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("KM", re.compile(rf"^{HWS}*(?:kilometer|km\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("CM", re.compile(rf"^{HWS}*(?:centimeter|cm\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("MM", re.compile(rf"^{HWS}*(?:millimeter|mm\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("M", re.compile(rf"^{HWS}*(?:meter|m\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("MIN", re.compile(rf"^{HWS}*(?:minutter|minut|min\.?)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("HOUR", re.compile(rf"^{HWS}*(?:timer|time)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("DAY", re.compile(rf"^{HWS}*(?:dage|dag)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("WEEK", re.compile(rf"^{HWS}*(?:uger|uge)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("MONTH", re.compile(rf"^{HWS}*(?:måneder|måned)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("YEAR", re.compile(rf"^{HWS}*år(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("DEG_C", re.compile(rf"^{HWS}*(?:°\s*c|grader|grad)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+    ("PCS", re.compile(rf"^{HWS}*(?:stykker|styk|stk\.?|flasker|flaske|kopper|kop|poser|pose|pakker|pakke|kasser|kasse)(?![a-zæøåé0-9_])", re.IGNORECASE)),
+)
+
+_UNIT_PATTERNS_ZH: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("KMH", re.compile(rf"^{HWS}*(?:公里/小时|千米/小时|公里每小时|千米每小时|km/h|km/t)", re.IGNORECASE)),
+    ("M2", re.compile(rf"^{HWS}*(?:平方米|平米|平方公尺|m²|m2)", re.IGNORECASE)),
+    ("DKK", re.compile(rf"^{HWS}*(?:丹麦克朗|克朗|DKK|kroner|(?<![a-z])kr\.?(?![a-z]))", re.IGNORECASE)),
+    ("PERCENT", re.compile(rf"^{HWS}*(?:%|％|百分比|个百分点)")),
+    ("KG", re.compile(rf"^{HWS}*(?:千克|公斤|kg(?![a-z]))", re.IGNORECASE)),
+    ("G", re.compile(rf"^{HWS}*(?:克(?!朗)|(?<![a-z])g(?![a-z]))", re.IGNORECASE)),
+    ("ML", re.compile(rf"^{HWS}*(?:毫升|ml(?![a-z]))", re.IGNORECASE)),
+    ("L", re.compile(rf"^{HWS}*(?:公升|升|(?<![a-z])l(?![a-z]))", re.IGNORECASE)),
+    ("KM", re.compile(rf"^{HWS}*(?:公里|千米|km(?![a-z]))", re.IGNORECASE)),
+    ("CM", re.compile(rf"^{HWS}*(?:厘米|公分|cm(?![a-z]))", re.IGNORECASE)),
+    ("MM", re.compile(rf"^{HWS}*(?:毫米|mm(?![a-z]))", re.IGNORECASE)),
+    ("M", re.compile(rf"^{HWS}*(?:米|(?<![a-z])m(?![a-z]))", re.IGNORECASE)),
+    ("MIN", re.compile(rf"^{HWS}*(?:分钟|分(?!钟))")),
+    ("HOUR", re.compile(rf"^{HWS}*(?:个小时|小时|个钟头|钟头)")),
+    ("DAY", re.compile(rf"^{HWS}*(?:天|日)")),
+    ("WEEK", re.compile(rf"^{HWS}*(?:个星期|星期|周)")),
+    ("MONTH", re.compile(rf"^{HWS}*(?:个月|月)")),
+    ("YEAR", re.compile(rf"^{HWS}*(?:年|岁|周岁)")),
+    ("DEG_C", re.compile(rf"^{HWS}*(?:摄氏度|°\s*C|度)")),
+    ("PCS", re.compile(rf"^{HWS}*(?:个|件|瓶|杯|包|盒|箱|袋|套|支|份|把|张|本)")),
+)
+
+_UNIT_PATTERNS_EN: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("KMH", re.compile(rf"^{HWS}*(?:km/h|km/t|kilometers?{HWS}+per{HWS}+hour|kph)\b", re.IGNORECASE)),
+    ("M2", re.compile(rf"^{HWS}*(?:square{HWS}+meters?|sq\.?{HWS}*m|m²|m2)\b", re.IGNORECASE)),
+    ("DKK", re.compile(rf"^{HWS}*(?:Danish{HWS}+kroner|kroner|DKK|kr\.?(?![a-z]))", re.IGNORECASE)),
+    ("PERCENT", re.compile(rf"^{HWS}*(?:%|percent|per{HWS}+cent)\b", re.IGNORECASE)),
+    ("KG", re.compile(rf"^{HWS}*(?:kilograms?|kilos?|kg\.?)\b", re.IGNORECASE)),
+    ("G", re.compile(rf"^{HWS}*(?:grams?|g\.?)\b", re.IGNORECASE)),
+    ("ML", re.compile(rf"^{HWS}*(?:milliliters?|millilitres?|ml\.?)\b", re.IGNORECASE)),
+    ("L", re.compile(rf"^{HWS}*(?:liters?|litres?|l\.?)\b", re.IGNORECASE)),
+    ("KM", re.compile(rf"^{HWS}*(?:kilometers?|kilometres?|km\.?)\b", re.IGNORECASE)),
+    ("CM", re.compile(rf"^{HWS}*(?:centimeters?|centimetres?|cm\.?)\b", re.IGNORECASE)),
+    ("MM", re.compile(rf"^{HWS}*(?:millimeters?|millimetres?|mm\.?)\b", re.IGNORECASE)),
+    ("M", re.compile(rf"^{HWS}*(?:meters?|metres?|m\.?)\b", re.IGNORECASE)),
+    ("MIN", re.compile(rf"^{HWS}*(?:minutes?|mins?\.?)\b", re.IGNORECASE)),
+    ("HOUR", re.compile(rf"^{HWS}*(?:hours?|hrs?\.?)\b", re.IGNORECASE)),
+    ("DAY", re.compile(rf"^{HWS}*(?:days?)\b", re.IGNORECASE)),
+    ("WEEK", re.compile(rf"^{HWS}*(?:weeks?)\b", re.IGNORECASE)),
+    ("MONTH", re.compile(rf"^{HWS}*(?:months?)\b", re.IGNORECASE)),
+    ("YEAR", re.compile(rf"^{HWS}*(?:years?{HWS}+old|years?|yrs?\.?)\b", re.IGNORECASE)),
+    ("DEG_C", re.compile(rf"^{HWS}*(?:°\s*C|degrees?{HWS}+Celsius|degrees?)\b", re.IGNORECASE)),
+    ("PCS", re.compile(rf"^{HWS}*(?:pieces?|pcs\.?|bottles?|cups?|bags?|packs?|packages?|boxes?)\b", re.IGNORECASE)),
+)
+
+# Anchored single-number unit patterns (strictly require a canonical measurement/currency/count unit)
+_DA_ANCHORED_WORD_NUM_RE = re.compile(
+    rf"(?<![a-zæøåé0-9_])(en|én|et|ét|to|tre|fire|fem|seks|syv|otte|ni|ti|elleve|tolv|tretten|fjorten|femten|seksten|sytten|atten|nitten|tyve|tredive|fyrre|fyrretyve)"
+    rf"(?={HWS}*(?:km/t|km/h|kilometer|kvadratmeter|m²|m2|danske{HWS}+kroner?|kroner?|dkk|kr\.?|%|procent|kilogram|kilo|kg|gram|milliliter|ml|liter|centimeter|cm|millimeter|mm|meter|°\s*c|grader|stykker|styk|stk|flasker|flaske|kopper|kop|poser|pose|pakker|pakke|kasser|kasse)(?![a-zæøåé0-9_]))",
+    re.IGNORECASE,
+)
+_ZH_ANCHORED_SINGLE_NUM_RE = re.compile(
+    r"(?<![一二两三四五六七八九十百千万点\d])([一二两三四五六七八九十](?:\s*点\s*[零一二三四五六七八九]+)?)"
+    r"(?=\s*(?:公里/小时|千米/小时|公里每小时|千米每小时|平方米|平米|丹麦克朗|克朗|DKK|%|％|千克|公斤|克(?!朗)|毫升|公升|升|公里|千米|厘米|公分|毫米|米|摄氏度|°\s*C|个|件|瓶|杯|包|盒|箱|袋))",
+    re.IGNORECASE,
+)
+_EN_ANCHORED_SINGLE_NUM_RE = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine)\b"
+    r"(?=\s*(?:km/h|km/t|kph|square\s+meters?|sq\.?\s*m|m²|m2|Danish\s+kroner|kroner|DKK|kr\.?|%|percent|per\s+cent|kilograms?|kilos?|kg|grams?|milliliters?|millilitres?|ml|liters?|litres?|kilometers?|kilometres?|km|centimeters?|centimetres?|cm|millimeters?|millimetres?|mm|meters?|metres?|°\s*C|degrees?\s+Celsius|pieces?|pcs|bottles?|cups?|bags?|packs?|packages?|boxes?)\b)",
+    re.IGNORECASE,
+)
+
+
+def _detect_unit(text: str, start: int, end: int, lang: str) -> str:
+    after = text[end:]
+    before = text[:start]
+    if lang == "zh":
+        if re.search(r"百分之\s*$", before):
+            return "PERCENT"
+        if re.search(rf"每小时{HWS}*$", before):
+            if re.match(rf"^{HWS}*(?:公里|千米|km)", after, re.IGNORECASE):
+                return "KMH"
+        pats = _UNIT_PATTERNS_ZH
+    elif lang == "en":
+        pats = _UNIT_PATTERNS_EN
+    else:
+        pats = _UNIT_PATTERNS_DA
+    for tag, pat in pats:
+        if pat.match(after):
+            return tag
+    # Prefix currency symbols (rare in DA/ZH, common in EN/mixed)
+    if lang in ("zh", "en") and re.search(r"(?:DKK|kr\.?)\s*$", before, re.IGNORECASE):
+        return "DKK"
+    return "NONE"
 
 # Regexes using explicit HWS (`[ \t\u00A0]`) — never `\s` and never inline `(?u)`
 _PRECEDING_WORD_RE = re.compile(rf"(?<![a-zæøåé0-9_])([a-zæøåé]+){HWS}+$", re.IGNORECASE)
@@ -587,8 +698,8 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         _mask(st, en)
         weeks.append(wv)
 
-    # 3. Numbers (mixed half -> hundreds -> vigesimals -> Arabic)
-    nums_pos: List[Tuple[int, Decimal]] = []
+    # 3. Numbers (mixed half -> hundreds -> vigesimals -> 21..49 -> anchored words -> Arabic)
+    nums_pos: List[Tuple[int, Decimal, str]] = []
     for m in _SRC_MIXED_HALF_RE.finditer(s):
         st, en = m.start(), m.end()
         if _overlaps(st, en):
@@ -596,7 +707,7 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         mult_w = (m.group(1) or "et").lower()
         mult_v = _DA_HUNDRED_MAP.get(mult_w, 1)
         _mask(st, en)
-        nums_pos.append((st, _norm_dec(Decimal(mult_v * 100) + Decimal("0.5"))))
+        nums_pos.append((st, _norm_dec(Decimal(mult_v * 100) + Decimal("0.5")), _detect_unit(s, st, en, "da")))
 
     for m in _SRC_HUNDREDE_OG_RE.finditer(s):
         st, en = m.start(), m.end()
@@ -611,7 +722,7 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         tail_v = _parse_single_danish_int(m.group(2).lower())
         if mult_v is not None and tail_v is not None and 1 <= tail_v <= 99:
             _mask(st, en)
-            nums_pos.append((st, _norm_dec(mult_v * 100 + tail_v)))
+            nums_pos.append((st, _norm_dec(mult_v * 100 + tail_v), _detect_unit(s, st, en, "da")))
 
     for m in _MT_VIGESIMAL_RE.finditer(s):
         st, en = m.start(), m.end()
@@ -627,7 +738,7 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         val = _parse_single_danish_int(word)
         if val is not None and 50 <= val <= 99:
             _mask(st, en)
-            nums_pos.append((st, _norm_dec(val)))
+            nums_pos.append((st, _norm_dec(val), _detect_unit(s, st, en, "da")))
 
     # Mask remaining inverted compounds 21..49 (e.g. toogfyrre, femogtyve)
     _inv_21_49 = re.compile(
@@ -641,7 +752,19 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         val = _parse_single_danish_int(m.group(1))
         if val is not None:
             _mask(st, en)
-            nums_pos.append((st, _norm_dec(val)))
+            nums_pos.append((st, _norm_dec(val), _detect_unit(s, st, en, "da")))
+
+    # Anchored single/small Danish word numbers followed by a canonical unit (e.g. "to kg", "fem liter")
+    for m in _DA_ANCHORED_WORD_NUM_RE.finditer(s):
+        st, en = m.start(), m.end()
+        if _overlaps(st, en):
+            continue
+        val = _parse_single_danish_int(m.group(1))
+        if val is not None:
+            unit = _detect_unit(s, st, en, "da")
+            if unit != "NONE":
+                _mask(st, en)
+                nums_pos.append((st, _norm_dec(val), unit))
 
     for m in _SRC_NUM_RE.finditer(s):
         st, en = m.start(), m.end()
@@ -650,10 +773,11 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         d = _parse_arabic_danish(m.group(0))
         if d is not None:
             _mask(st, en)
-            nums_pos.append((st, d))
+            nums_pos.append((st, d, _detect_unit(s, st, en, "da")))
 
     nums_pos.sort(key=lambda x: x[0])
-    numbers = [d for _, d in nums_pos]
+    numbers = [d for _, d, _ in nums_pos]
+    number_units = [u for _, _, u in nums_pos]
     has_currency = bool(_CURRENCY_SRC_RE.search(s))
 
     return {
@@ -661,6 +785,7 @@ def _extract_source_facts(src: str) -> Dict[str, Any]:
         "clocks": clocks,
         "weeks": weeks,
         "numbers": numbers,
+        "number_units": number_units,
         "has_currency": has_currency,
         "periods": periods,
     }
@@ -800,7 +925,8 @@ def _extract_hyp_facts(hyp: str, tl: str) -> Dict[str, Any]:
             _mask(st, en)
             weeks.append(wv)
 
-    nums_pos: List[Tuple[int, Decimal]] = []
+    hyp_lang = "zh" if tl in ("中文", "Chinese") else "en"
+    nums_pos: List[Tuple[int, Decimal, str]] = []
     for m in _HYP_ARABIC_RE.finditer(h):
         st, en = m.start(), m.end()
         if _overlaps(st, en):
@@ -808,9 +934,9 @@ def _extract_hyp_facts(hyp: str, tl: str) -> Dict[str, Any]:
         d = _parse_arabic_general(m.group(0))
         if d is not None:
             _mask(st, en)
-            nums_pos.append((st, d))
+            nums_pos.append((st, d, _detect_unit(h, st, en, hyp_lang)))
 
-    if tl in ("中文", "Chinese"):
+    if hyp_lang == "zh":
         for m in _HYP_ZH_NUM_RE.finditer(h):
             st, en = m.start(), m.end()
             if _overlaps(st, en):
@@ -819,7 +945,18 @@ def _extract_hyp_facts(hyp: str, tl: str) -> Dict[str, Any]:
             d = _parse_zh_decimal_str(raw_zh)
             if d is not None:
                 _mask(st, en)
-                nums_pos.append((st, d))
+                nums_pos.append((st, d, _detect_unit(h, st, en, "zh")))
+        for m in _ZH_ANCHORED_SINGLE_NUM_RE.finditer(h):
+            st, en = m.start(), m.end()
+            if _overlaps(st, en):
+                continue
+            raw_zh = re.sub(r"\s+", "", m.group(1))
+            d = _parse_zh_decimal_str(raw_zh)
+            if d is not None:
+                unit = _detect_unit(h, st, en, "zh")
+                if unit != "NONE":
+                    _mask(st, en)
+                    nums_pos.append((st, d, unit))
     else:
         for m in _HYP_EN_NUM_RE.finditer(h):
             st, en = m.start(), m.end()
@@ -828,16 +965,28 @@ def _extract_hyp_facts(hyp: str, tl: str) -> Dict[str, Any]:
             d = _parse_en_cardinal(m.group(0))
             if d is not None:
                 _mask(st, en)
-                nums_pos.append((st, d))
+                nums_pos.append((st, d, _detect_unit(h, st, en, "en")))
+        for m in _EN_ANCHORED_SINGLE_NUM_RE.finditer(h):
+            st, en = m.start(), m.end()
+            if _overlaps(st, en):
+                continue
+            d = _parse_en_cardinal(m.group(1))
+            if d is not None:
+                unit = _detect_unit(h, st, en, "en")
+                if unit != "NONE":
+                    _mask(st, en)
+                    nums_pos.append((st, d, unit))
 
     nums_pos.sort(key=lambda x: x[0])
-    numbers = [d for _, d in nums_pos]
+    numbers = [d for _, d, _ in nums_pos]
+    number_units = [u for _, _, u in nums_pos]
 
     return {
         "malformed": False,
         "clocks": clocks,
         "weeks": weeks,
         "numbers": numbers,
+        "number_units": number_units,
         "periods": periods,
     }
 
@@ -861,6 +1010,8 @@ def _evaluate_core(
         exp_clocks = [tuple(x) for x in expected_override.get("clocks", [])]
         exp_weeks = [int(x) for x in expected_override.get("weeks", [])]
         exp_numbers = [_norm_dec(x) for x in expected_override.get("numbers", [])]
+        exp_units_raw = expected_override.get("number_units")
+        exp_units = [str(x) for x in exp_units_raw] if isinstance(exp_units_raw, list) else []
         exp_currency = bool(expected_override.get("has_currency", False))
         exp_period = str(expected_override.get("period", "unknown"))
         exp_periods = [] if exp_period == "unknown" else [exp_period]
@@ -873,6 +1024,7 @@ def _evaluate_core(
         exp_clocks = list(sf.get("clocks", []))
         exp_weeks = list(sf.get("weeks", []))
         exp_numbers = list(sf.get("numbers", []))
+        exp_units = list(sf.get("number_units", []))
         exp_currency = bool(sf.get("has_currency", False))
         exp_periods = list(sf.get("periods", []))
 
@@ -905,10 +1057,14 @@ def _evaluate_core(
                     if re.search(rf"\b(?:month|day)\s*{wk}(?!\d)\b", h, re.IGNORECASE):
                         reasons.append(f"week_wrong_unit:{wk}")
 
-    # Numbers check (strict exact multiplicity & Decimal equality)
+    # Numbers check (strict ordered sequence & Decimal equality -> rejects amount/quantity swaps)
     if exp_numbers or hf["numbers"]:
-        if Counter(hf["numbers"]) != Counter(exp_numbers):
+        if hf["numbers"] != exp_numbers:
             reasons.append(f"number_mismatch:expected={[str(x) for x in exp_numbers]},got={[str(x) for x in hf['numbers']]}")
+        elif mode == "full" and exp_units and len(exp_units) == len(hf["number_units"]):
+            for idx, (eu, hu) in enumerate(zip(exp_units, hf["number_units"])):
+                if eu != "NONE" and hu != eu:
+                    reasons.append(f"unit_mismatch:idx={idx},expected={eu},got={hu}")
 
     # Currency presence check (full mode only)
     if mode == "full" and exp_currency:
@@ -939,6 +1095,7 @@ def _evaluate_core(
             "clocks": exp_clocks,
             "weeks": exp_weeks,
             "numbers": [str(x) for x in exp_numbers],
+            "number_units": exp_units,
             "has_currency": exp_currency,
             "periods": exp_periods,
         },
@@ -946,6 +1103,7 @@ def _evaluate_core(
             "clocks": hf["clocks"],
             "weeks": hf["weeks"],
             "numbers": [str(x) for x in hf["numbers"]],
+            "number_units": hf["number_units"],
             "periods": hf["periods"],
         },
     }
