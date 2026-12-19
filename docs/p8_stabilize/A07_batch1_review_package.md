@@ -1,7 +1,7 @@
-# A07：P8 稳定化「第一批（阶段 0 → 阶段 3）」第五轮限定专项补修复审交审包
+# A07：P8 稳定化「第一批（阶段 0 → 阶段 3）」本机收尾纠正交审包（U01-A）
 
-> **强制暂停声明**：针对第四轮复审遗留的 **U01、U02** 两项问题（T03 遗留，第一批最后一次限定范围补修）已完成独立核查（两项均确认成立）、最小化代码补修、全量本机验证与文档更新。按授权边界规定，**本包提交后立即暂停，未连接或操作目标真机、未升级双机正式应用、未清空或降级用户数据库、未启动第一批连机补证、未启动第二批（阶段 4A / 5A）或 4B / 5B、未安排 120 分钟测试、未训练或更换模型、未晋级 P19.3 v4、未访问新盲测集、未执行 `git push`**，等待总管与项目组书面复审。  
-> **基线核验说明**：启动时当前分支即位于 `codex/p8-stabilize`，`HEAD = a0d91ea543b3fcece9d6f716bd8ba0037a720dfa`（24 个既有本地提交，未切换或改写历史）。`PROJECT_MEMORY.md`（`168,052 B` / `190e6d9b...`）、`docs/p19_data_curation_spec.md`（`15,524 B` / `1799f117...`）与 `sample_da_speech.wav`（`171,556 B` / `85,756` 帧 / `7b807111...`）逐字节保持未改未暂存。
+> **强制暂停声明**：针对第五轮复审唯一授权的 **`U01-A`** 边界遗漏（未知语向且不足单个 VAD 帧 `< 512` 样本的短区间停泊可恢复性）已完成独立核查（确认成立）、最小化代码补修、全量 Gradle 本机验证与文档纠正。按授权边界规定，**本包提交后立即暂停，未连接或操作目标真机、未升级双机正式应用、未清空或降级用户数据库、未启动第一批连机补证、未启动第二批（阶段 4A / 5A）或 4B / 5B、未安排 120 分钟测试、未训练或更换模型、未晋级 P19.3 v4、未访问新盲测集、未执行 `git push`**，等待总管复审。  
+> **基线核验说明**：启动时当前分支即位于 `codex/p8-stabilize`，`HEAD = 39d2bc9f376e27269c3c30df467ec1847ac502e8`（26 个既有本地提交，未切换或改写历史）。`PROJECT_MEMORY.md`（`168,052 B` / `190e6d9b...`）、`docs/p19_data_curation_spec.md`（`15,524 B` / `1799f117...`）与 `sample_da_speech.wav`（`171,556 B` / `85,756` 帧 / `7b807111...`）逐字节保持未改未暂存。
 
 ---
 
@@ -10,8 +10,8 @@
 - **当前分支**：`codex/p8-stabilize`（原地创建于基线 `codex/projectplan` = `2e0a93e21ec6dce6eb2d87e636317deb915fa4c9`；**零历史改写**，未执行 `rebase`/`amend`/`reset`/`git push`）
 - **子模块 `third_party/llama.cpp`**：`7258196bf3df9cd7d78e8a00111f5412cf8c55da`（干净，未执行 `git submodule update --force`）
 - **Room Schema 保护**：`git diff --stat 31d7757 -- core-data/schemas/` 为空（历史 v4 与当前 v5 结构零修改）
-- **上游评测、调度器与 C++ 保护**：`git diff --stat scripts/p18_common.py`、`scripts/p19_common_v13.py`、`core-mt/src/main/cpp/`（vs `322c283`）、`CatchUpScheduler.kt`（vs `a0d91ea`）、`EngineExclusiveArbiter.kt`（vs `a0d91ea`）与 `*build.gradle.kts`（vs `a0d91ea`）均为空
-- **本批完整提交序列**（`codex/projectplan..HEAD`，共 **26** 个提交）：
+- **上游评测、冻结代码与 C++ 保护**：`git diff --stat 39d2bc9 -- "*.py"`、`core-data/schemas/`（vs `31d7757`）、`core-mt/src/main/cpp/`（vs `322c283`）、`*build.gradle.kts`（vs `39d2bc9`）、`SherpaEngines.kt`（vs `39d2bc9`）、`DailySessionCoordinator.kt`（vs `39d2bc9`）、`SessionStorageGuard.kt`（vs `39d2bc9`）、`CatchUpScheduler.kt`（vs `39d2bc9`）、`EngineExclusiveArbiter.kt`（vs `39d2bc9`）均为空
+- **本批完整提交序列**（`codex/projectplan..HEAD`，共 **28** 个提交）：
   1. `d2434da` — `chore(data): export Room v4 schema and configure androidTest migration deps`
   2. `31d7757` — `fix(session,data,audio,mt): implement Stage 1A reliability, Room v4->v5 migration, and engine arbiter`
   3. `322c283` — `fix(mt,data,dictionary,review): implement Stage 1B safety, JNI/KV sync, and asset alignment`
@@ -37,7 +37,9 @@
   23. `0a471c5` — `fix(session): guard detached lease-release drain and Busy-branch kick race` *(第四轮复核加修)*
   24. `a0d91ea` — `docs(p8): refresh A02 and A07 after Round 4 final race audit` *(第四轮复核加修)*
   25. `07d5742` — `fix(asr,session): enforce typed short-audio VAD screening and allowlist-only context without unaligned auto-commit` *(第五轮限定补修)*
-  26. *本提交* — `docs(p8): refresh A02, A03, A07 for Batch 1 Round 5 remediation (U01-U02)` *(第五轮限定补修)*
+  26. `39d2bc9` — `docs(p8): refresh A02, A03, A07 for Batch 1 Round 5 remediation (U01-U02)` *(第五轮限定补修)*
+  27. `1ca1a3c` — `fix(session): park unknown-lang below-frame short ranges in PENDING_AUDIO for manual review (U01-A)` *(本机收尾纠正)*
+  28. *本提交* — `docs(p8): refresh A02, A03, A07 for U01-A final local correction` *(本机收尾纠正)*
 - **保留未提交的既有改动**：
   - `M PROJECT_MEMORY.md`（`168,052 B` / `190e6d9b5638e281a344561e6a9c6689956b74e02d285bce50699a7fcc92c34d`，未暂存）
   - `M docs/p19_data_curation_spec.md`（`15,524 B` / `1799f1179296a002cf04c2be08a6016318e56071420dfcceaa764723e1e792f5`，未暂存）
@@ -53,7 +55,23 @@
 
 ---
 
-## 2. 第五轮限定专项复核表（U01–U02）
+## 2. 第一批本机收尾纠正复核表（U01-A）
+
+> 第五轮复审结论：**T01 有界内存补识别通过、T02 全局引擎互斥通过、U02 禁止无对齐扩窗自动提交通过、G15 本机部分允许关闭**；本轮仅授权修复 `U01` 遗留的 **`U01-A`** 边界并纠正文档表述，未触及任何其他生产模块。
+
+| 项 | 结论与证据 |
+|---|---|
+| **原风险是否成立** | **成立**：`PendingAudioCatchUpProcessor.kt:470, 612-615, 645-652` 在 `segSrc == null` 分支将 `RECOVERY_SHORT_UNVERIFIED` 且不足 `512` 样本（`BELOW_FRAME_SIZE`）的未知语向区间直接转为 `BLANK_OR_FAILED` / `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`，导致仅查询 `PENDING_AUDIO` 的 `DkAppDao.listPendingBySession`（`DkAppDao.kt:357-361`）与 `SessionReviewScreen.kt:526, 581` 无法发现该区间以供人工指定语向。 |
+| **最小修复方式** | 仅移除 `segSrc == null` 分支的 `sawTooShortForVad` 提前终止（保留 `segSrc != null` 分支不变），复用既有 `InsufficientCondition` 停泊路径（`PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:BELOW_FRAME_SIZE`、`sourceLang = null`）与既有 `ShortVadScreeningPolicy.isDurationInsufficientFailureReason` 防轮询机制。`< 1 ms` 的 `SUB_MS_TIMESTAMP_ROUNDING` 维持原处理。 |
+| **四态严格区分** | 1. **未知语向且检测条件不足**：`PENDING_AUDIO` + `VAD_INSUFFICIENT_CONDITION:*`（`sourceLang = null`，复盘可发现并指定，无人工操作不重加载/重筛查；高阈值恢复可重试）；2. **人工指定后仍无法独立识别**：`< 512` 不调 ASR / 不扩窗，转记 `BLANK_OR_FAILED` / `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`（`>= 512` 独立 ASR 返空记 `SHORT_BELOW_STANDALONE_ASR_BLANK`）；3. **真实纯静音**：`BLANK_OR_FAILED` / `SILENCE_NO_SPEECH`；4. **检测器异常或不可用**：`PENDING_AUDIO` + `VAD_ERROR:*` / `VAD_UNAVAILABLE:*`（独立留痕可重试，`CancellationException` 上抛）。 |
+| **证据边界声明** | 1. `864 ms`（`13,824` 样本）来自既有 `minSpeechDuration=0.15f + minSilenceDuration=0.70f` 与 `windowSize=512` 的工程推导判断，**尚未证明真实 Android 原生 `SileroVadEngine` 在该时长下的静音判断准确率，不构成新增产品阈值**；2. `ShortIntervalContextPlanner` **当前仅保留用于辅助计算与单元测试，正式识别路径 `PendingAudioCatchUpProcessor.processSession` 只使用精确原始目标区间 `[winStart, winEnd)`，不得将辅助计算器测试表述为实际生产扩窗识别成功**；3. 真实音频切片取自只读 `sample_da_speech.wav`（`171,556 B` / `85,756` 帧），JVM 中 `hasSegments` 与 ASR 返回值为确定性模拟分支。 |
+| **测试预期更新理由** | 测试总数维持 **`273/273`**（零新增重复测试框架），仅更新 2 处既有断言以对齐 `U01-A` 新契约：<br>1. `T03`（`r_tiny` `160` 样本）：原 Pass 1 断言直接退出为 `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`（与可恢复性矛盾）→ 改为 Pass 1 断言 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:BELOW_FRAME_SIZE` / `sourceLang = null`，并在 Pass 2 人工指定 `DA` 后断言转记 `BLANK_OR_FAILED` / `SHORT_TOO_SHORT_FOR_STANDALONE_ASR` 且零 ASR 调用。<br>2. `U01`（补入 `160` 样本并更新 `511` 样本）：原 `L1205-1208` 断言 `r_511` 立即退出待处理列表 → 改为 Pass 1 断言 `r_160`/`r_511` 均 `PENDING_AUDIO` 且可通过与 `DkAppDao.listPendingBySession` + `SessionReviewScreen` 一致的过滤条件发现（`discoverableIds` 含全部 5 段）；Pass 2 验证零重加载/重筛查；Pass 3 人工指定 `DA` 后 `<512` 不进 `decoder.decode` 并以 `SHORT_TOO_SHORT_FOR_STANDALONE_ASR` 结束；Pass 4 幂等且既有人工修订 `u_keep`（`en`）不变；同时断言 `< 1 ms` 维持 `SUB_MS_ROUNDING`。 |
+| **对应提交 SHA** | `1ca1a3c`（代码与测试） |
+| **一般性后续观察** | （未修改）`SessionReviewScreen.kt:588` 当前展示 `unknownLangItems.take(5)`，后续 UI 迭代可按需增加展开/分页以处理单会话超过 5 段未知语向区间的情况。 |
+
+---
+
+## 2b. 第五轮限定专项复核表（U01–U02，归档，其中 `<512` 已由 §2 `U01-A` 纠正）
 
 > 本轮仅处理第四轮复审遗留的 **U01、U02**，未改动已通过的 T01/T02（`CatchUpScheduler.kt`、`EngineExclusiveArbiter.kt`）、Room v4/v5 结构、评测器、C++ 或任何全局 ASR/VAD 参数。未在 U01/U02 之外发现新的严重数据丢失、错误覆盖、隐私泄漏或正式录音失效问题。
 
@@ -69,7 +87,7 @@
 
 ---
 
-## 2b. 第四轮专项复核表（T01–T03，保留归档）
+## 2c. 第四轮专项复核表（T01–T03，保留归档）
 
 > 本轮未在 T01–T03 之外发现新的导致用户数据丢失、错误覆盖、隐私泄漏或正式录音失效的严重问题。前三轮 R01–R06 与 S01–S04 修复成果均完整保留。
 
@@ -81,10 +99,10 @@
 
 ---
 
-## 3. G01–G18 第五轮独立判定表
+## 3. G01–G18 最新独立判定表（含 U01-A 收尾纠正）
 
 > 严格采用五档允许状态：`已通过` / `本机通过，真机待验证` / `部分通过，仍需补修` / `待项目组确认` / `未通过`。  
-> **`G06` 与 `G15` 本机关闭条件结论**：随着 U01 与 U02 在 `07d5742` 闭环并通过全仓 `273/273` 单测与静态检查，**`G06` 与 `G15` 均已具备本机关闭条件**；因真实 Android `SileroVadEngine`、强杀/断电回放、真实多语混说与 7B 精校尚未连机验证，两项状态保持为 **`本机通过，真机待验证`**（不宣称真机闭环，也不提前进入第二批）。
+> **`G06` 与 `G15` 本机状态**：第五轮复审已确认 `G15` 本机部分允许关闭；随 `U01-A` 在 `1ca1a3c` 修复并通过全仓 `273/273` 单测与静态检查，**`G06` 亦已具备本机关闭条件**；因真实 Android `SileroVadEngine`、强杀/断电回放、真实多语混说与 7B 精校尚未连机验证，两项均保持为 **`本机通过，真机待验证`**。
 
 | 编号 | 检查项 | 阻断范围 | 状态 | 对应提交 | 验证命令与原始输出摘要 | 产物 / 证据路径 |
 |---|---|---|---|---|---|---|
@@ -93,32 +111,32 @@
 | G03 | 外放静音恢复（`DK-V2-01`） | 4A | **本机通过，真机待验证** | `31d7757` | `PlaybackMuteAndEncoderTest` 通过；真机外放取消/蓝牙切换待验证 | `PlaybackMuteAndEncoderTest.kt`、`A02` |
 | G04 | 静音期字幕时间轴同步与窗口裁切 | 4A | **本机通过，真机待验证** | `31d7757`、`a69af85`、`7392101`、`873061d`、`1c8f301`、`c5a387a` | `AudioWindowSlicerTest` (7)（含 `RandomAccessFile` 有界 WAV、pre-roll 守卫与 `Long` 防溢出）+ 300 段漂移通过；真实 AAC 累计误差待真机验证 | `AudioWindowSlicer.kt`、`WavAudioLoader.kt` |
 | G05 | 停录排空、编码上限、合并完整性与理论预算 | 4A | **本机通过，真机待验证** | `31d7757`、`51c3e07`、`a69af85`、`7392101`、`873061d`、`1c8f301`、`d7fb742` | R01/R05/S01 单测全绿（`4,024 ms` 仍仅作理论预算）；最坏丢音 `< 5 s` 与真实落盘延迟待真机实测 | `SessionStorageGuard.kt`、`PendingRangePersister.kt` |
-| G06 | 异常恢复、中间/短未对账区间、有界补识别与清理 | 4A | **本机通过，真机待验证** | `31d7757`、`51c3e07`、`a69af85`、`7392101`、`873061d`、`1c8f301`、`d7fb742`、`c5a387a`、`07d5742` | **具备本机关闭条件**：`SessionStorageAndRecoveryTest` (14) + `PendingAudioRangeLoaderTest` (14) + `PendingAudioCatchUpProcessorTest` (20) 全绿（含 T01 有界读、T03 `< 200 ms` 三分留痕、U01 五态类型化 VAD 筛查与防轮询、U02 重复恢复幂等与修订保护）；真实 `SileroVadEngine` 与强杀/断电回放待真机验证 | `SessionStorageGuard.kt`、`PendingAudioRangeLoader.kt`、`PendingAudioCatchUpProcessor.kt` |
+| G06 | 异常恢复、中间/短未对账区间、有界补识别与清理 | 4A | **本机通过，真机待验证** | `31d7757`、`51c3e07`、`a69af85`、`7392101`、`873061d`、`1c8f301`、`d7fb742`、`c5a387a`、`07d5742`、`1ca1a3c` | **具备本机关闭条件**：`SessionStorageAndRecoveryTest` (14) + `PendingAudioRangeLoaderTest` (14) + `PendingAudioCatchUpProcessorTest` (20) 全绿（含 T01 有界读、T03 `< 200 ms` 三分留痕、U01/U01-A 五态类型化 VAD 筛查、`< 512` 未知语向停泊可发现可指定、防轮询与修订保护）；真实 `SileroVadEngine` 与强杀/断电回放待真机验证 | `SessionStorageGuard.kt`、`PendingAudioRangeLoader.kt`、`PendingAudioCatchUpProcessor.kt` |
 | G07 | Room `v4→v5` 迁移（`DK-V4-02`） | 4A | **本机通过，真机待验证** | `d2434da`、`31d7757` | `git diff --stat 31d7757 -- core-data/schemas/` 为空；`sqlite-jdbc` 迁移通过；`core-data-debug-androidTest.apk` = **`74,149,218 B`**；隔离包设备迁移归入**第一批连机补证** | `core-data/schemas/.../{4,5}.json` |
-| G08 | 引擎互斥、优先级门控、取消超时与全局租约 | 4A | **本机通过，真机待验证** | `31d7757`、`d7fb742`、`9d22cf5`、`3daf638`、`0a471c5` | `EngineArbiterAndGateTest` + `CatchUpSchedulerTest` (13) 通过（`CATCH_UP` 租约、`LiveReservation`、原子转移、TOCTOU 屏障、`Busy` 唤醒重入、锁外释放排空、`PriorityEngineGate` 保持不变）；真实原生阻塞与自动开录 `<= 1.0 s` 待真机实测 | `EngineExclusiveArbiter.kt`、`CatchUpScheduler.kt` |
+| G08 | 引擎互斥、优先级门控、取消超时与全局租约 | 4A | **本机通过，真机待验证** | `31d7757`、`d7fb742`、`9d22cf5`、`3daf638`、`0a471c5` | `EngineArbiterAndGateTest` + `CatchUpSchedulerTest` (13) 通过（T02 复审已通过；`CATCH_UP` 租约、`LiveReservation`、原子转移、TOCTOU 屏障、`Busy` 唤醒重入、锁外释放排空、`PriorityEngineGate` 保持不变）；真实原生阻塞与自动开录 `<= 1.0 s` 待真机实测 | `EngineExclusiveArbiter.kt`、`CatchUpScheduler.kt` |
 | G09 | 英语 TTS 离线 fail-closed | 4A | **本机通过，真机待验证** | `322c283` | `OfflineEnglishTtsPolicyTest` 通过；双机离线包与飞行模式实播待验证 | `OfflineEnglishTtsPlayer.kt` |
-| G10 | 两入口与三层口径自检（阶段 1D，`v13.2`） | 新版数字成绩及 5B（不阻断 4A） | **待项目组确认** | `d524b10`、`7fad602`、`7bab556` | `test_p19_common_v13.py` **`11/11 OK`**；`discover test_p19_*.py` **`39 ran OK (skipped=1)`**；`test_p18_common.py` **`39 ran OK (skipped=1)`**。核心 **`8/8`**、金标 **`40/40`**、等价 **`40/40`**、原始 80 错答双模式 **`0/80`**（旧版 `51/80`）、完整过滤入口 **`7/8`**（未放宽 `target_script_failed`） | `A04`、`a04_rescore_diff.json` |
+| G10 | 两入口与三层口径自检（阶段 1D，`v13.2`） | 新版数字成绩及 5B（不阻断 4A） | **待项目组确认** | `d524b10`、`7fad602`、`7bab556` | **复用第五轮 `39d2bc9` 实测证据**（`git diff --stat 39d2bc9 -- "*.py"` 为空）：`test_p19_common_v13.py` **`11/11 OK`**、`discover test_p19_*.py` **`39 ran OK (skipped=1)`**、`test_p18_common.py` **`39 ran OK (skipped=1)`**。核心 **`8/8`**、金标 **`40/40`**、等价 **`40/40`**、原始 80 错答双模式 **`0/80`**（旧版 `51/80`）、完整过滤入口 **`7/8`**（未放宽 `target_script_failed`） | `A04`、`a04_rescore_diff.json` |
 | G11 | `llama_jni`/KV 失步与 NDK 构建（`DK-V3-03/04`） | 4A | **本机通过，真机待验证** | `322c283` | 新鲜 `app-release.apk` 提取 `libllama_jni.so`，`llvm-nm.exe`：**`TOTAL_JAVA=14`、`LLAMA_BRIDGE=6`、`LEAKED_UTF8=0`**；`core-mt/src/main/cpp/` 零 diff；运行期 UTF-8/异常待真机验证 | `jni_utf8_utils.h`、`llama_jni.cpp` |
 | G12 | SAF 路径穿越与词库并发（`DK-V4-03`、`DK-V5-01`） | 4A | **已通过** | `322c283` | `ModelRegistrySecurityAndSelectionTest` + `LexiconConcurrencyTest` 通过 | `ModelRegistry.kt`、`core-dictionary` |
 | G13 | 长会 `O(n²)` 与语义缓存碰撞（`DK-V2-08`） | 4A | **已通过** | `31d7757`、`322c283` | `UtteranceEntityCache` + `distinctUntilChanged` + `"v2|"` hash 通过 | `SessionSemanticSearchManager.kt` |
 | G14 | 清单/推机脚本与选模排序统一 | 4A | **本机通过，真机待验证** | `322c283`、`7fad602` | `assets_manifest_v13.json`、`push_p14_lexicon_trio.ps1` 与跨目录选模单测通过；升级前实际模型路径与 SHA 归入**第一批连机补证** | `A01`、`scripts/push_*.ps1` |
-| G15 | 逐段语言归属、跨会话隔离与 7B 精校（D04） | 4A | **本机通过，真机待验证** | `677dbcd`、`a69af85`、`873061d`、`d7fb742`、`c5a387a`、`07d5742` | **具备本机关闭条件**：`LanguageBoundaryTest`、`SessionRefinerLanguageIsolationTest`、U02 严格正白名单 `ShortIntervalContextPlanner` + 禁用无对齐扩窗自动提交（12 场景全绿，保留真实重复与人工修订、不推断邻段语向）与 `CatchUpSchedulerTest` 通过；真机多语混说与 7B 精校待验证 | `A03`、`PendingAudioCatchUpProcessor.kt` |
+| G15 | 逐段语言归属、跨会话隔离与 7B 精校（D04） | 4A | **本机通过，真机待验证** | `677dbcd`、`a69af85`、`873061d`、`d7fb742`、`c5a387a`、`07d5742` | **本机部分复审允许关闭**：`LanguageBoundaryTest`、`SessionRefinerLanguageIsolationTest`、U02 禁用无对齐扩窗自动提交（正式路径仅解码原始目标区间，`ShortIntervalContextPlanner` 仅作辅助计算与测试）与 `CatchUpSchedulerTest` 通过；真机多语混说与 7B 精校待验证 | `A03`、`PendingAudioCatchUpProcessor.kt` |
 | G16 | 丹麦语预处理隔离与跨端对齐 | 4A | **已通过** | `677dbcd`、`d524b10`、`7fad602` | 9 处旧入口、3 处 raw prompt、14 处 `.translate(` 核对完毕，两份夹具 `100%` 对齐 | `A03` |
-| G17 | 过热保护状态机、有界补处理、队列防饿与互斥（Q3） | 4A | **本机通过，真机待验证** | `270f9c3`、`a69af85`、`873061d`、`d7fb742`、`9d22cf5`、`c5a387a`、`3daf638`、`0a471c5`、`07d5742` | `SessionPowerThermalPolicyTest`、`CatchUpSchedulerTest` (13)、`PendingAudioCatchUpProcessorTest` (20) 全绿（有界 15 s 窗、逻辑 15/30/60/120 分钟测试、全局 `CATCH_UP` 租约与防饿/唤醒竞态修复、`isCalibrated=false`、U01 防无谓重试轮询）；双机真机内存峰值/温控组合与阈值标定待验证 | `SessionPowerThermalPolicy.kt`、`CatchUpScheduler.kt`、`PendingAudioCatchUpProcessor.kt` |
-| G18 | APK 构建与离线权限 | 4A | **已通过** | 全部 | 新鲜 `app-release.apk` = **`24,746,442 B`（`23.60 MiB < 60 MiB`）**，`sha256=ac5e3387655b90e68568f2746aab9f9f7f4f2875f53f309b4ba895a7e1e8ecce`；`BAD_PERMS_AAPT2=0`、`BAD_PERMS_MERGED=0`、`BAD_RELEASE_DEPS=0`、`BAD_DEBUG_DEPS=0` | `app/build/outputs/apk/release/app-release.apk` |
+| G17 | 过热保护状态机、有界补处理、队列防饿与互斥（Q3） | 4A | **本机通过，真机待验证** | `270f9c3`、`a69af85`、`873061d`、`d7fb742`、`9d22cf5`、`c5a387a`、`3daf638`、`0a471c5`、`07d5742`、`1ca1a3c` | `SessionPowerThermalPolicyTest`、`CatchUpSchedulerTest` (13)、`PendingAudioCatchUpProcessorTest` (20) 全绿（T01/T02 复审已通过；有界 15 s 窗、全局 `CATCH_UP` 租约与防饿/唤醒竞态修复、`isCalibrated=false`、U01/U01-A 防无谓重试轮询）；双机真机内存峰值/温控组合与阈值标定待验证 | `SessionPowerThermalPolicy.kt`、`CatchUpScheduler.kt`、`PendingAudioCatchUpProcessor.kt` |
+| G18 | APK 构建与离线权限 | 4A | **已通过** | 全部 | 新鲜 `app-release.apk` = **`24,746,106 B`（`23.60 MiB < 60 MiB`）**，`sha256=812222a99c76bf0b19ade59c736917ae29282a1c37aad2267e5710d8b45c5858`；`BAD_PERMS_AAPT2=0`、`BAD_PERMS_MERGED=0`、`BAD_RELEASE_DEPS=0`、`BAD_DEBUG_DEPS=0` | `app/build/outputs/apk/release/app-release.apk` |
 
 ### 汇总统计
-- **全仓 Gradle JUnit**：**`tests=273, failures=0, errors=0, skipped=0`**（较第四轮 `267` 新增 `6` 项确定性测试：`U01` 4 项 + `U02` 2 项；并更新强化既有 `T03` 2 项测试）
+- **全仓 Gradle JUnit**：**`tests=273, failures=0, errors=0, skipped=0`**（保持基线 `273` 项，更新强化既有 `T03` 与 `U01` 测试，无删除或放宽断言）
   - `app=10` · `core-asr=11` · `core-audio=25` · `core-danish-nlp=10` · `core-data=42` · `core-dictionary=36` · `core-mt=34` · `core-ui=12` · `feature-benchmark=2` · `feature-dictionary=2` · `feature-overlay=8` · `feature-review=8` · `feature-session=73`
-- **Python 回归**（本轮实测）：`test_p19_common_v13.py` **`11/11 OK` (`0.874s`)** · `discover test_p19_*.py` **`39 ran OK (skipped=1, 7.042s)`** · `test_p18_common.py` **`39 ran OK (skipped=1, 1.540s)`**
+- **Python 回归（复用第五轮 `39d2bc9` 实测证据，`*.py` 零改动）**：`test_p19_common_v13.py` **`11/11 OK` (`0.874s`)** · `discover test_p19_*.py` **`39 ran OK (skipped=1, 7.042s)`** · `test_p18_common.py` **`39 ran OK (skipped=1, 1.540s)`**
 - **G01–G18 状态分布**：**`已通过` `4` 项**（G12、G13、G16、G18） · **`本机通过，真机待验证` `13` 项**（G01–G09、G11、G14、G15、G17） · **`待项目组确认` `1` 项**（G10） · **`部分通过，仍需补修` `0` 项** · **`未通过` `0` 项**
 
 ### 最新构建产物指纹
 
 | 产物 | 字节数 | SHA-256 |
 |---|---:|---|
-| `app/build/outputs/apk/release/app-release.apk` | `24,746,442`（`23.60 MiB`） | `ac5e3387655b90e68568f2746aab9f9f7f4f2875f53f309b4ba895a7e1e8ecce` |
-| `app/build/outputs/apk/debug/app-debug.apk` | `40,077,041`（`38.22 MiB`） | `91982766e4d56d193217c2275aa6178a608d69bb9a692a16a1eaaf74e2f513b1` |
+| `app/build/outputs/apk/release/app-release.apk` | `24,746,106`（`23.60 MiB`） | `812222a99c76bf0b19ade59c736917ae29282a1c37aad2267e5710d8b45c5858` |
+| `app/build/outputs/apk/debug/app-debug.apk` | `40,077,041`（`38.22 MiB`） | `2879231fa5d400dd880fe334669554d7a32aa93b9e2964fb511a1a6f31ca366a` |
 | `core-data/build/outputs/apk/androidTest/debug/core-data-debug-androidTest.apk` | `74,149,218`（`70.71 MiB`） | `753eb75403feb68e669f2923c554c507fa2d36a303eba2e0e99df96f3cd634bb` |
 
 ### G11 `libllama_jni.so` 导出符号原始输出（提取自最新 `app-release.apk`）
@@ -190,4 +208,4 @@ BAD_RELEASE_DEPS=0 BAD_DEBUG_DEPS=0
   2. P8 `nc_40` 逐题预测后续补采时机。
   3. 三类待定事项保持未决（含 `sample_da_speech.wav` 维持 `85,756` 帧原件未截取、`待定二` 及 `release` 包备份方案）。
 
-**本第五轮限定专项补修复审包提交完毕，立即停止并等待总管与项目组复审及明确书面指示。**
+**本 `U01-A` 本机收尾纠正交审包提交完毕，立即停止并等待总管复审及明确书面指示。**

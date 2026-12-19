@@ -146,13 +146,13 @@
     - `< 1 ms`（`SUB_MS_ROUNDING`）：`BLANK_OR_FAILED` / `SUB_MS_TIMESTAMP_ROUNDING`（不虚增 `PENDING_AUDIO` 计数）；
     - `[1 ms, 200 ms)`（`SHORT_NEEDS_SCREEN`）：`PENDING_AUDIO` / `RECOVERY_SHORT_NEEDS_VAD_SCREEN`（`sourceLang = null`）；
     - `>= 200 ms`（`STANDARD_NEEDS_SCREEN`）：`RECOVERY_UNVERIFIED` / `RECOVERY_NEEDS_VAD_SCREEN`（`sourceLang = null`）。
-  - 第四轮曾引入 `ShortIntervalContextPlanner`（`250 ms` 工程实现参数）尝试扩窗与相邻同文去重（`SHORT_DUPLICATE_ADJACENT_UTTERANCE`），第五轮复核确认存在正白名单缺失、全态未知/重叠边界遗漏及无词级对齐自动提交风险，已于 **§7（`07d5742`）** 收敛修复并移除 `SHORT_DUPLICATE_ADJACENT_UTTERANCE`；小于 `Silero VAD` 单帧（`512` 样本）且无法判定语音的区间仍标 `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`（不冒充纯静音或 `COMMITTED`）。
+  - 第四轮曾引入 `ShortIntervalContextPlanner`（`250 ms` 工程实现参数）尝试扩窗与相邻同文去重（`SHORT_DUPLICATE_ADJACENT_UTTERANCE`），第五轮复核确认存在正白名单缺失、全态未知/重叠边界遗漏及无词级对齐自动提交风险，已于 **§7（`07d5742`、`1ca1a3c`）** 收敛修复并移除 `SHORT_DUPLICATE_ADJACENT_UTTERANCE`；`< 512` 样本区间在未知语向时停泊于 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:BELOW_FRAME_SIZE` 保留人工指定入口，**仅人工指定语向后**若仍不足独立识别才转记 `BLANK_OR_FAILED` / `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`（不冒充纯静音或 `COMMITTED`）。
 
 ---
 
-## 7. 第五轮限定专项补修（U01–U02，`07d5742`）
+## 7. 第五轮限定专项补修与本机收尾纠正（U01–U02、`07d5742`、`1ca1a3c`）
 
-- **U01 短音频类型化 VAD 筛查与可恢复性（`07d5742`）**：
+- **U01 / U01-A 短音频类型化 VAD 筛查与可恢复性（`07d5742`、`1ca1a3c`）**：
   - 未修改任何全局 ASR/VAD 参数（维持 `threshold=0.35f` / 室外 `0.58f`、`minSilenceDuration=0.70f`、`maxSpeechDuration=8.0f`、`minSpeechDuration=0.15f`、`windowSize=512`、`sampleRate=16_000`）。在 `core-asr/src/main/kotlin/com/dkapp/asr/SherpaEngines.kt` 新增 `SileroVadConfigSnapshot` 与只读 `currentConfigSnapshot()` 及 `DEFAULT_*` 常量（`release()` 时重置快照）。
   - 在 `PendingAudioCatchUpProcessor.kt` 新增 `SpeechScreenResult`（`SpeechDetected` / `ConfirmedSilence` / `InsufficientCondition` / `Unavailable` / `Error`）及纯 Kotlin `ShortVadScreeningPolicy`：
     - `samples.size < 512`（`windowSize`）→ `InsufficientCondition("BELOW_FRAME_SIZE")`；
@@ -162,10 +162,16 @@
     - `activeThreshold > defaultThreshold`（如室外降噪 `0.58f`）→ `InsufficientCondition("ELEVATED_THRESHOLD")`，可随阈值恢复重试；
     - `samples.size < minReliableSilenceSamples`（由既有 `0.15f + 0.70f` 推导：`27 * 512 = 13,824` 样本 = `864 ms`）→ `InsufficientCondition("SHORT_WINDOW_INCONCLUSIVE")`；
     - 仅满足上述条件且空检出才判 `ConfirmedSilence` → `BLANK_OR_FAILED` / `SILENCE_NO_SPEECH`。
+  - **`U01-A` 收尾纠正（`1ca1a3c`）**：移除 `segSrc == null` 分支对 `BELOW_FRAME_SIZE` 的 `sawTooShortForVad` 提前终止，统一复用既有 `InsufficientCondition` 停泊路径（`PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:BELOW_FRAME_SIZE`、`sourceLang = null`），确保 `DkAppDao.listPendingBySession` 与 `SessionReviewScreen` 仍可发现该区间并供人工指定语向；`isDurationInsufficientFailureReason` 已包含 `BELOW_FRAME_SIZE`，无人工操作时重复恢复不重加载/重筛查；`< 1 ms` 的 `SUB_MS_TIMESTAMP_ROUNDING` 维持原处理。
+  - **四态明确区分**：
+    1. **未知语向且检测条件不足**：`PENDING_AUDIO` + `VAD_INSUFFICIENT_CONDITION:{BELOW_FRAME_SIZE|BELOW_MIN_SPEECH_DURATION|SHORT_WINDOW_INCONCLUSIVE|ELEVATED_THRESHOLD}`（`sourceLang = null`，保留原始音频与复盘人工指定入口；前三类防轮询，高阈值恢复可重试）；
+    2. **人工指定后仍无法独立识别**：`< 512` 样本不强行调 ASR / 不扩窗，转记 `BLANK_OR_FAILED` / `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`；`>= 512` 样本独立 ASR 返空记 `BLANK_OR_FAILED` / `SHORT_BELOW_STANDALONE_ASR_BLANK`（均不冒充 `COMMITTED` 或 `SILENCE_NO_SPEECH`）；
+    3. **真实纯静音**：仅在满足条件空检出或数学全零（`>= 512`）时记 `BLANK_OR_FAILED` / `SILENCE_NO_SPEECH`；
+    4. **检测器异常或不可用**：`PENDING_AUDIO` + `VAD_ERROR:*` / `VAD_UNAVAILABLE:*`，独立留痕且可重试，`CancellationException` 继续上抛。
   - `DailySessionCoordinator.kt` 实现 `screenSpeech`（保留 `containsSpeech` 兼容桥），不再将活跃录音/已分离令牌/短帧/检测器异常统一折叠为 `null`。
-  - 未知语向区间遇 `InsufficientCondition` 停泊于 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:*`（`sourceLang` 保持 `null`），后续无人工操作重跑时不重复加载或重复筛查（避免轮询与无限重试）；`VAD_ERROR:*` 与 `VAD_UNAVAILABLE:*` 明确区分且可重试，且 `CancellationException` 继续上抛；人工指定语向后若窗口不足以排除静音则仅对原始目标区间执行独立 ASR，空结果记 `SHORT_BELOW_STANDALONE_ASR_BLANK`（不冒充 `COMMITTED` 或 `SILENCE_NO_SPEECH`）。
-  - **证据边界声明**：本机 JVM 使用 `sample_da_speech.wav`（`171,556 B` / `85,756` 帧，只读切片，未改动原件）验证策略分类与状态机流转，并附 Python `onnxruntime` 对 `core-asr/src/main/assets/models/silero_vad.onnx`（`643,854 B`）的原始帧概率探针（`80/120/150/199/200 ms` 强语音切片在冷启动下均不足 5 连续帧 `>= 0.35`）；**`third_party/sherpa-onnx/sherpa-onnx-2.0.3.aar` 仅含 Android 端原生实现，真实 Android `SileroVadEngine` 仍待真机验证，模拟分支不代表真实模型准确率**。
+  - **证据边界声明**：
+    - `864 ms`（`13,824` 样本）来自既有 `minSpeechDuration=0.15f + minSilenceDuration=0.70f` 与 `windowSize=512` 的工程推导判断，**尚未证明真实 Android 原生 `SileroVadEngine` 在该时长下的静音判断准确率，也不构成新增产品阈值**；
+    - 本机 JVM 使用 `sample_da_speech.wav`（`171,556 B` / `85,756` 帧，只读切片，未改动原件）验证策略分类与状态机流转，并附 Python `onnxruntime` 对 `core-asr/src/main/assets/models/silero_vad.onnx`（`643,854 B`）的原始帧概率探针（`80/120/150/199/200 ms` 强语音切片在冷启动下均不足 5 连续帧 `>= 0.35`）；**`third_party/sherpa-onnx/sherpa-onnx-2.0.3.aar` 仅含 Android 端原生实现，真实 Android `SileroVadEngine` 仍待真机验证，模拟分支不代表真实模型准确率**。
 - **U02 短区间辅助扩窗正白名单与禁用无对齐自动提交（`07d5742`）**：
-  - `ShortIntervalContextPlanner.computeSafeWindow` 重写为严格正白名单：仅向直接邻接且连续的可靠已提交（`COMMITTED`）同语向区间计算参考上下文；将**全部处理态**（`PENDING_AUDIO` / `BLANK_OR_FAILED` / `COMMITTED` 等）的未知语向或异语向记录、全部真实丢音缺口及部分重叠边界纳入禁止集合（不再忽略非 `PENDING_AUDIO` 未知记录或同位丢音缺口）。
-  - 因 `PendingDecodeOutput(text, confidence)` 不含词级时间戳或对齐跨度，`ShortContextWindow` 凡 `expanded == true` 一律 `autoCommitAllowed = false`（`NO_WORD_ALIGNMENT_IN_DECODE_OUTPUT`），并新增 `canAutoCommit(window, output)` 显式拦截。
-  - `PendingAudioCatchUpProcessor.processSession` **禁用扩窗识别结果自动提交**：仅加载并向 `decoder.decode` 传入精确原始目标区间 `[winStart, winEnd)`；移除原相邻同文精确去重分支及 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 常量，确保真实重复短语不被误删、相邻字幕及人工修订不被覆盖。
+  - `ShortIntervalContextPlanner.computeSafeWindow` 重写为严格正白名单（仅向直接邻接且连续的 `COMMITTED` 同语向记录计算参考上下文；覆盖全部处理态的未知/异语向、丢音缺口及部分重叠边界），并因 `PendingDecodeOutput` 不含词级时间戳，凡 `expanded == true` 一律 `autoCommitAllowed = false`（`NO_WORD_ALIGNMENT_IN_DECODE_OUTPUT`）。
+  - **`ShortIntervalContextPlanner` 当前仅保留为辅助计算及单元测试对象，正式识别路径 `PendingAudioCatchUpProcessor.processSession` 只加载并解码精确原始目标区间 `[winStart, winEnd)`，不得将辅助计算器测试表述为实际生产扩窗识别成功**；已移除原相邻同文精确去重分支及 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 常量。

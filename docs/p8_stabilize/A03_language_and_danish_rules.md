@@ -103,7 +103,7 @@
 - **第四轮补修联动（T01/T03，`c5a387a`）**：
   - 有界 15 s 窗口补识别保持每窗独立 `[winStart, winEnd)` 左闭右开语义与原区间语言归属（不跨区间拼接或篡改已确认语向）；未知语向长区间 VAD 筛查命中首段语音即短路，仍保持 `sourceLang = null` / `UNKNOWN_SOURCE_LANG_REQUIRES_USER`。
   - 短未对账区间（`RECOVERY_SHORT_UNVERIFIED`，`< 200 ms` 历史工程参考分界）在冷启动恢复中一律保留 `sourceLang = null`（第四轮曾尝试用 `ShortIntervalContextPlanner` 扩窗与相邻同文去重，已于第五轮修正收敛，详见下文）。
-- **第五轮限定补修联动（U01/U02，`07d5742`）**：
-  - `ShortIntervalContextPlanner.computeSafeWindow` 改为严格正白名单：仅向直接邻接且连续的可靠已提交（`COMMITTED`）同语向记录计算参考上下文；覆盖全部处理态的未知语向、异语向、真实丢音缺口及部分重叠边界；人工为短区间指定语言绝不推断相邻无归属区间语向。
-  - 因 `PendingDecodeOutput` 不含词级对齐时间戳，`ShortContextWindow` 在 `expanded == true` 时强制 `autoCommitAllowed = false`（`NO_WORD_ALIGNMENT_IN_DECODE_OUTPUT`）；`PendingAudioCatchUpProcessor` 禁用扩窗识别结果自动提交，仅解码精确原始目标区间 `[winStart, winEnd)` 并移除原相邻同文去重与 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 常量，防止邻句部分/混合文本泄漏，同时保留真实重复发言与用户人工修订。
-  - 短未对账区间在未知语向且 VAD 检测条件不足时停泊于 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:*`（`sourceLang` 保持 `null`），不误标 `SILENCE_NO_SPEECH` 亦不猜测语向；检测异常（`VAD_ERROR:*`）与不可用（`VAD_UNAVAILABLE:*`）独立留痕并可重试。
+- **第五轮限定补修与 U01-A 收尾联动（`07d5742`、`1ca1a3c`）**：
+  - `ShortIntervalContextPlanner.computeSafeWindow` 仅保留为辅助计算及测试对象（覆盖正白名单、全态未知/异语向、丢音缺口与部分重叠边界），人工指定短区间语向绝不推断相邻无归属区间语向。
+  - 因 `PendingDecodeOutput` 不含词级对齐时间戳，**正式识别路径 `PendingAudioCatchUpProcessor.processSession` 只使用精确原始目标区间 `[winStart, winEnd)`，禁用扩窗识别结果自动提交**，并已移除相邻同文去重及 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 常量，保留真实重复发言与用户人工修订。
+  - 短未对账区间在未知语向且检测条件不足时（**含 `BELOW_FRAME_SIZE` `< 512` 样本，`1ca1a3c`**）统一停泊于 `PENDING_AUDIO` / `VAD_INSUFFICIENT_CONDITION:*`（`sourceLang` 保持 `null`），保留复盘人工指定入口；人工指定后 `< 512` 样本不强行调 ASR 并以 `SHORT_TOO_SHORT_FOR_STANDALONE_ASR` 结束，与真实纯静音（`SILENCE_NO_SPEECH`）、检测异常（`VAD_ERROR:*`）及不可用（`VAD_UNAVAILABLE:*`）严格区分。
