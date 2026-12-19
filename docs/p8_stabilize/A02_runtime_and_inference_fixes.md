@@ -1,6 +1,6 @@
 # A02：运行时可靠性、推理安全与过热保护修复报告（阶段 1A + 1B + 2）
 
-> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）、`1c8f301`（第三轮补修 1：S01 时间轴/静音推进、S04 集合差冷启动恢复与复盘缺口过滤）、`d7fb742`（第三轮补修 2：S01 缺口扣除加载器、S02/S03 `CatchUpScheduler` 与原生取消守卫）、`9d22cf5`（第三轮补修 3：同 ASR 切换等待、detached `mtReady` 守卫与合并失败调度）、`c5a387a`（第四轮补修 1：T01 有界窗口补识别与 T03 `< 200 ms` 短区间留痕）、`3daf638`（第四轮补修 2：T02 `EngineOwner.CATCH_UP` 全局租约与实时预订）。
+> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）、`1c8f301`（第三轮补修 1：S01 时间轴/静音推进、S04 集合差冷启动恢复与复盘缺口过滤）、`d7fb742`（第三轮补修 2：S01 缺口扣除加载器、S02/S03 `CatchUpScheduler` 与原生取消守卫）、`9d22cf5`（第三轮补修 3：同 ASR 切换等待、detached `mtReady` 守卫与合并失败调度）、`c5a387a`（第四轮补修 1：T01 有界窗口补识别与 T03 `< 200 ms` 短区间留痕）、`3daf638`（第四轮补修 2：T02 `EngineOwner.CATCH_UP` 全局租约与实时预订）、`0a471c5`（第四轮补修 3：`CatchUpScheduler` 锁外释放排空与 Busy 唤醒竞态修复）。
 
 ---
 
@@ -80,7 +80,7 @@
   - `ThermalHysteresisConfig` 显式携带 **`isCalibrated: Boolean = false`**，默认初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）均为**未标定候选安全初值**，待双机 4A/4B 实测标定后方可冻结。
   - `ThermalHysteresisTracker`：升温（风险升高）与 `L1→L0` 亮屏唤醒立即生效；退出 L2/L3 必须满足滞回温度死区且连续驻留满 `dwellMs`，温度回弹立即重置计时。
   - `CatchUpRateLimiter`：L0/L1 按基础速率、L2 半速（`15/min`）、L3 禁止派发（`Long.MAX_VALUE`）。
-- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`CatchUpSchedulerTest.kt`、`EngineArbiterAndGateTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `265 tests, 0 failures, 0 errors, 0 skipped`）。
+- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`CatchUpSchedulerTest.kt`、`EngineArbiterAndGateTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `267 tests, 0 failures, 0 errors, 0 skipped`）。
 - **编译与 runtime 边界**：本机无 host C++ 编译器，`llama_jni.cpp` 仅完成 NDK `arm64-v8a` 编译与符号检查，UTF-8 边界与 JNI 回调异常的运行期验证归入 G11 真机待连机项。
 
 ---
@@ -135,9 +135,9 @@
   - `PendingAudioRangeLoader` 新增 `maxWindowSamples` 保护（默认 `30 s` = `480_000` 样本，工程实现参数）与 `Long` 溢出检查，拒绝超界单次请求且零解码分配。
   - `WavAudioLoader.decodeFileSampleWindowTo16kMono` 的 `.wav` 分支改用 `RandomAccessFile` 精确字节偏移读取窗口（消除整文件 `readBytes()`），并修复 `bbHdr.getInt(4)` 块长度解析；M4A `MediaCodec` 循环增加稀疏同步点早期 pre-roll 帧丢弃守卫；`AudioWindowSlicer` 增加 `Long > Int.MAX_VALUE` 防溢出检查。
   - **测试边界声明**：`15 / 30 / 60 / 120` 分钟逻辑长度测试通过复用单个 15 s `FloatArray` 验证每次请求上限、并发持有块数（`= 1`）与覆盖进度，**不代表真实设备内存峰值或 120 分钟真机长会表现**；`4,024 ms` 仍仅作理论未持久化预算，真实异常恢复丢音严格 `< 5 s` 仍待真机实测。
-- **T02 补处理与 7B 精校、Benchmark 全局互斥（`3daf638`）**：
+- **T02 补处理与 7B 精校、Benchmark 全局互斥（`3daf638`、`0a471c5`）**：
   - 复用既有 `EngineExclusiveArbiter`（零新建冲突仲裁器），新增 `EngineOwner.CATCH_UP`、`LiveReservation`、`tryAcquireOrReserveLive()`、`claimReservedLive()`、`cancelLiveReservation()`、`tryTransferToCatchUp()`、`isHeldBy()` 与锁外 `addOnAvailableListener()`；保持 `isExclusiveNonLiveActive()` 语义仅含 `REFINE_7B || BENCHMARK`（不破坏 `PriorityEngineGate` 与提词插队语义）。
-  - `CatchUpScheduler` 在锁外通过 `acquireLease` / `releaseLease` 为每次补处理任务持租约（覆盖加载/预热/ASR/MT/detached 退出），在 `DETACHED_NATIVE_BUSY` 完全退出并释放全部租约后才唤醒 `awaitAllDetached()`；新增 `attachLeaseToDetachedOrKeep()` 衔接停录时原子转移的 `CATCH_UP` 租约。
+  - `CatchUpScheduler` 在锁外通过 `acquireLease` / `releaseLease` 为每次补处理任务持租约（覆盖加载/预热/ASR/MT/detached 退出），通过 `releasingLeasesCount` 追踪锁外 `releaseLeaseTracked` 并在全部租约真正释放后才唤醒 `awaitAllDetached()`；通过 `kickRequested` 修复 `acquireLease()` 返回 `Busy` 后、重入锁前收到 `kickIfEligible()` 导致的滞留竞态；新增 `attachLeaseToDetachedOrKeep()` 衔接停录时原子转移的 `CATCH_UP` 租约。
   - `DailySessionCoordinator`：实时开录使用 `tryAcquireOrReserveLive()`（不阻塞采集；`liveReservation` 阻断 7B/Benchmark 抢占）；停录收尾若仍有 detached 原生任务则原子转移至 `CATCH_UP`；监听 `addOnAvailableListener` 在 7B/Benchmark 释放后自动唤醒队列；`ensureCamppLoadedAsync` / `applyTrilingualEngineStateLocked` 均校验 `isHeldBy(activeEngineLease)`。
   - `BenchmarkLabController`（全部 7 处入口）与 `MeetingStressTestService` 补充 `invokeOnCompletion` 幂等释放租约兜底，并更新拒绝提示涵盖「后台补识别」。
 - **T03 未对账短区间（`< 200 ms`）可追踪性（`c5a387a`）**：
