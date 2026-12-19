@@ -185,7 +185,21 @@ class SessionStorageAndRecoveryTest {
             sessions[sessionId]?.let { sessions[sessionId] = it.copy(pendingCatchUpCount = count) }
         }
 
-        override suspend fun <T> runInTransaction(block: suspend () -> T): T = block()
+        override suspend fun <T> runInTransaction(block: suspend () -> T): T {
+            val snapSessions = LinkedHashMap(sessions)
+            val snapSegments = LinkedHashMap(segments)
+            val snapPendingRanges = LinkedHashMap(pendingRanges)
+            val snapUtterances = ArrayList(utterances)
+            return try {
+                block()
+            } catch (t: Throwable) {
+                sessions.clear(); sessions.putAll(snapSessions)
+                segments.clear(); segments.putAll(snapSegments)
+                pendingRanges.clear(); pendingRanges.putAll(snapPendingRanges)
+                utterances.clear(); utterances.addAll(snapUtterances)
+                throw t
+            }
+        }
     }
 
     @Test
@@ -563,5 +577,228 @@ class SessionStorageAndRecoveryTest {
         assertEquals(14_400_000L, naiveOffsetUs - 600_000_000L) // +14.4s drift avoided
         assertTrue(SegmentTimelinePlanner.shouldStopCopyingSample(2_000_000L, 2_000_000L))
         assertTrue(!SegmentTimelinePlanner.shouldStopCopyingSample(1_936_000L, 2_000_000L))
+    }
+
+    @Test
+    fun `SampleSpanOps handles overlap, adjacency, clamping and subtraction accurately`() {
+        val norm = SampleSpanOps.normalize(
+            listOf(
+                SampleSpan(100L, 200L, "A"),
+                SampleSpan(200L, 300L, "B"),
+                SampleSpan(150L, 250L, "C"),
+                SampleSpan(400L, 400L, "EMPTY")
+            ),
+            mergeAdjacent = false
+        )
+        assertEquals(
+            listOf(SampleSpan(100L, 300L, "A")),
+            norm
+        )
+        val normDisjoint = SampleSpanOps.normalize(
+            listOf(
+                SampleSpan(100L, 200L, "A"),
+                SampleSpan(200L, 300L, "B"),
+                SampleSpan(400L, 400L, "EMPTY")
+            ),
+            mergeAdjacent = false
+        )
+        assertEquals(
+            listOf(SampleSpan(100L, 200L, "A"), SampleSpan(200L, 300L, "B")),
+            normDisjoint
+        )
+        val mergedSame = SampleSpanOps.normalize(
+            listOf(
+                SampleSpan(0L, 100L, "A"),
+                SampleSpan(100L, 200L, "A"),
+                SampleSpan(200L, 300L, "B")
+            ),
+            mergeAdjacent = true,
+            mergeOnlySameReason = true
+        )
+        assertEquals(
+            listOf(SampleSpan(0L, 200L, "A"), SampleSpan(200L, 300L, "B")),
+            mergedSame
+        )
+        assertEquals(
+            listOf(SampleSpan(50L, 150L, "A")),
+            SampleSpanOps.clamp(listOf(SampleSpan(0L, 200L, "A")), 50L, 150L)
+        )
+        val diff = SampleSpanOps.subtract(
+            listOf(SampleSpan(0L, 1_000L, "BASE")),
+            listOf(SampleSpan(100L, 300L, "X"), SampleSpan(250L, 400L, "Y"), SampleSpan(900L, 1_200L, "Z"))
+        )
+        assertEquals(
+            listOf(SampleSpan(0L, 100L, "BASE"), SampleSpan(400L, 900L, "BASE")),
+            diff
+        )
+        assertTrue(!RecordingSegmentAuditor.isLossGapReason(PendingAudioReasons.PLAYBACK_MUTE_SILENCE))
+        assertTrue(RecordingSegmentAuditor.isIntentionalSilenceReason(PendingAudioReasons.PLAYBACK_MUTE_SILENCE))
+    }
+
+    @Test
+    fun `recoverAll detects middle unreconciled audio before later pending or committed records`() = runBlocking {
+        val root = tempFolder.newFolder("files_s04_mid")
+        val muxer = FakeMuxer()
+        val store = InMemoryStore(root)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 50_000L })
+
+        // 场景 1：0-20s 已提交，20-40s 未登记有效音频，40-60s 已有 PENDING_AUDIO 记录
+        val sid1 = "s04_mid_pending"
+        val f1 = File(root, "recordings/s04_1.m4a").apply { parentFile?.mkdirs(); writeText("ok60") }
+        muxer.validFiles += f1.name
+        muxer.durationsMs[f1.name] = 60_000L
+        store.sessions[sid1] = SessionEntity(sid1, "DAILY", "MIC", "m1", 1_000L, endedAt = null, durationMs = 60_000L, audioPath = f1.absolutePath)
+        store.utterances += UtteranceEntity(
+            id = "u0_20", sessionId = sid1, seqIndex = 1, startMs = 0L, endMs = 20_000L,
+            speakerClusterId = "A", danishRaw = "hej", danishCorrected = "hej", chineseTranslation = "你好",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+        store.pendingRanges["p40_60"] = PendingAudioRangeEntity(
+            "p40_60", sid1, 2, 40L * 16_000L, 60L * 16_000L, 40_000L, 60_000L,
+            "en", "zh", "SENSEVOICE_ZH_EN", PendingAudioReasons.THERMAL_L3,
+            ProcessingStates.PENDING_AUDIO, null, 1_000L, 1_000L
+        )
+        val o1 = coord.recoverSession(sid1)!!
+        assertEquals(RecoveryStatus.COMPLETE, o1.status)
+        val added1 = store.pendingRanges.values.single { it.sessionId == sid1 && it.id != "p40_60" }
+        assertEquals(20L * 16_000L, added1.startSample)
+        assertEquals(40L * 16_000L, added1.endSample)
+        assertEquals(PendingAudioReasons.RECOVERY_UNVERIFIED, added1.reason)
+        assertEquals("RECOVERY_NEEDS_VAD_SCREEN", added1.failureReason)
+        assertNull(added1.sourceLang)
+        assertEquals(1, added1.seqIndex)
+
+        // 场景 2：0-20s 已提交，20-40s 未登记，40-60s 已有 COMMITTED 字幕（且包含用户手工修改）
+        val sid2 = "s04_mid_committed"
+        val f2 = File(root, "recordings/s04_2.m4a").apply { writeText("ok60_2") }
+        muxer.validFiles += f2.name
+        muxer.durationsMs[f2.name] = 60_000L
+        store.sessions[sid2] = SessionEntity(sid2, "DAILY", "MIC", "m2", 1_000L, endedAt = null, durationMs = 60_000L, audioPath = f2.absolutePath)
+        store.utterances += UtteranceEntity(
+            id = "u2_0", sessionId = sid2, seqIndex = 1, startMs = 0L, endMs = 20_000L,
+            speakerClusterId = "A", danishRaw = "a", danishCorrected = "人工修订A", chineseTranslation = "译A",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+        store.utterances += UtteranceEntity(
+            id = "u2_40", sessionId = sid2, seqIndex = 2, startMs = 40_000L, endMs = 60_000L,
+            speakerClusterId = "A", danishRaw = "b", danishCorrected = "b", chineseTranslation = "译B",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "en", processingState = ProcessingStates.COMMITTED
+        )
+        coord.recoverSession(sid2)
+        val added2 = store.pendingRanges.values.single { it.sessionId == sid2 }
+        assertEquals(20L * 16_000L, added2.startSample)
+        assertEquals(40L * 16_000L, added2.endSample)
+        assertNull(added2.sourceLang)
+        // 重复恢复幂等且不覆盖用户人工修订
+        val o2Repeat = coord.recoverSession(sid2)!!
+        assertEquals(0, o2Repeat.pendingRangeCount)
+        assertEquals(1, store.pendingRanges.values.count { it.sessionId == sid2 })
+        assertEquals("人工修订A", store.utterances.first { it.id == "u2_0" }.danishCorrected)
+
+        // 场景 3：多个不相邻中间缺口 [10-20s), [30-40s), [50-60s)
+        val sid3 = "s04_multi_mid"
+        val f3 = File(root, "recordings/s04_3.m4a").apply { writeText("ok60_3") }
+        muxer.validFiles += f3.name
+        muxer.durationsMs[f3.name] = 60_000L
+        store.sessions[sid3] = SessionEntity(sid3, "DAILY", "MIC", "m3", 1_000L, endedAt = null, durationMs = 60_000L, audioPath = f3.absolutePath)
+        listOf(0L to 10_000L, 20_000L to 30_000L, 40_000L to 50_000L).forEachIndexed { idx, (s, e) ->
+            store.utterances += UtteranceEntity(
+                id = "u3_$idx", sessionId = sid3, seqIndex = idx + 1, startMs = s, endMs = e,
+                speakerClusterId = "A", danishRaw = "t$idx", danishCorrected = "t$idx", chineseTranslation = "z$idx",
+                translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+                isKeywordAlerted = false, embeddingBlob = null, sourceLang = if (idx % 2 == 0) "da" else "en",
+                processingState = ProcessingStates.COMMITTED
+            )
+        }
+        coord.recoverSession(sid3)
+        val added3 = store.pendingRanges.values.filter { it.sessionId == sid3 }.sortedBy { it.startSample }
+        assertEquals(
+            listOf(10_000L to 20_000L, 30_000L to 40_000L, 50_000L to 60_000L),
+            added3.map { it.startMs to it.endMs }
+        )
+        assertTrue(added3.all { it.sourceLang == null && it.reason == PendingAudioReasons.RECOVERY_UNVERIFIED })
+    }
+
+    @Test
+    fun `recoverAll excludes known loss gaps, handles partial overlap, interrupted retry, and unknown-lang full audio`() = runBlocking {
+        val root = tempFolder.newFolder("files_s04_edge")
+        val muxer = FakeMuxer()
+        val store = InMemoryStore(root)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 60_000L })
+
+        // 1. 中间存在真实 ENCODE_QUEUE_DROP 丢音（即使主文件已补静音满 60s）-> 不生成 RECOVERY_UNVERIFIED，保持 RECOVERED_PARTIAL
+        val sidLoss = "s04_loss"
+        val fLoss = File(root, "recordings/loss60.m4a").apply { parentFile?.mkdirs(); writeText("padded60") }
+        muxer.validFiles += fLoss.name
+        muxer.durationsMs[fLoss.name] = 60_000L
+        store.sessions[sidLoss] = SessionEntity(sidLoss, "DAILY", "MIC", "loss", 1_000L, endedAt = null, durationMs = 60_000L, audioPath = fLoss.absolutePath)
+        store.utterances += UtteranceEntity(
+            id = "ul_0", sessionId = sidLoss, seqIndex = 1, startMs = 0L, endMs = 20_000L,
+            speakerClusterId = "A", danishRaw = "a", danishCorrected = "a", chineseTranslation = "a",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+        store.utterances += UtteranceEntity(
+            id = "ul_40", sessionId = sidLoss, seqIndex = 2, startMs = 40_000L, endMs = 60_000L,
+            speakerClusterId = "A", danishRaw = "b", danishCorrected = "b", chineseTranslation = "b",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+        store.pendingRanges["gap_20_40"] = PendingAudioRangeEntity(
+            "gap_20_40", sidLoss, 9, 20L * 16_000L, 40L * 16_000L, 20_000L, 40_000L,
+            null, null, null, PendingAudioReasons.ENCODE_QUEUE_DROP,
+            ProcessingStates.BLANK_OR_FAILED, "RECORDING_GAP_DETECTED", 1_000L, 1_000L
+        )
+        val outLoss = coord.recoverSession(sidLoss)!!
+        assertEquals(RecoveryStatus.PARTIAL, outLoss.status)
+        assertEquals(RecoveryStates.RECOVERED_PARTIAL, store.sessions[sidLoss]!!.recoveryState)
+        assertTrue(store.pendingRanges.values.none { it.sessionId == sidLoss && it.reason == PendingAudioReasons.RECOVERY_UNVERIFIED })
+
+        // 2. 已提交区间 [0, 25s) 与待处理区间 [20, 40s) 部分重叠 -> 仅生成 [40, 60s)
+        val sidOv = "s04_overlap"
+        val fOv = File(root, "recordings/ov60.m4a").apply { writeText("ov60") }
+        muxer.validFiles += fOv.name
+        muxer.durationsMs[fOv.name] = 60_000L
+        store.sessions[sidOv] = SessionEntity(sidOv, "DAILY", "MIC", "ov", 1_000L, endedAt = null, durationMs = 60_000L, audioPath = fOv.absolutePath)
+        store.utterances += UtteranceEntity(
+            id = "uo_0", sessionId = sidOv, seqIndex = 1, startMs = 0L, endMs = 25_000L,
+            speakerClusterId = "A", danishRaw = "a", danishCorrected = "a", chineseTranslation = "a",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+        store.pendingRanges["po_20_40"] = PendingAudioRangeEntity(
+            "po_20_40", sidOv, 2, 20L * 16_000L, 40L * 16_000L, 20_000L, 40_000L,
+            "en", "zh", "SENSEVOICE_ZH_EN", PendingAudioReasons.THERMAL_L3,
+            ProcessingStates.PENDING_AUDIO, null, 1_000L, 1_000L
+        )
+        coord.recoverSession(sidOv)
+        val addedOv = store.pendingRanges.values.single { it.sessionId == sidOv && it.id != "po_20_40" }
+        assertEquals(40_000L, addedOv.startMs)
+        assertEquals(60_000L, addedOv.endMs)
+
+        // 3. 恢复途中 DB 事务中断后重试 + 仅有完整音频且历史语向未知
+        val sidUnk = "s04_unk_retry"
+        val fUnk = File(root, "recordings/unk30.m4a").apply { writeText("unk30") }
+        muxer.validFiles += fUnk.name
+        muxer.durationsMs[fUnk.name] = 30_000L
+        store.sessions[sidUnk] = SessionEntity(sidUnk, "DAILY", "MIC", "unk", 1_000L, endedAt = null, durationMs = 30_000L, audioPath = fUnk.absolutePath)
+        store.failTransaction = true
+        val failOut = coord.recoverSession(sidUnk)!!
+        assertEquals(RecoveryStatus.PENDING_RECOVERY, failOut.status)
+        assertTrue(store.pendingRanges.values.none { it.sessionId == sidUnk })
+        store.failTransaction = false
+        val okOut = coord.recoverSession(sidUnk)!!
+        assertEquals(RecoveryStatus.COMPLETE, okOut.status)
+        val unkRange = store.pendingRanges.values.single { it.sessionId == sidUnk }
+        assertEquals(0L, unkRange.startSample)
+        assertEquals(30L * 16_000L, unkRange.endSample)
+        assertNull(unkRange.sourceLang)
+        assertEquals(PendingAudioReasons.RECOVERY_UNVERIFIED, unkRange.reason)
+        // 再次重跑幂等
+        assertEquals(0, coord.recoverSession(sidUnk)!!.pendingRangeCount)
+        assertEquals(1, store.pendingRanges.values.count { it.sessionId == sidUnk })
     }
 }

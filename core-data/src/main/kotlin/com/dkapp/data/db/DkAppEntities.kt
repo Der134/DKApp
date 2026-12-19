@@ -70,6 +70,10 @@ object PendingAudioReasons {
     const val RECORDING_GAP = "RECORDING_GAP"
     const val STOP_TIMEOUT = "STOP_TIMEOUT"
     const val AUDIO_GAP_MISSING = "AUDIO_GAP_MISSING"
+    /** 扬声器外放保护主动静音（正常行为，非录音丢失） */
+    const val PLAYBACK_MUTE_SILENCE = "PLAYBACK_MUTE_SILENCE"
+    /** 冷启动恢复发现的未对账区间，尚无语音活动证据，待空闲 VAD 筛查 */
+    const val RECOVERY_UNVERIFIED = "RECOVERY_UNVERIFIED"
 }
 
 object PendingDeletionKinds {

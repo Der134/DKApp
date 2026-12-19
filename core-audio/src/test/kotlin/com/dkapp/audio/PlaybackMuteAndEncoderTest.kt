@@ -263,6 +263,74 @@ class PlaybackMuteAndEncoderTest {
         assertTrue(ex.message!!.contains("101"))
     }
 
+    @Test
+    fun `SegmentedM4aRecorder advanceTimelineTo preserves true cursor over gap exceeding 60s`() {
+        val segDir = tempFolder.newFolder("segs_long_gap")
+        val finalized = mutableListOf<SegmentMeta>()
+        val rec = SegmentedM4aRecorder(
+            segmentsDir = segDir,
+            sampleRate = 16_000,
+            segmentDurationMs = 2_000L,
+            encoderFactory = SegmentEncoderFactory { part, _, _ ->
+                object : SegmentEncoder {
+                    override fun start() { part.writeBytes(ByteArray(0)) }
+                    override fun writeFloatSamples(samples: FloatArray) { part.appendBytes("x".toByteArray()) }
+                    override fun close() { part.appendBytes("moov".toByteArray()) }
+                }
+            },
+            onSegmentFinalized = { finalized += it }
+        )
+        rec.start()
+        // 写入 1 秒正常音频 [0, 16_000)
+        rec.writeFloatSamples(FloatArray(16_000) { 0.1f })
+        // 模拟 90 秒（> 60 秒）编码丢帧缺口：游标应直接推进至 16_000 + 1_440_000 = 1_456_000
+        val targetStart = 16_000L + 16_000L * 90L
+        rec.advanceTimelineTo(targetStart)
+        assertEquals(targetStart, rec.getTimelineSampleCursor())
+        assertEquals(1, finalized.size)
+        assertEquals(0L, finalized[0].startSample)
+        assertEquals(16_000L, finalized[0].endSample)
+
+        // 再连续前进一次（当前已打开 0 样本分段），不应生成空分段
+        rec.advanceTimelineTo(targetStart + 16_000L * 10L)
+        assertEquals(targetStart + 16_000L * 10L, rec.getTimelineSampleCursor())
+        assertEquals(1, finalized.size)
+
+        // 写入后续 2 秒音频，起点必须严格对齐最新时间轴游标而非 60 秒截断位置
+        rec.writeFloatSamples(FloatArray(32_000) { 0.2f })
+        assertEquals(2, finalized.size)
+        assertEquals(targetStart + 16_000L * 10L, finalized[1].startSample)
+        assertEquals(targetStart + 16_000L * 10L + 32_000L, finalized[1].endSample)
+        rec.close()
+    }
+
+    @Test
+    fun `PcmRingBuffer advanceSilence keeps exact sample alignment under and over capacity`() {
+        val ring = PcmRingBuffer(sampleRate = 16_000, capacitySeconds = 15)
+        // 小于容量的静音推进 [0, 16_000) -> 写入 [16_000, 17_000)
+        ring.write(FloatArray(1_000) { 0.5f })
+        ring.advanceSilence(15_000L)
+        assertEquals(16_000L, ring.totalSamplesWritten())
+        ring.write(FloatArray(1_000) { 0.75f })
+        val silRead = ring.readExactRangeByAbsoluteSamples(1_000L, 16_000L)!!
+        assertEquals(15_000, silRead.size)
+        assertTrue(silRead.all { it == 0f })
+        val afterRead = ring.readExactRangeByAbsoluteSamples(16_000L, 17_000L)!!
+        assertEquals(0.75f, afterRead[0], 1e-6f)
+
+        // 超过容量的 90 秒静音推进（1_440_000 采样点）
+        ring.advanceSilence(16_000L * 90L)
+        val expectedPos = 17_000L + 16_000L * 90L
+        assertEquals(expectedPos, ring.totalSamplesWritten())
+        assertEquals(null, ring.readExactRangeByAbsoluteSamples(16_000L, 17_000L))
+        val tailSil = ring.readExactRangeByAbsoluteSamples(expectedPos - 1_000L, expectedPos)!!
+        assertTrue(tailSil.all { it == 0f })
+        ring.write(FloatArray(512) { -0.25f })
+        val newTail = ring.readExactRangeByAbsoluteSamples(expectedPos, expectedPos + 512L)!!
+        assertEquals(-0.25f, newTail[0], 1e-6f)
+        assertEquals(-0.25f, newTail[511], 1e-6f)
+    }
+
     private fun assertThrowsState(block: () -> Unit) {
         var threw = false
         try {

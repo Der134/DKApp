@@ -136,6 +136,83 @@ object SegmentTimelinePlanner {
 }
 
 /**
+ * 半开采样区间 `[startSample, endSample)` 集合运算工具（S01 / S04）。
+ */
+object SampleSpanOps {
+    fun overlaps(aStart: Long, aEnd: Long, bStart: Long, bEnd: Long): Boolean =
+        aStart < bEnd && bStart < aEnd
+
+    fun clamp(spans: List<SampleSpan>, start: Long, end: Long): List<SampleSpan> {
+        if (end <= start || spans.isEmpty()) return emptyList()
+        return spans.mapNotNull { sp ->
+            val s = maxOf(sp.startSample, start)
+            val e = minOf(sp.endSample, end)
+            if (e > s) SampleSpan(s, e, sp.reason) else null
+        }
+    }
+
+    fun normalize(
+        spans: List<SampleSpan>,
+        mergeAdjacent: Boolean = false,
+        mergeOnlySameReason: Boolean = false
+    ): List<SampleSpan> {
+        val sorted = spans
+            .filter { it.endSample > it.startSample }
+            .sortedWith(compareBy<SampleSpan> { it.startSample }.thenBy { it.endSample })
+        if (sorted.size <= 1) return sorted
+        val out = mutableListOf<SampleSpan>()
+        var cur = sorted.first()
+        for (i in 1 until sorted.size) {
+            val next = sorted[i]
+            val canMergeOverlap = next.startSample < cur.endSample &&
+                (!mergeOnlySameReason || cur.reason == next.reason)
+            val canMergeAdjacent = mergeAdjacent &&
+                next.startSample == cur.endSample &&
+                (!mergeOnlySameReason || cur.reason == next.reason)
+            if (canMergeOverlap || canMergeAdjacent) {
+                cur = SampleSpan(cur.startSample, maxOf(cur.endSample, next.endSample), cur.reason)
+            } else if (next.startSample < cur.endSample) {
+                // 不同原因的重叠区间：保留先开始区间完整范围，裁剪后续重叠部分避免重复
+                val trimmedStart = maxOf(next.startSample, cur.endSample)
+                if (next.endSample > trimmedStart) {
+                    out += cur
+                    cur = SampleSpan(trimmedStart, next.endSample, next.reason)
+                }
+            } else {
+                out += cur
+                cur = next
+            }
+        }
+        out += cur
+        return out
+    }
+
+    fun subtract(base: List<SampleSpan>, exclusions: List<SampleSpan>): List<SampleSpan> {
+        if (base.isEmpty()) return emptyList()
+        val normEx = normalize(exclusions, mergeAdjacent = true, mergeOnlySameReason = false)
+        if (normEx.isEmpty()) return base.filter { it.endSample > it.startSample }
+        val out = mutableListOf<SampleSpan>()
+        for (b in base) {
+            if (b.endSample <= b.startSample) continue
+            var cursor = b.startSample
+            for (ex in normEx) {
+                if (ex.endSample <= cursor) continue
+                if (ex.startSample >= b.endSample) break
+                if (ex.startSample > cursor) {
+                    out += SampleSpan(cursor, ex.startSample, b.reason)
+                }
+                cursor = maxOf(cursor, ex.endSample)
+                if (cursor >= b.endSample) break
+            }
+            if (cursor < b.endSample) {
+                out += SampleSpan(cursor, b.endSample, b.reason)
+            }
+        }
+        return out
+    }
+}
+
+/**
  * 纯 Kotlin 录音分段与缺口一致性审计器（R01）：
  * 核对预期结束采样点、序号连续性、重复/重叠、缺失/损坏分段、异步元数据与编码丢帧异常。
  */
@@ -153,6 +230,26 @@ object RecordingSegmentAuditor {
     fun isLossGapReason(reason: String): Boolean {
         val base = reason.substringBefore(':')
         return base in LOSS_GAP_REASONS
+    }
+
+    fun isIntentionalSilenceReason(reason: String): Boolean =
+        reason.substringBefore(':') == PendingAudioReasons.PLAYBACK_MUTE_SILENCE
+
+    /**
+     * 基于集合差计算冷启动恢复中尚未对账的可恢复采样区间（S04）：
+     * 严禁仅用 max(endMs) 推断中间全部已完成。
+     */
+    fun computeUnreconciledSpans(
+        recoverableSpans: List<SampleSpan>,
+        lossGaps: List<SampleSpan>,
+        accountedSpans: List<SampleSpan>,
+        minSpanSamples: Long = 3_200L
+    ): List<SampleSpan> {
+        val validRecoverable = SampleSpanOps.normalize(recoverableSpans, mergeAdjacent = true)
+        val cleanRecoverable = SampleSpanOps.subtract(validRecoverable, lossGaps)
+        val accounted = SampleSpanOps.normalize(accountedSpans, mergeAdjacent = true)
+        return SampleSpanOps.subtract(cleanRecoverable, accounted)
+            .filter { (it.endSample - it.startSample) >= minSpanSamples }
     }
 
     fun audit(
@@ -840,6 +937,7 @@ class SessionStorageCoordinator(
         val existingProbe = if (store.fileOps.exists(targetFile)) muxer.probe(targetFile) else M4aProbeResult(false)
 
         var reusedExisting = false
+        var reusedMainOnlyComplete = false
         var finalAudioPath: String? = null
         var finalDurationMs = session.durationMs
         var mergedCount = 0
@@ -920,7 +1018,24 @@ class SessionStorageCoordinator(
             reusedExisting = true
             finalAudioPath = targetFile.absolutePath
             finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
-            if (expectedTotalMs > 0L && existingProbe.durationMs + 250L < expectedTotalMs) {
+            if (allSegments.isEmpty() && corruptCount == 0) {
+                // 无分段记录但主 M4A 可播可定位：不能把“无分段行”误报为 [0, end) 录音缺口，仅保留真实已知丢音与主文件时长不足
+                effectiveGaps.clear()
+                effectiveGaps += existingLossGaps
+                effectiveAnomalies.removeAll { it.startsWith("RECORDED_LOSS_GAP:") }
+                for (lg in existingLossGaps) {
+                    if (lg.endSample > lg.startSample) {
+                        effectiveAnomalies += "RECORDED_LOSS_GAP:${lg.reason}"
+                    }
+                }
+                if (expectedTotalMs > 0L && existingProbe.durationMs + 250L < expectedTotalMs) {
+                    val covEndSample = (existingProbe.durationMs * sampleRate) / 1000L
+                    effectiveGaps += SampleSpan(covEndSample, audit.expectedEndSample, PendingAudioReasons.RECORDING_GAP)
+                    effectiveAnomalies += "MAIN_AUDIO_DURATION_SHORT"
+                } else if (effectiveGaps.isEmpty() && effectiveAnomalies.isEmpty() && !hadPriorGaps) {
+                    reusedMainOnlyComplete = true
+                }
+            } else if (expectedTotalMs > 0L && existingProbe.durationMs + 250L < expectedTotalMs) {
                 val covEndSample = (existingProbe.durationMs * sampleRate) / 1000L
                 effectiveGaps += SampleSpan(covEndSample, audit.expectedEndSample, PendingAudioReasons.RECORDING_GAP)
                 effectiveAnomalies += "MAIN_AUDIO_DURATION_SHORT"
@@ -953,15 +1068,43 @@ class SessionStorageCoordinator(
             )
         }
 
-        val isComplete = audit.isComplete && effectiveGaps.isEmpty() && effectiveAnomalies.isEmpty() && corruptCount == 0
+        val isComplete = (audit.isComplete || reusedMainOnlyComplete) &&
+            effectiveGaps.isEmpty() &&
+            effectiveAnomalies.isEmpty() &&
+            corruptCount == 0
         val targetStatus = if (isComplete) RecoveryStatus.COMPLETE else RecoveryStatus.PARTIAL
         val targetDbRecoveryState = if (isComplete) RecoveryStates.RECOVERED else RecoveryStates.RECOVERED_PARTIAL
 
         // 仅在 DB 事务提交成功后清理临时分段；部分恢复保留全部有效分段供后续核查/重试
         val utts = store.listUtterances(sid)
-        val coveredEndMs = maxOf(
-            utts.maxOfOrNull { it.endMs } ?: 0L,
-            existingAllRanges.maxOfOrNull { it.endMs } ?: 0L
+        // S04：按真实集合差计算尚未对账的可恢复区间，禁止仅依赖 max(endMs) 推断中间全部完成
+        val recoverableSpans = if (audit.validSegments.isNotEmpty()) {
+            audit.validSegments.map {
+                SampleSpan(it.startSample, it.endSample, PendingAudioReasons.RECOVERY_UNVERIFIED)
+            }
+        } else {
+            val endSampleFromDur = (finalDurationMs * sampleRate) / 1000L
+            if (endSampleFromDur > 0L) {
+                listOf(SampleSpan(0L, endSampleFromDur, PendingAudioReasons.RECOVERY_UNVERIFIED))
+            } else {
+                emptyList()
+            }
+        }
+        val uttSpans = utts
+            .filter {
+                (it.processingState == ProcessingStates.COMMITTED || it.processingState == ProcessingStates.BLANK_OR_FAILED) &&
+                    it.endMs > it.startMs
+            }
+            .map { SampleSpan((it.startMs * sampleRate) / 1000L, (it.endMs * sampleRate) / 1000L) }
+        val rangeSpans = existingAllRanges
+            .filter { it.endSample > it.startSample && it.failureReason != "SPLIT_PARTIAL_COVERAGE" }
+            .map { SampleSpan(it.startSample, it.endSample) }
+        val minUnreconciledSamples = (sampleRate.toLong() * 200L) / 1000L
+        val unreconciledSpans = RecordingSegmentAuditor.computeUnreconciledSpans(
+            recoverableSpans = recoverableSpans,
+            lossGaps = effectiveGaps + existingLossGaps,
+            accountedSpans = uttSpans + rangeSpans,
+            minSpanSamples = minUnreconciledSamples
         )
         var addedPending = 0
         val endedAt = session.endedAt ?: maxOf(session.createdAt + finalDurationMs, nowMs())
@@ -990,42 +1133,34 @@ class SessionStorageCoordinator(
                         )
                     )
                 }
-                if (finalDurationMs > coveredEndMs + 200L) {
-                    val tailStartSample = (coveredEndMs * sampleRate) / 1000L
-                    val tailEndSample = (finalDurationMs * sampleRate) / 1000L
-                    val spansToAdd = if (audit.validSegments.isNotEmpty() && effectiveGaps.isNotEmpty()) {
-                        audit.validSegments
-                            .filter { it.endSample > tailStartSample && it.startSample < tailEndSample }
-                            .map { maxOf(it.startSample, tailStartSample) to minOf(it.endSample, tailEndSample) }
-                            .filter { it.second > it.first }
-                    } else if (effectiveGaps.isNotEmpty()) {
-                        emptyList()
-                    } else {
-                        listOf(tailStartSample to tailEndSample)
-                    }
-                    for ((spStart, spEnd) in spansToAdd) {
-                        val deterministicId = "rec_${sid}_${spStart}_${spEnd}"
-                        val inserted = store.insertPendingAudioRangeIgnore(
-                            PendingAudioRangeEntity(
-                                id = deterministicId,
-                                sessionId = sid,
-                                seqIndex = (utts.maxOfOrNull { it.seqIndex } ?: -1) + 1,
-                                startSample = spStart,
-                                endSample = spEnd,
-                                startMs = (spStart * 1000L) / sampleRate,
-                                endMs = (spEnd * 1000L) / sampleRate,
-                                sourceLang = null, // 未知历史分段语向保持 NULL，不猜测
-                                targetLang = null,
-                                asrEngine = null,
-                                reason = PendingAudioReasons.RECOVERY,
-                                processingState = ProcessingStates.PENDING_AUDIO,
-                                failureReason = null,
-                                createdAt = nowMs(),
-                                updatedAt = nowMs()
-                            )
+                for (span in unreconciledSpans) {
+                    val spStart = span.startSample
+                    val spEnd = span.endSample
+                    val spStartMs = (spStart * 1000L) / sampleRate
+                    val spEndMs = ((spEnd * 1000L) / sampleRate).coerceAtLeast(spStartMs + 1L)
+                    // 依时间顺序锚定 seqIndex，使 (seqIndex, startMs, id) 自然将中间未对账区间排在相邻语句之间
+                    val seqIdx = utts.filter { it.endMs <= spStartMs }.maxOfOrNull { it.seqIndex } ?: 0
+                    val deterministicId = "rec_${sid}_${spStart}_${spEnd}"
+                    val inserted = store.insertPendingAudioRangeIgnore(
+                        PendingAudioRangeEntity(
+                            id = deterministicId,
+                            sessionId = sid,
+                            seqIndex = seqIdx,
+                            startSample = spStart,
+                            endSample = spEnd,
+                            startMs = spStartMs,
+                            endMs = spEndMs,
+                            sourceLang = null, // 未知历史分段语向保持 NULL，不猜测、不跨语合并
+                            targetLang = null,
+                            asrEngine = null,
+                            reason = PendingAudioReasons.RECOVERY_UNVERIFIED,
+                            processingState = ProcessingStates.PENDING_AUDIO,
+                            failureReason = "RECOVERY_NEEDS_VAD_SCREEN",
+                            createdAt = nowMs(),
+                            updatedAt = nowMs()
                         )
-                        if (inserted) addedPending++
-                    }
+                    )
+                    if (inserted) addedPending++
                 }
                 if (targetStatus == RecoveryStatus.COMPLETE) {
                     for (seg in audit.validSegments) {

@@ -216,6 +216,31 @@ class SegmentedM4aRecorder(
 
     fun getTimelineSampleCursor(): Long = synchronized(lock) { timelineCursorSample }
 
+    /**
+     * 显式将单调时间轴游标推进到 [targetStartSample]（S01）：
+     * 用于超长（> 60 秒）编码丢帧缺口，避免写入海量合成静音或因 60 秒上限导致后续分段采样起点前移。
+     */
+    fun advanceTimelineTo(targetStartSample: Long) {
+        synchronized(lock) {
+            if (faulted) throw IllegalStateException("SegmentedM4aRecorder 已熔断: $faultReason")
+            if (closed) throw IllegalStateException("SegmentedM4aRecorder 已关闭")
+            if (targetStartSample <= timelineCursorSample) return
+            if (currentEncoder != null) {
+                if (currentSamplesInSegment > 0L) {
+                    try {
+                        finalizeCurrentSegmentLocked()
+                    } catch (t: Throwable) {
+                        timelineCursorSample = maxOf(timelineCursorSample, targetStartSample)
+                        throw t
+                    }
+                } else {
+                    currentStartSample = targetStartSample
+                }
+            }
+            timelineCursorSample = maxOf(timelineCursorSample, targetStartSample)
+        }
+    }
+
     fun isFaulted(): Boolean = synchronized(lock) { faulted }
 
     fun lastFaultReason(): String? = synchronized(lock) { faultReason }

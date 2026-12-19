@@ -102,6 +102,7 @@ import com.dkapp.data.db.ProcessingStates
 import com.dkapp.data.db.RecoveryStates
 import com.dkapp.data.db.SpeakerEntity
 import com.dkapp.data.db.TranslationStates
+import com.dkapp.data.repo.RecordingSegmentAuditor
 import com.dkapp.data.device.DeviceProfile
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.data.export.SessionExportFormat
@@ -523,7 +524,10 @@ fun SessionReviewScreen(
 
             // R04 复盘页轻量内联入口：仅在存在待处理/缺口区间或非完整恢复态时展示，不改动正常会话界面
             val pendingAudioItems = allPendingRanges.filter { it.processingState == ProcessingStates.PENDING_AUDIO }
-            val gapItems = allPendingRanges.filter { it.processingState == ProcessingStates.BLANK_OR_FAILED }
+            val gapItems = allPendingRanges.filter {
+                it.processingState == ProcessingStates.BLANK_OR_FAILED &&
+                    RecordingSegmentAuditor.isLossGapReason(it.reason)
+            }
             val recoveryStateNow = session?.recoveryState
             val showRecoveryCard = pendingAudioItems.isNotEmpty() || gapItems.isNotEmpty() ||
                 recoveryStateNow == RecoveryStates.RECOVERED_PARTIAL ||

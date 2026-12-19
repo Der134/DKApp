@@ -120,4 +120,26 @@ class PcmRingBuffer(
     }
 
     fun totalSamplesWritten(): Long = writePos
+
+    /**
+     * 零分配推进静音占位采样（S01）：支持任意超长（> 60 秒）丢帧缺口，保持绝对采样时间轴精确对齐。
+     */
+    fun advanceSilence(count: Long) {
+        if (count <= 0L) return
+        synchronized(lock) {
+            if (count >= capacity.toLong()) {
+                buffer.fill(0f)
+                writePos += count
+                return
+            }
+            var remaining = count.toInt()
+            while (remaining > 0) {
+                val dstIdx = (writePos % capacity).toInt()
+                val chunk = min(remaining, capacity - dstIdx)
+                buffer.fill(0f, dstIdx, dstIdx + chunk)
+                writePos += chunk
+                remaining -= chunk
+            }
+        }
+    }
 }
