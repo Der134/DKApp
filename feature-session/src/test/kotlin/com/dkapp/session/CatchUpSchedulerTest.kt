@@ -701,4 +701,116 @@ class CatchUpSchedulerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `T02 awaitAllDetached waits until transferred lease release callback finishes outside lock`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arbiter = EngineExclusiveArbiter()
+        try {
+            val enteredNative = CompletableDeferred<Unit>()
+            val releaseNative = CompletableDeferred<Unit>()
+            val enteredRelease = CompletableDeferred<Unit>()
+            val allowReleaseFinish = CompletableDeferred<Unit>()
+            val liveLease = arbiter.tryAcquire(EngineOwner.LIVE_SESSION)!!
+
+            val scheduler = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                canRunAny = { true },
+                isEligible = { true },
+                runRequest = { _, _ ->
+                    withContext(NonCancellable) {
+                        enteredNative.complete(Unit)
+                        releaseNative.await()
+                    }
+                    CatchUpRunOutcome.DONE
+                },
+                releaseLease = { lease ->
+                    if (lease != null) {
+                        enteredRelease.complete(Unit)
+                        runBlocking { allowReleaseFinish.await() }
+                        arbiter.release(lease)
+                    }
+                }
+            )
+
+            scheduler.enqueueAndStart("DETACH_REL")
+            withTimeout(3_000L) { enteredNative.await() }
+            assertTrue(scheduler.cancelAndAwait(50L) is CatchUpCancelResult.TimedOutStillBusy)
+            val transferred = arbiter.tryTransferToCatchUp(liveLease)!!
+            assertTrue(scheduler.attachLeaseToDetachedOrKeep(transferred))
+
+            val awaitJob = launch(Dispatchers.Default) {
+                scheduler.awaitAllDetached()
+            }
+            // 原生任务退出，但锁外 releaseLease 仍在执行中
+            releaseNative.complete(Unit)
+            withTimeout(3_000L) { enteredRelease.await() }
+            assertFalse("releaseLease 完成前 awaitAllDetached 不得提前返回", awaitJob.isCompleted)
+            assertTrue("releaseLease 完成前 hasDetachedBusy 必须仍为 true", scheduler.hasDetachedBusy())
+            assertEquals(EngineOwner.CATCH_UP, arbiter.currentOwner())
+
+            // 放行 releaseLease -> awaitAllDetached 立即完成且仲裁器已空闲
+            allowReleaseFinish.complete(Unit)
+            withTimeout(3_000L) { awaitJob.join() }
+            assertFalse(scheduler.hasDetachedBusy())
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `T02 kickIfEligible during Busy return window retries without stranding queued request`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arbiter = EngineExclusiveArbiter()
+        try {
+            val sawBusy = CompletableDeferred<Unit>()
+            val resumeAfterBusy = CompletableDeferred<Unit>()
+            val runs = AtomicInteger(0)
+            val benchLease = arbiter.tryAcquire(EngineOwner.BENCHMARK)!!
+
+            val scheduler = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                // 允许消费者启动进入锁外 acquireLease 并命中 Busy，以确定性复现 Busy 返回窗口
+                canRunAny = { true },
+                isEligible = { true },
+                runRequest = { _, _ ->
+                    runs.incrementAndGet()
+                    CatchUpRunOutcome.DONE
+                },
+                acquireLease = {
+                    arbiter.tryAcquire(EngineOwner.CATCH_UP)
+                        ?.let { CatchUpLeaseAttempt.Acquired(it) }
+                        ?: CatchUpLeaseAttempt.Busy
+                },
+                releaseLease = { arbiter.release(it) }
+            )
+            scheduler.onAfterAcquireLease = { _, attempt ->
+                if (attempt is CatchUpLeaseAttempt.Busy && !sawBusy.isCompleted) {
+                    sawBusy.complete(Unit)
+                    resumeAfterBusy.await()
+                }
+            }
+            arbiter.addOnAvailableListener { scheduler.kickIfEligible() }
+
+            scheduler.enqueueAndStart("H_RETRY")
+            withTimeout(3_000L) { sawBusy.await() }
+            // 在 Busy 返回后、重新入锁前释放 BENCHMARK（触发 kickIfEligible 时 consumerActive 仍为 true）
+            arbiter.release(benchLease)
+            resumeAfterBusy.complete(Unit)
+
+            withTimeout(3_000L) {
+                while (runs.get() < 1 || scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(1, runs.get())
+            assertEquals(0, scheduler.pendingCount())
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+        } finally {
+            scope.cancel()
+        }
+    }
 }

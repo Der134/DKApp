@@ -147,10 +147,14 @@ internal class CatchUpScheduler(
     /** 测试用确定性调度钩子：在通过资格检查后、申请全局租约前触发，用于复现 T02 TOCTOU 竞态。 */
     internal var onBeforeAcquireLease: (suspend (CatchUpRequest) -> Unit)? = null
 
+    /** 测试用确定性调度钩子：在锁外 `acquireLease()` 返回后、重新入锁前触发，用于复现 Busy 唤醒竞态。 */
+    internal var onAfterAcquireLease: (suspend (CatchUpRequest, CatchUpLeaseAttempt) -> Unit)? = null
+
     private val lock = Any()
     private val queue = CatchUpRequestQueue()
     private var nextToken = 0L
     private var consumerActive = false
+    private var kickRequested = false
     private var activeConsumerToken = 0L
     private var activeJob: Job? = null
     private var inFlightRequest: CatchUpRequest? = null
@@ -159,7 +163,25 @@ internal class CatchUpScheduler(
     private val nativeBusyByToken = HashMap<Long, Pair<ActiveAsrKind?, Boolean>>()
     private val tokenLeases = HashMap<Long, EngineLease>()
     private val detachedExtraLeases = ArrayList<EngineLease>()
+    private var releasingLeasesCount = 0
     private var detachedDrainWaiter: CompletableDeferred<Unit>? = null
+
+    private fun isDrainingDetachedLocked(): Boolean =
+        detachedJobs.isNotEmpty() || detachedExtraLeases.isNotEmpty() || releasingLeasesCount > 0
+
+    private fun releaseLeaseTracked(lease: EngineLease) {
+        try {
+            releaseLease(lease)
+        } finally {
+            synchronized(lock) {
+                releasingLeasesCount = (releasingLeasesCount - 1).coerceAtLeast(0)
+                if (!isDrainingDetachedLocked()) {
+                    detachedDrainWaiter?.complete(Unit)
+                    detachedDrainWaiter = null
+                }
+            }
+        }
+    }
 
     fun enqueue(
         sessionId: String,
@@ -196,11 +218,16 @@ internal class CatchUpScheduler(
 
     private fun maybeStartConsumerLocked(): Job? {
         pruneCompletedDetachedLocked()
-        if (consumerActive || detachedJobs.isNotEmpty() || !canRunAny()) return null
+        if (consumerActive) {
+            kickRequested = true
+            return null
+        }
+        if (isDrainingDetachedLocked() || !canRunAny()) return null
         if (!queue.hasEligible(isEligible)) return null
 
         val token = ++nextToken
         consumerActive = true
+        kickRequested = false
         activeConsumerToken = token
         state = CatchUpExecutionState.RUNNING
         val job = scope.launch(context = dispatcher, start = CoroutineStart.LAZY) {
@@ -217,12 +244,12 @@ internal class CatchUpScheduler(
                 onBeforeExitCheck?.invoke()
                 val peeked = synchronized(lock) {
                     pruneCompletedDetachedLocked()
-                    if (activeConsumerToken != token || detachedJobs.isNotEmpty() || !canRunAny()) {
+                    if (activeConsumerToken != token || detachedJobs.isNotEmpty() || releasingLeasesCount > 0 || !canRunAny()) {
                         if (activeConsumerToken == token) {
                             consumerActive = false
                             activeJob = null
                             activeConsumerToken = 0L
-                            state = if (detachedJobs.isEmpty()) {
+                            state = if (!isDrainingDetachedLocked()) {
                                 CatchUpExecutionState.IDLE
                             } else {
                                 CatchUpExecutionState.DETACHED_NATIVE_BUSY
@@ -235,13 +262,14 @@ internal class CatchUpScheduler(
                             consumerActive = false
                             activeJob = null
                             activeConsumerToken = 0L
-                            state = if (detachedJobs.isEmpty()) {
+                            state = if (!isDrainingDetachedLocked()) {
                                 CatchUpExecutionState.IDLE
                             } else {
                                 CatchUpExecutionState.DETACHED_NATIVE_BUSY
                             }
                             null
                         } else {
+                            kickRequested = false
                             next
                         }
                     }
@@ -250,17 +278,32 @@ internal class CatchUpScheduler(
                 // 锁外申请全局引擎租约（T02），严禁持状态锁执行外部回调或等待原生任务
                 onBeforeAcquireLease?.invoke(peeked)
                 val attempt = acquireLease(peeked)
+                try {
+                    onAfterAcquireLease?.invoke(peeked, attempt)
+                } catch (t: Throwable) {
+                    if (attempt is CatchUpLeaseAttempt.Acquired && attempt.lease != null) {
+                        releaseLease(attempt.lease)
+                    }
+                    throw t
+                }
                 var leaseToDrop: EngineLease? = null
                 var retryLoop = false
                 val req: CatchUpRequest? = try {
                     synchronized(lock) {
                         when (attempt) {
                             CatchUpLeaseAttempt.Busy -> {
-                                if (activeConsumerToken == token) {
+                                if (kickRequested &&
+                                    activeConsumerToken == token &&
+                                    !isDrainingDetachedLocked() &&
+                                    canRunAny()
+                                ) {
+                                    kickRequested = false
+                                    retryLoop = true
+                                } else if (activeConsumerToken == token) {
                                     consumerActive = false
                                     activeJob = null
                                     activeConsumerToken = 0L
-                                    state = if (detachedJobs.isEmpty()) {
+                                    state = if (!isDrainingDetachedLocked()) {
                                         CatchUpExecutionState.IDLE
                                     } else {
                                         CatchUpExecutionState.DETACHED_NATIVE_BUSY
@@ -271,13 +314,13 @@ internal class CatchUpScheduler(
                             is CatchUpLeaseAttempt.Acquired -> {
                                 val acquiredLease = attempt.lease
                                 pruneCompletedDetachedLocked()
-                                if (activeConsumerToken != token || detachedJobs.isNotEmpty() || !canRunAny()) {
+                                if (activeConsumerToken != token || detachedJobs.isNotEmpty() || releasingLeasesCount > 0 || !canRunAny()) {
                                     leaseToDrop = acquiredLease
                                     if (activeConsumerToken == token) {
                                         consumerActive = false
                                         activeJob = null
                                         activeConsumerToken = 0L
-                                        state = if (detachedJobs.isEmpty()) {
+                                        state = if (!isDrainingDetachedLocked()) {
                                             CatchUpExecutionState.IDLE
                                         } else {
                                             CatchUpExecutionState.DETACHED_NATIVE_BUSY
@@ -355,10 +398,10 @@ internal class CatchUpScheduler(
                     continue
                 } finally {
                     val leaseToRelease = synchronized(lock) {
-                        tokenLeases.remove(token)
+                        tokenLeases.remove(token)?.also { releasingLeasesCount++ }
                     }
                     if (leaseToRelease != null) {
-                        releaseLease(leaseToRelease)
+                        releaseLeaseTracked(leaseToRelease)
                     }
                 }
 
@@ -390,22 +433,23 @@ internal class CatchUpScheduler(
                     consumerActive = false
                     activeJob = null
                     activeConsumerToken = 0L
-                    state = if (detachedJobs.isEmpty()) {
+                    state = if (!isDrainingDetachedLocked()) {
                         CatchUpExecutionState.IDLE
                     } else {
                         CatchUpExecutionState.DETACHED_NATIVE_BUSY
                     }
                 }
                 val wasDetached = detachedJobs.remove(token) != null
-                pruneCompletedDetachedLocked()
                 if (detachedJobs.isEmpty() && !consumerActive && detachedExtraLeases.isNotEmpty()) {
                     extrasToRelease = ArrayList(detachedExtraLeases)
                     detachedExtraLeases.clear()
                 } else {
                     extrasToRelease = emptyList()
                 }
+                releasingLeasesCount += (if (leftoverLease != null) 1 else 0) + extrasToRelease.size
+                pruneCompletedDetachedLocked()
                 if (wasDetached && detachedJobs.isEmpty()) {
-                    if (!consumerActive) {
+                    if (!consumerActive && !isDrainingDetachedLocked()) {
                         state = CatchUpExecutionState.IDLE
                     }
                     drainedNow = true
@@ -414,15 +458,18 @@ internal class CatchUpScheduler(
                 }
             }
             if (leftoverLease != null) {
-                releaseLease(leftoverLease)
+                releaseLeaseTracked(leftoverLease)
             }
             for (extra in extrasToRelease) {
-                releaseLease(extra)
+                releaseLeaseTracked(extra)
             }
             if (drainedNow) {
                 // 严格在所有 CATCH_UP / 转移租约释放完成后再唤醒 awaitAllDetached 与回调
                 synchronized(lock) {
-                    if (detachedJobs.isEmpty()) {
+                    if (!isDrainingDetachedLocked()) {
+                        if (!consumerActive) {
+                            state = CatchUpExecutionState.IDLE
+                        }
                         detachedDrainWaiter?.complete(Unit)
                         detachedDrainWaiter = null
                     }
@@ -458,7 +505,7 @@ internal class CatchUpScheduler(
                 it.remove()
             }
         }
-        if (detachedJobs.isEmpty()) {
+        if (!isDrainingDetachedLocked()) {
             detachedDrainWaiter?.complete(Unit)
             detachedDrainWaiter = null
         }
@@ -480,7 +527,7 @@ internal class CatchUpScheduler(
 
     fun hasDetachedBusy(): Boolean = synchronized(lock) {
         pruneCompletedDetachedLocked()
-        detachedJobs.isNotEmpty()
+        isDrainingDetachedLocked()
     }
 
     fun executionState(): CatchUpExecutionState = synchronized(lock) {
@@ -604,7 +651,7 @@ internal class CatchUpScheduler(
         while (true) {
             val waiter = synchronized(lock) {
                 pruneCompletedDetachedLocked()
-                if (detachedJobs.isEmpty()) return
+                if (!isDrainingDetachedLocked()) return
                 detachedDrainWaiter ?: CompletableDeferred<Unit>().also { detachedDrainWaiter = it }
             }
             waiter.await()
