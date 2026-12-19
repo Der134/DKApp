@@ -1,6 +1,6 @@
 # A02：运行时可靠性、推理安全与过热保护修复报告（阶段 1A + 1B + 2）
 
-> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）、`1c8f301`（第三轮补修 1：S01 时间轴/静音推进、S04 集合差冷启动恢复与复盘缺口过滤）、`d7fb742`（第三轮补修 2：S01 缺口扣除加载器、S02/S03 `CatchUpScheduler` 与原生取消守卫）、`9d22cf5`（第三轮补修 3：同 ASR 切换等待、detached `mtReady` 守卫与合并失败调度）。
+> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）、`1c8f301`（第三轮补修 1：S01 时间轴/静音推进、S04 集合差冷启动恢复与复盘缺口过滤）、`d7fb742`（第三轮补修 2：S01 缺口扣除加载器、S02/S03 `CatchUpScheduler` 与原生取消守卫）、`9d22cf5`（第三轮补修 3：同 ASR 切换等待、detached `mtReady` 守卫与合并失败调度）、`c5a387a`（第四轮补修 1：T01 有界窗口补识别与 T03 `< 200 ms` 短区间留痕）、`3daf638`（第四轮补修 2：T02 `EngineOwner.CATCH_UP` 全局租约与实时预订）。
 
 ---
 
@@ -80,7 +80,7 @@
   - `ThermalHysteresisConfig` 显式携带 **`isCalibrated: Boolean = false`**，默认初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）均为**未标定候选安全初值**，待双机 4A/4B 实测标定后方可冻结。
   - `ThermalHysteresisTracker`：升温（风险升高）与 `L1→L0` 亮屏唤醒立即生效；退出 L2/L3 必须满足滞回温度死区且连续驻留满 `dwellMs`，温度回弹立即重置计时。
   - `CatchUpRateLimiter`：L0/L1 按基础速率、L2 半速（`15/min`）、L3 禁止派发（`Long.MAX_VALUE`）。
-- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`CatchUpSchedulerTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `254 tests, 0 failures, 0 errors, 0 skipped`）。
+- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`CatchUpSchedulerTest.kt`、`EngineArbiterAndGateTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `265 tests, 0 failures, 0 errors, 0 skipped`）。
 - **编译与 runtime 边界**：本机无 host C++ 编译器，`llama_jni.cpp` 仅完成 NDK `arm64-v8a` 编译与符号检查，UTF-8 边界与 JNI 回调异常的运行期验证归入 G11 真机待连机项。
 
 ---
@@ -123,4 +123,27 @@
   - `SessionStorageGuard.recoverSingleSessionLocked` 废除仅靠 `max(endMs)` 推断尾部的旧逻辑，改用 `SampleSpanOps` + `RecordingSegmentAuditor.computeUnreconciledSpans` 按真实集合差 `可恢复有效区间 \ 已知丢失区间 \ (已提交/明确空白或失败字幕 ∪ 已有待处理区间)` 计算全部中间未对账区间，登记为 `PendingAudioReasons.RECOVERY_UNVERIFIED`（`failureReason = "RECOVERY_NEEDS_VAD_SCREEN"`，`sourceLang = null`）并按时间锚定 `seqIndex`。
   - 同步修复测试捕获的真实缺陷：当会话无 `audio_segments` 行但主 M4A 可播可定位且完整覆盖时长（无已知丢音）时，不再误报 `[0, end)` 假缺口。
   - `PendingAudioCatchUpProcessor` 在空闲期对 `RECOVERY_UNVERIFIED` 调用 `SileroVadEngine.detectSegments` 筛查：确认纯静音置 `BLANK_OR_FAILED`（`SILENCE_NO_SPEECH`，不生成字幕、不调 ASR）；有语音且语向未知则保留 `PENDING_AUDIO`（`UNKNOWN_SOURCE_LANG_REQUIRES_USER`）。
-  - **结构限制留痕**：Room v5 当前不含持久化 VAD 活动或语向切换时间线表，故历史中间未对账区间无法仅凭 DB 证明纯静音或语向纯净，必须保留 `RECOVERY_UNVERIFIED` 经空闲 VAD 筛查与人工指定语向处理。
+  - **结构限制留痕**：Room v5 当前不含持久化 VAD 活动或语向切换时间线表，故历史中间未对账区间无法仅凭 DB 证明纯静音或语向纯净，必须保留 `RECOVERY_UNVERIFIED` / `RECOVERY_SHORT_UNVERIFIED` 经空闲 VAD 筛查与人工指定语向处理。
+
+---
+
+## 6. 第四轮专项补修（T01–T03，`c5a387a`、`3daf638`）
+
+- **T01 长时间待处理音频的有界内存补识别（`c5a387a`）**：
+  - `PendingAudioCatchUpProcessor.processSession` 废除整段 `loadRangeAudio(sessionId, range)` 预加载，改为按现有 `maxChunkSamples`（默认 `16_000 * 15` = 15 s，工程实现参数，非新增产品阈值）逐窗读取、解码、识别、增量持久化并即时释放临时样本；已 `COMMITTED` 块在调用 `loader.loadRangeAudio` **前**跳过。
+  - 未知语向 `RECOVERY_UNVERIFIED` / `RECOVERY_SHORT_UNVERIFIED` 的空闲 VAD 筛查同样按 15 s 有界窗口推进，命中首段语音立即短路返回 `UNKNOWN_SOURCE_LANG_REQUIRES_USER`，仅全窗均为 `false` 且无缺失/异常时才置 `SILENCE_NO_SPEECH`。
+  - `PendingAudioRangeLoader` 新增 `maxWindowSamples` 保护（默认 `30 s` = `480_000` 样本，工程实现参数）与 `Long` 溢出检查，拒绝超界单次请求且零解码分配。
+  - `WavAudioLoader.decodeFileSampleWindowTo16kMono` 的 `.wav` 分支改用 `RandomAccessFile` 精确字节偏移读取窗口（消除整文件 `readBytes()`），并修复 `bbHdr.getInt(4)` 块长度解析；M4A `MediaCodec` 循环增加稀疏同步点早期 pre-roll 帧丢弃守卫；`AudioWindowSlicer` 增加 `Long > Int.MAX_VALUE` 防溢出检查。
+  - **测试边界声明**：`15 / 30 / 60 / 120` 分钟逻辑长度测试通过复用单个 15 s `FloatArray` 验证每次请求上限、并发持有块数（`= 1`）与覆盖进度，**不代表真实设备内存峰值或 120 分钟真机长会表现**；`4,024 ms` 仍仅作理论未持久化预算，真实异常恢复丢音严格 `< 5 s` 仍待真机实测。
+- **T02 补处理与 7B 精校、Benchmark 全局互斥（`3daf638`）**：
+  - 复用既有 `EngineExclusiveArbiter`（零新建冲突仲裁器），新增 `EngineOwner.CATCH_UP`、`LiveReservation`、`tryAcquireOrReserveLive()`、`claimReservedLive()`、`cancelLiveReservation()`、`tryTransferToCatchUp()`、`isHeldBy()` 与锁外 `addOnAvailableListener()`；保持 `isExclusiveNonLiveActive()` 语义仅含 `REFINE_7B || BENCHMARK`（不破坏 `PriorityEngineGate` 与提词插队语义）。
+  - `CatchUpScheduler` 在锁外通过 `acquireLease` / `releaseLease` 为每次补处理任务持租约（覆盖加载/预热/ASR/MT/detached 退出），在 `DETACHED_NATIVE_BUSY` 完全退出并释放全部租约后才唤醒 `awaitAllDetached()`；新增 `attachLeaseToDetachedOrKeep()` 衔接停录时原子转移的 `CATCH_UP` 租约。
+  - `DailySessionCoordinator`：实时开录使用 `tryAcquireOrReserveLive()`（不阻塞采集；`liveReservation` 阻断 7B/Benchmark 抢占）；停录收尾若仍有 detached 原生任务则原子转移至 `CATCH_UP`；监听 `addOnAvailableListener` 在 7B/Benchmark 释放后自动唤醒队列；`ensureCamppLoadedAsync` / `applyTrilingualEngineStateLocked` 均校验 `isHeldBy(activeEngineLease)`。
+  - `BenchmarkLabController`（全部 7 处入口）与 `MeetingStressTestService` 补充 `invokeOnCompletion` 幂等释放租约兜底，并更新拒绝提示涵盖「后台补识别」。
+- **T03 未对账短区间（`< 200 ms`）可追踪性（`c5a387a`）**：
+  - 溯源确认 `200 ms`（`3_200` 样本）源自 `31d7757` 的 `finalDurationMs > coveredEndMs + 200L` 毫秒取整容差，并于 `1c8f301` 沿用至 `computeUnreconciledSpans`；**并非** `v1.3.1` 产品阈值，不再用于静默丢弃。
+  - 零 Room schema 变更：在 `PendingAudioReasons` 新增 `RECOVERY_SHORT_UNVERIFIED`（不纳入 `LOSS_GAP_REASONS`，不误报为录音丢失）；`RecordingSegmentAuditor.computeUnreconciledSpans` 默认 `minSpanSamples = 1L`，并经 `classifyUnreconciledSpan` 三分留痕：
+    - `< 1 ms`（`SUB_MS_ROUNDING`）：`BLANK_OR_FAILED` / `SUB_MS_TIMESTAMP_ROUNDING`（不虚增 `PENDING_AUDIO` 计数）；
+    - `[1 ms, 200 ms)`（`SHORT_NEEDS_SCREEN`）：`PENDING_AUDIO` / `RECOVERY_SHORT_NEEDS_VAD_SCREEN`（`sourceLang = null`）；
+    - `>= 200 ms`（`STANDARD_NEEDS_SCREEN`）：`RECOVERY_UNVERIFIED` / `RECOVERY_NEEDS_VAD_SCREEN`（`sourceLang = null`）。
+  - 新增纯 Kotlin `ShortIntervalContextPlanner`（最大辅助扩窗 `250 ms` 为工程实现参数），仅在已确认同一语种、非丢失缺口、非未知语向边界内提供相邻上下文；小于 `Silero VAD` 单帧（`512` 样本）且无法判定语音的区间标 `SHORT_TOO_SHORT_FOR_STANDALONE_ASR`（不冒充纯静音或 `COMMITTED`）；上下文解码结果与重叠已提交语句完全一致时标 `SHORT_DUPLICATE_ADJACENT_UTTERANCE` 去重。
