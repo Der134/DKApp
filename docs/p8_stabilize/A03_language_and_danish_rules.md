@@ -91,3 +91,8 @@
   - `PendingAudioCatchUpProcessor` 严格按 `SpokenLanguage.fromCodeOrNull(range.sourceLang)` 路由；缺失语向的待处理区间保留 `PENDING_AUDIO` + `UNKNOWN_SOURCE_LANG_REQUIRES_USER`，仅用户显式指定语向后方可补识别；仅 `DA` 区间执行丹麦语纠错与实体抽取。
   - `LanguageTimelineRegistry` 新增零拷贝 `sliceRanges` 与迟到边界有序插入，供 `FRAME_QUEUE_DROP`、`SEGMENT_ABORT` 与 `THERMAL_L3` 按采样点精准切分语向；`ThermalL3RangeTracker` 保证 L3 纯录期间切语不重叠、不漏段。
   - 注：真机端到端多语混说切换与 7B 精校按段隔离回放仍列为 G15 待连机验证项。
+- **第二轮补修联动（R03/R04，`7392101`、`873061d`）**：
+  - `PendingAudioCatchUpProcessor` 严格保持既有可靠语向优先（`overrideSourceLang` / `overrideTargetLang` / `explicitRangeOverrides` **绝不**覆盖已确认的 `DA`/`EN`/`ZH` 片段，仅对缺失语向生效）。
+  - `AudioWindowSlicer` / `WavAudioLoader.decodeFileSampleWindowTo16kMono` 采用统一左闭右开 `[startSample, endSample)` 精确裁切，防止跨帧整块多读导致的丹麦语与英语紧邻片段串语。
+  - `PendingAudioRangeDao.assignLanguageIfUnknown` + `SessionReviewScreen`（已由 `MainActivity` 两处调用点接线）提供复盘内联的未知语向手动指定与重试入口；`DailySessionCoordinator.assignPendingRangeLanguageAndRetry` 仅修改目标未知区间。
+  - `UtteranceDao`、`SessionExporter`、`SessionRefiner` 全部统一为 `(seqIndex, startMs, id)` 确定性决胜排序，保证多识别块显示、导出、检索与 7B 精校顺序一致。

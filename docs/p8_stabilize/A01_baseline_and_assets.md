@@ -135,3 +135,9 @@
 
 > 备注：`push/` 原始目录因含大体积二进制仍保持未跟踪且未暂存；`scripts/push_p14_lexicon_trio.ps1` 为可复现交付副本。  
 > 再次确认：`feature-benchmark/src/main/assets/benchmark/sample_da_speech.wav` 保持原件（`85,756` 帧 = `5.35975 s`），未做截取。
+
+## 5. 第二轮补修说明（`7392101`–`7bab556`）
+
+- 按第二轮执行边界，**未连接、未操作、未升级目标真机**；`assets_manifest_v13.json`（`74,576 B` / `11e58ab1...`）与本地 `models_staging/models/manifest.json` 保持未改。
+- 旧版签名 APK、可读 `dkapp_offline.db` 备份可行性与 R1–R4 旧版短测/15 分钟压测基线缺口维持 §3 登记不变；`sample_da_speech.wav` 维持 `85,756` 帧原件未截取。
+- 本轮新增提交 `7bab556` 仅更新 `scripts/test_p19_common_v13.py` 与 `scripts/rescore_a04_v13.py`，未改动任何不可变原件或 `scripts/p18_common.py`。

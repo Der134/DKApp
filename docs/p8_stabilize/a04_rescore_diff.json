@@ -7,6 +7,126 @@
   "p8_nc40_per_item_predictions_available": false,
   "m3_3_audit_preds_available": false,
   "notes": "本地仓库及 local_readonly_cache 中不存在 P8 的 p19_num_clock_probe (nc_40) 逐题预测文件，亦不存在 scratch/m3_3_audit 归档目录。下方对比基于本地仅存的 P19.2 v3 BF16 (ep1p5_a128 / ep2p0_a128) 裸模 nc_40 预测；m3_per_item_preds_and_scores.json 仅盘点非盲集 (clean_pure, p11_aligned, p16_wild_dev_17)，严格排除盲测集 p16_wild_real_150*。",
+  "g10_three_layer_summary": {
+    "layer1_numeric_core_verbatim_8": {
+      "matched": 8,
+      "total": 8
+    },
+    "layer2_score_num_clock_probe": {
+      "gold": "40/40",
+      "equiv": "40/40",
+      "probe_nc_cases": "40/40",
+      "probe_nc_wrong_numeric_probe": "0/80",
+      "probe_nc_wrong_full": "0/80",
+      "legacy_probe_nc_wrong": "51/80",
+      "manual_review_count": 0
+    },
+    "layer3_verify_full_entrypoint_verbatim_8": {
+      "matched": 7,
+      "total": 8,
+      "divergence": {
+        "src": "Vi ses halv 4.",
+        "hyp": "3:30见。",
+        "rule": "p18_common.py:1026 target_script_ok (cjk >= 2 when src_lat >= 6)",
+        "reasons": [
+          "target_script_failed"
+        ],
+        "status": "PENDING_PRODUCT_DECISION"
+      }
+    },
+    "per_item_verify_8": [
+      {
+        "src": "120,50 kr.",
+        "hyp": "120.99丹麦克朗",
+        "expected_ok": false,
+        "core_ok": false,
+        "core_reasons": [
+          "number_mismatch:expected=['120.5'],got=['120.99']"
+        ],
+        "full_verify_ok": false,
+        "full_verify_reasons": [
+          "number_mismatch:expected=['120.5'],got=['120.99']"
+        ]
+      },
+      {
+        "src": "120 kr.",
+        "hyp": "120.99丹麦克朗",
+        "expected_ok": false,
+        "core_ok": false,
+        "core_reasons": [
+          "number_mismatch:expected=['1.2E+2'],got=['120.99']"
+        ],
+        "full_verify_ok": false,
+        "full_verify_reasons": [
+          "number_mismatch:expected=['1.2E+2'],got=['120.99']"
+        ]
+      },
+      {
+        "src": "3.500 kr.",
+        "hyp": "3500丹麦克朗",
+        "expected_ok": true,
+        "core_ok": true,
+        "core_reasons": [],
+        "full_verify_ok": true,
+        "full_verify_reasons": []
+      },
+      {
+        "src": "Mød mig klokken fem i halv fem.",
+        "hyp": "请在4:30见我。",
+        "expected_ok": false,
+        "core_ok": false,
+        "core_reasons": [
+          "clock_mismatch:expected=[(4, 25)],got=[(4, 30)]"
+        ],
+        "full_verify_ok": false,
+        "full_verify_reasons": [
+          "clock_mismatch:expected=[(4, 25)],got=[(4, 30)]"
+        ]
+      },
+      {
+        "src": "hundrede og en halv krone",
+        "hyp": "101克朗",
+        "expected_ok": false,
+        "core_ok": false,
+        "core_reasons": [
+          "number_mismatch:expected=['100.5'],got=['101']"
+        ],
+        "full_verify_ok": false,
+        "full_verify_reasons": [
+          "number_mismatch:expected=['100.5'],got=['101']"
+        ]
+      },
+      {
+        "src": "hundrede og en halv krone",
+        "hyp": "100.5克朗",
+        "expected_ok": true,
+        "core_ok": true,
+        "core_reasons": [],
+        "full_verify_ok": true,
+        "full_verify_reasons": []
+      },
+      {
+        "src": "Vi ses halv 4.",
+        "hyp": "3:30见。",
+        "expected_ok": true,
+        "core_ok": true,
+        "core_reasons": [],
+        "full_verify_ok": false,
+        "full_verify_reasons": [
+          "target_script_failed"
+        ]
+      },
+      {
+        "src": "Mød mig halv fem og halv seks.",
+        "hyp": "4:30和5:30见。",
+        "expected_ok": true,
+        "core_ok": true,
+        "core_reasons": [],
+        "full_verify_ok": true,
+        "full_verify_reasons": []
+      }
+    ]
+  },
   "p19_2_v3_bf16_nc40_rescore": {
     "ep1p5_a128": {
       "source_file": "local_readonly_cache/p19_m3_2_review/preds_bf16_ep1p5_a128.json",

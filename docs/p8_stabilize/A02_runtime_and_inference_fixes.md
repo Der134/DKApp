@@ -1,6 +1,6 @@
 # A02：运行时可靠性、推理安全与过热保护修复报告（阶段 1A + 1B + 2）
 
-> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（复审补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（复审补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）。
+> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）。
 
 ---
 
@@ -80,5 +80,27 @@
   - `ThermalHysteresisConfig` 显式携带 **`isCalibrated: Boolean = false`**，默认初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）均为**未标定候选安全初值**，待双机 4A/4B 实测标定后方可冻结。
   - `ThermalHysteresisTracker`：升温（风险升高）与 `L1→L0` 亮屏唤醒立即生效；退出 L2/L3 必须满足滞回温度死区且连续驻留满 `dwellMs`，温度回弹立即重置计时。
   - `CatchUpRateLimiter`：L0/L1 按基础速率、L2 半速（`15/min`）、L3 禁止派发（`Long.MAX_VALUE`）。
-- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `206 tests, 0 failures, 0 errors, 0 skipped`）。
+- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `234 tests, 0 failures, 0 errors, 0 skipped`）。
 - **编译与 runtime 边界**：本机无 host C++ 编译器，`llama_jni.cpp` 仅完成 NDK `arm64-v8a` 编译与符号检查，UTF-8 边界与 JNI 回调异常的运行期验证归入 G11 真机待连机项。
+
+---
+
+## 4. 第二轮补修补充（R01–R05，`7392101`、`873061d`）
+
+- **R01 录音合并与部分恢复完整性（`7392101`、`873061d`）**：
+  - `M4aMediaCodecEncoder.close()` 在 `totalSamplesWritten > 0L && !muxerStarted` 时抛 `IOException` 并删除空/无效输出；`SegmentedM4aRecorder` 跟踪 `abortedSegments` 与单调 `timelineCursorSample`，防止中止分段 `startSample` 复用。
+  - `SessionStorageGuard` 新增 `SampleSpan`、`M4aMergeSegment`、`RecoveryStatus`、`SegmentTimelinePlanner`、`RecordingSegmentAuditor`、`recoverSession(sessionId)`：按采样范围核对首段/中间/尾段缺失、损坏、重复、重叠、编码器熔断与末段封口失败；严格区分 `COMPLETE`、`PARTIAL`（写 `RecoveryStates.RECOVERED_PARTIAL` 保留可播音频与缺口记录）、`PENDING_RECOVERY`、`NO_AUDIO` 与 `FAILED`；仅 `COMPLETE` 才清理分段文件。
+  - `MergeStopResult` 升级为 4 态（`Complete` / `Partial` / `PendingRecovery` / `NoAudio`），`DailySessionCoordinator` 捕获并处理 `withTimeoutOrNull` 停录等待超时、末尾队列丢帧与编码器熔断联动（同步停止采集、前台服务与 UI 状态）。
+  - `cleanupExpiredDailyAudio` 与 `findExpiredUnstarredDailySessions` 排除 `RECOVERED_PARTIAL`、`FAILED` 及仍存待处理区间的会话；`4,024 ms` 继续明确仅作为**理论未持久化预算**，最坏丢音 `< 5 s` 仍待真机实测。
+- **R02 待处理音频完整覆盖校验（`873061d`）**：
+  - 新增 `PendingAudioRangeLoader.kt`，对环形缓冲、主 M4A 与分段拼接三源均验证目标 `[startSample, endSample)` 首部/中间/尾部完整覆盖，绝不跨缺失缺口拼接；区分 `PendingFinalization`、`RetryableError`、`Unavailable` 与 `Partial`（拆分可用/缺失子区间，父区间绝不误标 `COMMITTED`）；接入 `SessionRepository.withSessionMergeLock` / `isSessionMerging` 避免合并期间读竞态。
+- **R03 精确左闭右开裁切与 AAC-LC 累计偏移修复（`7392101`、`873061d`）**：
+  - 新增 `AudioWindowSlicer.kt` 与 `WavAudioLoader.decodeFileSampleWindowTo16kMono`（`try/finally` 资源释放 + 空转守卫），按左闭右开 `[startSample, endSample)` 精确裁切跨界帧、重采样、多声道混缩与文件尾部。
+  - `AndroidM4aProbeAndMuxer.mergeSegmentsTimeline` 改用 `SegmentTimelinePlanner`，修正 2 秒独立 AAC-LC 分段编码填充（`32,000` vs `32,768` 采样点 = 每段 `+48 ms`，300 段累计 `+14.4 s`）引起的持续时间漂移；真实 `MediaCodec` 行为与累计误差仍待真机验证。
+- **R04 补处理排队、幂等与语向隔离（`873061d`）**：
+  - 新增 `CatchUpRequestQueue` 避免 `catchUpJob?.isActive` 时静默丢失新增 A/B 会话或同会话请求；`startSessionInternal` 切换新正式录音前执行 `cancelAndJoin`；`overrideSourceLang`/`overrideTargetLang` 不再覆盖已可靠保存的语向。
+  - 补处理分块改用零填充确定性 ID（`utt_rng_${range.id}_%04d`），重试时跳过 `COMMITTED` 块且绝不覆盖用户修订；全路径重抛 `CancellationException` 并追踪 `failedTranslations`；`SessionReviewScreen` 与 `MainActivity` 接通最小化未知语向手动指定与重试入口；`UtteranceDao`、`SessionExporter`、`SessionRefiner` 统一 `(seqIndex, startMs, id)` 决胜排序。
+- **R05 待处理区间持久化安全（`7392101`、`873061d`）**：
+  - 新增 `PendingRangePersister.kt` 返回显式 `PendingRangePersistResult`（`Inserted` / `AlreadyExistsIdentical` / `Conflict` / `RetryableFailure` / `FatalFailure`），区分计数同步失败（`countSynced`）；`DailySessionCoordinator` 引入 `SessionGenerationGuard` 与 `pendingMetadataJobs` 并在停录前等待落盘。
+  - 复核时同步移除 `persistClosedL3Range` 外层 `runCatching`（避免吞掉 `CancellationException`），并将 `splitAndFlushThermalL3Range` 升级为代际守卫、同步快照语向/序号且受 `pendingMetadataJobs` 跟踪的协程任务。
+  - **补处理 L3 暂停边界**：`PendingAudioCatchUpProcessor` 保持循环头部 L3 检查，解码已完成块时允许先安全落盘当前块，随后在下一轮循环立即暂停（`remainingPending` 准确反映未完区间 + 已落盘待译语句，且零重解码丢失）。
