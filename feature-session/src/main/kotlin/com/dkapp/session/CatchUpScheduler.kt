@@ -1,6 +1,7 @@
 package com.dkapp.session
 
 import com.dkapp.mt.ActiveAsrKind
+import com.dkapp.mt.EngineLease
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.nlp.GlossaryEntry
@@ -35,6 +36,11 @@ internal sealed class CatchUpCancelResult {
 internal enum class CatchUpRunOutcome {
     DONE,
     PAUSED_OR_DEFERRED
+}
+
+internal sealed class CatchUpLeaseAttempt {
+    data class Acquired(val lease: EngineLease?) : CatchUpLeaseAttempt()
+    data object Busy : CatchUpLeaseAttempt()
 }
 
 internal data class ParsedGlossarySnapshot(
@@ -131,10 +137,15 @@ internal class CatchUpScheduler(
     private val isEligible: (CatchUpRequest) -> Boolean,
     private val runRequest: suspend (token: Long, req: CatchUpRequest) -> CatchUpRunOutcome,
     private val onError: (sessionId: String, token: Long, error: Throwable) -> Unit = { _, _, _ -> },
-    private val onDetachedDrained: () -> Unit = {}
+    private val onDetachedDrained: () -> Unit = {},
+    private val acquireLease: (CatchUpRequest) -> CatchUpLeaseAttempt = { CatchUpLeaseAttempt.Acquired(null) },
+    private val releaseLease: (EngineLease?) -> Unit = {}
 ) {
     /** 测试用确定性调度钩子：在每次锁外退出检查前触发，用于复现退出窗口并发入队竞态。 */
     internal var onBeforeExitCheck: (suspend () -> Unit)? = null
+
+    /** 测试用确定性调度钩子：在通过资格检查后、申请全局租约前触发，用于复现 T02 TOCTOU 竞态。 */
+    internal var onBeforeAcquireLease: (suspend (CatchUpRequest) -> Unit)? = null
 
     private val lock = Any()
     private val queue = CatchUpRequestQueue()
@@ -146,6 +157,8 @@ internal class CatchUpScheduler(
     private var state = CatchUpExecutionState.IDLE
     private val detachedJobs = LinkedHashMap<Long, Job>()
     private val nativeBusyByToken = HashMap<Long, Pair<ActiveAsrKind?, Boolean>>()
+    private val tokenLeases = HashMap<Long, EngineLease>()
+    private val detachedExtraLeases = ArrayList<EngineLease>()
     private var detachedDrainWaiter: CompletableDeferred<Unit>? = null
 
     fun enqueue(
@@ -202,7 +215,7 @@ internal class CatchUpScheduler(
         try {
             while (true) {
                 onBeforeExitCheck?.invoke()
-                val req = synchronized(lock) {
+                val peeked = synchronized(lock) {
                     pruneCompletedDetachedLocked()
                     if (activeConsumerToken != token || detachedJobs.isNotEmpty() || !canRunAny()) {
                         if (activeConsumerToken == token) {
@@ -217,7 +230,7 @@ internal class CatchUpScheduler(
                         }
                         null
                     } else {
-                        val next = queue.pollNextEligible { isEligible(it) && it.sessionId !in skippedThisPass }
+                        val next = queue.peekNextEligible { isEligible(it) && it.sessionId !in skippedThisPass }
                         if (next == null) {
                             consumerActive = false
                             activeJob = null
@@ -229,11 +242,84 @@ internal class CatchUpScheduler(
                             }
                             null
                         } else {
-                            inFlightRequest = next
                             next
                         }
                     }
                 } ?: break
+
+                // 锁外申请全局引擎租约（T02），严禁持状态锁执行外部回调或等待原生任务
+                onBeforeAcquireLease?.invoke(peeked)
+                val attempt = acquireLease(peeked)
+                var leaseToDrop: EngineLease? = null
+                var retryLoop = false
+                val req: CatchUpRequest? = try {
+                    synchronized(lock) {
+                        when (attempt) {
+                            CatchUpLeaseAttempt.Busy -> {
+                                if (activeConsumerToken == token) {
+                                    consumerActive = false
+                                    activeJob = null
+                                    activeConsumerToken = 0L
+                                    state = if (detachedJobs.isEmpty()) {
+                                        CatchUpExecutionState.IDLE
+                                    } else {
+                                        CatchUpExecutionState.DETACHED_NATIVE_BUSY
+                                    }
+                                }
+                                null
+                            }
+                            is CatchUpLeaseAttempt.Acquired -> {
+                                val acquiredLease = attempt.lease
+                                pruneCompletedDetachedLocked()
+                                if (activeConsumerToken != token || detachedJobs.isNotEmpty() || !canRunAny()) {
+                                    leaseToDrop = acquiredLease
+                                    if (activeConsumerToken == token) {
+                                        consumerActive = false
+                                        activeJob = null
+                                        activeConsumerToken = 0L
+                                        state = if (detachedJobs.isEmpty()) {
+                                            CatchUpExecutionState.IDLE
+                                        } else {
+                                            CatchUpExecutionState.DETACHED_NATIVE_BUSY
+                                        }
+                                    }
+                                    null
+                                } else {
+                                    val polled = queue.pollNextEligible {
+                                        it.sessionId == peeked.sessionId &&
+                                            isEligible(it) &&
+                                            it.sessionId !in skippedThisPass
+                                    }
+                                    if (polled == null) {
+                                        leaseToDrop = acquiredLease
+                                        retryLoop = true
+                                        null
+                                    } else {
+                                        if (acquiredLease != null) {
+                                            tokenLeases[token] = acquiredLease
+                                        }
+                                        inFlightRequest = polled
+                                        polled
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (attempt is CatchUpLeaseAttempt.Acquired && attempt.lease != null) {
+                        releaseLease(attempt.lease)
+                    }
+                    throw t
+                }
+                if (leaseToDrop != null) {
+                    releaseLease(leaseToDrop)
+                }
+                if (retryLoop) {
+                    continue
+                }
+                if (req == null) {
+                    break
+                }
 
                 val outcome = try {
                     runRequest(token, req)
@@ -267,6 +353,13 @@ internal class CatchUpScheduler(
                     skippedThisPass += req.sessionId
                     runCatching { onError(req.sessionId, token, t) }
                     continue
+                } finally {
+                    val leaseToRelease = synchronized(lock) {
+                        tokenLeases.remove(token)
+                    }
+                    if (leaseToRelease != null) {
+                        releaseLease(leaseToRelease)
+                    }
                 }
 
                 synchronized(lock) {
@@ -287,8 +380,11 @@ internal class CatchUpScheduler(
             }
         } finally {
             var drainedNow = false
+            val leftoverLease: EngineLease?
+            val extrasToRelease: List<EngineLease>
             synchronized(lock) {
                 nativeBusyByToken.remove(token)
+                leftoverLease = tokenLeases.remove(token)
                 if (activeConsumerToken == token) {
                     inFlightRequest = null
                     consumerActive = false
@@ -302,18 +398,53 @@ internal class CatchUpScheduler(
                 }
                 val wasDetached = detachedJobs.remove(token) != null
                 pruneCompletedDetachedLocked()
+                if (detachedJobs.isEmpty() && !consumerActive && detachedExtraLeases.isNotEmpty()) {
+                    extrasToRelease = ArrayList(detachedExtraLeases)
+                    detachedExtraLeases.clear()
+                } else {
+                    extrasToRelease = emptyList()
+                }
                 if (wasDetached && detachedJobs.isEmpty()) {
                     if (!consumerActive) {
                         state = CatchUpExecutionState.IDLE
                     }
-                    detachedDrainWaiter?.complete(Unit)
-                    detachedDrainWaiter = null
+                    drainedNow = true
+                } else if (extrasToRelease.isNotEmpty() && detachedJobs.isEmpty()) {
                     drainedNow = true
                 }
             }
+            if (leftoverLease != null) {
+                releaseLease(leftoverLease)
+            }
+            for (extra in extrasToRelease) {
+                releaseLease(extra)
+            }
             if (drainedNow) {
+                // 严格在所有 CATCH_UP / 转移租约释放完成后再唤醒 awaitAllDetached 与回调
+                synchronized(lock) {
+                    if (detachedJobs.isEmpty()) {
+                        detachedDrainWaiter?.complete(Unit)
+                        detachedDrainWaiter = null
+                    }
+                }
                 runCatching { onDetachedDrained() }
                 kickIfEligible()
+            }
+        }
+    }
+
+    /**
+     * 将停录时原子转移而来的 `CATCH_UP` 租约挂载至仍在退出的 detached 原生任务上，
+     * 确保其完全退出前 7B/Benchmark 无法抢占共享引擎。
+     */
+    fun attachLeaseToDetachedOrKeep(lease: EngineLease): Boolean {
+        return synchronized(lock) {
+            pruneCompletedDetachedLocked()
+            if (detachedJobs.isNotEmpty() || consumerActive) {
+                detachedExtraLeases += lease
+                true
+            } else {
+                false
             }
         }
     }

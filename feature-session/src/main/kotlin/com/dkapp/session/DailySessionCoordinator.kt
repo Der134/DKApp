@@ -66,6 +66,8 @@ import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.EngineLease
 import com.dkapp.mt.EngineOwner
 import com.dkapp.mt.HyMt3PromptBuilder
+import com.dkapp.mt.LiveAcquireResult
+import com.dkapp.mt.LiveReservation
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
@@ -282,6 +284,18 @@ class DailySessionCoordinator(
     private var activeSession: SessionEntity? = null
     @Volatile
     private var activeEngineLease: EngineLease? = null
+    @Volatile
+    private var pendingLiveReservation: LiveReservation? = null
+    private val isStoppingSession = AtomicBoolean(false)
+
+    private fun releaseLiveArbiterHold() {
+        val res = pendingLiveReservation
+        pendingLiveReservation = null
+        val lease = activeEngineLease
+        activeEngineLease = null
+        deps.engineArbiter.cancelLiveReservation(res)
+        deps.engineArbiter.release(lease)
+    }
 
     private val selfVoiceFile: File = File(appContext.filesDir, "self_voiceprint.bin")
     @Volatile
@@ -359,7 +373,9 @@ class DailySessionCoordinator(
             canRunAny = {
                 !pauseLiveMt &&
                     currentThermalTier != ThermalTier.L3_SEVERE &&
-                    !deps.engineArbiter.isExclusiveNonLiveActive()
+                    !isStoppingSession.get() &&
+                    !deps.engineArbiter.isExclusiveNonLiveActive() &&
+                    (activeSession != null || !deps.engineArbiter.hasLiveReservation())
             },
             isEligible = { req ->
                 val act = activeSession?.id
@@ -376,11 +392,33 @@ class DailySessionCoordinator(
                 }
             },
             onDetachedDrained = {
-                if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE && !isStoppingSession.get()) {
                     if (activeSession == null || asrReady.get()) {
                         catchUpScheduler.kickIfEligible()
                     }
                 }
+            },
+            acquireLease = { req ->
+                val act = activeSession?.id
+                when {
+                    isStoppingSession.get() -> CatchUpLeaseAttempt.Busy
+                    act != null && act == req.sessionId -> {
+                        if (deps.engineArbiter.isHeldBy(activeEngineLease)) {
+                            CatchUpLeaseAttempt.Acquired(null)
+                        } else {
+                            CatchUpLeaseAttempt.Busy
+                        }
+                    }
+                    act == null -> {
+                        deps.engineArbiter.tryAcquire(EngineOwner.CATCH_UP)
+                            ?.let { CatchUpLeaseAttempt.Acquired(it) }
+                            ?: CatchUpLeaseAttempt.Busy
+                    }
+                    else -> CatchUpLeaseAttempt.Busy
+                }
+            },
+            releaseLease = { lease ->
+                deps.engineArbiter.release(lease)
             }
         )
     }
@@ -472,6 +510,11 @@ class DailySessionCoordinator(
                 }
             } finally {
                 startupRecoveryDone.complete(Unit)
+            }
+        }
+        deps.engineArbiter.addOnAvailableListener {
+            if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE && !isStoppingSession.get()) {
+                catchUpScheduler.kickIfEligible()
             }
         }
         scope.launch {
@@ -721,26 +764,47 @@ class DailySessionCoordinator(
                 stopSessionAndAwait(statusMessage = "正在切换至新会话...")
             }
             startupRecoveryDone.await()
-            val lease = deps.engineArbiter.tryAcquire(EngineOwner.LIVE_SESSION)
-            if (lease == null) {
-                _uiState.update {
-                    it.copy(errorMessage = "当前有 7B 精校或压测等独占任务运行中，请稍后再开始听译")
+            when (val acq = deps.engineArbiter.tryAcquireOrReserveLive()) {
+                is LiveAcquireResult.Blocked -> {
+                    _uiState.update {
+                        it.copy(errorMessage = "当前有 7B 精校或压测等独占任务运行中，请稍后再开始听译")
+                    }
+                    isStartingSession.set(false)
+                    return@launch
                 }
-                isStartingSession.set(false)
-                return@launch
+                is LiveAcquireResult.Acquired -> {
+                    activeEngineLease = acq.lease
+                    pendingLiveReservation = null
+                }
+                is LiveAcquireResult.ReservedAwaitingCatchUp -> {
+                    activeEngineLease = null
+                    pendingLiveReservation = acq.reservation
+                }
             }
-            activeEngineLease = lease
             val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
-            if (cancelRes is CatchUpCancelResult.TimedOutStillBusy || catchUpScheduler.hasDetachedBusy()) {
-                // 旧补处理仍在原生调用中：绝不阻塞正式开录，但标记实时引擎暂未就绪，禁止无保护释放/重载
+            val liveRes = pendingLiveReservation
+            if (liveRes != null &&
+                cancelRes !is CatchUpCancelResult.TimedOutStillBusy &&
+                !catchUpScheduler.hasDetachedBusy()
+            ) {
+                val claimed = deps.engineArbiter.claimReservedLive(liveRes)
+                if (claimed != null) {
+                    activeEngineLease = claimed
+                    pendingLiveReservation = null
+                }
+            }
+            if (activeEngineLease == null ||
+                cancelRes is CatchUpCancelResult.TimedOutStillBusy ||
+                catchUpScheduler.hasDetachedBusy()
+            ) {
+                // 旧补处理仍在原生调用中：绝不阻塞正式开录，但保留 liveReservation 阻断 7B/Benchmark 并禁止无保护释放/重载
                 asrReady.set(false)
                 mtReady.set(false)
             }
             runCatching { deps.onReleaseOcrEngine() }
             try {
                 if (_uiState.value.isSessionRunning && !forceRestart) {
-                    deps.engineArbiter.release(lease)
-                    activeEngineLease = null
+                    releaseLiveArbiterHold()
                     return@launch
                 }
                 val isMeeting = (mode == SessionModes.MEETING)
@@ -971,8 +1035,7 @@ class DailySessionCoordinator(
                 segmentedRecorder = null
                 activeSession = null
                 deps.onActiveSessionChanged(null)
-                deps.engineArbiter.release(activeEngineLease)
-                activeEngineLease = null
+                releaseLiveArbiterHold()
                 _uiState.update {
                     it.copy(
                         isSessionRunning = false,
@@ -1062,6 +1125,8 @@ class DailySessionCoordinator(
         currentSession: SessionEntity?,
         elapsedMs: Long
     ): String? {
+        isStoppingSession.set(true)
+        try {
         unregisterPowerAndThermalMonitors()
         activeCapturer?.stop()
         activeCapturer = null
@@ -1326,12 +1391,29 @@ class DailySessionCoordinator(
             }
         }
 
-        // 6. 清空活动会话引用并释放独占租约
+        // 6. 清空活动会话引用；若仍有 detached 原生补处理在途，原子转移至 CATCH_UP 租约防止 7B/Benchmark 抢占
         activeSession = null
         deps.onActiveSessionChanged(null)
-        deps.engineArbiter.release(activeEngineLease)
+        val stopCancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
+        val resToCancel = pendingLiveReservation
+        pendingLiveReservation = null
+        deps.engineArbiter.cancelLiveReservation(resToCancel)
+        val liveLease = activeEngineLease
         activeEngineLease = null
+        if (liveLease != null &&
+            (stopCancelRes is CatchUpCancelResult.TimedOutStillBusy || catchUpScheduler.hasDetachedBusy())
+        ) {
+            val transferred = deps.engineArbiter.tryTransferToCatchUp(liveLease)
+            if (transferred != null && !catchUpScheduler.attachLeaseToDetachedOrKeep(transferred)) {
+                deps.engineArbiter.release(transferred)
+            }
+        } else {
+            deps.engineArbiter.release(liveLease)
+        }
         return mergeFailureReason
+        } finally {
+            isStoppingSession.set(false)
+        }
     }
 
     private suspend fun mergeFinalizedSegmentsOnStop(
@@ -3342,6 +3424,7 @@ class DailySessionCoordinator(
             return
         }
         scope.launch {
+            if (!deps.engineArbiter.isHeldBy(activeEngineLease)) return@launch
             runCatching {
                 val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
                 deps.camppEngine.load(spkDir, numThreads = 2)
@@ -3402,6 +3485,21 @@ class DailySessionCoordinator(
                 }
                 // S03：旧任务仍在原生推理中，严禁无保护 release/load/warmup 共享 ASR/MT 引擎
                 catchUpScheduler.awaitAllDetached()
+            }
+            if (activeEngineLease == null) {
+                val res = pendingLiveReservation
+                if (res != null) {
+                    catchUpScheduler.awaitAllDetached()
+                    val claimed = deps.engineArbiter.claimReservedLive(res)
+                    if (claimed != null) {
+                        activeEngineLease = claimed
+                        pendingLiveReservation = null
+                    }
+                }
+            }
+            if (!deps.engineArbiter.isHeldBy(activeEngineLease)) {
+                _uiState.update { it.copy(isWarmingModels = false) }
+                return@runCatching
             }
             if (needReloadAsr) {
                 _uiState.update {

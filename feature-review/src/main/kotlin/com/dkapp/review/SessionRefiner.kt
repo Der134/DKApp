@@ -186,7 +186,7 @@ class OfflineSessionRefiner(
                 onProgress(
                     RefinementProgress(
                         isRunning = false,
-                        errorMessage = "当前有实时录音、压测或其他独占任务运行中，请先停止后再执行 7B 会后精校"
+                        errorMessage = "当前有实时录音、后台补识别、压测或其他独占任务运行中，请先停止后再执行 7B 会后精校"
                     )
                 )
                 return@withContext

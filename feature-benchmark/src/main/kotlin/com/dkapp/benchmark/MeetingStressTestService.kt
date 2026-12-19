@@ -195,7 +195,7 @@ class MeetingStressTestService : Service() {
             StressTestCoordinator.updateLive {
                 it.copy(
                     isRunning = false,
-                    errorMessage = "实时录音/精校或其他独占任务运行中，拒绝启动并发压测"
+                    errorMessage = "实时录音/后台补识别/精校或其他独占任务运行中，拒绝启动并发压测"
                 )
             }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -583,7 +583,7 @@ class MeetingStressTestService : Service() {
                 ServiceCompat.stopForeground(this@MeetingStressTestService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     private fun stopStressAndSelf(reason: String) {

@@ -1,6 +1,9 @@
 package com.dkapp.session
 
 import com.dkapp.mt.ActiveAsrKind
+import com.dkapp.mt.EngineExclusiveArbiter
+import com.dkapp.mt.EngineOwner
+import com.dkapp.mt.LiveAcquireResult
 import com.dkapp.mt.SpokenLanguage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -397,6 +400,303 @@ class CatchUpSchedulerTest {
             assertEquals(0, lateUiWrites.get())
             assertTrue(order.indexOf("old_native_exit") < order.indexOf("switch_to_sensevoice"))
             assertTrue(order.indexOf("old_native_exit") < order.indexOf("new_NEW_SV"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `T02 TOCTOU barrier blocks catch-up when 7B acquires after eligibility check and auto-resumes on release`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arbiter = EngineExclusiveArbiter()
+        try {
+            val pausedBeforeLease = CompletableDeferred<Unit>()
+            val proceedToLease = CompletableDeferred<Unit>()
+            val catchUpRuns = AtomicInteger(0)
+
+            val scheduler = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                canRunAny = { !arbiter.isExclusiveNonLiveActive() },
+                isEligible = { true },
+                runRequest = { _, _ ->
+                    catchUpRuns.incrementAndGet()
+                    CatchUpRunOutcome.DONE
+                },
+                acquireLease = {
+                    arbiter.tryAcquire(EngineOwner.CATCH_UP)
+                        ?.let { CatchUpLeaseAttempt.Acquired(it) }
+                        ?: CatchUpLeaseAttempt.Busy
+                },
+                releaseLease = { arbiter.release(it) }
+            )
+            scheduler.onBeforeAcquireLease = {
+                if (catchUpRuns.get() == 0 && !pausedBeforeLease.isCompleted) {
+                    pausedBeforeLease.complete(Unit)
+                    proceedToLease.await()
+                }
+            }
+            arbiter.addOnAvailableListener { scheduler.kickIfEligible() }
+
+            scheduler.enqueueAndStart("H1")
+            withTimeout(3_000L) { pausedBeforeLease.await() }
+
+            // 7B 在补处理通过资格检查后、拿租约前成功抢占
+            val refineLease = arbiter.tryAcquire(EngineOwner.REFINE_7B)
+            assertTrue(refineLease != null)
+            proceedToLease.complete(Unit)
+
+            withTimeout(3_000L) {
+                while (scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals("7B 持有期间补处理严禁执行", 0, catchUpRuns.get())
+            assertTrue("H1 必须保留在队列中", scheduler.hasPending("H1"))
+
+            // 7B 释放租约后自动唤醒补处理执行
+            arbiter.release(refineLease)
+            withTimeout(3_000L) {
+                while (catchUpRuns.get() < 1 || scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(1, catchUpRuns.get())
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `T02 catch-up holds arbiter across load and translate, excludes Benchmark and 7B, and handles exceptions`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arbiter = EngineExclusiveArbiter()
+        try {
+            val loadedModel = java.util.concurrent.atomic.AtomicReference("NONE")
+            val atTranslateBarrier = CompletableDeferred<Unit>()
+            val releaseTranslate = CompletableDeferred<Unit>()
+            val modelAtTranslate = java.util.concurrent.atomic.AtomicReference("")
+            var throwOnce = AtomicBoolean(true)
+            val completed = CopyOnWriteArrayList<String>()
+
+            val scheduler = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                canRunAny = { !arbiter.isExclusiveNonLiveActive() },
+                isEligible = { true },
+                runRequest = { _, req ->
+                    loadedModel.set("1.8B")
+                    if (req.sessionId == "H_LOAD") {
+                        atTranslateBarrier.complete(Unit)
+                        releaseTranslate.await()
+                        modelAtTranslate.set(loadedModel.get())
+                    } else if (req.sessionId == "H_ERR" && throwOnce.compareAndSet(true, false)) {
+                        throw IllegalStateException("translate boom")
+                    }
+                    completed += req.sessionId
+                    CatchUpRunOutcome.DONE
+                },
+                acquireLease = {
+                    arbiter.tryAcquire(EngineOwner.CATCH_UP)
+                        ?.let { CatchUpLeaseAttempt.Acquired(it) }
+                        ?: CatchUpLeaseAttempt.Busy
+                },
+                releaseLease = { arbiter.release(it) }
+            )
+            arbiter.addOnAvailableListener { scheduler.kickIfEligible() }
+
+            // 1. 补处理加载完 1.8B 尚未翻译时，7B 与 Benchmark 均不得进入
+            scheduler.enqueueAndStart("H_LOAD")
+            withTimeout(3_000L) { atTranslateBarrier.await() }
+            assertEquals(EngineOwner.CATCH_UP, arbiter.currentOwner())
+            assertTrue(arbiter.tryAcquire(EngineOwner.REFINE_7B) == null)
+            assertTrue(arbiter.tryAcquire(EngineOwner.BENCHMARK) == null)
+            releaseTranslate.complete(Unit)
+
+            withTimeout(3_000L) {
+                while ("H_LOAD" !in completed || scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals("1.8B", modelAtTranslate.get())
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+
+            // 2. Benchmark / 7B 运行期间入队的历史补处理自动排队，释放后恢复
+            val benchLease = arbiter.tryAcquire(EngineOwner.BENCHMARK)!!
+            scheduler.enqueueAndStart("H_AFTER_BENCH")
+            assertEquals(0, completed.count { it == "H_AFTER_BENCH" })
+            arbiter.release(benchLease)
+            withTimeout(3_000L) {
+                while ("H_AFTER_BENCH" !in completed || scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+
+            // 3. 同时竞争 BENCHMARK 与 CATCH_UP：最大并发持有者严格为 1
+            val startGate = CountDownLatch(1)
+            val activeOwners = AtomicInteger(0)
+            val maxConcurrentOwners = AtomicInteger(0)
+            val benchJob = async(Dispatchers.Default) {
+                startGate.await()
+                val l = arbiter.tryAcquire(EngineOwner.BENCHMARK)
+                if (l != null) {
+                    val cur = activeOwners.incrementAndGet()
+                    maxConcurrentOwners.accumulateAndGet(cur, ::maxOf)
+                    activeOwners.decrementAndGet()
+                    arbiter.release(l)
+                    true
+                } else false
+            }
+            val cuJob = async(Dispatchers.Default) {
+                startGate.await()
+                val l = arbiter.tryAcquire(EngineOwner.CATCH_UP)
+                if (l != null) {
+                    val cur = activeOwners.incrementAndGet()
+                    maxConcurrentOwners.accumulateAndGet(cur, ::maxOf)
+                    activeOwners.decrementAndGet()
+                    arbiter.release(l)
+                    true
+                } else false
+            }
+            startGate.countDown()
+            benchJob.await(); cuJob.await()
+            assertEquals(1, maxConcurrentOwners.get())
+
+            // 4. 补处理异常退出后租约立即释放，7B 立即可获取
+            scheduler.enqueueAndStart("H_ERR")
+            withTimeout(3_000L) {
+                while (scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+            val rLease = arbiter.tryAcquire(EngineOwner.REFINE_7B)
+            assertTrue(rLease != null)
+            arbiter.release(rLease)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `T02 live reservation, detached transfer, stale release and live same-session catch-up stay exclusive`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val arbiter = EngineExclusiveArbiter()
+        try {
+            val activeSid = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            var liveLease: com.dkapp.mt.EngineLease? = null
+            val entered = CompletableDeferred<Unit>()
+            val releaseNative = CompletableDeferred<Unit>()
+            val ownerWhenDrained = java.util.concurrent.atomic.AtomicReference<EngineOwner>()
+            val sameSessionRuns = CopyOnWriteArrayList<String>()
+
+            lateinit var scheduler: CatchUpScheduler
+            scheduler = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                canRunAny = { !arbiter.isExclusiveNonLiveActive() },
+                isEligible = { req ->
+                    val act = activeSid.get()
+                    act == null || act == req.sessionId
+                },
+                runRequest = { token, req ->
+                    if (req.sessionId == "OLD_NATIVE") {
+                        withContext(NonCancellable) {
+                            entered.complete(Unit)
+                            releaseNative.await()
+                        }
+                    } else {
+                        sameSessionRuns += req.sessionId
+                    }
+                    CatchUpRunOutcome.DONE
+                },
+                acquireLease = { req ->
+                    val act = activeSid.get()
+                    if (act != null && act == req.sessionId) {
+                        if (arbiter.isHeldBy(liveLease)) CatchUpLeaseAttempt.Acquired(null) else CatchUpLeaseAttempt.Busy
+                    } else if (act == null) {
+                        arbiter.tryAcquire(EngineOwner.CATCH_UP)
+                            ?.let { CatchUpLeaseAttempt.Acquired(it) }
+                            ?: CatchUpLeaseAttempt.Busy
+                    } else CatchUpLeaseAttempt.Busy
+                },
+                releaseLease = { arbiter.release(it) }
+            )
+
+            // 1. 历史补处理阻塞于原生调用时，新录音取得预订（阻塞 7B/Benchmark）且超时保持 CATCH_UP 租约
+            scheduler.enqueueAndStart("OLD_NATIVE")
+            withTimeout(3_000L) { entered.await() }
+            val liveAttempt = arbiter.tryAcquireOrReserveLive()
+            assertTrue(liveAttempt is LiveAcquireResult.ReservedAwaitingCatchUp)
+            val reservation = (liveAttempt as LiveAcquireResult.ReservedAwaitingCatchUp).reservation
+            val cancelRes = scheduler.cancelAndAwait(timeoutMs = 50L)
+            assertTrue(cancelRes is CatchUpCancelResult.TimedOutStillBusy)
+            val oldToken = (cancelRes as CatchUpCancelResult.TimedOutStillBusy).detachedToken
+            assertEquals(EngineOwner.CATCH_UP, arbiter.currentOwner())
+            assertTrue(arbiter.tryAcquire(EngineOwner.REFINE_7B) == null)
+            assertTrue(arbiter.tryAcquire(EngineOwner.BENCHMARK) == null)
+
+            val claimer = launch(Dispatchers.Default) {
+                scheduler.awaitAllDetached()
+                ownerWhenDrained.set(arbiter.currentOwner())
+                liveLease = arbiter.claimReservedLive(reservation)
+            }
+            releaseNative.complete(Unit)
+            withTimeout(3_000L) { claimer.join() }
+            assertEquals(EngineOwner.NONE, ownerWhenDrained.get())
+            assertTrue(liveLease != null && arbiter.isLiveSessionActive())
+            assertTrue(scheduler.isTokenDetached(oldToken))
+
+            // 2. 活跃录音 A 同会话补处理在 LIVE_SESSION 租约下可执行（不自死锁），历史会话 B 暂留队列
+            activeSid.set("LIVE_A")
+            scheduler.enqueue("HIST_B")
+            scheduler.enqueue("LIVE_A")
+            scheduler.kickIfEligible()
+            withTimeout(3_000L) {
+                while ("LIVE_A" !in sameSessionRuns || scheduler.executionState() != CatchUpExecutionState.IDLE) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertTrue(scheduler.hasPending("HIST_B"))
+            assertFalse("HIST_B" in sameSessionRuns)
+            assertTrue(arbiter.isLiveSessionActive())
+
+            // 3. 模拟停录时存在 detached 同会话原生任务：tryTransferToCatchUp + attachLeaseToDetachedOrKeep 持续阻断 7B/Benchmark
+            val entered3 = CompletableDeferred<Unit>()
+            val release3 = CompletableDeferred<Unit>()
+            val scheduler3 = CatchUpScheduler(
+                scope = scope,
+                dispatcher = Dispatchers.Default,
+                canRunAny = { true },
+                isEligible = { true },
+                runRequest = { _, _ ->
+                    withContext(NonCancellable) {
+                        entered3.complete(Unit)
+                        release3.await()
+                    }
+                    CatchUpRunOutcome.DONE
+                },
+                releaseLease = { arbiter.release(it) }
+            )
+            scheduler3.enqueueAndStart("SAME_DETACH")
+            withTimeout(3_000L) { entered3.await() }
+            assertTrue(scheduler3.cancelAndAwait(50L) is CatchUpCancelResult.TimedOutStillBusy)
+            val staleLive = liveLease
+            val transferred = arbiter.tryTransferToCatchUp(liveLease)!!
+            liveLease = null
+            assertTrue(scheduler3.attachLeaseToDetachedOrKeep(transferred))
+            // 迟到释放旧 live 租约不得影响转移后的 CATCH_UP 租约
+            arbiter.release(staleLive)
+            assertEquals(EngineOwner.CATCH_UP, arbiter.currentOwner())
+            assertTrue(arbiter.tryAcquire(EngineOwner.REFINE_7B) == null)
+            assertTrue(arbiter.tryAcquire(EngineOwner.BENCHMARK) == null)
+            release3.complete(Unit)
+            withTimeout(3_000L) { scheduler3.awaitAllDetached() }
+            assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+            val afterBench = arbiter.tryAcquire(EngineOwner.BENCHMARK)
+            assertTrue(afterBench != null)
+            arbiter.release(afterBench)
         } finally {
             scope.cancel()
         }

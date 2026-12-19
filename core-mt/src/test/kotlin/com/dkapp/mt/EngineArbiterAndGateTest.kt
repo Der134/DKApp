@@ -102,4 +102,65 @@ class EngineArbiterAndGateTest {
         }
         assertEquals("ok", after.await())
     }
+
+    @Test
+    fun `T02 CATCH_UP exclusivity, live reservation preemption, atomic transfer and listener notifications`() {
+        val arbiter = EngineExclusiveArbiter()
+        var availableNotifications = 0
+        val listener: () -> Unit = { availableNotifications++ }
+        arbiter.addOnAvailableListener(listener)
+
+        // 1. CATCH_UP blocks REFINE_7B, BENCHMARK and second CATCH_UP while keeping isExclusiveNonLiveActive() == false
+        val catchUp = arbiter.tryAcquire(EngineOwner.CATCH_UP)
+        assertNotNull(catchUp)
+        assertTrue(arbiter.isCatchUpActive())
+        assertTrue(!arbiter.isExclusiveNonLiveActive())
+        assertTrue(arbiter.isHeldBy(catchUp))
+        assertNull(arbiter.tryAcquire(EngineOwner.REFINE_7B))
+        assertNull(arbiter.tryAcquire(EngineOwner.BENCHMARK))
+        assertNull(arbiter.tryAcquire(EngineOwner.CATCH_UP))
+
+        // 2. Live recording reserves ahead of 7B/Benchmark; releasing CATCH_UP does NOT notify idle while reserved
+        val resAttempt = arbiter.tryAcquireOrReserveLive()
+        assertTrue(resAttempt is LiveAcquireResult.ReservedAwaitingCatchUp)
+        val reservation = (resAttempt as LiveAcquireResult.ReservedAwaitingCatchUp).reservation
+        assertTrue(arbiter.hasLiveReservation())
+        assertTrue(arbiter.tryAcquireOrReserveLive() is LiveAcquireResult.Blocked)
+        arbiter.release(catchUp)
+        assertEquals(0, availableNotifications)
+        assertNull(arbiter.tryAcquire(EngineOwner.REFINE_7B))
+        assertNull(arbiter.tryAcquire(EngineOwner.BENCHMARK))
+        assertNull(arbiter.tryAcquire(EngineOwner.CATCH_UP))
+
+        // 3. Stale reservation cancel is ignored; valid reservation claims LIVE_SESSION
+        arbiter.cancelLiveReservation(LiveReservation(token = -999L))
+        assertTrue(arbiter.hasLiveReservation())
+        val live = arbiter.claimReservedLive(reservation)
+        assertNotNull(live)
+        assertTrue(arbiter.isLiveSessionActive())
+        assertTrue(!arbiter.hasLiveReservation())
+
+        // 4. Atomic transfer LIVE_SESSION -> CATCH_UP issues new token; stale LIVE lease release is ignored
+        val transferred = arbiter.tryTransferToCatchUp(live)
+        assertNotNull(transferred)
+        assertTrue(arbiter.isCatchUpActive())
+        assertTrue(!arbiter.isHeldBy(live))
+        arbiter.release(live)
+        assertTrue(arbiter.isCatchUpActive())
+        assertEquals(0, availableNotifications)
+
+        // 5. Releasing transferred CATCH_UP notifies listener outside lock and frees arbiter
+        arbiter.release(transferred)
+        assertEquals(EngineOwner.NONE, arbiter.currentOwner())
+        assertEquals(1, availableNotifications)
+
+        // 6. Cancel reservation while idle notifies listener
+        val cu2 = arbiter.tryAcquire(EngineOwner.CATCH_UP)
+        val r2 = (arbiter.tryAcquireOrReserveLive() as LiveAcquireResult.ReservedAwaitingCatchUp).reservation
+        arbiter.release(cu2)
+        assertEquals(1, availableNotifications)
+        arbiter.cancelLiveReservation(r2)
+        assertEquals(2, availableNotifications)
+        arbiter.removeOnAvailableListener(listener)
+    }
 }

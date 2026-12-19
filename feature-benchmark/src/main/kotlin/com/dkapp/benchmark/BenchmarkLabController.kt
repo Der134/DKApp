@@ -107,7 +107,7 @@ class BenchmarkLabController(
         val lease = deps.engineArbiter.tryAcquire(EngineOwner.BENCHMARK)
         if (lease == null) {
             _uiState.update {
-                it.copy(lastError = "当前有实时录音、7B 精校或其他独占任务运行中，请先停止后再运行跑分")
+                it.copy(lastError = "当前有实时录音、后台补识别、7B 精校或其他独占任务运行中，请先停止后再运行跑分")
             }
         }
         return lease
@@ -283,7 +283,7 @@ class BenchmarkLabController(
             } finally {
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun runXAsrStreamingBench() {
@@ -348,7 +348,7 @@ class BenchmarkLabController(
             } finally {
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun runSenseVoiceBench() {
@@ -402,7 +402,7 @@ class BenchmarkLabController(
             } finally {
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun runZhEnComparison() {
@@ -451,7 +451,7 @@ class BenchmarkLabController(
                 _uiState.update { it.copy(activeZhEnAction = if (it.activeZhEnAction == ZhEnBenchAction.COMPARE) ZhEnBenchAction.NONE else it.activeZhEnAction) }
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun runQ4VsQ8Comparison() {
@@ -493,7 +493,7 @@ class BenchmarkLabController(
                 _uiState.update { it.copy(isComparisonRunning = false) }
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun playLastPiperAudio() {
@@ -539,7 +539,7 @@ class BenchmarkLabController(
                 _uiState.update { it.copy(isRefine7bRunning = false) }
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun runSm8850FullAudit() {
@@ -588,7 +588,7 @@ class BenchmarkLabController(
             } finally {
                 withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }
+        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
     fun exportAndShareReport(shareAsJson: Boolean? = null) {
