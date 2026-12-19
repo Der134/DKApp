@@ -5,28 +5,37 @@ import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.nlp.DanishEntity
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 统一采样时间基跟踪器（修复外放静音期 archiveRingBuffer 跳过导致的字幕时间轴永久提前漂移）。
+ * 线程安全的统一采集采样时间基跟踪器（生产者端原子戳记）：
+ * - 修复外放静音期跳过 archiveRingBuffer 的累计漂移，并修复双队列拥塞丢帧导致的下游时间轴前移；
+ * - [advanceRange] 在采集回调瞬间原子分配 `[startSample, endSample)`，供编码队列与 VAD/ASR 队列共享。
  */
 internal class AudioTimelineTracker(
     private val sampleRate: Int = 16_000
 ) {
-    @Volatile
-    private var totalSamples: Long = 0L
+    private val totalSamples = AtomicLong(0L)
 
     fun reset() {
-        totalSamples = 0L
+        totalSamples.set(0L)
     }
 
     fun advance(sampleCount: Int): Long {
-        if (sampleCount > 0) {
-            totalSamples += sampleCount.toLong()
-        }
-        return totalSamples
+        if (sampleCount <= 0) return totalSamples.get()
+        return totalSamples.addAndGet(sampleCount.toLong())
     }
 
-    fun totalSamplesWritten(): Long = totalSamples
+    fun advanceRange(sampleCount: Int): Pair<Long, Long> {
+        if (sampleCount <= 0) {
+            val cur = totalSamples.get()
+            return cur to cur
+        }
+        val end = totalSamples.addAndGet(sampleCount.toLong())
+        return (end - sampleCount.toLong()) to end
+    }
+
+    fun totalSamplesWritten(): Long = totalSamples.get()
 
     fun sampleToMs(sampleIndex: Long): Long =
         ((sampleIndex.coerceAtLeast(0L) * 1000L) / sampleRate).coerceAtLeast(0L)
@@ -94,6 +103,14 @@ internal data class LanguageBoundary(
     val asrEngine: ActiveAsrKind
 )
 
+internal data class SampleLanguageRange(
+    val startSample: Long,
+    val endSample: Long,
+    val sourceLang: SpokenLanguage,
+    val targetLang: SpokenLanguage,
+    val asrEngine: ActiveAsrKind
+)
+
 internal data class SlicedSegment(
     val startSample: Long,
     val endSample: Long,
@@ -120,6 +137,14 @@ internal class LanguageTimelineRegistry {
             val last = boundaries.lastOrNull()
             if (last != null && last.startSample == safeSample) {
                 boundaries[boundaries.lastIndex] = LanguageBoundary(safeSample, source, target, asrEngine)
+            } else if (last != null && safeSample < last.startSample) {
+                // 极少见迟到边界按采样点有序插入，保持不变量
+                val idx = boundaries.indexOfFirst { it.startSample > safeSample }
+                if (idx >= 0) {
+                    boundaries.add(idx, LanguageBoundary(safeSample, source, target, asrEngine))
+                } else {
+                    boundaries.add(LanguageBoundary(safeSample, source, target, asrEngine))
+                }
             } else {
                 boundaries.add(LanguageBoundary(safeSample, source, target, asrEngine))
             }
@@ -128,6 +153,40 @@ internal class LanguageTimelineRegistry {
 
     fun activeAt(sample: Long): LanguageBoundary? = synchronized(lock) {
         boundaries.lastOrNull { it.startSample <= sample } ?: boundaries.firstOrNull()
+    }
+
+    /**
+     * 零拷贝区间切分（供 L3 温控纯录与队列丢帧持久化待处理音频区间使用）。
+     */
+    fun sliceRanges(
+        startSample: Long,
+        endSample: Long,
+        fallbackSource: SpokenLanguage,
+        fallbackTarget: SpokenLanguage,
+        fallbackAsr: ActiveAsrKind
+    ): List<SampleLanguageRange> {
+        if (endSample <= startSample) return emptyList()
+        val snap = synchronized(lock) { boundaries.toList() }
+        if (snap.isEmpty()) {
+            return listOf(SampleLanguageRange(startSample, endSample, fallbackSource, fallbackTarget, fallbackAsr))
+        }
+        val splits = snap.filter { it.startSample > startSample && it.startSample < endSample }
+            .map { it.startSample }
+            .distinct()
+            .sorted()
+        if (splits.isEmpty()) {
+            val b = snap.lastOrNull { it.startSample <= startSample } ?: snap.first()
+            return listOf(SampleLanguageRange(startSample, endSample, b.sourceLang, b.targetLang, b.asrEngine))
+        }
+        val out = mutableListOf<SampleLanguageRange>()
+        var cur = startSample
+        for (boundarySample in splits + endSample) {
+            if (boundarySample <= cur) continue
+            val b = snap.lastOrNull { it.startSample <= cur } ?: snap.first()
+            out += SampleLanguageRange(cur, boundarySample, b.sourceLang, b.targetLang, b.asrEngine)
+            cur = boundarySample
+        }
+        return out
     }
 
     fun sliceByBoundaries(
@@ -176,6 +235,103 @@ internal class LanguageTimelineRegistry {
             cur = boundarySample
         }
         return out
+    }
+}
+
+/**
+ * 线程安全的 L3 温控纯录待处理区间追踪器（修复切语/滞后帧竞态导致的重叠或漏段）：
+ * - 单锁维护 `activeStartSample` 与单调水位线 `highWaterSample`；
+ * - 滞后帧传入小于水位线的 `startSample` 不会重开已刷盘区间。
+ */
+internal class ThermalL3RangeTracker {
+    data class ClosedL3Range(val startSample: Long, val endSample: Long)
+
+    private val lock = Any()
+    private var activeStartSample: Long? = null
+    private var highWaterSample: Long = 0L
+
+    fun open(startSample: Long) {
+        synchronized(lock) {
+            if (activeStartSample != null) return
+            val effectiveStart = maxOf(startSample.coerceAtLeast(0L), highWaterSample)
+            activeStartSample = effectiveStart
+        }
+    }
+
+    fun splitAt(boundarySample: Long, keepOpen: Boolean): ClosedL3Range? {
+        synchronized(lock) {
+            val start = activeStartSample
+            val safeBoundary = boundarySample.coerceAtLeast(0L)
+            if (start == null) {
+                highWaterSample = maxOf(highWaterSample, safeBoundary)
+                if (keepOpen) {
+                    activeStartSample = highWaterSample
+                }
+                return null
+            }
+            val closed = if (safeBoundary > start) {
+                ClosedL3Range(start, safeBoundary)
+            } else {
+                null
+            }
+            highWaterSample = maxOf(highWaterSample, maxOf(start, safeBoundary))
+            activeStartSample = if (keepOpen) highWaterSample else null
+            return closed
+        }
+    }
+
+    fun close(endSample: Long): ClosedL3Range? = splitAt(endSample, keepOpen = false)
+
+    fun reset() {
+        synchronized(lock) {
+            activeStartSample = null
+            highWaterSample = 0L
+        }
+    }
+}
+
+internal sealed class MergeStopResult {
+    data class Merged(val durationMs: Long, val segmentCount: Int) : MergeStopResult()
+    data object NoAudioRecorded : MergeStopResult()
+    data class Failed(val reason: String, val retainedSegmentCount: Int) : MergeStopResult()
+}
+
+/**
+ * 增量实体缓存（DK-V2-08）：避免长会话每次新增一句即全量重算 extractEntities O(n²)。
+ */
+internal class UtteranceEntityCache {
+    private data class Key(val text: String, val sourceLang: String?, val rateBits: Long)
+    private data class Entry(val key: Key, val entities: List<DanishEntity>)
+
+    private val cache = HashMap<String, Entry>()
+
+    fun getOrCompute(
+        utteranceId: String,
+        text: String,
+        sourceLang: String?,
+        dkkToCnyRate: Double,
+        extractor: (String, Double) -> List<DanishEntity>
+    ): List<DanishEntity> {
+        if (sourceLang != "da") {
+            cache.remove(utteranceId)
+            return emptyList()
+        }
+        val key = Key(text, sourceLang, dkkToCnyRate.toBits())
+        val existing = cache[utteranceId]
+        if (existing != null && existing.key == key) {
+            return existing.entities
+        }
+        val computed = extractor(text, dkkToCnyRate)
+        cache[utteranceId] = Entry(key, computed)
+        return computed
+    }
+
+    fun retainOnly(activeIds: Set<String>) {
+        cache.keys.retainAll(activeIds)
+    }
+
+    fun clear() {
+        cache.clear()
     }
 }
 
@@ -253,40 +409,9 @@ internal object CaptureSourceStateMachine {
 }
 
 /**
- * 增量实体缓存（DK-V2-08）：避免长会话每次新增一句即全量重算 extractEntities O(n²)。
+ * 语音段边界与队列溢出检查辅助（保证单段音频不产生负时长）。
  */
-internal class UtteranceEntityCache {
-    private data class Key(val text: String, val sourceLang: String?, val rateBits: Long)
-    private data class Entry(val key: Key, val entities: List<DanishEntity>)
-
-    private val cache = HashMap<String, Entry>()
-
-    fun getOrCompute(
-        utteranceId: String,
-        text: String,
-        sourceLang: String?,
-        dkkToCnyRate: Double,
-        extractor: (String, Double) -> List<DanishEntity>
-    ): List<DanishEntity> {
-        if (sourceLang != "da") {
-            cache.remove(utteranceId)
-            return emptyList()
-        }
-        val key = Key(text, sourceLang, dkkToCnyRate.toBits())
-        val existing = cache[utteranceId]
-        if (existing != null && existing.key == key) {
-            return existing.entities
-        }
-        val computed = extractor(text, dkkToCnyRate)
-        cache[utteranceId] = Entry(key, computed)
-        return computed
-    }
-
-    fun retainOnly(activeIds: Set<String>) {
-        cache.keys.retainAll(activeIds)
-    }
-
-    fun clear() {
-        cache.clear()
-    }
+internal object AudioSegmentBounds {
+    fun safeEndMs(startMs: Long, endMs: Long, minDurationMs: Long = 50L): Long =
+        endMs.coerceAtLeast(startMs.coerceAtLeast(0L) + minDurationMs)
 }

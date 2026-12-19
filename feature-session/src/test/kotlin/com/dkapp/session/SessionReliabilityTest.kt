@@ -151,4 +151,66 @@ class SessionReliabilityTest {
         cache.getOrCompute("u1", "100 kr.", "da", 1.0500002) { _, _ -> computeCount++; listOf(dummyEntity) }
         assertEquals(2, computeCount)
     }
+
+    @Test
+    fun `AudioTimelineTracker advanceRange assigns contiguous non-overlapping ranges`() {
+        val tracker = AudioTimelineTracker(16_000)
+        val r1 = tracker.advanceRange(512)
+        val r2 = tracker.advanceRange(512)
+        val r3 = tracker.advanceRange(0)
+        val r4 = tracker.advanceRange(256)
+
+        assertEquals(0L to 512L, r1)
+        assertEquals(512L to 1024L, r2)
+        assertEquals(1024L to 1024L, r3)
+        assertEquals(1024L to 1280L, r4)
+        assertEquals(1280L, tracker.totalSamplesWritten())
+        assertEquals(80L, tracker.sampleToMs(1280L))
+    }
+
+    @Test
+    fun `LanguageTimelineRegistry sliceRanges handles backlog switch and late boundary insert`() {
+        val reg = LanguageTimelineRegistry()
+        reg.reset(SpokenLanguage.DA, SpokenLanguage.ZH, ActiveAsrKind.PIANISSIMO_DA)
+        // 先记录较晚边界，再插入更早的迟到边界
+        reg.recordSwitch(32_000L, SpokenLanguage.ZH, SpokenLanguage.EN, ActiveAsrKind.SENSEVOICE_ZH_EN)
+        reg.recordSwitch(16_000L, SpokenLanguage.EN, SpokenLanguage.ZH, ActiveAsrKind.SENSEVOICE_ZH_EN)
+
+        val ranges = reg.sliceRanges(
+            startSample = 0L,
+            endSample = 48_000L,
+            fallbackSource = SpokenLanguage.DA,
+            fallbackTarget = SpokenLanguage.ZH,
+            fallbackAsr = ActiveAsrKind.PIANISSIMO_DA
+        )
+        assertEquals(3, ranges.size)
+        assertEquals(SampleLanguageRange(0L, 16_000L, SpokenLanguage.DA, SpokenLanguage.ZH, ActiveAsrKind.PIANISSIMO_DA), ranges[0])
+        assertEquals(SampleLanguageRange(16_000L, 32_000L, SpokenLanguage.EN, SpokenLanguage.ZH, ActiveAsrKind.SENSEVOICE_ZH_EN), ranges[1])
+        assertEquals(SampleLanguageRange(32_000L, 48_000L, SpokenLanguage.ZH, SpokenLanguage.EN, ActiveAsrKind.SENSEVOICE_ZH_EN), ranges[2])
+    }
+
+    @Test
+    fun `ThermalL3RangeTracker prevents overlap gap and lagged-frame reopen`() {
+        val tracker = ThermalL3RangeTracker()
+        tracker.open(10_000L)
+        // 重复 open 保持原起点
+        tracker.open(12_000L)
+
+        // 切语时拆分并保持打开
+        val c1 = tracker.splitAt(20_000L, keepOpen = true)
+        assertEquals(ThermalL3RangeTracker.ClosedL3Range(10_000L, 20_000L), c1)
+
+        // 滞后边界不会倒退水位线或产生重叠
+        val laggedSplit = tracker.splitAt(15_000L, keepOpen = true)
+        assertEquals(null, laggedSplit)
+
+        // 关闭并刷盘
+        val c2 = tracker.close(30_000L)
+        assertEquals(ThermalL3RangeTracker.ClosedL3Range(20_000L, 30_000L), c2)
+
+        // 滞后帧传入小于水位线的 startSample，开出的新区间起点被单调钳制到水位线 30_000
+        tracker.open(18_000L)
+        val c3 = tracker.close(35_000L)
+        assertEquals(ThermalL3RangeTracker.ClosedL3Range(30_000L, 35_000L), c3)
+    }
 }

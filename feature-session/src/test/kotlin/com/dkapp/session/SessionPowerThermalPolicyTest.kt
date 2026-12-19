@@ -2,6 +2,7 @@ package com.dkapp.session
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -179,5 +180,91 @@ class SessionPowerThermalPolicyTest {
                 pauseLiveMt = false
             )
         )
+    }
+
+    @Test
+    fun `default hysteresis config is explicitly marked uncalibrated`() {
+        val cfg = SessionPowerThermalPolicy.DEFAULT_HYSTERESIS_CONFIG
+        assertFalse(cfg.isCalibrated)
+        assertEquals(375, cfg.l2ExitTempTenthsC)
+        assertEquals(410, cfg.l3ExitTempTenthsC)
+        assertEquals(15_000L, cfg.dwellMs)
+        assertEquals(30, cfg.maxCatchUpItemsPerMinute)
+    }
+
+    @Test
+    fun `ThermalHysteresisTracker escalates immediately and enforces deadband and dwell on cooldown`() {
+        val tracker = ThermalHysteresisTracker(
+            ThermalHysteresisConfig(
+                l2ExitTempTenthsC = 375,
+                l3ExitTempTenthsC = 410,
+                dwellMs = 15_000L,
+                maxCatchUpItemsPerMinute = 30,
+                isCalibrated = false
+            )
+        )
+
+        // L0 -> L3 升档立即生效
+        val l3 = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 0L, batteryTempTenthsC = 430)
+        assertEquals(ThermalTier.L3_SEVERE, l3.tier)
+        assertNull(tracker.pendingDowngradeRemainingMs(0L))
+
+        // 42.0°C 仍在 L3 死区 (41.0°C 出口线之上)，不得开始降档计时
+        val holdL3 = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 5_000L, batteryTempTenthsC = 420)
+        assertEquals(ThermalTier.L3_SEVERE, holdL3.tier)
+        assertNull(tracker.pendingDowngradeRemainingMs(5_000L))
+
+        // 40.5°C 低于 L3 出口线，开始驻留计时
+        val startDown = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 10_000L, batteryTempTenthsC = 405)
+        assertEquals(ThermalTier.L3_SEVERE, startDown.tier)
+        assertEquals(15_000L, tracker.pendingDowngradeRemainingMs(10_000L))
+
+        // 14,999 ms 仍不得降档
+        val almost = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 24_999L, batteryTempTenthsC = 405)
+        assertEquals(ThermalTier.L3_SEVERE, almost.tier)
+        assertEquals(1L, tracker.pendingDowngradeRemainingMs(24_999L))
+
+        // 温度回弹至 42.0°C 重置计时
+        val spike = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 25_000L, batteryTempTenthsC = 420)
+        assertEquals(ThermalTier.L3_SEVERE, spike.tier)
+        assertNull(tracker.pendingDowngradeRemainingMs(25_000L))
+
+        // 重新低于出口线并满 15,000 ms，从 L3 降至 L2
+        tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 30_000L, batteryTempTenthsC = 400)
+        val cooledL2 = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 45_000L, batteryTempTenthsC = 400)
+        assertEquals(ThermalTier.L2_LIGHT_MODERATE, cooledL2.tier)
+
+        // 38.0°C 仍在 L2 死区 (37.5°C 出口线之上)
+        val holdL2 = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 60_000L, batteryTempTenthsC = 380)
+        assertEquals(ThermalTier.L2_LIGHT_MODERATE, holdL2.tier)
+
+        // 37.0°C 低于 L2 出口线并满 15,000 ms -> L0
+        tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 70_000L, batteryTempTenthsC = 370)
+        val cooledL0 = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 85_000L, batteryTempTenthsC = 370)
+        assertEquals(ThermalTier.L0_NORMAL, cooledL0.tier)
+
+        // 息屏 L1 -> 亮屏 L0（非热信号）立即恢复
+        val l1 = tracker.evaluate(isScreenOff = true, thermalStatus = 0, configuredMtThreads = 4, nowMs = 90_000L, batteryTempTenthsC = 350)
+        assertEquals(ThermalTier.L1_SCREEN_OFF, l1.tier)
+        val wake = tracker.evaluate(isScreenOff = false, thermalStatus = 0, configuredMtThreads = 4, nowMs = 90_100L, batteryTempTenthsC = 350)
+        assertEquals(ThermalTier.L0_NORMAL, wake.tier)
+    }
+
+    @Test
+    fun `CatchUpRateLimiter throttles L2 to half rate and blocks L3`() {
+        val limiter = CatchUpRateLimiter(baseMaxItemsPerMinute = 30)
+        assertEquals(30, limiter.effectiveRatePerMinute(ThermalTier.L0_NORMAL))
+        assertEquals(30, limiter.effectiveRatePerMinute(ThermalTier.L1_SCREEN_OFF))
+        assertEquals(15, limiter.effectiveRatePerMinute(ThermalTier.L2_LIGHT_MODERATE))
+        assertEquals(0, limiter.effectiveRatePerMinute(ThermalTier.L3_SEVERE))
+
+        assertEquals(0L, limiter.computeDelayMs(0L, ThermalTier.L0_NORMAL))
+        assertEquals(Long.MAX_VALUE, limiter.computeDelayMs(0L, ThermalTier.L3_SEVERE))
+
+        limiter.recordDispatch(10_000L)
+        assertEquals(1_500L, limiter.computeDelayMs(10_500L, ThermalTier.L0_NORMAL))
+        assertEquals(3_500L, limiter.computeDelayMs(10_500L, ThermalTier.L2_LIGHT_MODERATE))
+        assertEquals(0L, limiter.computeDelayMs(14_000L, ThermalTier.L2_LIGHT_MODERATE))
+        assertEquals(Long.MAX_VALUE, limiter.computeDelayMs(20_000L, ThermalTier.L3_SEVERE))
     }
 }
