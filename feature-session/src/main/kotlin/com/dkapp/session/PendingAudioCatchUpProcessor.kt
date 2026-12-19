@@ -467,7 +467,6 @@ internal class PendingAudioCatchUpProcessor(
                     var sawAnyNonEmpty = false
                     var hadPartialOrMissing = false
                     var sawSpeech = false
-                    var sawTooShortForVad = false
                     var insufficientVadDetail: String? = null
                     var vadUnavailableReason: String? = null
                     var vadErrorReason: String? = null
@@ -609,10 +608,8 @@ internal class PendingAudioCatchUpProcessor(
                                     }
                                     is SpeechScreenResult.InsufficientCondition -> {
                                         allScreenedSilence = false
-                                        if (isSingleWindow && isShortUnverified && screen.reason == ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE) {
-                                            sawTooShortForVad = true
-                                            break
-                                        }
+                                        // U01-A：包括 BELOW_FRAME_SIZE 在内的未知语向条件不足统一停泊为 PENDING_AUDIO，
+                                        // 保留复盘人工指定入口；isDurationInsufficientFailureReason 负责避免无人工操作时的重复加载/筛查。
                                         if (insufficientVadDetail == null) insufficientVadDetail = screen.reason
                                         winStart = winEnd
                                     }
@@ -641,14 +638,6 @@ internal class PendingAudioCatchUpProcessor(
                                 )
                                 pausedForThermal = true
                                 break
-                            }
-                            sawTooShortForVad -> {
-                                store.updatePendingAudioRangeState(
-                                    id = range.id,
-                                    state = ProcessingStates.BLANK_OR_FAILED,
-                                    failureReason = SHORT_TOO_SHORT_FOR_STANDALONE_ASR_REASON
-                                )
-                                blankOrFailedRanges++
                             }
                             sawSpeech -> {
                                 store.updatePendingAudioRangeState(
