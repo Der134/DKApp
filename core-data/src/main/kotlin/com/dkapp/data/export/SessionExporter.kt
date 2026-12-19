@@ -168,7 +168,7 @@ object SessionExporter {
 
             appendLine("## 双语对照正文")
             appendLine()
-            for (u in utterances.sortedBy { it.seqIndex }) {
+            for (u in utterances.sortedWith(compareBy<UtteranceEntity> { it.seqIndex }.thenBy { it.startMs }.thenBy { it.id })) {
                 val spkName = speakerMap[u.speakerClusterId]?.displayName ?: "说话人 ${u.speakerClusterId}"
                 val flag = if (u.isKeywordAlerted) " [关键词提醒]" else ""
                 val finalTrans = u.refinedTranslation.ifBlank { u.chineseTranslation }
@@ -194,7 +194,7 @@ object SessionExporter {
             appendLine("${dateFmt.format(Date(session.createdAt))} · ${formatDuration(session.durationMs)}")
             appendLine("=".repeat(48))
             appendLine()
-            for (u in utterances.sortedBy { it.seqIndex }) {
+            for (u in utterances.sortedWith(compareBy<UtteranceEntity> { it.seqIndex }.thenBy { it.startMs }.thenBy { it.id })) {
                 val spkName = speakerMap[u.speakerClusterId]?.displayName ?: "说话人 ${u.speakerClusterId}"
                 val finalTrans = u.refinedTranslation.ifBlank { u.chineseTranslation }
                 appendLine("[${formatMmSs(u.startMs)}] $spkName")
@@ -211,7 +211,7 @@ object SessionExporter {
     ): String {
         val speakerMap = speakers.associateBy { it.clusterId }
         return buildString {
-            utterances.sortedBy { it.seqIndex }.forEachIndexed { idx, u ->
+            utterances.sortedWith(compareBy<UtteranceEntity> { it.seqIndex }.thenBy { it.startMs }.thenBy { it.id }).forEachIndexed { idx, u ->
                 val endMs = if (u.endMs > u.startMs) u.endMs else u.startMs + 800L
                 val spkName = speakerMap[u.speakerClusterId]?.displayName ?: "说话人 ${u.speakerClusterId}"
                 val finalTrans = u.refinedTranslation.ifBlank { u.chineseTranslation }

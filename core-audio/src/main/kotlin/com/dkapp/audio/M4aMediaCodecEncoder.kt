@@ -242,16 +242,20 @@ class M4aMediaCodecEncoder(
             }
             runCatching { mx.release() }
         }
+        val shouldDeleteEmptyUnmuxed = (!deleteOutput && totalSamplesWritten > 0L && !muxerStarted)
+        if (shouldDeleteEmptyUnmuxed && firstErr == null) {
+            firstErr = IOException("M4A 编码器关闭时未产出有效封装帧 (samples=$totalSamplesWritten)")
+        }
         muxer = null
         muxerStarted = false
         outputRaf?.let { raf ->
-            if (!deleteOutput) {
+            if (!deleteOutput && !shouldDeleteEmptyUnmuxed) {
                 runCatching { raf.fd.sync() }.onFailure { if (firstErr == null) firstErr = it }
             }
             runCatching { raf.close() }
         }
         outputRaf = null
-        if (deleteOutput) {
+        if (deleteOutput || shouldDeleteEmptyUnmuxed) {
             runCatching { outputFile.delete() }
         }
         return firstErr

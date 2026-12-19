@@ -169,14 +169,18 @@ class PlaybackMuteAndEncoderTest {
         assertTrue(threwTimeout)
         assertEquals(0L, rec.getTotalSamplesWritten())
         assertEquals(1, aborted.size)
+        assertEquals(1, rec.getAbortedSegments().size)
+        assertEquals(16_512L, rec.getTimelineSampleCursor())
         assertFalse(rec.isFaulted())
         assertTrue(segDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
 
-        // 恢复正常写满 2s -> 应成功封口 1 段并清零连续失败计数
+        // 恢复正常写满 2s -> 应成功封口 1 段、清零连续失败计数，且新段 startSample 必须保留缺口（不得复用 0）
         failWrite = false
         rec.writeFloatSamples(FloatArray(32_000) { 0.2f })
         assertEquals(1, rec.getFinalizedSegments().size)
         assertEquals(32_000L, rec.getTotalSamplesWritten())
+        assertEquals(16_512L, rec.getFinalizedSegments().single().startSample)
+        assertEquals(48_512L, rec.getFinalizedSegments().single().endSample)
 
         // 连续失败 2 次 -> 熔断，后续写入抛 IllegalStateException
         failWrite = true

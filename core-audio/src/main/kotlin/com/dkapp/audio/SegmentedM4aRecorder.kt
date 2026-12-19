@@ -136,6 +136,7 @@ class SegmentedM4aRecorder(
     private val lock = Any()
     private val nextSegmentIndex = AtomicInteger(0)
     private val finalizedSegments = mutableListOf<SegmentMeta>()
+    private val abortedSegments = mutableListOf<SegmentAbortInfo>()
     private val segmentMaxSamples: Long = (sampleRate.toLong() * segmentDurationMs.coerceAtLeast(500L)) / 1000L
 
     private var currentEncoder: SegmentEncoder? = null
@@ -145,6 +146,7 @@ class SegmentedM4aRecorder(
     private var currentStartSample: Long = 0L
     private var currentSamplesInSegment: Long = 0L
     private var totalSamplesWritten: Long = 0L
+    private var timelineCursorSample: Long = 0L
     private var consecutiveFailures: Int = 0
     private var faulted: Boolean = false
     private var faultReason: String? = null
@@ -194,6 +196,7 @@ class SegmentedM4aRecorder(
                 consecutiveFailures = 0
                 currentSamplesInSegment += slice.size
                 totalSamplesWritten += slice.size
+                timelineCursorSample = maxOf(timelineCursorSample, currentStartSample + currentSamplesInSegment)
                 offset += take
                 if (currentSamplesInSegment >= segmentMaxSamples) {
                     finalizeCurrentSegmentLocked()
@@ -207,7 +210,11 @@ class SegmentedM4aRecorder(
 
     fun getFinalizedSegments(): List<SegmentMeta> = synchronized(lock) { finalizedSegments.toList() }
 
+    fun getAbortedSegments(): List<SegmentAbortInfo> = synchronized(lock) { abortedSegments.toList() }
+
     fun getTotalSamplesWritten(): Long = synchronized(lock) { totalSamplesWritten }
+
+    fun getTimelineSampleCursor(): Long = synchronized(lock) { timelineCursorSample }
 
     fun isFaulted(): Boolean = synchronized(lock) { faulted }
 
@@ -247,7 +254,8 @@ class SegmentedM4aRecorder(
         currentPartFile = partFile
         currentFinalFile = finalFile
         currentIndex = idx
-        currentStartSample = totalSamplesWritten
+        // 严格按单调时间轴游标分配下一段起点，避免中止段回滚后新段复用旧 startSample 覆盖缺口
+        currentStartSample = timelineCursorSample
         currentSamplesInSegment = 0L
         return enc
     }
@@ -257,15 +265,16 @@ class SegmentedM4aRecorder(
         val part = currentPartFile
         val idx = currentIndex
         val startSample = currentStartSample
-        val attemptedEnd = totalSamplesWritten + attemptedExtraSamples.toLong()
+        val attemptedEnd = maxOf(startSample + currentSamplesInSegment, timelineCursorSample) + attemptedExtraSamples.toLong()
 
         currentEncoder = null
         currentPartFile = null
         currentFinalFile = null
         currentIndex = -1
         currentSamplesInSegment = 0L
-        // 回滚当前未封口分段已累加的采样点，确保已定稿进度准确
-        totalSamplesWritten = startSample
+        // 回滚已定稿有效采样计数，但单调推进时间轴游标以保留中止段缺口
+        totalSamplesWritten = (totalSamplesWritten - (attemptedEnd - startSample - attemptedExtraSamples.toLong())).coerceAtLeast(0L)
+        timelineCursorSample = maxOf(timelineCursorSample, attemptedEnd)
 
         if (enc != null) {
             runCatching { enc.close() }
@@ -274,16 +283,14 @@ class SegmentedM4aRecorder(
             runCatching { fileOps.deleteFile(part) }
         }
         if (idx >= 0) {
-            runCatching {
-                onSegmentAborted(
-                    SegmentAbortInfo(
-                        segmentIndex = idx,
-                        startSample = startSample,
-                        attemptedEndSample = attemptedEnd,
-                        reason = reason
-                    )
-                )
-            }
+            val info = SegmentAbortInfo(
+                segmentIndex = idx,
+                startSample = startSample,
+                attemptedEndSample = attemptedEnd,
+                reason = reason
+            )
+            abortedSegments += info
+            runCatching { onSegmentAborted(info) }
         }
     }
 
@@ -293,8 +300,8 @@ class SegmentedM4aRecorder(
         val finalFile = currentFinalFile
         val idx = currentIndex
         val startSample = currentStartSample
-        val endSample = totalSamplesWritten
         val wroteSamples = currentSamplesInSegment
+        val endSample = startSample + wroteSamples
 
         currentEncoder = null
         currentPartFile = null
@@ -306,17 +313,23 @@ class SegmentedM4aRecorder(
         if (closeRes.isFailure) {
             val cause = closeRes.exceptionOrNull()!!
             if (part != null) runCatching { fileOps.deleteFile(part) }
-            totalSamplesWritten = startSample
+            totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
+            timelineCursorSample = maxOf(timelineCursorSample, endSample)
             val reason = "分段编码关闭失败: ${cause.message}"
-            runCatching { onSegmentAborted(SegmentAbortInfo(idx, startSample, endSample, reason)) }
+            val info = SegmentAbortInfo(idx, startSample, endSample, reason)
+            abortedSegments += info
+            runCatching { onSegmentAborted(info) }
             throw IOException(reason, cause)
         }
         if (wroteSamples <= 0L || part == null || finalFile == null || !fileOps.exists(part) || fileOps.length(part) <= 0L) {
             if (part != null) runCatching { fileOps.deleteFile(part) }
             if (wroteSamples > 0L) {
-                totalSamplesWritten = startSample
+                totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
+                timelineCursorSample = maxOf(timelineCursorSample, endSample)
                 val reason = "分段输出文件缺失或为空: ${part?.name}"
-                runCatching { onSegmentAborted(SegmentAbortInfo(idx, startSample, endSample, reason)) }
+                val info = SegmentAbortInfo(idx, startSample, endSample, reason)
+                abortedSegments += info
+                runCatching { onSegmentAborted(info) }
                 throw IOException(reason)
             }
             return
@@ -325,19 +338,26 @@ class SegmentedM4aRecorder(
             fileOps.syncFile(part)
         } catch (t: Throwable) {
             runCatching { fileOps.deleteFile(part) }
-            totalSamplesWritten = startSample
+            totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
+            timelineCursorSample = maxOf(timelineCursorSample, endSample)
             val reason = "分段 fsync 失败: ${t.message}"
-            runCatching { onSegmentAborted(SegmentAbortInfo(idx, startSample, endSample, reason)) }
+            val info = SegmentAbortInfo(idx, startSample, endSample, reason)
+            abortedSegments += info
+            runCatching { onSegmentAborted(info) }
             throw IOException(reason, t)
         }
         val moved = fileOps.moveAtomic(part, finalFile)
         if (!moved) {
-            totalSamplesWritten = startSample
+            totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
+            timelineCursorSample = maxOf(timelineCursorSample, endSample)
             val reason = "分段原子重命名失败: ${finalFile.name}"
-            runCatching { onSegmentAborted(SegmentAbortInfo(idx, startSample, endSample, reason)) }
+            val info = SegmentAbortInfo(idx, startSample, endSample, reason)
+            abortedSegments += info
+            runCatching { onSegmentAborted(info) }
             throw IOException(reason)
         }
         fileOps.syncDir(segmentsDir)
+        timelineCursorSample = maxOf(timelineCursorSample, endSample)
         consecutiveFailures = 0
         val meta = SegmentMeta(
             segmentIndex = idx,

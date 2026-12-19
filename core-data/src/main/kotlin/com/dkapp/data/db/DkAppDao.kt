@@ -44,8 +44,9 @@ interface SessionDao {
     @Query(
         "SELECT * FROM sessions WHERE mode = 'DAILY' AND isStarred = 0 AND audioPath IS NOT NULL " +
             "AND endedAt IS NOT NULL AND endedAt < :cutoffMs " +
-            "AND recoveryState NOT IN ('PENDING_RECOVERY', 'RECOVERING') " +
-            "AND deleteState = 'NONE' AND pendingCatchUpCount = 0"
+            "AND recoveryState NOT IN ('PENDING_RECOVERY', 'RECOVERING', 'RECOVERED_PARTIAL', 'FAILED') " +
+            "AND deleteState = 'NONE' AND pendingCatchUpCount = 0 " +
+            "AND NOT EXISTS (SELECT 1 FROM pending_audio_ranges p WHERE p.sessionId = sessions.id AND p.processingState = 'PENDING_AUDIO')"
     )
     suspend fun findExpiredUnstarredDailySessions(cutoffMs: Long): List<SessionEntity>
 
@@ -66,6 +67,19 @@ interface SessionDao {
             "isRecovered = 1, recoveryState = 'RECOVERED' WHERE id = :sessionId"
     )
     suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?)
+
+    @Query(
+        "UPDATE sessions SET endedAt = :endedAt, durationMs = :durationMs, audioPath = :audioPath, " +
+            "isRecovered = :isRecovered, recoveryState = :recoveryState WHERE id = :sessionId"
+    )
+    suspend fun markSessionRecoveredWithState(
+        sessionId: String,
+        endedAt: Long,
+        durationMs: Long,
+        audioPath: String?,
+        recoveryState: String,
+        isRecovered: Int
+    )
 
     @Query("UPDATE sessions SET audioSource = :audioSource WHERE id = :sessionId")
     suspend fun updateSessionAudioSource(sessionId: String, audioSource: String)
@@ -88,19 +102,19 @@ interface UtteranceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertUtterance(utterance: UtteranceEntity)
 
-    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC")
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC, startMs ASC, id ASC")
     fun observeUtterances(sessionId: String): Flow<List<UtteranceEntity>>
 
-    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC")
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId ORDER BY seqIndex ASC, startMs ASC, id ASC")
     suspend fun listUtterances(sessionId: String): List<UtteranceEntity>
 
-    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId AND translationState = :state ORDER BY seqIndex ASC")
+    @Query("SELECT * FROM utterances WHERE sessionId = :sessionId AND translationState = :state ORDER BY seqIndex ASC, startMs ASC, id ASC")
     suspend fun listUtterancesByTranslationState(sessionId: String, state: String): List<UtteranceEntity>
 
     @Query("SELECT * FROM utterances WHERE id = :utteranceId LIMIT 1")
     suspend fun getById(utteranceId: String): UtteranceEntity?
 
-    @Query("SELECT * FROM utterances ORDER BY sessionId, seqIndex ASC")
+    @Query("SELECT * FROM utterances ORDER BY sessionId, seqIndex ASC, startMs ASC, id ASC")
     suspend fun listAllUtterances(): List<UtteranceEntity>
 
     @Query("SELECT * FROM utterances WHERE id IN (:ids)")
@@ -324,8 +338,21 @@ interface PendingAudioRangeDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(range: PendingAudioRangeEntity): Long
 
+    @Query("SELECT * FROM pending_audio_ranges WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): PendingAudioRangeEntity?
+
+    @Query("SELECT * FROM pending_audio_ranges WHERE sessionId = :sessionId ORDER BY startSample ASC, createdAt ASC")
+    fun observeBySession(sessionId: String): Flow<List<PendingAudioRangeEntity>>
+
     @Query("SELECT * FROM pending_audio_ranges WHERE sessionId = :sessionId ORDER BY startSample ASC, createdAt ASC")
     suspend fun listBySession(sessionId: String): List<PendingAudioRangeEntity>
+
+    @Query(
+        "UPDATE pending_audio_ranges SET sourceLang = :sourceLang, " +
+            "targetLang = COALESCE(:targetLang, targetLang), failureReason = NULL, updatedAt = :updatedAt " +
+            "WHERE id = :id AND (sourceLang IS NULL OR TRIM(sourceLang) = '')"
+    )
+    suspend fun assignLanguageIfUnknown(id: String, sourceLang: String, targetLang: String?, updatedAt: Long): Int
 
     @Query(
         "SELECT * FROM pending_audio_ranges WHERE sessionId = :sessionId " +

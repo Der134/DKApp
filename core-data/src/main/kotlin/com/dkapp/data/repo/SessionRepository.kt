@@ -25,12 +25,14 @@ import com.dkapp.nlp.DanishEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 离线会话与术语/快捷短语仓储（基于 Room WAL 实时逐句落盘，日常音频 7 天滚动清理且星标豁免）。
@@ -55,6 +57,33 @@ class SessionRepository(
     var activeSessionIdsProvider: () -> Set<String> = { emptySet() }
 
     private val storageMutex = Mutex()
+    private val mergingSessionIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun isSessionMerging(sessionId: String): Boolean = sessionId in mergingSessionIds
+
+    suspend fun <T> withSessionMergeLock(sessionId: String, block: suspend () -> T): T {
+        mergingSessionIds.add(sessionId)
+        return try {
+            storageMutex.withLock { block() }
+        } finally {
+            mergingSessionIds.remove(sessionId)
+        }
+    }
+
+    private val pendingRangePersistStore = object : PendingRangePersistStore {
+        override suspend fun insertIgnore(range: PendingAudioRangeEntity): Boolean =
+            pendingAudioRangeDao.insertIgnore(range) != -1L
+        override suspend fun getById(id: String): PendingAudioRangeEntity? =
+            pendingAudioRangeDao.getById(id)
+        override suspend fun countPendingRanges(sessionId: String): Int =
+            pendingAudioRangeDao.countPendingBySession(sessionId)
+        override suspend fun countPendingUtterances(sessionId: String): Int =
+            utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.PENDING).size
+        override suspend fun updatePendingCatchUpCount(sessionId: String, count: Int) =
+            sessionDao.updatePendingCatchUpCount(sessionId, count.coerceAtLeast(0))
+    }
+
+    private val pendingRangePersister = PendingRangePersister(pendingRangePersistStore)
 
     private val storageStore = object : SessionStorageStore {
         override val filesRoot: File get() = appContext.filesDir
@@ -95,6 +124,14 @@ class SessionRepository(
             sessionDao.updateDeleteState(sessionId, state)
         override suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?) =
             sessionDao.markSessionRecovered(sessionId, endedAt, durationMs, audioPath)
+        override suspend fun markSessionRecoveredWithState(
+            sessionId: String,
+            endedAt: Long,
+            durationMs: Long,
+            audioPath: String?,
+            recoveryState: String,
+            isRecovered: Int
+        ) = sessionDao.markSessionRecoveredWithState(sessionId, endedAt, durationMs, audioPath, recoveryState, isRecovered)
         override suspend fun clearSessionAudioPath(sessionId: String) = sessionDao.clearSessionAudioPath(sessionId)
         override suspend fun deleteSessionRow(sessionId: String) = sessionDao.deleteSessionById(sessionId)
         override suspend fun updatePendingCatchUpCount(sessionId: String, count: Int) =
@@ -122,8 +159,45 @@ class SessionRepository(
     suspend fun insertPendingAudioRangeIgnore(range: PendingAudioRangeEntity): Boolean =
         pendingAudioRangeDao.insertIgnore(range) != -1L
 
+    suspend fun persistPendingAudioRangeChecked(range: PendingAudioRangeEntity): PendingRangePersistResult =
+        pendingRangePersister.persist(range)
+
+    suspend fun getPendingAudioRangeById(id: String): PendingAudioRangeEntity? =
+        pendingAudioRangeDao.getById(id)
+
+    fun observePendingAudioRanges(sessionId: String): Flow<List<PendingAudioRangeEntity>> =
+        pendingAudioRangeDao.observeBySession(sessionId)
+
+    suspend fun listAllPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
+        pendingAudioRangeDao.listBySession(sessionId)
+
+    suspend fun assignPendingAudioRangeLanguageIfUnknown(
+        id: String,
+        sourceLang: String,
+        targetLang: String? = null
+    ): Boolean = pendingAudioRangeDao.assignLanguageIfUnknown(
+        id = id,
+        sourceLang = sourceLang,
+        targetLang = targetLang,
+        updatedAt = System.currentTimeMillis()
+    ) > 0
+
     suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity> =
         pendingAudioRangeDao.listPendingBySession(sessionId)
+
+    suspend fun getUtteranceById(utteranceId: String): UtteranceEntity? =
+        utteranceDao.getById(utteranceId)
+
+    suspend fun <T> runInTransaction(block: suspend () -> T): T = db.withTransaction { block() }
+
+    suspend fun markSessionRecoveredWithState(
+        sessionId: String,
+        endedAt: Long,
+        durationMs: Long,
+        audioPath: String?,
+        recoveryState: String,
+        isRecovered: Int
+    ) = sessionDao.markSessionRecoveredWithState(sessionId, endedAt, durationMs, audioPath, recoveryState, isRecovered)
 
     suspend fun updatePendingAudioRangeState(id: String, state: String, failureReason: String?) {
         pendingAudioRangeDao.updateState(id, state, failureReason, System.currentTimeMillis())
@@ -154,6 +228,9 @@ class SessionRepository(
 
     fun probeAndMergeSegments(segments: List<File>, outputTmp: File): M4aProbeResult =
         AndroidM4aProbeAndMuxer.mergeSegments(segments, outputTmp)
+
+    fun probeAndMergeSegmentsTimeline(segments: List<M4aMergeSegment>, outputTmp: File): M4aProbeResult =
+        AndroidM4aProbeAndMuxer.mergeSegmentsTimeline(segments, outputTmp)
 
     fun probeM4a(file: File): M4aProbeResult = AndroidM4aProbeAndMuxer.probe(file)
 

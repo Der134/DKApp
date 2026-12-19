@@ -10,6 +10,7 @@ import com.dkapp.data.db.ProcessingStates
 import com.dkapp.data.db.RecoveryStates
 import com.dkapp.data.db.SessionEntity
 import com.dkapp.data.db.UtteranceEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -84,9 +85,215 @@ data class M4aProbeResult(
     val error: String? = null
 )
 
+data class SampleSpan(
+    val startSample: Long,
+    val endSample: Long,
+    val reason: String = PendingAudioReasons.RECORDING_GAP
+)
+
+data class M4aMergeSegment(
+    val file: File,
+    val startSample: Long,
+    val endSample: Long,
+    val startMs: Long,
+    val endMs: Long
+)
+
+enum class RecoveryStatus {
+    COMPLETE,
+    PARTIAL,
+    PENDING_RECOVERY,
+    NO_AUDIO,
+    FAILED
+}
+
+data class SegmentAuditResult(
+    val validSegments: List<AudioSegmentEntity>,
+    val missingOrCorruptSegments: List<AudioSegmentEntity>,
+    val gaps: List<SampleSpan>,
+    val anomalies: List<String>,
+    val expectedEndSample: Long,
+    val isComplete: Boolean
+)
+
+/**
+ * 纯 Kotlin 分段时间轴规划器（R03）：
+ * - 按各段真实 `startSample` 锚定合并基准 PTS，避免独立 AAC-LC 分段（32×1024=32,768 vs 32,000）
+ *   每段 +48 ms 帧填充 + priming 造成的累计时间轴漂移（300 段累计 > +14.4 s）。
+ */
+object SegmentTimelinePlanner {
+    fun computeSegmentBasePtsUs(
+        segStartSample: Long,
+        prevWrittenEndPtsUs: Long,
+        sampleRate: Int = 16_000
+    ): Long {
+        val nominalUs = (segStartSample.coerceAtLeast(0L) * 1_000_000L) / sampleRate.coerceAtLeast(1)
+        return maxOf(nominalUs, prevWrittenEndPtsUs.coerceAtLeast(0L))
+    }
+
+    fun shouldStopCopyingSample(rawPtsUs: Long, expectedSegDurationUs: Long): Boolean =
+        expectedSegDurationUs > 0L && rawPtsUs >= expectedSegDurationUs
+}
+
+/**
+ * 纯 Kotlin 录音分段与缺口一致性审计器（R01）：
+ * 核对预期结束采样点、序号连续性、重复/重叠、缺失/损坏分段、异步元数据与编码丢帧异常。
+ */
+object RecordingSegmentAuditor {
+    private val LOSS_GAP_REASONS = setOf(
+        PendingAudioReasons.ENCODE_QUEUE_DROP,
+        PendingAudioReasons.SEGMENT_ABORT,
+        PendingAudioReasons.SEGMENT_MISSING,
+        PendingAudioReasons.SEGMENT_CORRUPT,
+        PendingAudioReasons.RECORDING_GAP,
+        PendingAudioReasons.STOP_TIMEOUT,
+        PendingAudioReasons.AUDIO_GAP_MISSING
+    )
+
+    fun isLossGapReason(reason: String): Boolean {
+        val base = reason.substringBefore(':')
+        return base in LOSS_GAP_REASONS
+    }
+
+    fun audit(
+        allSegments: List<AudioSegmentEntity>,
+        validSegmentIds: Set<String>,
+        explicitExpectedEndSample: Long = 0L,
+        recordedLossGaps: List<SampleSpan> = emptyList(),
+        hadEncoderFault: Boolean = false,
+        hadCloseFailure: Boolean = false,
+        hadStopTimeout: Boolean = false,
+        hadMetadataFailure: Boolean = false,
+        hadPersistFailure: Boolean = false,
+        hadPriorGaps: Boolean = false,
+        sampleRate: Int = 16_000
+    ): SegmentAuditResult {
+        val anomalies = mutableListOf<String>()
+        if (hadEncoderFault) anomalies += "ENCODER_FAULT"
+        if (hadCloseFailure) anomalies += "SEGMENT_CLOSE_FAILED"
+        if (hadStopTimeout) anomalies += "STOP_DRAIN_TIMEOUT"
+        if (hadMetadataFailure) anomalies += "SEGMENT_METADATA_INCOMPLETE"
+        if (hadPersistFailure) anomalies += "PENDING_RANGE_PERSIST_FAILED"
+        if (hadPriorGaps) anomalies += "PRIOR_PARTIAL_GAPS"
+
+        // 按 segmentIndex 去重，优先保留有效分段，并标记重复序号异常
+        val byIndex = linkedMapOf<Int, AudioSegmentEntity>()
+        val missingOrCorrupt = mutableListOf<AudioSegmentEntity>()
+        for (seg in allSegments.sortedWith(compareBy<AudioSegmentEntity> { it.segmentIndex }.thenBy { it.startSample })) {
+            val isValid = seg.id in validSegmentIds && seg.endSample > seg.startSample
+            val existing = byIndex[seg.segmentIndex]
+            if (existing != null) {
+                anomalies += "DUPLICATE_SEGMENT_INDEX:${seg.segmentIndex}"
+                val existingValid = existing.id in validSegmentIds && existing.endSample > existing.startSample
+                if (!existingValid && isValid) {
+                    byIndex[seg.segmentIndex] = seg
+                    missingOrCorrupt += existing
+                } else if (!isValid) {
+                    missingOrCorrupt += seg
+                }
+            } else {
+                byIndex[seg.segmentIndex] = seg
+                if (!isValid) {
+                    missingOrCorrupt += seg
+                }
+            }
+        }
+
+        val validSorted = byIndex.values
+            .filter { it.id in validSegmentIds && it.endSample > it.startSample }
+            .sortedWith(compareBy<AudioSegmentEntity> { it.startSample }.thenBy { it.segmentIndex })
+
+        val maxSegEnd = allSegments.maxOfOrNull { it.endSample } ?: 0L
+        val maxLossEnd = recordedLossGaps.maxOfOrNull { it.endSample } ?: 0L
+        val expectedEnd = maxOf(explicitExpectedEndSample, maxOf(maxSegEnd, maxLossEnd))
+
+        val gaps = mutableListOf<SampleSpan>()
+        val invalidBySpan = missingOrCorrupt
+            .filter { it.endSample > it.startSample }
+            .sortedBy { it.startSample }
+
+        fun classifySpanReason(start: Long, end: Long): String {
+            val lossMatch = recordedLossGaps.firstOrNull { it.startSample < end && it.endSample > start }
+            if (lossMatch != null) return lossMatch.reason
+            val invMatch = invalidBySpan.firstOrNull { it.startSample < end && it.endSample > start }
+            if (invMatch != null) {
+                return if (invMatch.state == AudioSegmentStates.CORRUPT) {
+                    PendingAudioReasons.SEGMENT_CORRUPT
+                } else {
+                    PendingAudioReasons.SEGMENT_MISSING
+                }
+            }
+            return PendingAudioReasons.RECORDING_GAP
+        }
+
+        if (validSorted.isEmpty()) {
+            if (expectedEnd > 0L) {
+                gaps += SampleSpan(0L, expectedEnd, classifySpanReason(0L, expectedEnd))
+            }
+        } else {
+            val first = validSorted.first()
+            if (first.startSample > 0L) {
+                gaps += SampleSpan(0L, first.startSample, classifySpanReason(0L, first.startSample))
+            } else if (first.segmentIndex > 0) {
+                anomalies += "MISSING_HEAD_SEGMENT_INDEX:0..${first.segmentIndex - 1}"
+            }
+            var prev = first
+            for (i in 1 until validSorted.size) {
+                val cur = validSorted[i]
+                if (cur.startSample < prev.endSample) {
+                    anomalies += "OVERLAPPING_SEGMENTS:${prev.segmentIndex},${cur.segmentIndex}"
+                } else if (cur.startSample > prev.endSample) {
+                    gaps += SampleSpan(prev.endSample, cur.startSample, classifySpanReason(prev.endSample, cur.startSample))
+                }
+                if (cur.segmentIndex > prev.segmentIndex + 1) {
+                    anomalies += "MISSING_SEGMENT_INDEX:${prev.segmentIndex + 1}..${cur.segmentIndex - 1}"
+                }
+                if (cur.endSample > prev.endSample) {
+                    prev = cur
+                }
+            }
+            if (expectedEnd > prev.endSample) {
+                gaps += SampleSpan(prev.endSample, expectedEnd, classifySpanReason(prev.endSample, expectedEnd))
+            }
+        }
+
+        // 将显式记录的丢帧/中止缺口并入（即使后续被补静音，也不得判定为完整录音）
+        for (lg in recordedLossGaps) {
+            if (lg.endSample <= lg.startSample) continue
+            anomalies += "RECORDED_LOSS_GAP:${lg.reason}"
+            val alreadyCovered = gaps.any { it.startSample <= lg.startSample && it.endSample >= lg.endSample }
+            if (!alreadyCovered) {
+                gaps += lg
+            }
+        }
+
+        val normalizedGaps = gaps
+            .filter { it.endSample > it.startSample }
+            .sortedBy { it.startSample }
+            .distinctBy { Triple(it.startSample, it.endSample, it.reason) }
+
+        val isComplete = validSorted.isNotEmpty() &&
+            normalizedGaps.isEmpty() &&
+            missingOrCorrupt.isEmpty() &&
+            anomalies.isEmpty() &&
+            sampleRate > 0
+
+        return SegmentAuditResult(
+            validSegments = validSorted,
+            missingOrCorruptSegments = missingOrCorrupt,
+            gaps = normalizedGaps,
+            anomalies = anomalies.distinct(),
+            expectedEndSample = expectedEnd,
+            isComplete = isComplete
+        )
+    }
+}
+
 interface M4aProbeAndMuxer {
     fun probe(file: File): M4aProbeResult
     fun mergeSegments(segments: List<File>, outputTmp: File): M4aProbeResult
+    fun mergeSegmentsTimeline(segments: List<M4aMergeSegment>, outputTmp: File): M4aProbeResult =
+        mergeSegments(segments.map { it.file }, outputTmp)
 }
 
 data class SessionRecoveryOutcome(
@@ -97,7 +304,10 @@ data class SessionRecoveryOutcome(
     val corruptSegmentCount: Int = 0,
     val pendingRangeCount: Int = 0,
     val finalAudioPath: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val status: RecoveryStatus = if (recovered) RecoveryStatus.COMPLETE else RecoveryStatus.FAILED,
+    val gaps: List<SampleSpan> = emptyList(),
+    val anomalies: List<String> = emptyList()
 )
 
 data class RecoveryReport(
@@ -133,6 +343,16 @@ interface SessionStorageStore {
     suspend fun updateRecoveryState(sessionId: String, state: String)
     suspend fun updateDeleteState(sessionId: String, state: String)
     suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?)
+    suspend fun markSessionRecoveredWithState(
+        sessionId: String,
+        endedAt: Long,
+        durationMs: Long,
+        audioPath: String?,
+        recoveryState: String,
+        isRecovered: Int
+    ) {
+        markSessionRecovered(sessionId, endedAt, durationMs, audioPath)
+    }
     suspend fun clearSessionAudioPath(sessionId: String)
     suspend fun deleteSessionRow(sessionId: String)
     suspend fun updatePendingCatchUpCount(sessionId: String, count: Int)
@@ -268,9 +488,12 @@ class SessionStorageCoordinator(
                 if (session.endedAt == null ||
                     session.recoveryState == RecoveryStates.PENDING_RECOVERY ||
                     session.recoveryState == RecoveryStates.RECOVERING ||
+                    session.recoveryState == RecoveryStates.RECOVERED_PARTIAL ||
+                    session.recoveryState == RecoveryStates.FAILED ||
                     session.deleteState != com.dkapp.data.db.DeleteStates.NONE ||
                     session.pendingCatchUpCount > 0 ||
-                    session.isStarred
+                    session.isStarred ||
+                    store.listPendingAudioRanges(session.id).any { it.processingState == ProcessingStates.PENDING_AUDIO }
                 ) {
                     skipped++
                     continue
@@ -499,7 +722,10 @@ class SessionStorageCoordinator(
         for (session in orphans) {
             if (session.id in activeIds) continue
             if (session.deleteState == com.dkapp.data.db.DeleteStates.PENDING_DELETE) continue
-            if (session.recoveryState == RecoveryStates.RECOVERED && session.endedAt != null) continue
+            if ((session.recoveryState == RecoveryStates.RECOVERED ||
+                    session.recoveryState == RecoveryStates.RECOVERED_PARTIAL) &&
+                session.endedAt != null
+            ) continue
 
             outcomes += recoverSingleSessionLocked(session)
         }
@@ -510,8 +736,16 @@ class SessionStorageCoordinator(
         )
     }
 
+    suspend fun recoverSession(sessionId: String): SessionRecoveryOutcome? = store.storageMutex.withLock {
+        if (sessionId in store.activeSessionIdsProvider()) return@withLock null
+        val session = store.getSession(sessionId) ?: return@withLock null
+        if (session.deleteState == com.dkapp.data.db.DeleteStates.PENDING_DELETE) return@withLock null
+        recoverSingleSessionLocked(session)
+    }
+
     private suspend fun recoverSingleSessionLocked(session: SessionEntity): SessionRecoveryOutcome {
         val sid = session.id
+        val prevRecoveryState = session.recoveryState
         store.updateRecoveryState(sid, RecoveryStates.RECOVERING)
 
         val dbSegments = store.listAudioSegments(sid).sortedBy { it.segmentIndex }
@@ -522,43 +756,55 @@ class SessionStorageCoordinator(
             emptyList()
         }
 
-        // 发现磁盘上已 rename 为 seg_*.m4a 但尚未写入 DB 的分段（断点 2）
+        // 发现磁盘上已 rename 为 seg_*.m4a 但尚未写入 DB 的分段（按文件名序号保留缺口，绝不重编号压缩）
         val knownPaths = dbSegments.map { it.filePath }.toSet()
         val untrackedFinalized = diskFiles
             .filter { it.name.startsWith("seg_") && it.name.endsWith(".m4a") && !it.name.endsWith(".part") }
             .filter { it.absolutePath !in knownPaths }
             .sortedBy { it.name }
         val maxKnownIdx = dbSegments.maxOfOrNull { it.segmentIndex } ?: -1
-        var nextIdx = maxKnownIdx + 1
+        var fallbackIdx = maxKnownIdx + 1
         var nextStartSample = dbSegments.maxOfOrNull { it.endSample } ?: 0L
         val allSegments = dbSegments.toMutableList()
+        val segNameRegex = Regex("""^seg_(\d+)\.m4a$""")
+        val defaultSegSamples = (2_000L * sampleRate) / 1000L
         for (f in untrackedFinalized) {
+            val parsedIdx = segNameRegex.matchEntire(f.name)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val segIdx = parsedIdx ?: fallbackIdx
+            fallbackIdx = maxOf(fallbackIdx, segIdx + 1)
+            val nominalStart = if (parsedIdx != null) parsedIdx.toLong() * defaultSegSamples else nextStartSample
+            val segStart = maxOf(nextStartSample, nominalStart)
             val probe = muxer.probe(f)
             val durMs = if (probe.valid) probe.durationMs else 0L
             val segSamples = (durMs * sampleRate) / 1000L
             val entity = AudioSegmentEntity(
-                id = "seg_${sid}_${nextIdx}",
+                id = "seg_${sid}_${segIdx}",
                 sessionId = sid,
-                segmentIndex = nextIdx,
+                segmentIndex = segIdx,
                 filePath = f.absolutePath,
-                startSample = nextStartSample,
-                endSample = nextStartSample + segSamples,
-                startMs = (nextStartSample * 1000L) / sampleRate,
-                endMs = ((nextStartSample + segSamples) * 1000L) / sampleRate,
-                state = if (probe.valid) AudioSegmentStates.FINALIZED else AudioSegmentStates.CORRUPT,
+                startSample = segStart,
+                endSample = segStart + segSamples,
+                startMs = (segStart * 1000L) / sampleRate,
+                endMs = ((segStart + segSamples) * 1000L) / sampleRate,
+                state = if (probe.valid && durMs > 0L) AudioSegmentStates.FINALIZED else AudioSegmentStates.CORRUPT,
                 createdAt = nowMs()
             )
             store.upsertAudioSegment(entity)
             allSegments += entity
-            nextIdx++
-            nextStartSample += segSamples
+            nextStartSample = maxOf(nextStartSample, segStart + segSamples)
         }
 
-        // 检查目标 M4A 是否已完整可读（断点 3/4/5：幂等复用）
+        // 读取既有缺口记录（确保部分恢复重启/重复恢复不会被误判为完整）
+        val existingAllRanges = store.listPendingAudioRanges(sid)
+        val existingLossGaps = existingAllRanges
+            .filter { RecordingSegmentAuditor.isLossGapReason(it.reason) }
+            .map { SampleSpan(it.startSample, it.endSample, it.reason) }
+        val hadPriorGaps = prevRecoveryState == RecoveryStates.RECOVERED_PARTIAL || existingLossGaps.isNotEmpty()
+
         val targetPath = session.audioPath?.takeIf { it.isNotBlank() }
             ?: File(store.filesRoot, "recordings/rec_recovered_${sid.take(6)}.m4a").absolutePath
         val targetFile = File(targetPath)
-        val validSegments = mutableListOf<Pair<AudioSegmentEntity, M4aProbeResult>>()
+        val validProbes = linkedMapOf<String, M4aProbeResult>()
         var corruptCount = 0
         for (seg in allSegments.sortedBy { it.segmentIndex }) {
             val f = File(seg.filePath)
@@ -574,64 +820,111 @@ class SessionStorageCoordinator(
             }
             val p = muxer.probe(f)
             if (p.valid && p.durationMs > 0L) {
-                validSegments += seg to p
+                validProbes[seg.id] = p
             } else {
                 store.updateAudioSegmentState(seg.id, AudioSegmentStates.CORRUPT)
                 corruptCount++
             }
         }
 
-        val expectedMinDurationMs = validSegments.sumOf { it.second.durationMs }
+        val sessionExpectedSamples = (session.durationMs.coerceAtLeast(0L) * sampleRate) / 1000L
+        val audit = RecordingSegmentAuditor.audit(
+            allSegments = allSegments.filterNot { it.state == AudioSegmentStates.MERGED && !store.fileOps.exists(File(it.filePath)) },
+            validSegmentIds = validProbes.keys,
+            explicitExpectedEndSample = sessionExpectedSamples,
+            recordedLossGaps = existingLossGaps,
+            hadPriorGaps = hadPriorGaps,
+            sampleRate = sampleRate
+        )
+        val expectedTotalMs = maxOf((audit.expectedEndSample * 1000L) / sampleRate, session.durationMs)
         val existingProbe = if (store.fileOps.exists(targetFile)) muxer.probe(targetFile) else M4aProbeResult(false)
 
         var reusedExisting = false
         var finalAudioPath: String? = null
         var finalDurationMs = session.durationMs
         var mergedCount = 0
+        val effectiveGaps = audit.gaps.toMutableList()
+        val effectiveAnomalies = audit.anomalies.toMutableList()
 
-        if (existingProbe.valid && existingProbe.seekable && existingProbe.durationMs >= expectedMinDurationMs) {
-            reusedExisting = true
-            finalAudioPath = targetFile.absolutePath
-            finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
-        } else if (validSegments.isNotEmpty()) {
-            val tmpFile = File(targetFile.parentFile ?: store.filesRoot, "${targetFile.name}.recover.tmp")
-            val mergeRes = muxer.mergeSegments(validSegments.map { File(it.first.filePath) }, tmpFile)
-            if (!mergeRes.valid || !mergeRes.seekable) {
-                store.fileOps.deleteFile(tmpFile)
-                store.updateRecoveryState(sid, RecoveryStates.FAILED)
-                return SessionRecoveryOutcome(
-                    sessionId = sid,
-                    recovered = false,
-                    corruptSegmentCount = corruptCount,
-                    error = mergeRes.error ?: "分段重封装验证失败"
-                )
+        val existingCoversExpected = existingProbe.valid && existingProbe.seekable &&
+            existingProbe.durationMs > 0L &&
+            (expectedTotalMs <= 0L || existingProbe.durationMs + 250L >= expectedTotalMs)
+
+        if (audit.validSegments.isNotEmpty()) {
+            if (existingCoversExpected && corruptCount == 0 && audit.gaps.isEmpty() && !hadPriorGaps) {
+                reusedExisting = true
+                finalAudioPath = targetFile.absolutePath
+                finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
+            } else if (existingProbe.valid && existingProbe.seekable && existingProbe.durationMs > 0L &&
+                prevRecoveryState == RecoveryStates.RECOVERED_PARTIAL && existingProbe.durationMs >= audit.validSegments.maxOf { it.endMs }
+            ) {
+                // 幂等复用已部分恢复的主文件（仍保持 PARTIAL 状态，不重复合并覆盖）
+                reusedExisting = true
+                finalAudioPath = targetFile.absolutePath
+                finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
+            } else {
+                val mergeInputs = audit.validSegments.map {
+                    M4aMergeSegment(
+                        file = File(it.filePath),
+                        startSample = it.startSample,
+                        endSample = it.endSample,
+                        startMs = it.startMs,
+                        endMs = it.endMs
+                    )
+                }
+                val tmpFile = File(targetFile.parentFile ?: store.filesRoot, "${targetFile.name}.recover.tmp")
+                val mergeRes = muxer.mergeSegmentsTimeline(mergeInputs, tmpFile)
+                if (!mergeRes.valid || !mergeRes.seekable) {
+                    store.fileOps.deleteFile(tmpFile)
+                    store.updateRecoveryState(sid, RecoveryStates.PENDING_RECOVERY)
+                    return SessionRecoveryOutcome(
+                        sessionId = sid,
+                        recovered = false,
+                        corruptSegmentCount = corruptCount,
+                        error = mergeRes.error ?: "分段重封装验证失败",
+                        status = RecoveryStatus.PENDING_RECOVERY,
+                        gaps = effectiveGaps,
+                        anomalies = effectiveAnomalies
+                    )
+                }
+                if (!store.fileOps.fsync(tmpFile)) {
+                    store.fileOps.deleteFile(tmpFile)
+                    store.updateRecoveryState(sid, RecoveryStates.PENDING_RECOVERY)
+                    return SessionRecoveryOutcome(
+                        sessionId = sid,
+                        recovered = false,
+                        corruptSegmentCount = corruptCount,
+                        error = "恢复文件 fsync 失败",
+                        status = RecoveryStatus.PENDING_RECOVERY,
+                        gaps = effectiveGaps,
+                        anomalies = effectiveAnomalies
+                    )
+                }
+                if (!store.fileOps.renameAtomic(tmpFile, targetFile)) {
+                    store.updateRecoveryState(sid, RecoveryStates.PENDING_RECOVERY)
+                    return SessionRecoveryOutcome(
+                        sessionId = sid,
+                        recovered = false,
+                        corruptSegmentCount = corruptCount,
+                        error = "恢复文件原子重命名失败",
+                        status = RecoveryStatus.PENDING_RECOVERY,
+                        gaps = effectiveGaps,
+                        anomalies = effectiveAnomalies
+                    )
+                }
+                finalAudioPath = targetFile.absolutePath
+                finalDurationMs = maxOf(finalDurationMs, mergeRes.durationMs, audit.validSegments.maxOf { it.endMs })
+                mergedCount = audit.validSegments.size
             }
-            if (!store.fileOps.fsync(tmpFile)) {
-                store.fileOps.deleteFile(tmpFile)
-                store.updateRecoveryState(sid, RecoveryStates.FAILED)
-                return SessionRecoveryOutcome(
-                    sessionId = sid,
-                    recovered = false,
-                    corruptSegmentCount = corruptCount,
-                    error = "恢复文件 fsync 失败"
-                )
-            }
-            if (!store.fileOps.renameAtomic(tmpFile, targetFile)) {
-                store.updateRecoveryState(sid, RecoveryStates.FAILED)
-                return SessionRecoveryOutcome(
-                    sessionId = sid,
-                    recovered = false,
-                    corruptSegmentCount = corruptCount,
-                    error = "恢复文件原子重命名失败"
-                )
-            }
-            finalAudioPath = targetFile.absolutePath
-            finalDurationMs = maxOf(finalDurationMs, mergeRes.durationMs)
-            mergedCount = validSegments.size
         } else if (existingProbe.valid && existingProbe.seekable && existingProbe.durationMs > 0L) {
             reusedExisting = true
             finalAudioPath = targetFile.absolutePath
             finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
+            if (expectedTotalMs > 0L && existingProbe.durationMs + 250L < expectedTotalMs) {
+                val covEndSample = (existingProbe.durationMs * sampleRate) / 1000L
+                effectiveGaps += SampleSpan(covEndSample, audit.expectedEndSample, PendingAudioReasons.RECORDING_GAP)
+                effectiveAnomalies += "MAIN_AUDIO_DURATION_SHORT"
+            }
         }
 
         // 无有效可解码音频严禁报告恢复成功，标记 FAILED 并保留既有字幕/元数据
@@ -653,76 +946,144 @@ class SessionStorageCoordinator(
                     "无有效可解码音频（已保留 $uttsCount 条既有字幕）"
                 } else {
                     "未找到有效可解码音频分段或主文件"
-                }
+                },
+                status = RecoveryStatus.FAILED,
+                gaps = effectiveGaps,
+                anomalies = effectiveAnomalies
             )
         }
 
-        // 计算尚未被 utterances/pending_audio_ranges 覆盖的尾部待处理区间（确定性 ID，保证重复恢复幂等）
+        val isComplete = audit.isComplete && effectiveGaps.isEmpty() && effectiveAnomalies.isEmpty() && corruptCount == 0
+        val targetStatus = if (isComplete) RecoveryStatus.COMPLETE else RecoveryStatus.PARTIAL
+        val targetDbRecoveryState = if (isComplete) RecoveryStates.RECOVERED else RecoveryStates.RECOVERED_PARTIAL
+
+        // 仅在 DB 事务提交成功后清理临时分段；部分恢复保留全部有效分段供后续核查/重试
         val utts = store.listUtterances(sid)
-        val existingRanges = store.listPendingAudioRanges(sid)
         val coveredEndMs = maxOf(
             utts.maxOfOrNull { it.endMs } ?: 0L,
-            existingRanges.maxOfOrNull { it.endMs } ?: 0L
+            existingAllRanges.maxOfOrNull { it.endMs } ?: 0L
         )
         var addedPending = 0
         val endedAt = session.endedAt ?: maxOf(session.createdAt + finalDurationMs, nowMs())
 
-        store.runInTransaction {
-            if (finalDurationMs > coveredEndMs + 200L) {
-                val startSample = (coveredEndMs * sampleRate) / 1000L
-                val endSample = (finalDurationMs * sampleRate) / 1000L
-                val deterministicId = "rec_${sid}_${startSample}_${endSample}"
-                val inserted = store.insertPendingAudioRangeIgnore(
-                    PendingAudioRangeEntity(
-                        id = deterministicId,
-                        sessionId = sid,
-                        seqIndex = (utts.maxOfOrNull { it.seqIndex } ?: -1) + 1,
-                        startSample = startSample,
-                        endSample = endSample,
-                        startMs = coveredEndMs,
-                        endMs = finalDurationMs,
-                        sourceLang = null, // 未知历史分段语向保持 NULL，不猜测
-                        targetLang = null,
-                        asrEngine = null,
-                        reason = PendingAudioReasons.RECOVERY,
-                        processingState = ProcessingStates.PENDING_AUDIO,
-                        failureReason = null,
-                        createdAt = nowMs(),
-                        updatedAt = nowMs()
-                    )
-                )
-                if (inserted) addedPending++
-            }
-            for ((seg, _) in validSegments) {
-                store.updateAudioSegmentState(seg.id, AudioSegmentStates.MERGED)
-            }
-            store.markSessionRecovered(sid, endedAt, finalDurationMs, finalAudioPath)
-            val totalPending =
-                store.listPendingAudioRanges(sid).count { it.processingState == ProcessingStates.PENDING_AUDIO } +
-                utts.count {
-                    it.processingState == ProcessingStates.PENDING_AUDIO ||
-                        it.translationState == com.dkapp.data.db.TranslationStates.PENDING
-                }
-            store.updatePendingCatchUpCount(sid, totalPending)
-        }
-
-        // 仅在 DB 事务提交成功后清理临时分段与残留 .part 文件
-        for ((seg, _) in validSegments) {
-            val f = File(seg.filePath)
-            if (isPathContainedIn(store.filesRoot, f, store.fileOps) && store.fileOps.exists(f)) {
-                if (!store.fileOps.deleteFile(f)) {
-                    store.upsertPendingDeletion(
-                        PendingFileDeletionEntity(
-                            id = "tmp_${seg.id}",
+        try {
+            store.runInTransaction {
+                for (g in effectiveGaps) {
+                    val gapId = "gap_${sid}_${g.startSample}_${g.endSample}"
+                    store.insertPendingAudioRangeIgnore(
+                        PendingAudioRangeEntity(
+                            id = gapId,
                             sessionId = sid,
-                            targetPath = f.absolutePath,
-                            isDirectory = false,
-                            kind = PendingDeletionKinds.SEGMENT_TEMP,
+                            seqIndex = (utts.maxOfOrNull { it.seqIndex } ?: -1) + 1,
+                            startSample = g.startSample,
+                            endSample = g.endSample,
+                            startMs = (g.startSample * 1000L) / sampleRate,
+                            endMs = (g.endSample * 1000L) / sampleRate,
+                            sourceLang = null,
+                            targetLang = null,
+                            asrEngine = null,
+                            reason = g.reason,
+                            processingState = ProcessingStates.BLANK_OR_FAILED,
+                            failureReason = "RECORDING_GAP_DETECTED",
                             createdAt = nowMs(),
-                            retryCount = 0,
-                            lastError = "临时分段删除失败"
+                            updatedAt = nowMs()
                         )
                     )
+                }
+                if (finalDurationMs > coveredEndMs + 200L) {
+                    val tailStartSample = (coveredEndMs * sampleRate) / 1000L
+                    val tailEndSample = (finalDurationMs * sampleRate) / 1000L
+                    val spansToAdd = if (audit.validSegments.isNotEmpty() && effectiveGaps.isNotEmpty()) {
+                        audit.validSegments
+                            .filter { it.endSample > tailStartSample && it.startSample < tailEndSample }
+                            .map { maxOf(it.startSample, tailStartSample) to minOf(it.endSample, tailEndSample) }
+                            .filter { it.second > it.first }
+                    } else if (effectiveGaps.isNotEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(tailStartSample to tailEndSample)
+                    }
+                    for ((spStart, spEnd) in spansToAdd) {
+                        val deterministicId = "rec_${sid}_${spStart}_${spEnd}"
+                        val inserted = store.insertPendingAudioRangeIgnore(
+                            PendingAudioRangeEntity(
+                                id = deterministicId,
+                                sessionId = sid,
+                                seqIndex = (utts.maxOfOrNull { it.seqIndex } ?: -1) + 1,
+                                startSample = spStart,
+                                endSample = spEnd,
+                                startMs = (spStart * 1000L) / sampleRate,
+                                endMs = (spEnd * 1000L) / sampleRate,
+                                sourceLang = null, // 未知历史分段语向保持 NULL，不猜测
+                                targetLang = null,
+                                asrEngine = null,
+                                reason = PendingAudioReasons.RECOVERY,
+                                processingState = ProcessingStates.PENDING_AUDIO,
+                                failureReason = null,
+                                createdAt = nowMs(),
+                                updatedAt = nowMs()
+                            )
+                        )
+                        if (inserted) addedPending++
+                    }
+                }
+                if (targetStatus == RecoveryStatus.COMPLETE) {
+                    for (seg in audit.validSegments) {
+                        store.updateAudioSegmentState(seg.id, AudioSegmentStates.MERGED)
+                    }
+                }
+                store.markSessionRecoveredWithState(
+                    sessionId = sid,
+                    endedAt = endedAt,
+                    durationMs = finalDurationMs,
+                    audioPath = finalAudioPath,
+                    recoveryState = targetDbRecoveryState,
+                    isRecovered = if (isComplete) 1 else 0
+                )
+                val totalPending =
+                    store.listPendingAudioRanges(sid).count { it.processingState == ProcessingStates.PENDING_AUDIO } +
+                        utts.count {
+                            it.processingState == ProcessingStates.PENDING_AUDIO ||
+                                it.translationState == com.dkapp.data.db.TranslationStates.PENDING
+                        }
+                store.updatePendingCatchUpCount(sid, totalPending)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { store.updateRecoveryState(sid, RecoveryStates.PENDING_RECOVERY) }
+            return SessionRecoveryOutcome(
+                sessionId = sid,
+                recovered = false,
+                mergedSegmentCount = mergedCount,
+                corruptSegmentCount = corruptCount,
+                finalAudioPath = finalAudioPath,
+                error = "恢复结果写入数据库失败: ${t.message ?: t.javaClass.simpleName}",
+                status = RecoveryStatus.PENDING_RECOVERY,
+                gaps = effectiveGaps,
+                anomalies = effectiveAnomalies
+            )
+        }
+
+        // 仅当完整恢复时清理临时分段；部分恢复必须保留唯一可恢复的有效分段文件
+        if (targetStatus == RecoveryStatus.COMPLETE) {
+            for (seg in audit.validSegments) {
+                val f = File(seg.filePath)
+                if (isPathContainedIn(store.filesRoot, f, store.fileOps) && store.fileOps.exists(f)) {
+                    if (!store.fileOps.deleteFile(f)) {
+                        store.upsertPendingDeletion(
+                            PendingFileDeletionEntity(
+                                id = "tmp_${seg.id}",
+                                sessionId = sid,
+                                targetPath = f.absolutePath,
+                                isDirectory = false,
+                                kind = PendingDeletionKinds.SEGMENT_TEMP,
+                                createdAt = nowMs(),
+                                retryCount = 0,
+                                lastError = "临时分段删除失败"
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -735,12 +1096,16 @@ class SessionStorageCoordinator(
 
         return SessionRecoveryOutcome(
             sessionId = sid,
-            recovered = true,
+            recovered = isComplete,
             reusedExistingAudio = reusedExisting,
             mergedSegmentCount = mergedCount,
             corruptSegmentCount = corruptCount,
             pendingRangeCount = addedPending,
-            finalAudioPath = finalAudioPath
+            finalAudioPath = finalAudioPath,
+            error = if (isComplete) null else "部分录音已恢复，存在缺口或异常 (${effectiveGaps.size} 处缺口)",
+            status = targetStatus,
+            gaps = effectiveGaps,
+            anomalies = effectiveAnomalies
         )
     }
 }

@@ -4,6 +4,7 @@ import com.dkapp.data.db.AudioSegmentEntity
 import com.dkapp.data.db.AudioSegmentStates
 import com.dkapp.data.db.DeleteStates
 import com.dkapp.data.db.PendingAudioRangeEntity
+import com.dkapp.data.db.PendingAudioReasons
 import com.dkapp.data.db.PendingDeletionKinds
 import com.dkapp.data.db.PendingFileDeletionEntity
 import com.dkapp.data.db.ProcessingStates
@@ -145,13 +146,25 @@ class SessionStorageAndRecoveryTest {
         }
 
         override suspend fun markSessionRecovered(sessionId: String, endedAt: Long, durationMs: Long, audioPath: String?) {
+            markSessionRecoveredWithState(sessionId, endedAt, durationMs, audioPath, RecoveryStates.RECOVERED, 1)
+        }
+
+        override suspend fun markSessionRecoveredWithState(
+            sessionId: String,
+            endedAt: Long,
+            durationMs: Long,
+            audioPath: String?,
+            recoveryState: String,
+            isRecovered: Int
+        ) {
+            if (failTransaction) throw IOException("simulated db commit failure")
             sessions[sessionId]?.let {
                 sessions[sessionId] = it.copy(
                     endedAt = endedAt,
                     durationMs = durationMs,
                     audioPath = audioPath,
-                    isRecovered = true,
-                    recoveryState = RecoveryStates.RECOVERED
+                    isRecovered = isRecovered != 0,
+                    recoveryState = recoveryState
                 )
             }
         }
@@ -362,7 +375,7 @@ class SessionStorageAndRecoveryTest {
     }
 
     @Test
-    fun `recoverAll aborts and marks FAILED when fsync of merged recovery tmp fails`() = runBlocking {
+    fun `recoverAll returns PENDING_RECOVERY and keeps segments when fsync of merged recovery tmp fails`() = runBlocking {
         val root = tempFolder.newFolder("files_fsync_fail")
         val target = File(root, "recordings/rec_fsync.m4a")
         val fops = FakeFileOps(failFsyncPaths = mutableSetOf("${target.name}.recover.tmp"))
@@ -379,8 +392,176 @@ class SessionStorageAndRecoveryTest {
         val rep = coord.recoverAll()
         val out = rep.outcomes.single()
         assertTrue(!out.recovered)
-        assertEquals(RecoveryStates.FAILED, store.sessions[sid]!!.recoveryState)
+        assertEquals(RecoveryStatus.PENDING_RECOVERY, out.status)
+        assertEquals(RecoveryStates.PENDING_RECOVERY, store.sessions[sid]!!.recoveryState)
         assertTrue("fsync 失败时不得覆盖目标文件", !target.exists())
+        assertTrue("fsync 失败时必须保留唯一可恢复分段", seg0.exists())
         assertTrue("临时文件应已删除", !File(target.parentFile, "${target.name}.recover.tmp").exists())
+    }
+
+    @Test
+    fun `RecordingSegmentAuditor covers complete missing head middle tail corrupt and fault anomalies`() {
+        fun seg(idx: Int, start: Long = idx * 32_000L, end: Long = (idx + 1) * 32_000L, state: String = AudioSegmentStates.FINALIZED) =
+            AudioSegmentEntity("s$idx", "sid", idx, "/f/seg_$idx.m4a", start, end, start / 16L, end / 16L, state, 1_000L)
+
+        // 1. 正常连续分段
+        val s0 = seg(0); val s1 = seg(1); val s2 = seg(2)
+        val ok = RecordingSegmentAuditor.audit(listOf(s0, s1, s2), setOf("s0", "s1", "s2"), explicitExpectedEndSample = 96_000L)
+        assertTrue(ok.isComplete)
+        assertTrue(ok.gaps.isEmpty())
+        assertTrue(ok.anomalies.isEmpty())
+
+        // 2. 首段缺失
+        val missHead = RecordingSegmentAuditor.audit(listOf(s1, s2), setOf("s1", "s2"), explicitExpectedEndSample = 96_000L)
+        assertTrue(!missHead.isComplete)
+        assertEquals(0L, missHead.gaps.first().startSample)
+        assertEquals(32_000L, missHead.gaps.first().endSample)
+
+        // 3. 中间分段缺失
+        val missMid = RecordingSegmentAuditor.audit(listOf(s0, s2), setOf("s0", "s2"), explicitExpectedEndSample = 96_000L)
+        assertTrue(!missMid.isComplete)
+        assertEquals(32_000L, missMid.gaps.single().startSample)
+        assertEquals(64_000L, missMid.gaps.single().endSample)
+
+        // 4. 尾段缺失
+        val missTail = RecordingSegmentAuditor.audit(listOf(s0, s1), setOf("s0", "s1"), explicitExpectedEndSample = 96_000L)
+        assertTrue(!missTail.isComplete)
+        assertEquals(64_000L, missTail.gaps.single().startSample)
+        assertEquals(96_000L, missTail.gaps.single().endSample)
+
+        // 5. 中间分段损坏
+        val s1Bad = seg(1, state = AudioSegmentStates.CORRUPT)
+        val corruptMid = RecordingSegmentAuditor.audit(listOf(s0, s1Bad, s2), setOf("s0", "s2"), explicitExpectedEndSample = 96_000L)
+        assertTrue(!corruptMid.isComplete)
+        assertEquals(PendingAudioReasons.SEGMENT_CORRUPT, corruptMid.gaps.single().reason)
+
+        // 6. 仅前面正常，后续编码器熔断 / 末段 close 失败 / 停录超时 / 末尾丢帧
+        val faulted = RecordingSegmentAuditor.audit(
+            allSegments = listOf(s0),
+            validSegmentIds = setOf("s0"),
+            explicitExpectedEndSample = 32_000L,
+            hadEncoderFault = true
+        )
+        assertTrue(!faulted.isComplete)
+        assertTrue("ENCODER_FAULT" in faulted.anomalies)
+
+        val closeFail = RecordingSegmentAuditor.audit(listOf(s0), setOf("s0"), 32_000L, hadCloseFailure = true)
+        assertTrue(!closeFail.isComplete)
+        assertTrue("SEGMENT_CLOSE_FAILED" in closeFail.anomalies)
+
+        val stopTimeout = RecordingSegmentAuditor.audit(listOf(s0), setOf("s0"), 32_000L, hadStopTimeout = true)
+        assertTrue(!stopTimeout.isComplete)
+        assertTrue("STOP_DRAIN_TIMEOUT" in stopTimeout.anomalies)
+
+        val tailDrop = RecordingSegmentAuditor.audit(
+            allSegments = listOf(s0),
+            validSegmentIds = setOf("s0"),
+            explicitExpectedEndSample = 48_000L,
+            recordedLossGaps = listOf(SampleSpan(32_000L, 48_000L, PendingAudioReasons.ENCODE_QUEUE_DROP))
+        )
+        assertTrue(!tailDrop.isComplete)
+        assertEquals(PendingAudioReasons.ENCODE_QUEUE_DROP, tailDrop.gaps.single().reason)
+    }
+
+    @Test
+    fun `recoverAll handles partial recovery db failure repeat recovery and incomplete main file`() = runBlocking {
+        val root = tempFolder.newFolder("files_partial_r01")
+        val muxer = FakeMuxer()
+        val store = InMemoryStore(root)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 20_000L })
+
+        // A: 合并完成但 DB 事务失败 -> PENDING_RECOVERY 且保留分段
+        val sidTx = "tx_fail"
+        val segDirTx = File(root, "sessions/$sidTx/segments").apply { mkdirs() }
+        val txSeg0 = File(segDirTx, "seg_000000.m4a").apply { writeText("ok0") }
+        val txTarget = File(root, "recordings/rec_tx.m4a")
+        muxer.validFiles += txSeg0.name
+        muxer.durationsMs[txSeg0.name] = 2_000L
+        store.sessions[sidTx] = SessionEntity(sidTx, "DAILY", "MIC", "tx", 1_000L, endedAt = null, audioPath = txTarget.absolutePath)
+        store.segments["tx0"] = AudioSegmentEntity("tx0", sidTx, 0, txSeg0.absolutePath, 0L, 32_000L, 0L, 2_000L, AudioSegmentStates.FINALIZED, 1_000L)
+        store.failTransaction = true
+        val txOut = coord.recoverSession(sidTx)!!
+        assertEquals(RecoveryStatus.PENDING_RECOVERY, txOut.status)
+        assertTrue(!txOut.recovered)
+        assertTrue("DB 事务失败必须保留分段", txSeg0.exists())
+        store.failTransaction = false
+
+        // B: 缺少中间 seg_000001 -> PARTIAL、保留有效分段，且重复恢复仍为 PARTIAL 不误升 COMPLETE
+        val sidPart = "partial_1"
+        val segDirP = File(root, "sessions/$sidPart/segments").apply { mkdirs() }
+        val p0 = File(segDirP, "seg_000000.m4a").apply { writeText("p0") }
+        val p2 = File(segDirP, "seg_000002.m4a").apply { writeText("p2_untracked") }
+        val pTarget = File(root, "recordings/rec_partial_1.m4a")
+        muxer.validFiles.addAll(listOf(p0.name, p2.name))
+        muxer.durationsMs[p0.name] = 2_000L
+        muxer.durationsMs[p2.name] = 2_000L
+        muxer.mergeResult = M4aProbeResult(valid = true, durationMs = 6_000L, seekable = true)
+        store.sessions[sidPart] = SessionEntity(sidPart, "DAILY", "MIC", "part", 1_000L, endedAt = null, audioPath = pTarget.absolutePath)
+        store.segments["p0"] = AudioSegmentEntity("p0", sidPart, 0, p0.absolutePath, 0L, 32_000L, 0L, 2_000L, AudioSegmentStates.FINALIZED, 1_000L)
+
+        val pOut1 = coord.recoverSession(sidPart)!!
+        assertEquals(RecoveryStatus.PARTIAL, pOut1.status)
+        assertTrue(!pOut1.recovered)
+        assertEquals(RecoveryStates.RECOVERED_PARTIAL, store.sessions[sidPart]!!.recoveryState)
+        assertTrue("部分恢复必须保留有效分段 p0", p0.exists())
+        assertTrue("部分恢复必须保留有效分段 p2", p2.exists())
+        assertTrue("缺失中间段必须落盘 BLANK_OR_FAILED gap 行", store.pendingRanges.values.any { it.sessionId == sidPart && it.startSample == 32_000L && it.endSample == 64_000L && it.processingState == ProcessingStates.BLANK_OR_FAILED })
+
+        // 重复恢复：仍为 PARTIAL，且不重复产生 gap 行
+        val gapCountBefore = store.pendingRanges.values.count { it.sessionId == sidPart }
+        val pOut2 = coord.recoverSession(sidPart)!!
+        assertEquals(RecoveryStatus.PARTIAL, pOut2.status)
+        assertTrue(!pOut2.recovered)
+        assertEquals(gapCountBefore, store.pendingRanges.values.count { it.sessionId == sidPart })
+
+        // C: 主文件可播放但实际时长不足（声称 10s，实仅 4s）-> 不得报 COMPLETE
+        val sidShort = "short_main"
+        val shortTarget = File(root, "recordings/short.m4a").apply { parentFile?.mkdirs(); writeText("short_playable") }
+        muxer.validFiles += shortTarget.name
+        muxer.durationsMs[shortTarget.name] = 4_000L
+        store.sessions[sidShort] = SessionEntity(sidShort, "DAILY", "MIC", "short", 1_000L, endedAt = null, durationMs = 10_000L, audioPath = shortTarget.absolutePath)
+        val shortOut = coord.recoverSession(sidShort)!!
+        assertEquals(RecoveryStatus.PARTIAL, shortOut.status)
+        assertTrue(!shortOut.recovered)
+        assertTrue("MAIN_AUDIO_DURATION_SHORT" in shortOut.anomalies)
+    }
+
+    @Test
+    fun `cleanupExpiredDailyAudio skips RECOVERED_PARTIAL and sessions with persisted pending ranges`() = runBlocking {
+        val root = tempFolder.newFolder("files_cleanup_guard")
+        val muxer = FakeMuxer()
+        val store = InMemoryStore(root)
+        val now = 10 * 24L * 60L * 60L * 1000L
+        val oldEnd = 1_000L
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { now })
+
+        val fPart = File(root, "recordings/part.m4a").apply { parentFile?.mkdirs(); writeText("keep") }
+        val fStale = File(root, "recordings/stale.m4a").apply { parentFile?.mkdirs(); writeText("keep2") }
+        store.sessions["s_part"] = SessionEntity("s_part", "DAILY", "MIC", "p", oldEnd, endedAt = oldEnd, audioPath = fPart.absolutePath, recoveryState = RecoveryStates.RECOVERED_PARTIAL)
+        store.sessions["s_stale"] = SessionEntity("s_stale", "DAILY", "MIC", "st", oldEnd, endedAt = oldEnd, audioPath = fStale.absolutePath, pendingCatchUpCount = 0)
+        store.pendingRanges["r_stale"] = PendingAudioRangeEntity("r_stale", "s_stale", 0, 0L, 16_000L, 0L, 1_000L, null, null, null, PendingAudioReasons.RECOVERY, ProcessingStates.PENDING_AUDIO, null, oldEnd, oldEnd)
+
+        val res = coord.cleanupExpiredDailyAudio(retentionDays = 7)
+        assertEquals(0, res.cleanedCount)
+        assertTrue(fPart.exists())
+        assertTrue(fStale.exists())
+    }
+
+    @Test
+    fun `SegmentTimelinePlanner prevents cumulative AAC-LC padding drift over 300 segments`() {
+        var naiveOffsetUs = 0L
+        var plannedEndPtsUs = 0L
+        val paddedSegDurUs = (32_768L * 1_000_000L) / 16_000L // 2,048,000 us (+48 ms / seg)
+        for (idx in 0 until 300) {
+            naiveOffsetUs += paddedSegDurUs
+            val startSample = idx * 32_000L
+            val baseUs = SegmentTimelinePlanner.computeSegmentBasePtsUs(startSample, plannedEndPtsUs, 16_000)
+            assertEquals(idx * 2_000_000L, baseUs)
+            plannedEndPtsUs = baseUs + 2_000_000L
+        }
+        assertEquals(600_000_000L, plannedEndPtsUs)
+        assertEquals(14_400_000L, naiveOffsetUs - 600_000_000L) // +14.4s drift avoided
+        assertTrue(SegmentTimelinePlanner.shouldStopCopyingSample(2_000_000L, 2_000_000L))
+        assertTrue(!SegmentTimelinePlanner.shouldStopCopyingSample(1_936_000L, 2_000_000L))
     }
 }

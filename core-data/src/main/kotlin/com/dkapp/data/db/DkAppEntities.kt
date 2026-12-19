@@ -32,6 +32,7 @@ object RecoveryStates {
     const val PENDING_RECOVERY = "PENDING_RECOVERY"
     const val RECOVERING = "RECOVERING"
     const val RECOVERED = "RECOVERED"
+    const val RECOVERED_PARTIAL = "RECOVERED_PARTIAL"
     const val FAILED = "FAILED"
 }
 
@@ -62,6 +63,13 @@ object PendingAudioReasons {
     const val RECOVERY = "RECOVERY"
     const val FRAME_QUEUE_DROP = "FRAME_QUEUE_DROP"
     const val ENGINE_SWITCH_DEFERRED = "ENGINE_SWITCH_DEFERRED"
+    const val ENCODE_QUEUE_DROP = "ENCODE_QUEUE_DROP"
+    const val SEGMENT_ABORT = "SEGMENT_ABORT"
+    const val SEGMENT_MISSING = "SEGMENT_MISSING"
+    const val SEGMENT_CORRUPT = "SEGMENT_CORRUPT"
+    const val RECORDING_GAP = "RECORDING_GAP"
+    const val STOP_TIMEOUT = "STOP_TIMEOUT"
+    const val AUDIO_GAP_MISSING = "AUDIO_GAP_MISSING"
 }
 
 object PendingDeletionKinds {
