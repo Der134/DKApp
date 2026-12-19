@@ -85,5 +85,9 @@
 - **跨端夹具与新增单测**：
   - 原 `core-mt/src/test/resources/p19_danish_mt_prenorm_cases.json` 保持未改；
   - 新增 `core-mt/src/test/resources/p19_danish_mt_prenorm_cases_v13.json`（16 项边界用例）；
-  - 与 `scripts/p19_common_v13.py` 双向逐项 `100%` 一致；
-  - 新增 `LanguageBoundaryTest.kt` 与 `SessionRefinerLanguageIsolationTest.kt` 并扩充 `HyMt3EngineTest.kt` 与 `DanishEntityEngineTest.kt`。
+  - 与 `scripts/p19_common_v13.py`（`v13.2`）双向逐项 `100%` 一致；
+  - 新增 `LanguageBoundaryTest.kt`、`SessionRefinerLanguageIsolationTest.kt` 并扩充 `HyMt3EngineTest.kt` 与 `DanishEntityEngineTest.kt`。
+- **复审补修联动（`a69af85`）**：
+  - `PendingAudioCatchUpProcessor` 严格按 `SpokenLanguage.fromCodeOrNull(range.sourceLang)` 路由；缺失语向的待处理区间保留 `PENDING_AUDIO` + `UNKNOWN_SOURCE_LANG_REQUIRES_USER`，仅用户显式指定语向后方可补识别；仅 `DA` 区间执行丹麦语纠错与实体抽取。
+  - `LanguageTimelineRegistry` 新增零拷贝 `sliceRanges` 与迟到边界有序插入，供 `FRAME_QUEUE_DROP`、`SEGMENT_ABORT` 与 `THERMAL_L3` 按采样点精准切分语向；`ThermalL3RangeTracker` 保证 L3 纯录期间切语不重叠、不漏段。
+  - 注：真机端到端多语混说切换与 7B 精校按段隔离回放仍列为 G15 待连机验证项。

@@ -1,9 +1,9 @@
 {
-  "evaluator_version": "p19_common_v13.1",
+  "evaluator_version": "p19_common_v13.2",
   "legacy_evaluator_sha256": "1e59783737f4357c594700af9a0add606f09bb13279c3a2f6ad67f6ba8e5dc56",
-  "new_evaluator_sha256": "c52be266daab06b312961078e184c2cd1e39435845edfcaf44470f371c7ed1c8",
+  "new_evaluator_sha256": "5a06e3a0444a9a5c33d919da63e26c2cda9e395875c6661da4ae7c830ab15c47",
   "old_probe_sha256": "d2a79e23b53d82595f6b44764db1eb4d102becebeab9882e09cccfac5315075d",
-  "new_probe_sha256": "1b8ed23b5837115f4d657a8d7428dfae7d3372e7c1e1b4e3cd559842d2aadc0b",
+  "new_probe_sha256": "2d2ebc9919aae47a34953a30ee0296bae1188570889130c45b220f251cbf63c1",
   "p8_nc40_per_item_predictions_available": false,
   "m3_3_audit_preds_available": false,
   "notes": "本地仓库及 local_readonly_cache 中不存在 P8 的 p19_num_clock_probe (nc_40) 逐题预测文件，亦不存在 scratch/m3_3_audit 归档目录。下方对比基于本地仅存的 P19.2 v3 BF16 (ep1p5_a128 / ep2p0_a128) 裸模 nc_40 预测；m3_per_item_preds_and_scores.json 仅盘点非盲集 (clean_pure, p11_aligned, p16_wild_dev_17)，严格排除盲测集 p16_wild_real_150*。",

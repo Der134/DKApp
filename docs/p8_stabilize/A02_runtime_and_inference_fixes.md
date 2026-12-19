@@ -1,6 +1,6 @@
 # A02：运行时可靠性、推理安全与过热保护修复报告（阶段 1A + 1B + 2）
 
-> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）。
+> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（复审补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（复审补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）。
 
 ---
 
@@ -14,18 +14,25 @@
 ### 1.2 静音期字幕时间轴同步（G04）
 - 修复 `frame.inputMuted` 分支跳过 `archiveRingBuffer` 引起的累计提前漂移：统一写入等长静音帧并由 `AudioTimelineTracker` 维护统一采样时间基；仅在 `resetStreaming()` 后重置 `vadEpochArchiveSample`，否则增量推进避免双重计数。
 
-### 1.3 停录排空、编码上限与 `< 5 秒` 未持久化窗口（`DK-V2-02/04/06`）
-- `M4aMediaCodecEncoder.kt` 增加 `dequeueInputBuffer < 0` 重试/超时上限与 `fd.sync()`，杜绝死循环。
-- `currentUtteranceSeq` 改用 `AtomicInteger`。
-- `stopMutex` 串行化 §6.3 停录排空与 `SegmentReconciler` 三态互斥对账（已提交 / 明确空白或失败 / 已持久待处理）。
-- `SegmentedM4aRecorder.kt` 配合有界队列将最坏未持久化窗口压缩至 **`4,024 ms < 5,000 ms`**（替代原 `512 × 512 / 16000 = 16.384 s` 队列风险）。
+### 1.3 停录排空、编码上限与 `4,024 ms` 理论未持久化预算（`DK-V2-02/04/06`）
+- `M4aMediaCodecEncoder.kt`（`51c3e07`）：新增 `M4aEncoderStateException` 与内部 `EncoderInputWaitGuard`；移除 `codec == null`/已关闭时静默 `return`；超时/故障时熔断并删除截断输出；`close()` 上报 `muxer.stop()` 与 `fd.sync()` 错误。
+- `SegmentedM4aRecorder.kt`（`51c3e07`）：注入 `SegmentFileOps`、`SegmentAbortInfo`、`maxConsecutiveFailures = 3`、`isFaulted()` / `lastFaultReason()`；分段中止回滚 `totalSamplesWritten` 并删除 `.part`；`close()`/`syncFile()`/`moveAtomic()` 异常上抛（严禁静默吞错）。
+- **`4,024 ms` 口径修正**：`SegmentedM4aRecorder.computeTheoreticalUnpersistedBudgetMs()` 明确将 `4,024 ms` 标注为**理论未持久化预算**（非真机实测），真实端到端停顿、ENC/MUX 与 `fsync` 延迟待双机连机实测标定。
+- `currentUtteranceSeq` 改用 `AtomicInteger`；`stopMutex` 串行化 §6.3 停录排空与 `SegmentReconciler` 三态互斥对账。
+- **合并失败禁收尾（`a69af85`）**：`mergeFinalizedSegmentsOnStop` 返回 `MergeStopResult`（`Merged` / `NoAudioRecorded` / `Failed`）；`Failed` 时保持 `endedAt = null`、写入 `RecoveryStates.PENDING_RECOVERY` 并保留全部已定稿 `seg_*.m4a`；`stopSessionAndAwait` 返回 `null` 并提示错误；`stopSessionAndRefineForReview` 在 `stoppedId == null` 时安全中止。
 
 ### 1.4 异常恢复与 `DK-V4-04` 清理 / 删除保护（G06）
 - 启用 `sessions.isRecovered`、`recoveryState`、`deleteState` 与 `endedAt IS NULL` 冷启动恢复扫描；严格「先恢复、后清理」。
-- `SessionRepository.kt`：
-  - `cleanupExpiredDailyAudio` 及 `findExpiredUnstarredDailySessions` 排除未结束、待恢复与恢复中会话；删除文件失败时**保留 `audioPath`**。
-  - `deleteSession()` 禁止删除活动/待恢复/恢复中会话，并引入 `PendingFileDeletionEntity` 追踪未完成删除，支持重试与删除/恢复并发保护。
+- `SessionStorageGuard.kt`（`51c3e07`）：新增 `FileOps.fsync(file): Boolean` 并在原子重命名前校验成功；`recoverSingleSessionLocked` 要求 `existingProbe.valid && existingProbe.seekable && existingProbe.durationMs > 0L`，无有效可定位音频时返回 **`RecoveryStates.FAILED` / `recovered = false`**（保留既有语句）；`deleteSession` 允许安全清理 `FAILED` 孤儿会话，但仍拦截活动/待恢复/恢复中会话并追踪 `PendingFileDeletionEntity`。
+- `SessionRepository.kt`：`cleanupExpiredDailyAudio` 及 `findExpiredUnstarredDailySessions` 排除未结束、待恢复与恢复中会话；删除文件失败时**保留 `audioPath`**；新增只读 `listPendingSessionIds()` / `listPendingAudioSessionIds()` 与 `updateRecoveryState()`（零 schema 变更）。
 - 钉选实体与单词本事务按 Q6 登记延后。
+
+### 1.7 待处理音频实际补识别闭环、双队列时间轴与 L3 切语追踪（`a69af85`）
+- **`PendingAudioCatchUpProcessor.kt`**：统一处理 `THERMAL_L3`、`RECOVERY`、`STOP_BACKLOG`、`FRAME_QUEUE_DROP`、`ENGINE_SWITCH_DEFERRED`；按 15 s 分块、确定性幂等 ID（`utt_rng_${range.id}_$chunkIdx`）；缺失语向（`sourceLang = null`）保持 `PENDING_AUDIO` + `UNKNOWN_SOURCE_LANG_REQUIRES_USER` 直到用户显式指定；支持 `PendingFinalization`、`Unavailable`、空白 ASR、L3 中途打断及重算真实 `pendingCatchUpCount`。
+- **三级音频加载器与安全护栏**：`archiveRingBuffer.readExactRangeByAbsoluteSamples`（仅活跃会话且非 `FRAME_QUEUE_DROP`/未发生丢帧静音填充的 `THERMAL_L3`）→ 主 M4A 时间窗解码 → 重叠 `seg_*.m4a`（尾段未完成返回 `PendingFinalization`，窗口严格钳制到 `seg.endMs`）。
+- **生产者端采样戳记与防双计**：`dispatchCapturedAudioFrame` 原子复制 `floats.copyOf()` 并调用 `AudioTimelineTracker.advanceRange(pcm.size)`，仅在生产者端累加丢帧样本；编码与 VAD 队列检测 `gap > 0L` 时填补等长静音保持时间轴零漂移；VAD 在丢帧时无条件 `resetStreaming()` 并同步 `vadEpochArchiveSample`；非 L3 期间持久化 `FRAME_QUEUE_DROP`，`commitCh` 遇引擎切换持久化 `ENGINE_SWITCH_DEFERRED`。
+- **L3 切语追踪（`ThermalL3RangeTracker`）**：单锁维护 `activeStartSample` 与单调水位线 `highWaterSample`，在 `setLanguagePair` / `setPreferredZhEnAsr` / `applyPowerThermalPolicy` / `togglePause` / `pauseAndPromptSourceSelection` / 停录同步刷盘全路径杜绝重叠、漏段及滞后帧重开；冷启动支持多会话补处理且 `startSessionInternal` 取得租约后先取消 `catchUpJob`。
+- **保留原有辅助契约**：恢复并保留 `UtteranceEntityCache`（`Double.toBits()`、`sourceLang != "da"`、`retainOnly`）与 `CaptureSourceStateMachine`（`requestId` 守卫、`onExplicitSourceSelected`）原始签名与行为。
 
 ### 1.5 Room `v4 → v5` 迁移（`DK-V4-02` / G07）
 - 严格先在未改动实体的 v4 基线上导出 `core-data/schemas/com.dkapp.data.db.DkAppDatabase/4.json`（`25,676 B`，提交 `d2434da`），再升至 v5 并导出 `5.json`（`36,044 B`，提交 `31d7757`）。
@@ -69,5 +76,9 @@
 | `L3_SEVERE` | `SEVERE(3)+` 或 `>= 43.0°C` | 关闭 | `severeCap` (2) | 暂缓 | **暂停** | **持续纯录 + 落盘 `THERMAL_L3` 区间** |
 
 - **优先级守卫（`ThermalPureRecordGuard`）**：用户暂停、结束会话与内录授权失效（`needsAudioSourceSelection`）严格优先于 L3 持续纯录；`flushOpenThermalL3RangeSync` 在停录收尾时同步落盘确保不丢待处理区间；`setLanguagePair` / `togglePause` / `pauseAndPromptSourceSelection` 均即时分段刷盘；降温后**绝不**自动切回麦克风或自动恢复暂停采集。
-- **待双机实测标定参数**：`ThermalHysteresisConfig` 初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）待连机 4A/4B 双机标定。
-- **单测**：`SessionPowerThermalPolicyTest.kt` 已改用原始整数 `0..6` 与 `389/390/429/430` 字面量覆盖全部边界、信号冲突、`2→3→4→2` 与优先级守卫。
+- **降温滞回防抖与补处理限速（`a69af85`）**：
+  - `ThermalHysteresisConfig` 显式携带 **`isCalibrated: Boolean = false`**，默认初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）均为**未标定候选安全初值**，待双机 4A/4B 实测标定后方可冻结。
+  - `ThermalHysteresisTracker`：升温（风险升高）与 `L1→L0` 亮屏唤醒立即生效；退出 L2/L3 必须满足滞回温度死区且连续驻留满 `dwellMs`，温度回弹立即重置计时。
+  - `CatchUpRateLimiter`：L0/L1 按基础速率、L2 半速（`15/min`）、L3 禁止派发（`Long.MAX_VALUE`）。
+- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `206 tests, 0 failures, 0 errors, 0 skipped`）。
+- **编译与 runtime 边界**：本机无 host C++ 编译器，`llama_jni.cpp` 仅完成 NDK `arm64-v8a` 编译与符号检查，UTF-8 边界与 JNI 回调异常的运行期验证归入 G11 真机待连机项。

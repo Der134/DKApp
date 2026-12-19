@@ -118,22 +118,20 @@
 | R3（Pad · `Q8_0`） | **缺口**（仅 P17 Phase 1 pre-P14 5 句矩阵） | **缺口** | **待补 / 暂未验收** |
 | R4（Pad · `Q4_K_M`） | **缺口**（仅 P17 Phase 1 pre-P14 5 句矩阵） | **缺口** | **待补 / 暂未验收** |
 
-## 4. 第一批新增 / 同步更新的清单与脚本指纹
+## 4. 第一批新增 / 同步更新的清单、评测集与脚本指纹（复审补修后）
 
 | 文件 | 字节数 | SHA-256 | Git 状态说明 |
 |---|---:|---|---|
 | `models_staging/models/manifest.json` | `74,576` | `11e58ab1bd41aeef7294db02c75d0d4a9c11039bd482132597b95ae9e05e5527` | `.gitignore` 忽略（385 条，POSIX `/` 路径，已清除旧 630 MB 编码器） |
-| `scripts/p19_common_v13.py` | — | `c52be266daab06b312961078e184c2cd1e39435845edfcaf44470f371c7ed1c8` | 已提交于 `d524b10` |
-| `p19_eval_sets/p19_num_clock_probe_v13.jsonl` | `15,462` | `1b8ed23b5837115f4d657a8d7428dfae7d3372e7c1e1b4e3cd559842d2aadc0b` | `.gitignore` 忽略（磁盘冻结，附 `.sha256` 旁车） |
-| `p19_eval_sets/p19_num_clock_equiv_40_v13.jsonl` | `7,039` | `01344a4d8eab4251a10b077adda6ceaee1dd82603ed83d803941eef021d30781` | `.gitignore` 忽略（磁盘冻结，附 `.sha256` 旁车） |
+| `docs/p8_stabilize/assets_manifest_v13.json` | `74,576` | `11e58ab1bd41aeef7294db02c75d0d4a9c11039bd482132597b95ae9e05e5527` | **已跟踪**（`7fad602`），与本地 `manifest.json` 逐字节一致，附 `.sha256` 旁车 |
+| `scripts/rebuild_models_manifest.py` | `6,426` | `565632fac998301332b2640a167f31f2f31db3beedb8b9735de8221f2b56a594` | **已跟踪**（`7fad602`），支持 `--output` 与 `--verify-snapshot` |
+| `scripts/p19_common_v13.py` | `54,218` | `5a06e3a0444a9a5c33d919da63e26c2cda9e395875c6661da4ae7c830ab15c47` | **已跟踪**（`7fad602`，升级至 `p19_common_v13.2`） |
+| `scripts/gen_p19_v13_eval_sets.py` | `4,998` | `192a64815de6cb70757430568f333f35ee4f2b8da699fd6e136fa5b78804b425` | **已跟踪**（`7fad602`，相对仓库根可复现生成） |
+| `p19_eval_sets/p19_num_clock_probe_v13.jsonl` | `16,290` | `2d2ebc9919aae47a34953a30ee0296bae1188570889130c45b220f251cbf63c1` | **已跟踪**（`git add -f` @ `7fad602`，含 `number_units` 与定点数字字符串，附 `.sha256`） |
+| `p19_eval_sets/p19_num_clock_equiv_40_v13.jsonl` | `6,999` | `3e03c6414b0c7a5c085d9f1c9a836a7b853c9b432a32d2087b42b7e533003d8c` | **已跟踪**（`git add -f` @ `7fad602`，附 `.sha256`） |
 | `scripts/push_p8_p9_assets.ps1` | — | 对齐 A01（P14-B2 纯本地查找 + `mmproj-q8_0` 锁定 + 原子替换） | 已提交于 `322c283` |
 | `scripts/push_all_assets_to_device.ps1` | — | 对齐 A01（P14 + 三边车，移除 `excludeSubstr="p14"` + 原子替换） | 已提交于 `322c283` |
-| `push/push_p14_lexicon_trio.ps1` | — | 对齐 A01（补三边车 + `$PSScriptRoot` + 原子替换） | 未跟踪目录 `push/`，未暂存 |
+| `scripts/push_p14_lexicon_trio.ps1` | `14,660` | `3277f599672ae34247cc9e05403dc3c4c75ae0e683bb8d963d7d6f19ee09e39a` | **已跟踪**（`7fad602`，自 `push/` 迁入并校验 PowerShell 语法 `0` 错误） |
 
+> 备注：`push/` 原始目录因含大体积二进制仍保持未跟踪且未暂存；`scripts/push_p14_lexicon_trio.ps1` 为可复现交付副本。  
 > 再次确认：`feature-benchmark/src/main/assets/benchmark/sample_da_speech.wav` 保持原件（`85,756` 帧 = `5.35975 s`），未做截取。
-
-
-## 4. 独立工具脚本与更新后清单（将在 Stage 1B/1D 后回填）
-
-- `models_staging/models/manifest.json`：待 Step 3.5 对齐刷新后回填 SHA-256。
-- `scripts/p19_common_v13.py`：待 Step 5 新建冻结后回填版本与 SHA-256。
