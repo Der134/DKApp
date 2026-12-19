@@ -96,3 +96,7 @@
   - `AudioWindowSlicer` / `WavAudioLoader.decodeFileSampleWindowTo16kMono` 采用统一左闭右开 `[startSample, endSample)` 精确裁切，防止跨帧整块多读导致的丹麦语与英语紧邻片段串语。
   - `PendingAudioRangeDao.assignLanguageIfUnknown` + `SessionReviewScreen`（已由 `MainActivity` 两处调用点接线）提供复盘内联的未知语向手动指定与重试入口；`DailySessionCoordinator.assignPendingRangeLanguageAndRetry` 仅修改目标未知区间。
   - `UtteranceDao`、`SessionExporter`、`SessionRefiner` 全部统一为 `(seqIndex, startMs, id)` 确定性决胜排序，保证多识别块显示、导出、检索与 7B 精校顺序一致。
+- **第三轮补修联动（S02/S03/S04，`1c8f301`、`d7fb742`、`9d22cf5`）**：
+  - `CatchUpRequest` 按请求携带独立 `overrideSourceLang` / `overrideTargetLang`（仅在区间自身语向缺失时生效，不串扰其他会话）。
+  - 补处理非活跃历史会话时，改用纯 Kotlin `parseGlossarySnapshotForCatchUp(session.glossarySnapshotJson)`（无 `org.json` 依赖）与会话自身 `targetLang` 作为 `fallbackTarget`，严禁借用当前活跃会话的术语表或目标语向。
+  - 冷启动恢复按集合差生成的中间未对账区间（`RECOVERY_UNVERIFIED`）绝不跨已确认语向或语言边界合并，且 `sourceLang` / `targetLang` / `asrEngine` 一律保持 `null`；空闲 VAD 筛查判定纯静音时直接标 `SILENCE_NO_SPEECH`，有语音仍保留待人工指定语向。

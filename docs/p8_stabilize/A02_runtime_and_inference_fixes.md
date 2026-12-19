@@ -1,6 +1,6 @@
 # A02：运行时可靠性、推理安全与过热保护修复报告（阶段 1A + 1B + 2）
 
-> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）。
+> 对应提交：`d2434da`（Room v4 schema 与 `androidTest` 依赖）、`31d7757`（阶段 1A）、`322c283`（阶段 1B）、`270f9c3`（阶段 2）、`51c3e07`（第一轮补修 1：编码器/分段/恢复/fsync fail-closed）、`a69af85`（第一轮补修 2：待处理音频补识别闭环、采样戳记时间轴、L3 切语追踪、温控滞回与限速）、`7392101`（第二轮补修 1：R01/R05 合并完整性、部分恢复、`SegmentTimelinePlanner`、`PendingRangePersister` 与 DAO 排序）、`873061d`（第二轮补修 2：R02/R03/R04 精确采样窗口裁切、完整覆盖校验加载器、补处理排队与代际守卫）、`1c8f301`（第三轮补修 1：S01 时间轴/静音推进、S04 集合差冷启动恢复与复盘缺口过滤）、`d7fb742`（第三轮补修 2：S01 缺口扣除加载器、S02/S03 `CatchUpScheduler` 与原生取消守卫）、`9d22cf5`（第三轮补修 3：同 ASR 切换等待、detached `mtReady` 守卫与合并失败调度）。
 
 ---
 
@@ -80,7 +80,7 @@
   - `ThermalHysteresisConfig` 显式携带 **`isCalibrated: Boolean = false`**，默认初值（`l2Exit=37.5°C`、`l3Exit=41.0°C`、`dwellMs=15,000 ms`、`maxCatchUpItemsPerMinute=30`）均为**未标定候选安全初值**，待双机 4A/4B 实测标定后方可冻结。
   - `ThermalHysteresisTracker`：升温（风险升高）与 `L1→L0` 亮屏唤醒立即生效；退出 L2/L3 必须满足滞回温度死区且连续驻留满 `dwellMs`，温度回弹立即重置计时。
   - `CatchUpRateLimiter`：L0/L1 按基础速率、L2 半速（`15/min`）、L3 禁止派发（`Long.MAX_VALUE`）。
-- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `234 tests, 0 failures, 0 errors, 0 skipped`）。
+- **单测**：`SessionPowerThermalPolicyTest.kt`、`SessionReliabilityTest.kt`、`PendingAudioCatchUpProcessorTest.kt`、`PendingAudioRangeLoaderTest.kt`、`CatchUpSchedulerTest.kt`、`AudioWindowSlicerTest.kt`、`PendingRangePersisterTest.kt` 与 `core-audio` / `core-data` 故障注入单测全部通过（全仓 JUnit `254 tests, 0 failures, 0 errors, 0 skipped`）。
 - **编译与 runtime 边界**：本机无 host C++ 编译器，`llama_jni.cpp` 仅完成 NDK `arm64-v8a` 编译与符号检查，UTF-8 边界与 JNI 回调异常的运行期验证归入 G11 真机待连机项。
 
 ---
@@ -104,3 +104,23 @@
   - 新增 `PendingRangePersister.kt` 返回显式 `PendingRangePersistResult`（`Inserted` / `AlreadyExistsIdentical` / `Conflict` / `RetryableFailure` / `FatalFailure`），区分计数同步失败（`countSynced`）；`DailySessionCoordinator` 引入 `SessionGenerationGuard` 与 `pendingMetadataJobs` 并在停录前等待落盘。
   - 复核时同步移除 `persistClosedL3Range` 外层 `runCatching`（避免吞掉 `CancellationException`），并将 `splitAndFlushThermalL3Range` 升级为代际守卫、同步快照语向/序号且受 `pendingMetadataJobs` 跟踪的协程任务。
   - **补处理 L3 暂停边界**：`PendingAudioCatchUpProcessor` 保持循环头部 L3 检查，解码已完成块时允许先安全落盘当前块，随后在下一轮循环立即暂停（`remainingPending` 准确反映未完区间 + 已落盘待译语句，且零重解码丢失）。
+
+---
+
+## 5. 第三轮专项补修（S01–S04，`1c8f301`、`d7fb742`、`9d22cf5`）
+
+- **S01 已知丢失区间与补识别覆盖一致性（`1c8f301`、`d7fb742`）**：
+  - `PcmRingBuffer.advanceSilence(count)` 与 `SegmentedM4aRecorder.advanceTimelineTo(targetStartSample)`：支持任意超长（`> 60 s`）丢帧缺口，零分配推进环缓并按真实采样游标推进下一分段起点，消除 60 秒静音截断引起的累计时间轴前移。
+  - `DailySessionCoordinator` 在 `startEncodeLoop` 与停录末尾丢帧处即时调用 `persistRecordingLossGapAsync` 持久化 `ENCODE_QUEUE_DROP` 缺口；在 `startAudioFrameLoop` 先登记 `vadLossGaps` 再推进环缓静音；`listRecordedLossGaps` 对活跃会话同时合并 DB 缺口、`encodeLossGaps` 与 `segmentedRecorder.getAbortedSegments()`。
+  - `PendingAudioRangeLoader` 在主 M4A 与分段路径均显式通过 `SampleSpanOps.subtract` 扣除已知真实丢失区间（即使补静音后长度与采样数完整也绝不返 `Ready`）；环缓读取前后二次校验 `isRingBufferCleanForRange`，允许用可靠原始环缓补识别且不抹除磁盘丢音记录；明确区分正常环境静音与 `PLAYBACK_MUTE_SILENCE`（均非损失）。
+  - `PendingAudioCatchUpProcessor.persistPartialSplit` 强制子区间严格小于父区间并设 `MAX_PARTIAL_SPLIT_DEPTH = 16`，无进展时以 `PARTIAL_NO_PROGRESS` 终止，杜绝无限递归拆分；`SessionReviewScreen` 的 `gapItems` 仅统计 `RecordingSegmentAuditor.isLossGapReason(it.reason)`。
+- **S02 补处理队列退出竞态与任务饥饿（`d7fb742`、`9d22cf5`）**：
+  - 新增纯 Kotlin `CatchUpScheduler.kt`：单锁串行化入队、启动与退出检查（杜绝退出窗口丢任务与双消费者竞态）；通过 `pollNextEligible` 跳过暂不可运行的历史会话 `B`，避免队后可运行的活跃会话 `A` 饥饿；异常/取消后自动重入队且按 `skippedThisPass` 防忙循环；停录收尾（含合并失败分支）、恢复采集与温控降温后均按条件重新调度；`4,024 ms` 仍明确仅作理论预算。
+- **S03 正式录音启动与补处理取消超时（`d7fb742`、`9d22cf5`）**：
+  - **底层并发核查**：`PianissimoAsrEngine`、`XAsrStreamingEngine`、`SenseVoiceAsrEngine` 各自持独立 `Dispatchers.Default.limitedParallelism(1)`，`HyMt3Engine` 持 `PriorityEngineGate` + `limitedParallelism(1)`，但跨引擎 `release()`/`load()` 及 `XAsr` 两步 `load`+`decodeUtterance` 无跨协程互斥保护。
+  - `CatchUpScheduler` 显式区分 `IDLE` / `RUNNING` / `CANCEL_REQUESTED` / `DETACHED_NATIVE_BUSY`：开录 `startSessionInternal` 仅等待 `150 ms`（保障 `<= 1.0 s` 自动开录不阻塞采集），超时转入 `detachedJobs` 持续追踪并立即置 `asrReady = false`、`mtReady = false`；`applyTrilingualEngineStateLocked` 无论 `forceReloadAsr` 真假只要存在 `hasDetachedBusy()` 均先 `awaitAllDetached()` 再执行 `release()`/`load()`/`warmup`；`ensureMtEngineLoaded` 仅在 `updateUiState == true` 时置位 `mtReady = true`；detached token 迟到回调禁止更新新会话 UI；发动机仍忙时 `startCommitPipelineLoop` 将 ASR 等待上限缩短为 `1.5 s`，优先保存录音并登记 `ENGINE_NOT_READY`。
+- **S04 冷启动恢复中的中间未处理区间（`1c8f301`、`d7fb742`）**：
+  - `SessionStorageGuard.recoverSingleSessionLocked` 废除仅靠 `max(endMs)` 推断尾部的旧逻辑，改用 `SampleSpanOps` + `RecordingSegmentAuditor.computeUnreconciledSpans` 按真实集合差 `可恢复有效区间 \ 已知丢失区间 \ (已提交/明确空白或失败字幕 ∪ 已有待处理区间)` 计算全部中间未对账区间，登记为 `PendingAudioReasons.RECOVERY_UNVERIFIED`（`failureReason = "RECOVERY_NEEDS_VAD_SCREEN"`，`sourceLang = null`）并按时间锚定 `seqIndex`。
+  - 同步修复测试捕获的真实缺陷：当会话无 `audio_segments` 行但主 M4A 可播可定位且完整覆盖时长（无已知丢音）时，不再误报 `[0, end)` 假缺口。
+  - `PendingAudioCatchUpProcessor` 在空闲期对 `RECOVERY_UNVERIFIED` 调用 `SileroVadEngine.detectSegments` 筛查：确认纯静音置 `BLANK_OR_FAILED`（`SILENCE_NO_SPEECH`，不生成字幕、不调 ASR）；有语音且语向未知则保留 `PENDING_AUDIO`（`UNKNOWN_SOURCE_LANG_REQUIRES_USER`）。
+  - **结构限制留痕**：Room v5 当前不含持久化 VAD 活动或语向切换时间线表，故历史中间未对账区间无法仅凭 DB 证明纯静音或语向纯净，必须保留 `RECOVERY_UNVERIFIED` 经空闲 VAD 筛查与人工指定语向处理。
