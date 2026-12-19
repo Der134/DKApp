@@ -2,11 +2,13 @@ package com.dkapp.audio
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class PlaybackMuteAndEncoderTest {
 
@@ -20,28 +22,61 @@ class PlaybackMuteAndEncoderTest {
 
         val t1 = guard.acquireMute()
         val t2 = guard.acquireMute()
-        // 过期 token 不得提前解除静音
         guard.releaseMute(t1)
         assertEquals(listOf(true, true), events)
 
         guard.releaseMute(t2)
         assertEquals(listOf(true, true, false), events)
 
-        // 重复释放无副作用
         guard.releaseMute(t2)
         assertEquals(listOf(true, true, false), events)
 
-        // forceReleaseAll 同步解除静音
         guard.acquireMute()
         guard.forceReleaseAll()
         assertEquals(listOf(true, true, false, true, false), events)
     }
 
     @Test
-    fun `SegmentedM4aRecorder rotates 2s segments atomically and stays under 5s budget`() {
-        val worstMs = SegmentedM4aRecorder.computeWorstCaseUnpersistedMs()
-        assertTrue("最坏未持久化窗口必须严格 < 5000ms，实测=${worstMs}ms", worstMs < 5_000L)
-        assertEquals(4_024L, worstMs)
+    fun `EncoderInputWaitGuard fails closed on retry and elapsed timeouts`() {
+        val byRetry = EncoderInputWaitGuard(maxRetries = 2, timeoutNs = 10_000_000_000L)
+        // 未启动不可写
+        assertThrowsState { byRetry.checkWritable() }
+
+        byRetry.markStarted(nowNs = 0L)
+        byRetry.checkWritable()
+        byRetry.onTryAgainLater(nowNs = 1_000L)
+        byRetry.onTryAgainLater(nowNs = 2_000L)
+        var timedOut = false
+        try {
+            byRetry.onTryAgainLater(nowNs = 3_000L)
+        } catch (_: M4aEncoderTimeoutException) {
+            timedOut = true
+        }
+        assertTrue("第 3 次重试超过 maxRetries=2 必须抛出超时异常", timedOut)
+        assertTrue(byRetry.isClosed())
+        assertNotNull(byRetry.lastFailureReason())
+        // 超时后禁止静默接受写入
+        assertThrowsState { byRetry.checkWritable() }
+
+        val byTime = EncoderInputWaitGuard(maxRetries = 100, timeoutNs = 1_000_000_000L)
+        byTime.markStarted(nowNs = 100L)
+        byTime.onBufferAcquired(nowNs = 100L)
+        var elapsedTimedOut = false
+        try {
+            byTime.onTryAgainLater(nowNs = 1_000_000_100L)
+        } catch (_: M4aEncoderTimeoutException) {
+            elapsedTimedOut = true
+        }
+        assertTrue("耗时达到 timeoutNs 必须抛出超时异常", elapsedTimedOut)
+        assertThrowsState { byTime.checkWritable() }
+    }
+
+    @Test
+    fun `SegmentedM4aRecorder rotates 2s segments atomically and reports theoretical 4024ms budget`() {
+        val budgetMs = SegmentedM4aRecorder.computeTheoreticalUnpersistedBudgetMs()
+        assertTrue("理论未持久化预算应 < 5000ms，实测=${budgetMs}ms", budgetMs < 5_000L)
+        assertEquals(4_024L, budgetMs)
+        assertEquals(budgetMs, SegmentedM4aRecorder.computeWorstCaseUnpersistedMs())
 
         val segDir = tempFolder.newFolder("segs")
         val finalized = mutableListOf<SegmentMeta>()
@@ -59,15 +94,15 @@ class PlaybackMuteAndEncoderTest {
             }
         }
 
-        SegmentedM4aRecorder(
+        val recorder = SegmentedM4aRecorder(
             segmentsDir = segDir,
             sampleRate = 16_000,
             segmentDurationMs = 2_000L,
             encoderFactory = factory,
             onSegmentFinalized = { finalized += it }
-        ).use { rec ->
+        )
+        recorder.use { rec ->
             rec.start()
-            // 写入 5 秒数据 (80_000 采样点) -> 应切出 2 个满段 + 关闭时 1 个尾段
             repeat(5) {
                 rec.writeFloatSamples(FloatArray(16_000) { 0.1f })
             }
@@ -84,6 +119,137 @@ class PlaybackMuteAndEncoderTest {
             assertTrue("分段文件应已原子重命名: ${meta.file}", meta.file.exists())
             assertFalse("不得残留 .part 文件", File(meta.file.parentFile, "${meta.file.name}.part").exists())
         }
+        // close() 后继续写入必须抛错，不得静默丢弃
+        assertThrowsState { recorder.writeFloatSamples(FloatArray(512) { 0.1f }) }
+    }
+
+    @Test
+    fun `SegmentedM4aRecorder aborts failing segment rolls back samples recovers once and trips fuse on persistent failure`() {
+        val segDir = tempFolder.newFolder("segs_fault")
+        val aborted = mutableListOf<SegmentAbortInfo>()
+        var failWrite = false
+        var failCount = 0
+        val factory = SegmentEncoderFactory { partFile, _, _ ->
+            object : SegmentEncoder {
+                override fun start() { partFile.writeBytes(ByteArray(0)) }
+                override fun writeFloatSamples(samples: FloatArray) {
+                    if (failWrite) {
+                        failCount++
+                        throw M4aEncoderTimeoutException("simulated timeout #$failCount")
+                    }
+                    partFile.appendBytes("pcm".toByteArray())
+                }
+                override fun close() {
+                    if (partFile.exists()) partFile.appendBytes("moov".toByteArray())
+                }
+            }
+        }
+
+        val rec = SegmentedM4aRecorder(
+            segmentsDir = segDir,
+            sampleRate = 16_000,
+            segmentDurationMs = 2_000L,
+            encoderFactory = factory,
+            maxConsecutiveFailures = 2,
+            onSegmentAborted = { aborted += it }
+        )
+        rec.start()
+        // 正常写入 1 秒
+        rec.writeFloatSamples(FloatArray(16_000) { 0.2f })
+        assertEquals(16_000L, rec.getTotalSamplesWritten())
+
+        // 瞬态失败 1 次：回滚至 0、删 .part、触发回调并抛错
+        failWrite = true
+        var threwTimeout = false
+        try {
+            rec.writeFloatSamples(FloatArray(512) { 0.2f })
+        } catch (_: M4aEncoderTimeoutException) {
+            threwTimeout = true
+        }
+        assertTrue(threwTimeout)
+        assertEquals(0L, rec.getTotalSamplesWritten())
+        assertEquals(1, aborted.size)
+        assertFalse(rec.isFaulted())
+        assertTrue(segDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
+
+        // 恢复正常写满 2s -> 应成功封口 1 段并清零连续失败计数
+        failWrite = false
+        rec.writeFloatSamples(FloatArray(32_000) { 0.2f })
+        assertEquals(1, rec.getFinalizedSegments().size)
+        assertEquals(32_000L, rec.getTotalSamplesWritten())
+
+        // 连续失败 2 次 -> 熔断，后续写入抛 IllegalStateException
+        failWrite = true
+        repeat(2) {
+            runCatching { rec.writeFloatSamples(FloatArray(512) { 0.2f }) }
+        }
+        assertTrue(rec.isFaulted())
+        assertNotNull(rec.lastFaultReason())
+        failWrite = false
+        assertThrowsState { rec.writeFloatSamples(FloatArray(512) { 0.2f }) }
+        rec.close()
+    }
+
+    @Test
+    fun `SegmentedM4aRecorder propagates close fsync and atomic rename failures`() {
+        // 1. enc.close() 抛出异常
+        val dirClose = tempFolder.newFolder("segs_close_err")
+        val recClose = SegmentedM4aRecorder(
+            segmentsDir = dirClose,
+            encoderFactory = SegmentEncoderFactory { part, _, _ ->
+                object : SegmentEncoder {
+                    override fun start() { part.writeBytes(ByteArray(0)) }
+                    override fun writeFloatSamples(samples: FloatArray) { part.appendBytes("x".toByteArray()) }
+                    override fun close() { throw IOException("muxer stop failed") }
+                }
+            }
+        )
+        recClose.start()
+        recClose.writeFloatSamples(FloatArray(512) { 0.1f })
+        assertThrowsIo { recClose.close() }
+        assertTrue(recClose.getFinalizedSegments().isEmpty())
+
+        // 2. fsync 失败
+        val dirSync = tempFolder.newFolder("segs_sync_err")
+        val syncOps = object : SegmentFileOps {
+            override fun syncFile(file: File) { throw IOException("disk full on fsync") }
+        }
+        val recSync = SegmentedM4aRecorder(
+            segmentsDir = dirSync,
+            fileOps = syncOps,
+            encoderFactory = SegmentEncoderFactory { part, _, _ ->
+                object : SegmentEncoder {
+                    override fun start() { part.writeBytes(ByteArray(0)) }
+                    override fun writeFloatSamples(samples: FloatArray) { part.appendBytes("x".toByteArray()) }
+                    override fun close() { part.appendBytes("moov".toByteArray()) }
+                }
+            }
+        )
+        recSync.start()
+        recSync.writeFloatSamples(FloatArray(512) { 0.1f })
+        assertThrowsIo { recSync.close() }
+        assertTrue(recSync.getFinalizedSegments().isEmpty())
+
+        // 3. atomic rename 失败
+        val dirMove = tempFolder.newFolder("segs_move_err")
+        val moveOps = object : SegmentFileOps {
+            override fun moveAtomic(src: File, dst: File): Boolean = false
+        }
+        val recMove = SegmentedM4aRecorder(
+            segmentsDir = dirMove,
+            fileOps = moveOps,
+            encoderFactory = SegmentEncoderFactory { part, _, _ ->
+                object : SegmentEncoder {
+                    override fun start() { part.writeBytes(ByteArray(0)) }
+                    override fun writeFloatSamples(samples: FloatArray) { part.appendBytes("x".toByteArray()) }
+                    override fun close() { part.appendBytes("moov".toByteArray()) }
+                }
+            }
+        )
+        recMove.start()
+        recMove.writeFloatSamples(FloatArray(512) { 0.1f })
+        assertThrowsIo { recMove.close() }
+        assertTrue(recMove.getFinalizedSegments().isEmpty())
     }
 
     @Test
@@ -91,5 +257,25 @@ class PlaybackMuteAndEncoderTest {
         val ex: Throwable = M4aEncoderTimeoutException("timeout retries=101")
         assertTrue(ex is IllegalStateException)
         assertTrue(ex.message!!.contains("101"))
+    }
+
+    private fun assertThrowsState(block: () -> Unit) {
+        var threw = false
+        try {
+            block()
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("预期抛出 IllegalStateException", threw)
+    }
+
+    private fun assertThrowsIo(block: () -> Unit) {
+        var threw = false
+        try {
+            block()
+        } catch (_: IOException) {
+            threw = true
+        }
+        assertTrue("预期抛出 IOException", threw)
     }
 }

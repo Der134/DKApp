@@ -342,6 +342,9 @@ interface PendingAudioRangeDao {
     @Query("SELECT COUNT(*) FROM pending_audio_ranges WHERE sessionId = :sessionId AND processingState = 'PENDING_AUDIO'")
     suspend fun countPendingBySession(sessionId: String): Int
 
+    @Query("SELECT DISTINCT sessionId FROM pending_audio_ranges WHERE processingState = 'PENDING_AUDIO'")
+    suspend fun listPendingSessionIds(): List<String>
+
     @Query("DELETE FROM pending_audio_ranges WHERE id = :id")
     suspend fun deleteById(id: String)
 }

@@ -29,7 +29,8 @@ class SessionStorageAndRecoveryTest {
     val tempFolder = TemporaryFolder()
 
     private class FakeFileOps(
-        private val failDeletePaths: MutableSet<String> = mutableSetOf()
+        private val failDeletePaths: MutableSet<String> = mutableSetOf(),
+        private val failFsyncPaths: MutableSet<String> = mutableSetOf()
     ) : FileOps {
         override fun deleteFile(file: File): Boolean {
             if (file.absolutePath in failDeletePaths || file.name in failDeletePaths) return false
@@ -40,17 +41,24 @@ class SessionStorageAndRecoveryTest {
             if (file.absolutePath in failDeletePaths || file.name in failDeletePaths) return false
             return super.deleteRecursively(file)
         }
+
+        override fun fsync(file: File): Boolean {
+            if (file.absolutePath in failFsyncPaths || file.name in failFsyncPaths) return false
+            return super.fsync(file)
+        }
     }
 
     private class FakeMuxer(
         var validFiles: MutableSet<String> = mutableSetOf(),
+        var unseekableFiles: MutableSet<String> = mutableSetOf(),
         var durationsMs: MutableMap<String, Long> = mutableMapOf(),
         var mergeResult: M4aProbeResult = M4aProbeResult(valid = true, durationMs = 4_000L, seekable = true)
     ) : M4aProbeAndMuxer {
         override fun probe(file: File): M4aProbeResult {
             val ok = file.exists() && (validFiles.isEmpty() || file.name in validFiles || file.absolutePath in validFiles)
             val dur = durationsMs[file.name] ?: durationsMs[file.absolutePath] ?: if (ok) 2_000L else 0L
-            return M4aProbeResult(valid = ok, durationMs = dur, seekable = ok)
+            val seek = ok && file.name !in unseekableFiles && file.absolutePath !in unseekableFiles
+            return M4aProbeResult(valid = ok, durationMs = dur, seekable = seek)
         }
 
         override fun mergeSegments(segments: List<File>, outputTmp: File): M4aProbeResult {
@@ -307,5 +315,72 @@ class SessionStorageAndRecoveryTest {
         val rep2 = coord.recoverAll()
         assertTrue(rep2.outcomes.isEmpty())
         assertEquals(1, store.pendingRanges.size)
+    }
+
+    @Test
+    fun `recoverAll returns FAILED when no valid seekable audio exists and allows deleting FAILED orphan`() = runBlocking {
+        val root = tempFolder.newFolder("files_empty_rec")
+        val fops = FakeFileOps()
+        val muxer = FakeMuxer(
+            validFiles = mutableSetOf("unseekable.m4a"),
+            unseekableFiles = mutableSetOf("unseekable.m4a")
+        )
+        val store = InMemoryStore(root, fops)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 9_000L })
+
+        val sid = "orphan_no_audio"
+        val segDir = File(root, "sessions/$sid/segments").apply { mkdirs() }
+        File(segDir, "seg_000000.m4a.part").writeText("half")
+        val badSeg = File(segDir, "seg_000001.m4a").apply { writeText("corrupt") }
+        val unseekTarget = File(root, "recordings/unseekable.m4a").apply {
+            parentFile?.mkdirs()
+            writeText("no_moov")
+        }
+
+        store.sessions[sid] = SessionEntity(sid, "DAILY", "MIC", "empty", 1_000L, endedAt = null, audioPath = unseekTarget.absolutePath)
+        store.segments["seg_bad"] = AudioSegmentEntity("seg_bad", sid, 1, badSeg.absolutePath, 0L, 1_000L, 0L, 62L, AudioSegmentStates.CORRUPT, 1_000L)
+        store.utterances += UtteranceEntity(
+            id = "u_keep", sessionId = sid, seqIndex = 0, startMs = 0L, endMs = 1_000L,
+            speakerClusterId = "A", danishRaw = "behold", danishCorrected = "behold", chineseTranslation = "保留",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = "da", processingState = ProcessingStates.COMMITTED
+        )
+
+        val rep = coord.recoverAll()
+        assertEquals(1, rep.outcomes.size)
+        val out = rep.outcomes.single()
+        assertTrue("无有效可定位音频不得报告恢复成功", !out.recovered)
+        assertNull(out.finalAudioPath)
+        assertEquals(RecoveryStates.FAILED, store.sessions[sid]!!.recoveryState)
+        assertTrue(!store.sessions[sid]!!.isRecovered)
+        assertTrue("既有字幕必须保留", store.utterances.any { it.id == "u_keep" })
+        assertTrue("残留 .part 文件应已清理", !File(segDir, "seg_000000.m4a.part").exists())
+
+        // FAILED 孤儿会话允许用户显式删除
+        val delRes = coord.deleteSession(sid)
+        assertEquals(DeleteSessionResult.Deleted, delRes)
+    }
+
+    @Test
+    fun `recoverAll aborts and marks FAILED when fsync of merged recovery tmp fails`() = runBlocking {
+        val root = tempFolder.newFolder("files_fsync_fail")
+        val target = File(root, "recordings/rec_fsync.m4a")
+        val fops = FakeFileOps(failFsyncPaths = mutableSetOf("${target.name}.recover.tmp"))
+        val muxer = FakeMuxer(validFiles = mutableSetOf("seg_000000.m4a"))
+        val store = InMemoryStore(root, fops)
+        val coord = SessionStorageCoordinator(store, muxer, nowMs = { 9_000L })
+
+        val sid = "orphan_fsync"
+        val segDir = File(root, "sessions/$sid/segments").apply { mkdirs() }
+        val seg0 = File(segDir, "seg_000000.m4a").apply { writeText("ok") }
+        store.sessions[sid] = SessionEntity(sid, "DAILY", "MIC", "fsync", 1_000L, endedAt = null, audioPath = target.absolutePath)
+        store.segments["s0"] = AudioSegmentEntity("s0", sid, 0, seg0.absolutePath, 0L, 32_000L, 0L, 2_000L, AudioSegmentStates.FINALIZED, 1_000L)
+
+        val rep = coord.recoverAll()
+        val out = rep.outcomes.single()
+        assertTrue(!out.recovered)
+        assertEquals(RecoveryStates.FAILED, store.sessions[sid]!!.recoveryState)
+        assertTrue("fsync 失败时不得覆盖目标文件", !target.exists())
+        assertTrue("临时文件应已删除", !File(target.parentFile, "${target.name}.recover.tmp").exists())
     }
 }

@@ -50,11 +50,12 @@ interface FileOps {
             false
         }
     }
-    fun fsync(file: File) {
-        if (!file.exists()) return
-        runCatching {
+    fun fsync(file: File): Boolean {
+        if (!file.exists()) return false
+        return runCatching {
             FileOutputStream(file, true).use { it.fd.sync() }
-        }
+            true
+        }.getOrDefault(false)
     }
     fun canonicalPath(file: File): String = runCatching { file.canonicalFile.path }.getOrDefault(file.absolutePath)
 }
@@ -369,12 +370,13 @@ class SessionStorageCoordinator(
                 }
             }
 
-            if ((session.endedAt == null ||
-                    session.recoveryState == RecoveryStates.PENDING_RECOVERY ||
-                    session.recoveryState == RecoveryStates.RECOVERING) &&
-                session.deleteState != com.dkapp.data.db.DeleteStates.PENDING_DELETE
+            if ((session.endedAt == null && session.recoveryState != RecoveryStates.FAILED) ||
+                session.recoveryState == RecoveryStates.PENDING_RECOVERY ||
+                session.recoveryState == RecoveryStates.RECOVERING
             ) {
-                return@withLock DeleteSessionResult.Refused("未结束、待恢复或恢复中的会话禁止删除")
+                if (session.deleteState != com.dkapp.data.db.DeleteStates.PENDING_DELETE) {
+                    return@withLock DeleteSessionResult.Refused("未结束、待恢复或恢复中的会话禁止删除")
+                }
             }
 
             val targets = linkedMapOf<String, PendingFileDeletionEntity>()
@@ -604,7 +606,16 @@ class SessionStorageCoordinator(
                     error = mergeRes.error ?: "分段重封装验证失败"
                 )
             }
-            store.fileOps.fsync(tmpFile)
+            if (!store.fileOps.fsync(tmpFile)) {
+                store.fileOps.deleteFile(tmpFile)
+                store.updateRecoveryState(sid, RecoveryStates.FAILED)
+                return SessionRecoveryOutcome(
+                    sessionId = sid,
+                    recovered = false,
+                    corruptSegmentCount = corruptCount,
+                    error = "恢复文件 fsync 失败"
+                )
+            }
             if (!store.fileOps.renameAtomic(tmpFile, targetFile)) {
                 store.updateRecoveryState(sid, RecoveryStates.FAILED)
                 return SessionRecoveryOutcome(
@@ -617,10 +628,33 @@ class SessionStorageCoordinator(
             finalAudioPath = targetFile.absolutePath
             finalDurationMs = maxOf(finalDurationMs, mergeRes.durationMs)
             mergedCount = validSegments.size
-        } else if (existingProbe.valid) {
+        } else if (existingProbe.valid && existingProbe.seekable && existingProbe.durationMs > 0L) {
             reusedExisting = true
             finalAudioPath = targetFile.absolutePath
             finalDurationMs = maxOf(finalDurationMs, existingProbe.durationMs)
+        }
+
+        // 无有效可解码音频严禁报告恢复成功，标记 FAILED 并保留既有字幕/元数据
+        val hasValidAudio = finalAudioPath != null && finalDurationMs > 0L && (reusedExisting || mergedCount > 0)
+        if (!hasValidAudio) {
+            val uttsCount = store.listUtterances(sid).size
+            store.updateRecoveryState(sid, RecoveryStates.FAILED)
+            for (f in diskFiles.filter { it.name.endsWith(".part") }) {
+                if (isPathContainedIn(store.filesRoot, f, store.fileOps)) {
+                    store.fileOps.deleteFile(f)
+                }
+            }
+            return SessionRecoveryOutcome(
+                sessionId = sid,
+                recovered = false,
+                corruptSegmentCount = corruptCount,
+                finalAudioPath = null,
+                error = if (uttsCount > 0) {
+                    "无有效可解码音频（已保留 $uttsCount 条既有字幕）"
+                } else {
+                    "未找到有效可解码音频分段或主文件"
+                }
+            )
         }
 
         // 计算尚未被 utterances/pending_audio_ranges 覆盖的尾部待处理区间（确定性 ID，保证重复恢复幂等）

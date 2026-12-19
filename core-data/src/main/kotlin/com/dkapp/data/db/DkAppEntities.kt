@@ -60,6 +60,8 @@ object PendingAudioReasons {
     const val STOP_BACKLOG = "STOP_BACKLOG"
     const val ENGINE_NOT_READY = "ENGINE_NOT_READY"
     const val RECOVERY = "RECOVERY"
+    const val FRAME_QUEUE_DROP = "FRAME_QUEUE_DROP"
+    const val ENGINE_SWITCH_DEFERRED = "ENGINE_SWITCH_DEFERRED"
 }
 
 object PendingDeletionKinds {

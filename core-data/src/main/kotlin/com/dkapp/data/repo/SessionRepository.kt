@@ -132,6 +132,12 @@ class SessionRepository(
     suspend fun countPendingAudioRanges(sessionId: String): Int =
         pendingAudioRangeDao.countPendingBySession(sessionId)
 
+    suspend fun listPendingAudioSessionIds(): List<String> =
+        pendingAudioRangeDao.listPendingSessionIds()
+
+    suspend fun updateRecoveryState(sessionId: String, state: String) =
+        sessionDao.updateRecoveryState(sessionId, state)
+
     suspend fun updateSessionAudioSource(sessionId: String, audioSource: String) =
         sessionDao.updateSessionAudioSource(sessionId, audioSource)
 
