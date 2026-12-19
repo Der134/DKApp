@@ -1634,6 +1634,14 @@ class DailySessionCoordinator(
                         engineReadyStatus = "录音合并失败，分段已保留待恢复：$mergeFailure"
                     )
                 }
+                if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE) {
+                    runCatching { deps.repository.listPendingAudioSessionIds() }.getOrNull()?.forEach { sid ->
+                        if (sid != currentSession?.id) {
+                            catchUpScheduler.enqueue(sid, rescan = true)
+                        }
+                    }
+                    catchUpScheduler.kickIfEligible()
+                }
                 return@withLock null
             }
             _uiState.update {
@@ -3379,20 +3387,23 @@ class DailySessionCoordinator(
     ) {
         runCatching {
             val badge = TrilingualLanguageRouter.pairBadge(source, target)
-            if (forceReloadAsr) {
+            val needReloadAsr = forceReloadAsr || !asrReady.get()
+            if (needReloadAsr) {
                 asrReady.set(false)
-                val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
-                if (cancelRes is CatchUpCancelResult.TimedOutStillBusy || catchUpScheduler.hasDetachedBusy()) {
-                    mtReady.set(false)
-                    _uiState.update {
-                        it.copy(
-                            isWarmingModels = true,
-                            engineReadyStatus = "已开始录音 · 等待旧补识别安全退出后恢复实时识别..."
-                        )
-                    }
-                    // S03：旧任务仍在原生推理中，严禁无保护 release/load 共享 ASR/MT 引擎
-                    catchUpScheduler.awaitAllDetached()
+                catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
+            }
+            if (catchUpScheduler.hasDetachedBusy()) {
+                mtReady.set(false)
+                _uiState.update {
+                    it.copy(
+                        isWarmingModels = true,
+                        engineReadyStatus = "已开始录音 · 等待旧补识别安全退出后恢复实时识别..."
+                    )
                 }
+                // S03：旧任务仍在原生推理中，严禁无保护 release/load/warmup 共享 ASR/MT 引擎
+                catchUpScheduler.awaitAllDetached()
+            }
+            if (needReloadAsr) {
                 _uiState.update {
                     it.copy(
                         isWarmingModels = true,
@@ -3514,14 +3525,16 @@ class DailySessionCoordinator(
         if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
             deps.mtEngine.load(gguf.file, nCtx = 2048, nThreads = decision.effectiveMtThreads)
             deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
-            mtReady.set(true)
             if (updateUiState) {
+                mtReady.set(true)
                 _uiState.update { it.copy(activeQuantTag = gguf.quantizationTag) }
             }
         } else {
             deps.mtEngine.setThreads(decision.effectiveMtThreads)
             deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
-            mtReady.set(true)
+            if (updateUiState) {
+                mtReady.set(true)
+            }
         }
     }
 
