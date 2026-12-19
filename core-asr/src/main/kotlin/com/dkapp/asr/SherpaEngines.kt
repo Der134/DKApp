@@ -75,6 +75,18 @@ data class TtsSynthesisResult(
 )
 
 /**
+ * Silero VAD 当前配置只读快照（未改变任何默认参数）。
+ */
+data class SileroVadConfigSnapshot(
+    val threshold: Float = SileroVadEngine.DEFAULT_THRESHOLD,
+    val minSilenceDuration: Float = SileroVadEngine.DEFAULT_MIN_SILENCE_DURATION_SEC,
+    val maxSpeechDuration: Float = SileroVadEngine.DEFAULT_MAX_SPEECH_DURATION_SEC,
+    val minSpeechDuration: Float = SileroVadEngine.DEFAULT_MIN_SPEECH_DURATION_SEC,
+    val windowSize: Int = SileroVadEngine.DEFAULT_WINDOW_SIZE_SAMPLES,
+    val sampleRate: Int = SileroVadEngine.DEFAULT_SAMPLE_RATE
+)
+
+/**
  * Silero VAD 引擎封装（内置 assets/models/silero_vad.onnx，独立单并发调度器）。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -82,13 +94,17 @@ class SileroVadEngine {
     private val dispatcher = Dispatchers.Default.limitedParallelism(1)
     private var vad: Vad? = null
     private var activeSignature: String? = null
+    @Volatile
+    private var activeConfig: SileroVadConfigSnapshot = SileroVadConfigSnapshot()
+
+    fun currentConfigSnapshot(): SileroVadConfigSnapshot = activeConfig
 
     suspend fun load(
         assetManager: AssetManager,
-        threshold: Float = 0.35f,
-        minSilenceDuration: Float = 0.70f,
-        maxSpeechDuration: Float = 8.0f,
-        minSpeechDuration: Float = 0.15f
+        threshold: Float = DEFAULT_THRESHOLD,
+        minSilenceDuration: Float = DEFAULT_MIN_SILENCE_DURATION_SEC,
+        maxSpeechDuration: Float = DEFAULT_MAX_SPEECH_DURATION_SEC,
+        minSpeechDuration: Float = DEFAULT_MIN_SPEECH_DURATION_SEC
     ): Double = withContext(dispatcher) {
         val sig = "$threshold|$minSilenceDuration|$maxSpeechDuration|$minSpeechDuration"
         if (vad != null && activeSignature == sig) {
@@ -102,25 +118,33 @@ class SileroVadEngine {
                 threshold = threshold,
                 minSilenceDuration = minSilenceDuration,
                 minSpeechDuration = minSpeechDuration,
-                windowSize = 512,
+                windowSize = DEFAULT_WINDOW_SIZE_SAMPLES,
                 maxSpeechDuration = maxSpeechDuration
             ),
-            sampleRate = 16_000,
+            sampleRate = DEFAULT_SAMPLE_RATE,
             numThreads = 1,
             provider = "cpu",
             debug = false
         )
         vad = Vad(assetManager, config)
         activeSignature = sig
+        activeConfig = SileroVadConfigSnapshot(
+            threshold = threshold,
+            minSilenceDuration = minSilenceDuration,
+            maxSpeechDuration = maxSpeechDuration,
+            minSpeechDuration = minSpeechDuration,
+            windowSize = DEFAULT_WINDOW_SIZE_SAMPLES,
+            sampleRate = DEFAULT_SAMPLE_RATE
+        )
         (System.nanoTime() - t0) / 1_000_000.0
     }
 
     suspend fun configureStreaming(
         assetManager: AssetManager,
-        threshold: Float = 0.35f,
-        minSilenceDuration: Float = 0.70f,
-        maxSpeechDuration: Float = 8.0f,
-        minSpeechDuration: Float = 0.15f
+        threshold: Float = DEFAULT_THRESHOLD,
+        minSilenceDuration: Float = DEFAULT_MIN_SILENCE_DURATION_SEC,
+        maxSpeechDuration: Float = DEFAULT_MAX_SPEECH_DURATION_SEC,
+        minSpeechDuration: Float = DEFAULT_MIN_SPEECH_DURATION_SEC
     ): Double = withContext(dispatcher) {
         val loadMs = load(assetManager, threshold, minSilenceDuration, maxSpeechDuration, minSpeechDuration)
         vad?.reset()
@@ -229,6 +253,16 @@ class SileroVadEngine {
         vad?.release()
         vad = null
         activeSignature = null
+        activeConfig = SileroVadConfigSnapshot()
+    }
+
+    companion object {
+        const val DEFAULT_THRESHOLD = 0.35f
+        const val DEFAULT_MIN_SILENCE_DURATION_SEC = 0.70f
+        const val DEFAULT_MAX_SPEECH_DURATION_SEC = 8.0f
+        const val DEFAULT_MIN_SPEECH_DURATION_SEC = 0.15f
+        const val DEFAULT_WINDOW_SIZE_SAMPLES = 512
+        const val DEFAULT_SAMPLE_RATE = 16_000
     }
 }
 

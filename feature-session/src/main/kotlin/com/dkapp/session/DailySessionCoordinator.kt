@@ -4184,19 +4184,43 @@ class DailySessionCoordinator(
                     catchUpScheduler.setActiveNativeEngine(token, null, usingMt = false)
                 }
             }
-            override suspend fun containsSpeech(samples: FloatArray): Boolean? {
-                if (activeSession != null || catchUpScheduler.isTokenDetached(token)) return null
-                if (samples.size < PendingAudioCatchUpProcessor.MIN_VAD_FRAME_SAMPLES) return null
+            override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult {
+                if (activeSession != null) return SpeechScreenResult.Unavailable("LIVE_SESSION_ACTIVE")
+                if (catchUpScheduler.isTokenDetached(token)) return SpeechScreenResult.Unavailable("TOKEN_DETACHED")
+                if (samples.size < com.dkapp.asr.SileroVadEngine.DEFAULT_WINDOW_SIZE_SAMPLES) {
+                    return SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE)
+                }
                 return vadMutex.withLock {
-                    if (activeSession != null || catchUpScheduler.isTokenDetached(token)) return@withLock null
+                    if (activeSession != null) return@withLock SpeechScreenResult.Unavailable("LIVE_SESSION_ACTIVE")
+                    if (catchUpScheduler.isTokenDetached(token)) return@withLock SpeechScreenResult.Unavailable("TOKEN_DETACHED")
                     try {
-                        deps.vadEngine.detectSegments(appContext.assets, samples, 16_000).segments.isNotEmpty()
+                        val res = deps.vadEngine.detectSegments(
+                            appContext.assets,
+                            samples,
+                            com.dkapp.asr.SileroVadEngine.DEFAULT_SAMPLE_RATE
+                        )
+                        val cfg = deps.vadEngine.currentConfigSnapshot()
+                        ShortVadScreeningPolicy.classifyVadSegments(
+                            samples = samples,
+                            hasSegments = res.segments.isNotEmpty(),
+                            sampleRate = cfg.sampleRate,
+                            windowSize = cfg.windowSize,
+                            minSpeechDurationSec = cfg.minSpeechDuration,
+                            minSilenceDurationSec = cfg.minSilenceDuration,
+                            activeThreshold = cfg.threshold,
+                            defaultThreshold = com.dkapp.asr.SileroVadEngine.DEFAULT_THRESHOLD
+                        )
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
-                        null
+                    } catch (t: Throwable) {
+                        SpeechScreenResult.Error(t.message?.take(120) ?: t.javaClass.simpleName)
                     }
                 }
+            }
+            override suspend fun containsSpeech(samples: FloatArray): Boolean? = when (screenSpeech(samples)) {
+                SpeechScreenResult.SpeechDetected -> true
+                SpeechScreenResult.ConfirmedSilence -> false
+                else -> null
             }
         }
         val sessionMtGlossary = if (targetSession != null && activeSession?.id != targetSession.id) {

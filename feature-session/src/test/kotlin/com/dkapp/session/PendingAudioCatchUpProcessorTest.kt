@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -950,9 +951,25 @@ class PendingAudioCatchUpProcessorTest {
         assertEquals(PendingAudioCatchUpProcessor.UNKNOWN_SOURCE_LANG_REASON, storeSpk.ranges["r_60_spk"]?.failureReason)
     }
 
+    private fun loadRealDaSlice(startSample: Long, endSample: Long): FloatArray {
+        val candidates = listOf(
+            java.io.File("../feature-benchmark/src/main/assets/benchmark/sample_da_speech.wav"),
+            java.io.File("feature-benchmark/src/main/assets/benchmark/sample_da_speech.wav")
+        )
+        val wav = candidates.firstOrNull { it.exists() }
+            ?: error("sample_da_speech.wav not found from user.dir=${System.getProperty("user.dir")}")
+        assertEquals(171_556L, wav.length())
+        val sliced = com.dkapp.audio.WavAudioLoader.decodeFileSampleWindowTo16kMono(wav, startSample, endSample)
+        assertTrue(sliced.isComplete)
+        assertEquals((endSample - startSample).toInt(), sliced.samples.size)
+        assertTrue(sliced.samples.any { it != 0f })
+        return sliced.samples
+    }
+
     @Test
-    fun `T03 ShortIntervalContextPlanner clamps at language and loss gap boundaries and short ranges stay traceable`() = runBlocking {
-        // 1. ShortIntervalContextPlanner 边界校验：绝不跨越 EN 语向、未知语向或真实丢失缺口
+    fun `T03 ShortIntervalContextPlanner enforces allowlist without unaligned auto-commit and short ranges stay traceable`() = runBlocking {
+        // 1. U02 更新：旧预期错误地假设在目标区间两侧存在未归属空白音频（[2000,2050) / [2180,2250)）时仍可扩展到相邻边界；
+        //    新契约要求严格正白名单，无直接邻接可靠同语向覆盖时不得扩窗。
         val daUtt = UtteranceEntity(
             id = "u_da", sessionId = "s1", seqIndex = 1, startMs = 0L, endMs = 2_000L,
             speakerClusterId = "A", danishRaw = "ja", danishCorrected = "ja", chineseTranslation = "是",
@@ -973,27 +990,28 @@ class PendingAudioCatchUpProcessorTest {
             utterances = listOf(daUtt, enUtt),
             allRanges = listOf(lossGap)
         )
-        assertEquals(2_000L * 16L, win.startSample) // clamped by ENCODE_QUEUE_DROP end
-        assertEquals(2_250L * 16L, win.endSample)   // clamped by EN utterance start
-        assertTrue(win.expanded)
+        assertEquals(2_050L * 16L, win.startSample)
+        assertEquals(2_180L * 16L, win.endSample)
+        assertFalse(win.expanded)
 
-        // 2. 四种短区间结果：纯静音、超短不可 VAD(<512)、短促有效语音(未知->指定DA)、相邻上下文重复去重
+        // 2. 四种短区间结果：纯静音、超短不可 VAD(<512)、短促有效语音(未知->指定DA)、邻接短区间仅按原区间独立识别且不按同文误删
         val rTiny = makeRange("r_tiny", 0L, 10L, seqIndex = 1, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
             .copy(startSample = 0L, endSample = 160L, failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
         val rSil = makeRange("r_sh_sil", 1_000L, 1_120L, seqIndex = 2, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
             .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
         val rSpk = makeRange("r_sh_spk", 2_000L, 2_150L, seqIndex = 3, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
             .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
-        val rDup = makeRange("r_sh_dup", 3_000L, 3_150L, seqIndex = 4, sourceLang = "da", targetLang = "zh", asrEngine = "PIANISSIMO_DA", reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+        val rAdj = makeRange("r_sh_dup", 3_000L, 3_150L, seqIndex = 4, sourceLang = "da", targetLang = "zh", asrEngine = "PIANISSIMO_DA", reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
             .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
         val adjUtt = daUtt.copy(id = "u_adj", seqIndex = 4, startMs = 2_800L, endMs = 3_000L, danishRaw = "ja", danishCorrected = "ja")
 
         val store = FakeStore(
             initialSession = makeSession(),
-            initialRanges = listOf(rTiny, rSil, rSpk, rDup),
+            initialRanges = listOf(rTiny, rSil, rSpk, rAdj),
             initialUtterances = listOf(adjUtt)
         )
         var asrCalls = 0
+        val decodedSizes = mutableListOf<Int>()
         val proc = PendingAudioCatchUpProcessor(
             store = store,
             loader = object : PendingAudioLoader {
@@ -1009,6 +1027,7 @@ class PendingAudioCatchUpProcessorTest {
                 }
                 override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
                     asrCalls++
+                    decodedSizes += samples.size
                     return PendingDecodeOutput(if (samples.size > 2_400) "ja" else "nej")
                 }
             },
@@ -1026,12 +1045,18 @@ class PendingAudioCatchUpProcessorTest {
         assertEquals(PendingAudioCatchUpProcessor.SILENCE_NO_SPEECH_REASON, store.ranges["r_sh_sil"]?.failureReason)
         assertEquals(PendingAudioCatchUpProcessor.UNKNOWN_SOURCE_LANG_REASON, store.ranges["r_sh_spk"]?.failureReason)
         assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_sh_spk"]?.processingState)
-        assertEquals(PendingAudioCatchUpProcessor.SHORT_DUPLICATE_ADJACENT_REASON, store.ranges["r_sh_dup"]?.failureReason)
-        assertEquals(1, store.utterances.size) // r_sh_dup 未重复生成 u_adj
+        // U02 更新：旧预期错误地通过扩窗+同文去重丢弃 r_sh_dup；现仅解码原始 2,400 样本并提交原目标时间范围
+        assertEquals(ProcessingStates.COMMITTED, store.ranges["r_sh_dup"]?.processingState)
+        assertEquals(listOf(2_400), decodedSizes)
+        assertEquals(2, store.utterances.size)
+        assertEquals("ja", store.utterances["u_adj"]?.danishRaw)
+        assertEquals("nej", store.utterances["utt_rng_r_sh_dup_0000"]?.danishRaw)
+        assertEquals(3_000L, store.utterances["utt_rng_r_sh_dup_0000"]?.startMs)
+        assertEquals(3_150L, store.utterances["utt_rng_r_sh_dup_0000"]?.endMs)
         assertEquals(1, asrCalls)
 
         // 用户为 r_sh_spk 指定 DA 后补识别产出新字幕
-        store.ranges["r_sh_spk"] = store.ranges["r_sh_spk"]!!.copy(sourceLang = "da", targetLang = "zh")
+        store.ranges["r_sh_spk"] = store.ranges["r_sh_spk"]!!.copy(sourceLang = "da", targetLang = "zh", failureReason = null)
         proc.processSession(
             sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
             defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
@@ -1040,5 +1065,656 @@ class PendingAudioCatchUpProcessorTest {
         )
         assertEquals(ProcessingStates.COMMITTED, store.ranges["r_sh_spk"]?.processingState)
         assertTrue(store.utterances.values.any { it.id == "utt_rng_r_sh_spk_0000" && it.startMs == 2_000L && it.endMs == 2_150L })
+    }
+
+    @Test
+    fun `U01 ShortVadScreeningPolicy distinguishes below-frame min-speech short-window elevated-threshold silence and speech on real WAV slices`() {
+        // 真实只读音频切片来自 feature-benchmark/src/main/assets/benchmark/sample_da_speech.wav（171,556 B / 85,756 帧）
+        // 仅验证纯策略分类分支；hasSegments 为确定性模拟返回，不代表 Android sherpa-onnx 真实 Silero 模型准确率。
+        val s160 = loadRealDaSlice(1_440L, 1_600L)
+        val s511 = loadRealDaSlice(1_440L, 1_951L)
+        val s512 = loadRealDaSlice(1_440L, 1_952L)
+        val s513 = loadRealDaSlice(1_440L, 1_953L)
+        val s80ms = loadRealDaSlice(1_440L, 2_720L)
+        val s120ms = loadRealDaSlice(1_440L, 3_360L)
+        val s150ms = loadRealDaSlice(1_440L, 3_840L)
+        val s160ms = loadRealDaSlice(1_440L, 4_000L)
+        val s199ms = loadRealDaSlice(1_440L, 4_624L)
+        val s200ms = loadRealDaSlice(1_440L, 4_640L)
+        val s201ms = loadRealDaSlice(1_440L, 4_656L)
+        val sQuietTail150ms = loadRealDaSlice(83_356L, 85_756L)
+        val s1000ms = loadRealDaSlice(1_440L, 17_440L)
+
+        // < 512 样本
+        assertEquals(
+            SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE),
+            ShortVadScreeningPolicy.classifyVadSegments(s160, hasSegments = true)
+        )
+        assertEquals(
+            SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE),
+            ShortVadScreeningPolicy.classifyVadSegments(s511, hasSegments = false)
+        )
+        // 512 附近与 80/120/150 ms (< minSpeechFullFrameSamples = 2,560)
+        for (sl in listOf(s512, s513, s80ms, s120ms, s150ms, sQuietTail150ms)) {
+            assertEquals(
+                SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_BELOW_MIN_SPEECH_DURATION),
+                ShortVadScreeningPolicy.classifyVadSegments(sl, hasSegments = false)
+            )
+        }
+        // 160/199/200/201 ms (< minReliableSilenceSamples = 13,824 = 864 ms)
+        for (sl in listOf(s160ms, s199ms, s200ms, s201ms)) {
+            assertEquals(
+                SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_SHORT_WINDOW_INCONCLUSIVE),
+                ShortVadScreeningPolicy.classifyVadSegments(sl, hasSegments = false)
+            )
+        }
+        // 199 ms 若检测到语音则仍有效识别为 SpeechDetected
+        assertEquals(
+            SpeechScreenResult.SpeechDetected,
+            ShortVadScreeningPolicy.classifyVadSegments(s199ms, hasSegments = true)
+        )
+        // 1,000 ms（>= 864 ms）：默认阈值空结果可确认静音；室外高阈值 0.58f 仍判定条件不足
+        assertEquals(
+            SpeechScreenResult.ConfirmedSilence,
+            ShortVadScreeningPolicy.classifyVadSegments(s1000ms, hasSegments = false, activeThreshold = 0.35f)
+        )
+        assertEquals(
+            SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_ELEVATED_THRESHOLD),
+            ShortVadScreeningPolicy.classifyVadSegments(s1000ms, hasSegments = false, activeThreshold = 0.58f)
+        )
+        assertEquals(
+            SpeechScreenResult.SpeechDetected,
+            ShortVadScreeningPolicy.classifyVadSegments(s1000ms, hasSegments = true, activeThreshold = 0.58f)
+        )
+        // 合成数字全零静音：>= 512 可确认静音，< 512 仍因帧长不足保持 InsufficientCondition
+        assertEquals(
+            SpeechScreenResult.ConfirmedSilence,
+            ShortVadScreeningPolicy.classifyVadSegments(FloatArray(1_920) { 0f }, hasSegments = false)
+        )
+        assertEquals(
+            SpeechScreenResult.ConfirmedSilence,
+            ShortVadScreeningPolicy.classifyVadSegments(FloatArray(16_000) { 0f }, hasSegments = false)
+        )
+        assertEquals(
+            SpeechScreenResult.InsufficientCondition(ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE),
+            ShortVadScreeningPolicy.classifyVadSegments(FloatArray(160) { 0f }, hasSegments = false)
+        )
+    }
+
+    @Test
+    fun `U01 short real-speech range with empty VAD stays PENDING_AUDIO until user assigns lang and never misclassifies as silence`() = runBlocking {
+        // 输入音频为 sample_da_speech.wav 只读真实切片；VAD hasSegments=false 与 ASR 输出为确定性模拟分支
+        val slice511 = loadRealDaSlice(1_440L, 1_951L)
+        val slice120 = loadRealDaSlice(1_440L, 3_360L)
+        val slice199 = loadRealDaSlice(1_440L, 4_624L)
+        val slice200 = loadRealDaSlice(1_440L, 4_640L)
+
+        val r511 = makeRange("r_511", 0L, 32L, seqIndex = 1, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+            .copy(startSample = 0L, endSample = 511L, failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
+        val r120 = makeRange("r_120", 1_000L, 1_120L, seqIndex = 2, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
+        val r199 = makeRange("r_199", 2_000L, 2_199L, seqIndex = 3, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
+        val r200 = makeRange("r_200", 3_000L, 3_200L, seqIndex = 4, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+
+        val audioMap = mapOf(
+            "r_511" to slice511,
+            "r_120" to slice120,
+            "r_199" to slice199,
+            "r_200" to slice200
+        )
+        val store = FakeStore(initialSession = makeSession(), initialRanges = listOf(r511, r120, r199, r200))
+        var loads = 0
+        var screens = 0
+        var asrCalls = 0
+        val proc = PendingAudioCatchUpProcessor(
+            store = store,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio {
+                    loads++
+                    return LoadedRangeAudio.Ready(audioMap.getValue(range.id))
+                }
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult {
+                    screens++
+                    return ShortVadScreeningPolicy.classifyVadSegments(samples, hasSegments = false)
+                }
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
+                    asrCalls++
+                    return if (samples.size == slice120.size) PendingDecodeOutput("ja") else PendingDecodeOutput("")
+                }
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String = "是"
+            }
+        )
+
+        // Pass 1：未知语向短窗 VAD 返空 -> 保留 PENDING_AUDIO 与明确条件不足原因，绝不误标 SILENCE_NO_SPEECH
+        val sum1 = proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(0, asrCalls)
+        assertEquals(4, loads)
+        assertEquals(4, screens)
+        assertEquals(1, sum1.blankOrFailedRanges)
+        assertEquals(3, sum1.deferredRanges)
+        assertEquals(3, sum1.remainingPending)
+        assertEquals(PendingAudioCatchUpProcessor.SHORT_TOO_SHORT_FOR_STANDALONE_ASR_REASON, store.ranges["r_511"]?.failureReason)
+        assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_120"]?.processingState)
+        assertEquals("VAD_INSUFFICIENT_CONDITION:BELOW_MIN_SPEECH_DURATION", store.ranges["r_120"]?.failureReason)
+        assertNull(store.ranges["r_120"]?.sourceLang)
+        assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_199"]?.processingState)
+        assertEquals("VAD_INSUFFICIENT_CONDITION:SHORT_WINDOW_INCONCLUSIVE", store.ranges["r_199"]?.failureReason)
+        assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_200"]?.processingState)
+        assertEquals("VAD_INSUFFICIENT_CONDITION:SHORT_WINDOW_INCONCLUSIVE", store.ranges["r_200"]?.failureReason)
+        assertTrue(store.utterances.isEmpty())
+
+        // Pass 2：无人工操作重复恢复 -> 不重复加载音频或重复筛查，无无限重试
+        val sum2 = proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 5_000L }, delayFn = {}
+        )
+        assertEquals(4, loads)
+        assertEquals(4, screens)
+        assertEquals(3, sum2.remainingPending)
+        assertTrue(store.utterances.isEmpty())
+
+        // Pass 3：人工为 120ms 与 199ms 指定 DA（模拟 assignLanguageIfUnknown 清空 failureReason）；200ms 仍未知
+        store.ranges["r_120"] = store.ranges["r_120"]!!.copy(sourceLang = "da", targetLang = "zh", failureReason = null)
+        store.ranges["r_199"] = store.ranges["r_199"]!!.copy(sourceLang = "da", targetLang = "zh", failureReason = null)
+        val sum3 = proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 10_000L }, delayFn = {}
+        )
+        assertEquals(2, asrCalls)
+        assertEquals(ProcessingStates.COMMITTED, store.ranges["r_120"]?.processingState)
+        assertEquals("ja", store.utterances["utt_rng_r_120_0000"]?.danishRaw)
+        assertEquals(1_000L, store.utterances["utt_rng_r_120_0000"]?.startMs)
+        assertEquals(1_120L, store.utterances["utt_rng_r_120_0000"]?.endMs)
+        // 199ms ASR 返空 -> 记 SHORT_BELOW_STANDALONE_ASR_BLANK，绝不冒充 COMMITTED 或 SILENCE_NO_SPEECH
+        assertEquals(ProcessingStates.BLANK_OR_FAILED, store.ranges["r_199"]?.processingState)
+        assertEquals(PendingAudioCatchUpProcessor.SHORT_BLANK_ASR_REASON, store.ranges["r_199"]?.failureReason)
+        assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_200"]?.processingState)
+        assertNull(store.ranges["r_200"]?.sourceLang)
+        assertEquals(1, sum3.remainingPending)
+        assertEquals(1, store.utterances.size)
+
+        // Pass 4：再次恢复幂等，零新增字幕或额外 ASR 调用
+        val sum4 = proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 15_000L }, delayFn = {}
+        )
+        assertEquals(2, asrCalls)
+        assertEquals(1, store.utterances.size)
+        assertEquals(1, sum4.remainingPending)
+    }
+
+    @Test
+    fun `U01 VAD detector error unavailable and cancellation stay distinct and retryable for unknown and assigned langs`() = runBlocking {
+        val slice = loadRealDaSlice(1_440L, 4_640L) // 200 ms 真实切片
+        val rUnkThrow = makeRange("r_unk_thr", 0L, 200L, seqIndex = 1, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+        val rUnkUnavail = makeRange("r_unk_una", 1_000L, 1_200L, seqIndex = 2, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+        val rDaErr = makeRange("r_da_err", 2_000L, 2_200L, seqIndex = 3, sourceLang = "da", targetLang = "zh", asrEngine = "PIANISSIMO_DA", reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+        val rDaUnavail = makeRange("r_da_una", 3_000L, 3_200L, seqIndex = 4, sourceLang = "da", targetLang = "zh", asrEngine = "PIANISSIMO_DA", reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+
+        val store = FakeStore(
+            initialSession = makeSession(),
+            initialRanges = listOf(rUnkThrow, rUnkUnavail, rDaErr, rDaUnavail)
+        )
+        var mode = 0
+        var asrCalls = 0
+        val proc = PendingAudioCatchUpProcessor(
+            store = store,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio =
+                    LoadedRangeAudio.Ready(slice)
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult {
+                    if (mode == 0) {
+                        throw IllegalStateException("vad_boom")
+                    }
+                    if (mode == 1) {
+                        return SpeechScreenResult.Unavailable("LIVE_SESSION_ACTIVE")
+                    }
+                    if (mode == 2) {
+                        return SpeechScreenResult.Error("oom")
+                    }
+                    if (mode == 3) {
+                        throw CancellationException("cancel_now")
+                    }
+                    return SpeechScreenResult.SpeechDetected
+                }
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
+                    asrCalls++
+                    return PendingDecodeOutput("hej")
+                }
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String = "嗨"
+            }
+        )
+
+        // mode 0: 异常
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(0, asrCalls)
+        for (id in listOf("r_unk_thr", "r_unk_una", "r_da_err", "r_da_una")) {
+            assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges[id]?.processingState)
+            assertEquals("VAD_ERROR:vad_boom", store.ranges[id]?.failureReason)
+        }
+
+        // mode 1: 不可用
+        mode = 1
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 1_000L }, delayFn = {}
+        )
+        assertEquals(0, asrCalls)
+        for (id in listOf("r_unk_thr", "r_unk_una", "r_da_err", "r_da_una")) {
+            assertEquals("VAD_UNAVAILABLE:LIVE_SESSION_ACTIVE", store.ranges[id]?.failureReason)
+        }
+
+        // mode 2: 显式 SpeechScreenResult.Error
+        mode = 2
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 2_000L }, delayFn = {}
+        )
+        assertEquals("VAD_ERROR:oom", store.ranges["r_unk_thr"]?.failureReason)
+        assertEquals("VAD_ERROR:oom", store.ranges["r_da_err"]?.failureReason)
+
+        // mode 3: CancellationException 必须上抛不得吞掉
+        mode = 3
+        var cancelled = false
+        try {
+            proc.processSession(
+                sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+                defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+                currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+                rateLimiter = CatchUpRateLimiter(600), nowMs = { 3_000L }, delayFn = {}
+            )
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+
+        // mode 4: 检测器恢复后自动重试成功（未知语向保持待人工指定，已指定 DA 自动补识别）
+        mode = 4
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 4_000L }, delayFn = {}
+        )
+        assertEquals(2, asrCalls)
+        assertEquals(PendingAudioCatchUpProcessor.UNKNOWN_SOURCE_LANG_REASON, store.ranges["r_unk_thr"]?.failureReason)
+        assertEquals(PendingAudioCatchUpProcessor.UNKNOWN_SOURCE_LANG_REASON, store.ranges["r_unk_una"]?.failureReason)
+        assertEquals(ProcessingStates.COMMITTED, store.ranges["r_da_err"]?.processingState)
+        assertEquals(ProcessingStates.COMMITTED, store.ranges["r_da_una"]?.processingState)
+    }
+
+    @Test
+    fun `U01 elevated outdoor threshold retries when default returns and explicit digital silence stays silent idempotently`() = runBlocking {
+        val slice1s = loadRealDaSlice(1_440L, 17_440L) // 1,000 ms 真实切片
+        val rHigh = makeRange("r_high_th", 0L, 1_000L, seqIndex = 1, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_NEEDS_VAD_SCREEN_REASON)
+        val rZero = makeRange("r_zero_sil", 2_000L, 2_120L, seqIndex = 2, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
+
+        val store = FakeStore(initialSession = makeSession(), initialRanges = listOf(rHigh, rZero))
+        var activeTh = 0.58f
+        var zeroLoads = 0
+        var highLoads = 0
+        val proc = PendingAudioCatchUpProcessor(
+            store = store,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio {
+                    if (range.id == "r_zero_sil") {
+                        zeroLoads++
+                        return LoadedRangeAudio.Ready(FloatArray(1_920) { 0f })
+                    }
+                    highLoads++
+                    return LoadedRangeAudio.Ready(slice1s)
+                }
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult =
+                    ShortVadScreeningPolicy.classifyVadSegments(samples, hasSegments = false, activeThreshold = activeTh)
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput =
+                    error("unknown lang must not run ASR")
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String? = null
+            }
+        )
+
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(ProcessingStates.PENDING_AUDIO, store.ranges["r_high_th"]?.processingState)
+        assertEquals("VAD_INSUFFICIENT_CONDITION:ELEVATED_THRESHOLD", store.ranges["r_high_th"]?.failureReason)
+        assertEquals(ProcessingStates.BLANK_OR_FAILED, store.ranges["r_zero_sil"]?.processingState)
+        assertEquals(PendingAudioCatchUpProcessor.SILENCE_NO_SPEECH_REASON, store.ranges["r_zero_sil"]?.failureReason)
+        assertEquals(1, zeroLoads)
+        assertEquals(1, highLoads)
+
+        // 切回默认阈值 0.35f 后，ELEVATED_THRESHOLD 区间被重新筛查；纯静音不再重复读取
+        activeTh = 0.35f
+        proc.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 10_000L }, delayFn = {}
+        )
+        assertEquals(2, highLoads)
+        assertEquals(1, zeroLoads)
+        assertEquals(ProcessingStates.BLANK_OR_FAILED, store.ranges["r_high_th"]?.processingState)
+        assertEquals(PendingAudioCatchUpProcessor.SILENCE_NO_SPEECH_REASON, store.ranges["r_high_th"]?.failureReason)
+        assertTrue(store.utterances.isEmpty())
+    }
+
+    @Test
+    fun `U02 ShortIntervalContextPlanner enforces strict allowlist across all states loss gaps and partial overlaps`() {
+        val targetStart = 2_000L * 16L
+        val targetEnd = 2_150L * 16L
+
+        fun utt(id: String, sMs: Long, eMs: Long, lang: String?, state: String = ProcessingStates.COMMITTED) = UtteranceEntity(
+            id = id, sessionId = "s1", seqIndex = 1, startMs = sMs, endMs = eMs,
+            speakerClusterId = "A", danishRaw = "x", danishCorrected = "x", chineseTranslation = "y",
+            translationState = TranslationStates.DONE, avgConfidence = 0.9f, isLowConfidence = false,
+            isKeywordAlerted = false, embeddingBlob = null, sourceLang = lang, processingState = state
+        )
+
+        fun rng(id: String, sMs: Long, eMs: Long, lang: String?, reason: String, state: String) = PendingAudioRangeEntity(
+            id = id, sessionId = "s1", seqIndex = 1, startSample = sMs * 16L, endSample = eMs * 16L,
+            startMs = sMs, endMs = eMs, sourceLang = lang, targetLang = null, asrEngine = null,
+            reason = reason, processingState = state, failureReason = null, createdAt = 0L, updatedAt = 0L
+        )
+
+        // 1. 前后完全无已确认语向记录 -> 严禁扩窗
+        val wNone = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = emptyList(), allRanges = emptyList()
+        )
+        assertFalse(wNone.expanded)
+        assertEquals(targetStart, wNone.startSample)
+        assertEquals(targetEnd, wNone.endSample)
+
+        // 2. 左右均有可靠 COMMITTED 同语向记录且直接邻接 -> 可识别为扩窗但 autoCommitAllowed 必须为 false
+        val daL = utt("uL", 0L, 2_000L, "da")
+        val daR = utt("uR", 2_150L, 4_000L, "da")
+        val wBoth = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR), allRanges = emptyList()
+        )
+        assertTrue(wBoth.expanded)
+        assertEquals(targetStart - 4_000L, wBoth.startSample)
+        assertEquals(targetEnd + 4_000L, wBoth.endSample)
+        assertFalse(wBoth.autoCommitAllowed)
+        assertEquals(PendingAudioCatchUpProcessor.SHORT_CONTEXT_UNALIGNED_BLOCK_REASON, wBoth.blockReason)
+        // 若存在 1 样本未归属缝隙，该侧禁止扩窗
+        val daLGap = utt("uLgap", 0L, 2_000L, "da")
+        val wGap1 = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart + 1L, targetEnd, SpokenLanguage.DA, utterances = listOf(daLGap, daR), allRanges = emptyList()
+        )
+        assertEquals(targetStart + 1L, wGap1.startSample)
+        assertEquals(targetEnd + 4_000L, wGap1.endSample)
+
+        // 3. 左侧同语向 DA，右侧异语向 EN -> 仅左扩，绝不越入 EN
+        val enR = utt("uEnR", 2_150L, 4_000L, "en")
+        val wMix = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, enR), allRanges = emptyList()
+        )
+        assertEquals(targetStart - 4_000L, wMix.startSample)
+        assertEquals(targetEnd, wMix.endSample)
+        assertFalse(wMix.autoCommitAllowed)
+
+        // 4. 相邻未知语向覆盖 PENDING_AUDIO 与已结束态（BLANK_OR_FAILED / COMMITTED 缺语向）
+        val unkPending = rng("r_unk_p", 1_900L, 2_000L, null, PendingAudioReasons.RECOVERY_UNVERIFIED, ProcessingStates.PENDING_AUDIO)
+        val unkBlank = rng("r_unk_b", 2_150L, 2_250L, null, PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, ProcessingStates.BLANK_OR_FAILED)
+        val unkCommittedUtt = utt("u_unk_c", 2_150L, 2_250L, null, ProcessingStates.COMMITTED)
+        val wUnk = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR), allRanges = listOf(unkPending, unkBlank)
+        )
+        assertFalse(wUnk.expanded)
+        val wUnkUtt = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR, unkCommittedUtt), allRanges = emptyList()
+        )
+        assertEquals(targetStart - 4_000L, wUnkUtt.startSample)
+        assertEquals(targetEnd, wUnkUtt.endSample)
+
+        // 5. 相邻真实丢音缺口（ENCODE_QUEUE_DROP / AUDIO_GAP_MISSING）
+        val dropL = rng("gL", 1_950L, 2_000L, "da", PendingAudioReasons.ENCODE_QUEUE_DROP, ProcessingStates.BLANK_OR_FAILED)
+        val missR = rng("gR", 2_150L, 2_200L, "da", PendingAudioReasons.AUDIO_GAP_MISSING, ProcessingStates.BLANK_OR_FAILED)
+        val wLoss = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR), allRanges = listOf(dropL, missR)
+        )
+        assertFalse(wLoss.expanded)
+
+        // 6. 目标区间与禁止边界部分重叠（左跨、右跨、同位真实缺口）
+        val partLeftEn = utt("uPartL", 1_900L, 2_020L, "en")
+        val wPartL = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR, partLeftEn), allRanges = emptyList()
+        )
+        assertFalse(wPartL.expanded)
+        assertEquals("TARGET_OVERLAPS_FORBIDDEN_BOUNDARY", wPartL.blockReason)
+
+        val partRightDrop = rng("gPartR", 2_120L, 2_200L, null, PendingAudioReasons.ENCODE_QUEUE_DROP, ProcessingStates.BLANK_OR_FAILED)
+        val wPartR = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR), allRanges = listOf(partRightDrop)
+        )
+        assertFalse(wPartR.expanded)
+        assertEquals("TARGET_OVERLAPS_FORBIDDEN_BOUNDARY", wPartR.blockReason)
+
+        val colocatedGap = rng("gSame", 2_000L, 2_150L, null, PendingAudioReasons.ENCODE_QUEUE_DROP, ProcessingStates.BLANK_OR_FAILED)
+        val wColoc = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = listOf(daL, daR), allRanges = listOf(colocatedGap), selfRangeId = "r_self"
+        )
+        assertFalse(wColoc.expanded)
+        assertEquals("TARGET_OVERLAPS_FORBIDDEN_BOUNDARY", wColoc.blockReason)
+
+        // 7 & 8. 扩窗输出仅含相邻文本或混合文本时，canAutoCommit 均必须返回 false
+        assertFalse(ShortIntervalContextPlanner.canAutoCommit(wBoth, PendingDecodeOutput("god morgen")))
+        assertFalse(ShortIntervalContextPlanner.canAutoCommit(wBoth, PendingDecodeOutput("god morgen tak")))
+        assertTrue(ShortIntervalContextPlanner.canAutoCommit(wNone, PendingDecodeOutput("tak")))
+
+        // 11. 人工给目标短区间指定 DA，不得据此推断无归属邻段属于 DA
+        val selfAssigned = rng("r_self", 2_000L, 2_150L, "da", PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, ProcessingStates.PENDING_AUDIO)
+        val neighborUnk = rng("r_nb", 2_150L, 2_400L, null, PendingAudioReasons.RECOVERY_UNVERIFIED, ProcessingStates.PENDING_AUDIO)
+        val wNoInfer = ShortIntervalContextPlanner.computeSafeWindow(
+            targetStart, targetEnd, SpokenLanguage.DA, utterances = emptyList(), allRanges = listOf(selfAssigned, neighborUnk), selfRangeId = "r_self"
+        )
+        assertFalse(wNoInfer.expanded)
+    }
+
+    @Test
+    fun `U02 processor disables expanded-context auto-commit blocks neighbor leakage preserves genuine repeats edits and idempotency`() = runBlocking {
+        // 真实切片仅作非零输入载体；识别文本返回为确定性模拟分支
+        val slice150ms = loadRealDaSlice(1_440L, 3_840L) // 2,400 samples
+        val uLeft = UtteranceEntity(
+            id = "u_left", sessionId = "s1", seqIndex = 1, startMs = 0L, endMs = 2_000L,
+            speakerClusterId = "A", danishRaw = "god morgen", danishCorrected = "God morgen!",
+            chineseTranslation = "早上好（人工修订）", translationState = TranslationStates.DONE,
+            avgConfidence = 0.95f, isLowConfidence = false, isKeywordAlerted = false,
+            embeddingBlob = null, sourceLang = "da", targetLang = "zh", processingState = ProcessingStates.COMMITTED
+        )
+        val uRight = uLeft.copy(
+            id = "u_right", seqIndex = 3, startMs = 2_150L, endMs = 4_000L,
+            danishRaw = "i dag", danishCorrected = "i dag", chineseTranslation = "今天"
+        )
+        val rAdjOnly = makeRange("r_adj_only", 2_000L, 2_150L, seqIndex = 2, sourceLang = "da", targetLang = "zh", asrEngine = "PIANISSIMO_DA", reason = PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON)
+        val rNbUnk = makeRange("r_nb_unk", 4_000L, 4_250L, seqIndex = 4, sourceLang = null, targetLang = null, asrEngine = null, reason = PendingAudioReasons.RECOVERY_UNVERIFIED)
+            .copy(failureReason = PendingAudioCatchUpProcessor.UNKNOWN_SOURCE_LANG_REASON)
+
+        // Case 7：若错误扩窗会返回邻句 "god morgen"；精确原始 2,400 样本返回 "" -> 不写入相邻文本
+        val store7 = FakeStore(
+            initialSession = makeSession(),
+            initialRanges = listOf(rAdjOnly, rNbUnk),
+            initialUtterances = listOf(uLeft, uRight)
+        )
+        val loadedSpans7 = mutableListOf<Pair<Long, Long>>()
+        val decodedSizes7 = mutableListOf<Int>()
+        val proc7 = PendingAudioCatchUpProcessor(
+            store = store7,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio {
+                    loadedSpans7 += range.startSample to range.endSample
+                    return LoadedRangeAudio.Ready(slice150ms)
+                }
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult = SpeechScreenResult.SpeechDetected
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
+                    decodedSizes7 += samples.size
+                    return if (samples.size > 2_400) PendingDecodeOutput("god morgen") else PendingDecodeOutput("")
+                }
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String = "zh:$text"
+            }
+        )
+        proc7.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(listOf(32_000L to 34_400L), loadedSpans7)
+        assertEquals(listOf(2_400), decodedSizes7)
+        assertEquals(ProcessingStates.BLANK_OR_FAILED, store7.ranges["r_adj_only"]?.processingState)
+        assertEquals(PendingAudioCatchUpProcessor.SHORT_BLANK_ASR_REASON, store7.ranges["r_adj_only"]?.failureReason)
+        assertEquals(2, store7.utterances.size)
+        // Case 10 & 11：人工修订邻句完好无损；邻近未知区间语向仍为 null 且未解码
+        assertEquals("God morgen!", store7.utterances["u_left"]?.danishCorrected)
+        assertEquals("早上好（人工修订）", store7.utterances["u_left"]?.chineseTranslation)
+        assertNull(store7.ranges["r_nb_unk"]?.sourceLang)
+        assertEquals(ProcessingStates.PENDING_AUDIO, store7.ranges["r_nb_unk"]?.processingState)
+
+        // Case 8：若错误扩窗会返回混合文本 "god morgen tak"；精确原始 2,400 样本仅返回目标 "tak"
+        val rMixed = rAdjOnly.copy(id = "r_mixed")
+        val store8 = FakeStore(
+            initialSession = makeSession(),
+            initialRanges = listOf(rMixed),
+            initialUtterances = listOf(uLeft, uRight)
+        )
+        val decodedSizes8 = mutableListOf<Int>()
+        val proc8 = PendingAudioCatchUpProcessor(
+            store = store8,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio =
+                    LoadedRangeAudio.Ready(slice150ms)
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult = SpeechScreenResult.SpeechDetected
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
+                    decodedSizes8 += samples.size
+                    return if (samples.size > 2_400) PendingDecodeOutput("god morgen tak") else PendingDecodeOutput("tak")
+                }
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String = "谢谢"
+            }
+        )
+        proc8.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(listOf(2_400), decodedSizes8)
+        assertEquals("tak", store8.utterances["utt_rng_r_mixed_0000"]?.danishRaw)
+        assertEquals(2_000L, store8.utterances["utt_rng_r_mixed_0000"]?.startMs)
+        assertEquals(2_150L, store8.utterances["utt_rng_r_mixed_0000"]?.endMs)
+
+        // Case 9 & 12：两次真实重复短语 "ja" 不得误删，且重复冷启动恢复幂等、不覆盖人工修改
+        val uJaLeft = uLeft.copy(id = "u_ja_left", danishRaw = "ja", danishCorrected = "Ja (edited)", chineseTranslation = "对（已编辑）")
+        val rRep = rAdjOnly.copy(id = "r_rep")
+        val store9 = FakeStore(
+            initialSession = makeSession(),
+            initialRanges = listOf(rRep),
+            initialUtterances = listOf(uJaLeft, uRight)
+        )
+        var repLoads = 0
+        var repAsr = 0
+        val proc9 = PendingAudioCatchUpProcessor(
+            store = store9,
+            loader = object : PendingAudioLoader {
+                override suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio {
+                    repLoads++
+                    return LoadedRangeAudio.Ready(slice150ms)
+                }
+            },
+            decoder = object : PendingAudioDecoder {
+                override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean = true
+                override suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult = SpeechScreenResult.SpeechDetected
+                override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
+                    repAsr++
+                    return PendingDecodeOutput("ja")
+                }
+            },
+            translator = object : PendingTextTranslator {
+                override suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String = "是"
+            }
+        )
+        proc9.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 0L }, delayFn = {}
+        )
+        assertEquals(3, store9.utterances.size)
+        assertEquals("ja", store9.utterances["utt_rng_r_rep_0000"]?.danishRaw)
+        assertEquals(2_000L, store9.utterances["utt_rng_r_rep_0000"]?.startMs)
+        assertEquals(2_150L, store9.utterances["utt_rng_r_rep_0000"]?.endMs)
+        assertEquals("Ja (edited)", store9.utterances["u_ja_left"]?.danishCorrected)
+        assertEquals("对（已编辑）", store9.utterances["u_ja_left"]?.chineseTranslation)
+
+        // 模拟重复恢复且用户已修改新生成的字幕 -> 零重复读/解，人工修改保留
+        store9.utterances["utt_rng_r_rep_0000"] = store9.utterances["utt_rng_r_rep_0000"]!!.copy(
+            danishCorrected = "Ja!"
+        )
+        val sumReplay = proc9.processSession(
+            sessionId = "s1", fallbackTarget = SpokenLanguage.ZH,
+            defaultAsrResolver = { ActiveAsrKind.PIANISSIMO_DA },
+            currentTier = { ThermalTier.L0_NORMAL }, shouldContinue = { true },
+            rateLimiter = CatchUpRateLimiter(600), nowMs = { 10_000L }, delayFn = {}
+        )
+        assertEquals(1, repLoads)
+        assertEquals(1, repAsr)
+        assertEquals(3, store9.utterances.size)
+        assertEquals("Ja!", store9.utterances["utt_rng_r_rep_0000"]?.danishCorrected)
+        assertEquals("Ja (edited)", store9.utterances["u_ja_left"]?.danishCorrected)
+        assertEquals(0, sumReplay.remainingPending)
     }
 }

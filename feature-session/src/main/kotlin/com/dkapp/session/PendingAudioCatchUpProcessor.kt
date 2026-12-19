@@ -38,6 +38,103 @@ internal data class PendingDecodeOutput(
     val confidence: Float = 0.88f
 )
 
+internal sealed class SpeechScreenResult {
+    data object SpeechDetected : SpeechScreenResult()
+    data object ConfirmedSilence : SpeechScreenResult()
+    data class InsufficientCondition(val reason: String) : SpeechScreenResult()
+    data class Unavailable(val reason: String) : SpeechScreenResult()
+    data class Error(val reason: String) : SpeechScreenResult()
+}
+
+internal object ShortVadScreeningPolicy {
+    const val REASON_BELOW_FRAME_SIZE = "BELOW_FRAME_SIZE"
+    const val REASON_BELOW_MIN_SPEECH_DURATION = "BELOW_MIN_SPEECH_DURATION"
+    const val REASON_SHORT_WINDOW_INCONCLUSIVE = "SHORT_WINDOW_INCONCLUSIVE"
+    const val REASON_ELEVATED_THRESHOLD = "ELEVATED_THRESHOLD"
+
+    /** 与 SileroVadEngine 既有默认配置一致（0.15s / 0.70s / 0.35 / 512 / 16kHz），未修改全局参数或新增产品阈值。 */
+    const val DEFAULT_WINDOW_SIZE = 512
+    const val DEFAULT_SAMPLE_RATE = 16_000
+    const val DEFAULT_MIN_SPEECH_DURATION_SEC = 0.15f
+    const val DEFAULT_MIN_SILENCE_DURATION_SEC = 0.70f
+    const val DEFAULT_THRESHOLD = 0.35f
+
+    fun minSpeechFullFrameSamples(
+        minSpeechDurationSec: Float = DEFAULT_MIN_SPEECH_DURATION_SEC,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE,
+        windowSize: Int = DEFAULT_WINDOW_SIZE
+    ): Int {
+        val frames = kotlin.math.ceil((minSpeechDurationSec.toDouble() * sampleRate) / windowSize.toDouble())
+            .toInt().coerceAtLeast(1)
+        return frames * windowSize
+    }
+
+    /** 由既有 minSpeechDuration + minSilenceDuration 推导的单次冷启动 VAD 完整周期样本数（默认 27*512 = 13,824 = 864 ms）。 */
+    fun minReliableSilenceSamples(
+        minSpeechDurationSec: Float = DEFAULT_MIN_SPEECH_DURATION_SEC,
+        minSilenceDurationSec: Float = DEFAULT_MIN_SILENCE_DURATION_SEC,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE,
+        windowSize: Int = DEFAULT_WINDOW_SIZE
+    ): Int {
+        val totalSec = (minSpeechDurationSec.coerceAtLeast(0f) + minSilenceDurationSec.coerceAtLeast(0f)).toDouble()
+        val frames = kotlin.math.ceil((totalSec * sampleRate) / windowSize.toDouble())
+            .toInt().coerceAtLeast(1)
+        return maxOf(frames * windowSize, minSpeechFullFrameSamples(minSpeechDurationSec, sampleRate, windowSize))
+    }
+
+    fun classifyVadSegments(
+        samples: FloatArray,
+        hasSegments: Boolean,
+        sampleRate: Int = DEFAULT_SAMPLE_RATE,
+        windowSize: Int = DEFAULT_WINDOW_SIZE,
+        minSpeechDurationSec: Float = DEFAULT_MIN_SPEECH_DURATION_SEC,
+        minSilenceDurationSec: Float = DEFAULT_MIN_SILENCE_DURATION_SEC,
+        activeThreshold: Float = DEFAULT_THRESHOLD,
+        defaultThreshold: Float = DEFAULT_THRESHOLD
+    ): SpeechScreenResult {
+        if (samples.size < windowSize) {
+            return SpeechScreenResult.InsufficientCondition(REASON_BELOW_FRAME_SIZE)
+        }
+        if (hasSegments) {
+            return SpeechScreenResult.SpeechDetected
+        }
+        // 数学全零数字静音（无任何声学信号），不引入新的 RMS 阈值
+        if (samples.all { it == 0f }) {
+            return SpeechScreenResult.ConfirmedSilence
+        }
+        if (samples.size < minSpeechFullFrameSamples(minSpeechDurationSec, sampleRate, windowSize)) {
+            return SpeechScreenResult.InsufficientCondition(REASON_BELOW_MIN_SPEECH_DURATION)
+        }
+        if (activeThreshold > defaultThreshold + 1e-4f) {
+            return SpeechScreenResult.InsufficientCondition(REASON_ELEVATED_THRESHOLD)
+        }
+        if (samples.size < minReliableSilenceSamples(minSpeechDurationSec, minSilenceDurationSec, sampleRate, windowSize)) {
+            return SpeechScreenResult.InsufficientCondition(REASON_SHORT_WINDOW_INCONCLUSIVE)
+        }
+        return SpeechScreenResult.ConfirmedSilence
+    }
+
+    fun classifyLegacyBoolean(samples: FloatArray, raw: Boolean?): SpeechScreenResult = when (raw) {
+        true -> SpeechScreenResult.SpeechDetected
+        false -> classifyVadSegments(samples = samples, hasSegments = false)
+        null -> if (samples.size < DEFAULT_WINDOW_SIZE) {
+            SpeechScreenResult.InsufficientCondition(REASON_BELOW_FRAME_SIZE)
+        } else {
+            SpeechScreenResult.Unavailable("VAD_UNAVAILABLE")
+        }
+    }
+
+    fun isDurationInsufficientFailureReason(failureReason: String?): Boolean {
+        if (failureReason == null || !failureReason.startsWith(PendingAudioCatchUpProcessor.VAD_INSUFFICIENT_CONDITION_PREFIX)) {
+            return false
+        }
+        val detail = failureReason.removePrefix(PendingAudioCatchUpProcessor.VAD_INSUFFICIENT_CONDITION_PREFIX)
+        return detail == REASON_BELOW_FRAME_SIZE ||
+            detail == REASON_BELOW_MIN_SPEECH_DURATION ||
+            detail == REASON_SHORT_WINDOW_INCONCLUSIVE
+    }
+}
+
 internal interface PendingAudioCatchUpStore {
     suspend fun getSession(sessionId: String): SessionEntity?
     suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity>
@@ -62,8 +159,11 @@ internal interface PendingAudioLoader {
 internal interface PendingAudioDecoder {
     fun canDecodeNow(asrKind: ActiveAsrKind): Boolean
     suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput
-    /** S04：可选空闲 VAD 语音活动筛查。返回 false 确认纯静音、true 有语音、null 不可判定。 */
+    /** S04：可选空闲 VAD 语音活动筛查（兼容旧签名）。返回 false 确认纯静音、true 有语音、null 不可判定。 */
     suspend fun containsSpeech(samples: FloatArray): Boolean? = null
+    /** U01：类型化 VAD 筛查，明确区分有效语音、可靠纯静音、条件不足、不可用与检测异常。 */
+    suspend fun screenSpeech(samples: FloatArray): SpeechScreenResult =
+        ShortVadScreeningPolicy.classifyLegacyBoolean(samples, containsSpeech(samples))
 }
 
 internal interface PendingTextTranslator {
@@ -163,14 +263,24 @@ internal class CatchUpRequestQueue {
 internal data class ShortContextWindow(
     val startSample: Long,
     val endSample: Long,
-    val expanded: Boolean
+    val expanded: Boolean,
+    val autoCommitAllowed: Boolean = !expanded,
+    val blockReason: String? = if (expanded) PendingAudioCatchUpProcessor.SHORT_CONTEXT_UNALIGNED_BLOCK_REASON else null
 )
 
 /**
- * 纯 Kotlin 短未对账区间安全上下文扩窗规划器（T03）：
- * 仅在已确认同一语种、非丢失缺口、非未知语向边界内提供最多 250 ms 的相邻音频上下文。
+ * 纯 Kotlin 短未对账区间安全上下文扩窗规划器（U02 严格正白名单）：
+ * - 仅允许向直接邻接且连续的可靠已提交（COMMITTED）同语向区间扩窗，无正证据绝不扩窗。
+ * - 覆盖全部处理态的未知语向/异语向区间、全部真实丢音缺口及部分重叠禁止边界。
+ * - 因 PendingDecodeOutput 不含词级时间戳/对齐信息，凡 expanded == true 一律 autoCommitAllowed = false，
+ *   严禁将扩窗整段识别文本自动写入原始短区间时间范围。
  */
 internal object ShortIntervalContextPlanner {
+    fun canAutoCommit(window: ShortContextWindow, output: PendingDecodeOutput): Boolean {
+        if (output.text.isBlank()) return false
+        return !window.expanded && window.autoCommitAllowed
+    }
+
     fun computeSafeWindow(
         targetStart: Long,
         targetEnd: Long,
@@ -178,47 +288,84 @@ internal object ShortIntervalContextPlanner {
         utterances: List<UtteranceEntity>,
         allRanges: List<PendingAudioRangeEntity>,
         sampleRate: Int = 16_000,
-        padSamples: Long = PendingAudioCatchUpProcessor.DEFAULT_SHORT_CONTEXT_PAD_SAMPLES
+        padSamples: Long = PendingAudioCatchUpProcessor.DEFAULT_SHORT_CONTEXT_PAD_SAMPLES,
+        selfRangeId: String? = null
     ): ShortContextWindow {
+        if (targetEnd <= targetStart) {
+            return ShortContextWindow(
+                startSample = targetStart,
+                endSample = targetStart,
+                expanded = false,
+                autoCommitAllowed = false,
+                blockReason = "INVALID_TARGET_RANGE"
+            )
+        }
         val safePad = padSamples.coerceAtLeast(0L)
-        var left = (targetStart - safePad).coerceAtLeast(0L)
-        var right = targetEnd + safePad
+        val forbidden = mutableListOf<SampleSpan>()
+        val trusted = mutableListOf<SampleSpan>()
 
         for (r in allRanges) {
             if (r.endSample <= r.startSample) continue
-            if (r.startSample == targetStart && r.endSample == targetEnd) continue
+            if (selfRangeId != null && r.id == selfRangeId) continue
             if (r.failureReason == PendingAudioCatchUpProcessor.SPLIT_PARTIAL_REASON) continue
             val isLoss = RecordingSegmentAuditor.isLossGapReason(r.reason)
             val rl = SpokenLanguage.fromCodeOrNull(r.sourceLang)
-            val isDiffLang = rl != null && rl != confirmedSourceLang
-            val isUnknownPending = r.processingState == ProcessingStates.PENDING_AUDIO && rl == null
-            if (!isLoss && !isDiffLang && !isUnknownPending) continue
-            if (r.endSample <= targetStart) {
-                left = maxOf(left, r.endSample)
-            } else if (r.startSample >= targetEnd) {
-                right = minOf(right, r.startSample)
+            if (selfRangeId == null && r.startSample == targetStart && r.endSample == targetEnd &&
+                !isLoss && r.processingState == ProcessingStates.PENDING_AUDIO &&
+                (rl == null || rl == confirmedSourceLang)
+            ) {
+                continue
+            }
+            if (isLoss || rl == null || rl != confirmedSourceLang) {
+                forbidden += SampleSpan(r.startSample, r.endSample, "")
+            } else if (r.processingState == ProcessingStates.COMMITTED) {
+                trusted += SampleSpan(r.startSample, r.endSample, "")
             }
         }
 
         for (u in utterances) {
-            if (u.processingState != ProcessingStates.COMMITTED || u.endMs <= u.startMs) continue
-            val ul = SpokenLanguage.fromCodeOrNull(u.sourceLang)
-            if (ul == confirmedSourceLang) continue
+            if (u.endMs <= u.startMs) continue
             val us = (u.startMs * sampleRate.toLong()) / 1_000L
             val ue = (u.endMs * sampleRate.toLong()) / 1_000L
-            if (ue <= targetStart) {
-                left = maxOf(left, ue)
-            } else if (us >= targetEnd) {
-                right = minOf(right, us)
+            if (ue <= us) continue
+            val ul = SpokenLanguage.fromCodeOrNull(u.sourceLang)
+            if (ul == null || ul != confirmedSourceLang) {
+                forbidden += SampleSpan(us, ue, "")
+            } else if (u.processingState == ProcessingStates.COMMITTED) {
+                trusted += SampleSpan(us, ue, "")
             }
         }
 
-        left = minOf(left, targetStart)
-        right = maxOf(right, targetEnd)
+        val normForbidden = SampleSpanOps.normalize(forbidden, mergeAdjacent = true)
+        if (normForbidden.any { SampleSpanOps.overlaps(it.startSample, it.endSample, targetStart, targetEnd) }) {
+            return ShortContextWindow(
+                startSample = targetStart,
+                endSample = targetEnd,
+                expanded = false,
+                autoCommitAllowed = true,
+                blockReason = "TARGET_OVERLAPS_FORBIDDEN_BOUNDARY"
+            )
+        }
+
+        val cleanTrusted = SampleSpanOps.subtract(
+            SampleSpanOps.normalize(trusted, mergeAdjacent = true),
+            normForbidden
+        )
+        val minLeft = (targetStart - safePad).coerceAtLeast(0L)
+        val maxRight = if (Long.MAX_VALUE - targetEnd < safePad) Long.MAX_VALUE else targetEnd + safePad
+
+        val leftSpan = cleanTrusted.firstOrNull { it.startSample < targetStart && it.endSample >= targetStart }
+        val rightSpan = cleanTrusted.firstOrNull { it.startSample <= targetEnd && it.endSample > targetEnd }
+
+        val left = if (leftSpan != null) maxOf(minLeft, leftSpan.startSample) else targetStart
+        val right = if (rightSpan != null) minOf(maxRight, rightSpan.endSample) else targetEnd
+        val expanded = left < targetStart || right > targetEnd
         return ShortContextWindow(
             startSample = left,
             endSample = right,
-            expanded = left < targetStart || right > targetEnd
+            expanded = expanded,
+            autoCommitAllowed = !expanded,
+            blockReason = if (expanded) PendingAudioCatchUpProcessor.SHORT_CONTEXT_UNALIGNED_BLOCK_REASON else null
         )
     }
 }
@@ -306,6 +453,13 @@ internal class PendingAudioCatchUpProcessor(
                         deferredRanges++
                         continue
                     }
+                    // U01：已判定待人工指定语向或受限于短窗条件不足的区间不重复加载/筛查，避免无谓轮询
+                    if (range.failureReason == UNKNOWN_SOURCE_LANG_REASON ||
+                        ShortVadScreeningPolicy.isDurationInsufficientFailureReason(range.failureReason)
+                    ) {
+                        deferredRanges++
+                        continue
+                    }
 
                     // T01：未知语向长区间按有界窗口逐块做 VAD 筛查，命中语音立即短路，绝不整段加载
                     var winStart = range.startSample
@@ -314,6 +468,9 @@ internal class PendingAudioCatchUpProcessor(
                     var hadPartialOrMissing = false
                     var sawSpeech = false
                     var sawTooShortForVad = false
+                    var insufficientVadDetail: String? = null
+                    var vadUnavailableReason: String? = null
+                    var vadErrorReason: String? = null
                     var sawUnavailableOnly = true
                     var lastUnavail = ""
                     var interrupted = false
@@ -434,27 +591,39 @@ internal class PendingAudioCatchUpProcessor(
                                     continue
                                 }
                                 sawAnyNonEmpty = true
-                                val hasSpeech = try {
-                                    decoder.containsSpeech(samples)
+                                val screen = try {
+                                    decoder.screenSpeech(samples)
                                 } catch (ce: CancellationException) {
                                     throw ce
-                                } catch (_: Throwable) {
-                                    null
+                                } catch (t: Throwable) {
+                                    SpeechScreenResult.Error(t.message?.take(120) ?: t.javaClass.simpleName)
                                 }
-                                when (hasSpeech) {
-                                    true -> {
+                                when (screen) {
+                                    SpeechScreenResult.SpeechDetected -> {
                                         sawSpeech = true
                                         allScreenedSilence = false
                                         break
                                     }
-                                    false -> {
+                                    SpeechScreenResult.ConfirmedSilence -> {
                                         winStart = winEnd
                                     }
-                                    null -> {
+                                    is SpeechScreenResult.InsufficientCondition -> {
                                         allScreenedSilence = false
-                                        if (isSingleWindow && isShortUnverified && samples.size < MIN_VAD_FRAME_SAMPLES) {
+                                        if (isSingleWindow && isShortUnverified && screen.reason == ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE) {
                                             sawTooShortForVad = true
+                                            break
                                         }
+                                        if (insufficientVadDetail == null) insufficientVadDetail = screen.reason
+                                        winStart = winEnd
+                                    }
+                                    is SpeechScreenResult.Unavailable -> {
+                                        allScreenedSilence = false
+                                        vadUnavailableReason = screen.reason
+                                        break
+                                    }
+                                    is SpeechScreenResult.Error -> {
+                                        allScreenedSilence = false
+                                        vadErrorReason = screen.reason
                                         break
                                     }
                                 }
@@ -489,6 +658,22 @@ internal class PendingAudioCatchUpProcessor(
                                 )
                                 deferredRanges++
                             }
+                            vadErrorReason != null -> {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.PENDING_AUDIO,
+                                    failureReason = "$VAD_ERROR_PREFIX$vadErrorReason"
+                                )
+                                deferredRanges++
+                            }
+                            vadUnavailableReason != null -> {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.PENDING_AUDIO,
+                                    failureReason = "$VAD_UNAVAILABLE_PREFIX$vadUnavailableReason"
+                                )
+                                deferredRanges++
+                            }
                             hadPartialOrMissing && !sawUnavailableOnly -> {
                                 store.updatePendingAudioRangeState(
                                     id = range.id,
@@ -504,6 +689,14 @@ internal class PendingAudioCatchUpProcessor(
                                     failureReason = lastUnavail.ifBlank { "SEGMENTS_UNREADABLE_OR_EMPTY" }
                                 )
                                 blankOrFailedRanges++
+                            }
+                            insufficientVadDetail != null -> {
+                                store.updatePendingAudioRangeState(
+                                    id = range.id,
+                                    state = ProcessingStates.PENDING_AUDIO,
+                                    failureReason = "$VAD_INSUFFICIENT_CONDITION_PREFIX$insufficientVadDetail"
+                                )
+                                deferredRanges++
                             }
                             allScreenedSilence && sawAnyNonEmpty -> {
                                 store.updatePendingAudioRangeState(
@@ -545,8 +738,9 @@ internal class PendingAudioCatchUpProcessor(
                 var winStart = range.startSample
                 var chunkIdx = 0
                 var emittedCount = 0
-                var duplicateShortSkipped = false
                 var sawTooShortForVad = false
+                var vadUnavailableReason: String? = null
+                var vadErrorReason: String? = null
                 var allScreenedSilence = needsSpeechScreen
                 var sawAnyNonEmpty = false
                 var hadPartialOrMissing = false
@@ -696,24 +890,40 @@ internal class PendingAudioCatchUpProcessor(
                             sawAnyNonEmpty = true
 
                             if (needsSpeechScreen) {
-                                val hasSpeech = try {
-                                    decoder.containsSpeech(targetSamples)
+                                val screen = try {
+                                    decoder.screenSpeech(targetSamples)
                                 } catch (ce: CancellationException) {
                                     throw ce
-                                } catch (_: Throwable) {
-                                    null
+                                } catch (t: Throwable) {
+                                    SpeechScreenResult.Error(t.message?.take(120) ?: t.javaClass.simpleName)
                                 }
-                                if (hasSpeech == false) {
-                                    winStart = winEnd
-                                    chunkIdx++
-                                    continue
-                                }
-                                allScreenedSilence = false
-                                if (isSingleWindow && isShortUnverified && hasSpeech == null &&
-                                    targetSamples.size < MIN_VAD_FRAME_SAMPLES
-                                ) {
-                                    sawTooShortForVad = true
-                                    break
+                                when (screen) {
+                                    SpeechScreenResult.ConfirmedSilence -> {
+                                        winStart = winEnd
+                                        chunkIdx++
+                                        continue
+                                    }
+                                    SpeechScreenResult.SpeechDetected -> {
+                                        allScreenedSilence = false
+                                    }
+                                    is SpeechScreenResult.InsufficientCondition -> {
+                                        allScreenedSilence = false
+                                        if (isSingleWindow && isShortUnverified && screen.reason == ShortVadScreeningPolicy.REASON_BELOW_FRAME_SIZE) {
+                                            sawTooShortForVad = true
+                                            break
+                                        }
+                                        // 语向已由用户显式确认但 VAD 窗口不足以排除语音：禁止误标 SILENCE_NO_SPEECH，继续仅对原始目标区间做独立 ASR
+                                    }
+                                    is SpeechScreenResult.Unavailable -> {
+                                        allScreenedSilence = false
+                                        vadUnavailableReason = screen.reason
+                                        break
+                                    }
+                                    is SpeechScreenResult.Error -> {
+                                        allScreenedSilence = false
+                                        vadErrorReason = screen.reason
+                                        break
+                                    }
                                 }
                             }
 
@@ -730,37 +940,10 @@ internal class PendingAudioCatchUpProcessor(
                                 }
                             }
 
-                            // T03：短未对账区间仅在同语种无缺口边界内请求辅助上下文，防止跨语串词与重复字幕
-                            var decodeSamples = targetSamples
-                            var usedExpandedContext = false
-                            var ctxWindow: ShortContextWindow? = null
-                            var existingUttsForDedup: List<UtteranceEntity> = emptyList()
-                            if (isSingleWindow && isShortUnverified) {
-                                existingUttsForDedup = store.listUtterances(sessionId)
-                                val allRanges = store.listAllPendingAudioRanges(sessionId)
-                                val ctx = ShortIntervalContextPlanner.computeSafeWindow(
-                                    targetStart = winStart,
-                                    targetEnd = winEnd,
-                                    confirmedSourceLang = segSrc,
-                                    utterances = existingUttsForDedup,
-                                    allRanges = allRanges,
-                                    sampleRate = sampleRate
-                                )
-                                if (ctx.expanded) {
-                                    val ctxLoaded = loader.loadRangeAudio(
-                                        sessionId,
-                                        makeWindowRange(range, ctx.startSample, ctx.endSample)
-                                    )
-                                    if (ctxLoaded is LoadedRangeAudio.Ready && ctxLoaded.samples.isNotEmpty()) {
-                                        decodeSamples = ctxLoaded.samples
-                                        usedExpandedContext = true
-                                        ctxWindow = ctx
-                                    }
-                                }
-                            }
-
+                            // U02：PendingDecodeOutput 不含词级对齐时间戳，严禁将辅助扩窗识别结果自动提交到原始短区间；
+                            // 仅对精确原始目标区间 [winStart, winEnd) 执行解码并保留真实重复发言，绝不按相邻同文误删。
                             val out = try {
-                                decoder.decode(asrKind, segSrc, decodeSamples)
+                                decoder.decode(asrKind, segSrc, targetSamples)
                             } catch (ce: CancellationException) {
                                 throw ce
                             } catch (t: Throwable) {
@@ -775,26 +958,6 @@ internal class PendingAudioCatchUpProcessor(
                             }
 
                             val rawText = out.text.trim()
-                            if (rawText.isNotEmpty() && usedExpandedContext && ctxWindow != null) {
-                                val norm = rawText.lowercase()
-                                val isDup = existingUttsForDedup.any { u ->
-                                    u.processingState == ProcessingStates.COMMITTED &&
-                                        SampleSpanOps.overlaps(
-                                            (u.startMs * sampleRate.toLong()) / 1_000L,
-                                            (u.endMs * sampleRate.toLong()) / 1_000L,
-                                            ctxWindow.startSample,
-                                            ctxWindow.endSample
-                                        ) &&
-                                        (u.danishRaw.trim().lowercase() == norm ||
-                                            u.danishCorrected.trim().lowercase() == norm)
-                                }
-                                if (isDup) {
-                                    duplicateShortSkipped = true
-                                    winStart = winEnd
-                                    chunkIdx++
-                                    continue
-                                }
-                            }
                             if (rawText.isNotEmpty()) {
                                 val corrText = if (segSrc == SpokenLanguage.DA) correctDanish(rawText) else rawText
                                 val entities = if (segSrc == SpokenLanguage.DA) extractDanishEntities(corrText) else emptyList()
@@ -856,6 +1019,22 @@ internal class PendingAudioCatchUpProcessor(
                             )
                             deferredRanges++
                         }
+                        vadErrorReason != null -> {
+                            store.updatePendingAudioRangeState(
+                                id = range.id,
+                                state = ProcessingStates.PENDING_AUDIO,
+                                failureReason = "$VAD_ERROR_PREFIX$vadErrorReason"
+                            )
+                            deferredRanges++
+                        }
+                        vadUnavailableReason != null -> {
+                            store.updatePendingAudioRangeState(
+                                id = range.id,
+                                state = ProcessingStates.PENDING_AUDIO,
+                                failureReason = "$VAD_UNAVAILABLE_PREFIX$vadUnavailableReason"
+                            )
+                            deferredRanges++
+                        }
                         sawTooShortForVad -> {
                             store.updatePendingAudioRangeState(
                                 id = range.id,
@@ -887,14 +1066,6 @@ internal class PendingAudioCatchUpProcessor(
                                 failureReason = null
                             )
                             decodedRanges++
-                        }
-                        duplicateShortSkipped -> {
-                            store.updatePendingAudioRangeState(
-                                id = range.id,
-                                state = ProcessingStates.BLANK_OR_FAILED,
-                                failureReason = SHORT_DUPLICATE_ADJACENT_REASON
-                            )
-                            blankOrFailedRanges++
                         }
                         allScreenedSilence && sawAnyNonEmpty -> {
                             store.updatePendingAudioRangeState(
@@ -1230,9 +1401,12 @@ internal class PendingAudioCatchUpProcessor(
         const val RECOVERY_NEEDS_VAD_SCREEN_REASON = "RECOVERY_NEEDS_VAD_SCREEN"
         const val RECOVERY_SHORT_NEEDS_VAD_SCREEN_REASON = "RECOVERY_SHORT_NEEDS_VAD_SCREEN"
         const val SHORT_TOO_SHORT_FOR_STANDALONE_ASR_REASON = "SHORT_TOO_SHORT_FOR_STANDALONE_ASR"
-        const val SHORT_DUPLICATE_ADJACENT_REASON = "SHORT_DUPLICATE_ADJACENT_UTTERANCE"
         const val SHORT_BLANK_ASR_REASON = "SHORT_BELOW_STANDALONE_ASR_BLANK"
         const val SUB_MS_TIMESTAMP_ROUNDING_REASON = "SUB_MS_TIMESTAMP_ROUNDING"
+        const val VAD_INSUFFICIENT_CONDITION_PREFIX = "VAD_INSUFFICIENT_CONDITION:"
+        const val VAD_UNAVAILABLE_PREFIX = "VAD_UNAVAILABLE:"
+        const val VAD_ERROR_PREFIX = "VAD_ERROR:"
+        const val SHORT_CONTEXT_UNALIGNED_BLOCK_REASON = "NO_WORD_ALIGNMENT_IN_DECODE_OUTPUT"
         /** Silero VAD 固定单帧长度（512 样本 = 32 ms @ 16 kHz），非产品阈值。 */
         const val MIN_VAD_FRAME_SAMPLES = 512
         /** 短未对账区间（< 200 ms）在同语种无缺口相邻边界内允许的最大辅助上下文扩窗（工程实现参数，250 ms @ 16 kHz）。 */

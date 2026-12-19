@@ -868,10 +868,23 @@ class SessionStorageAndRecoveryTest {
         assertEquals(10_000L * 16L, rows[4].endSample)
         assertEquals(PendingAudioReasons.RECOVERY_SHORT_UNVERIFIED, rows[4].reason)
 
-        // 模拟短区间被筛查为纯静音后重复冷启动恢复 -> 幂等，不重复生成行
+        // 模拟短区间被筛查为纯静音或 VAD 条件不足/空白后重复冷启动恢复 -> 幂等，不重复生成行，且不覆盖邻近人工修订字幕
         store.pendingRanges[rows[0].id] = rows[0].copy(
             processingState = ProcessingStates.BLANK_OR_FAILED,
             failureReason = "SILENCE_NO_SPEECH"
+        )
+        store.pendingRanges[rows[1].id] = rows[1].copy(
+            processingState = ProcessingStates.PENDING_AUDIO,
+            failureReason = "VAD_INSUFFICIENT_CONDITION:BELOW_MIN_SPEECH_DURATION"
+        )
+        store.pendingRanges[rows[4].id] = rows[4].copy(
+            processingState = ProcessingStates.BLANK_OR_FAILED,
+            failureReason = "SHORT_BELOW_STANDALONE_ASR_BLANK"
+        )
+        val editedIdx = store.utterances.indexOfFirst { it.id == "u1" }
+        store.utterances[editedIdx] = store.utterances[editedIdx].copy(
+            danishCorrected = "Manual edit preserved",
+            chineseTranslation = "人工修订保留"
         )
         val out2 = coord.recoverSession(sid)!!
         assertEquals(0, out2.pendingRangeCount)
@@ -879,6 +892,11 @@ class SessionStorageAndRecoveryTest {
             5,
             store.pendingRanges.values.count { it.sessionId == sid && !RecordingSegmentAuditor.isLossGapReason(it.reason) }
         )
+        assertEquals("VAD_INSUFFICIENT_CONDITION:BELOW_MIN_SPEECH_DURATION", store.pendingRanges[rows[1].id]?.failureReason)
+        assertNull(store.pendingRanges[rows[1].id]?.sourceLang)
+        assertEquals("SHORT_BELOW_STANDALONE_ASR_BLANK", store.pendingRanges[rows[4].id]?.failureReason)
+        assertEquals("Manual edit preserved", store.utterances[editedIdx].danishCorrected)
+        assertEquals("人工修订保留", store.utterances[editedIdx].chineseTranslation)
 
         // 验证 < 1 ms (8 样本 = 0.5 ms) 残差同样留痕且不虚增 PENDING_AUDIO 计数
         val sidSub = "t03_sub_ms"
