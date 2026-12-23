@@ -22,13 +22,19 @@ import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.DkemMappedVectorIndex
 import com.dkapp.dictionary.SqliteLexiconEngine
 import com.dkapp.nlp.DanishEntityEngine
+import com.dkapp.mt.EngineLease
 import com.dkapp.mt.GemmaEmbeddingEngine
+import com.dkapp.mt.ClockReviewRequired
 import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.TranslationReviewRequired
+import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.XiaomiOcrEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -72,6 +78,7 @@ class SingleModelBenchmarkSuite(
         mtThreads: Int,
         camppThreads: Int,
         customZhEnAudioUri: Uri? = null,
+        benchmarkLease: EngineLease? = null,
         onProgress: (String, List<SingleModuleBenchResult>) -> Unit
     ): FullSuiteOutput = withContext(Dispatchers.Default) {
         val decoded = if (customAudioUri != null) {
@@ -92,24 +99,28 @@ class SingleModelBenchmarkSuite(
         // 1. Silero VAD
         update(SingleModuleBenchResult("vad", "1. Silero VAD v5", BenchStatus.RUNNING))
         val vadRes = runCatching {
+            check(decoded.samples.isNotEmpty()) { "音频样本为空" }
             val mem0 = SystemTelemetryCollector.sampleMemory()
             val loadMs = vadEngine.load(context.assets)
             val vadOut = vadEngine.detectSegments(context.assets, decoded.samples, decoded.sampleRate)
             val mem1 = SystemTelemetryCollector.sampleMemory()
+            val hasSpeechSegments = vadOut.segments.isNotEmpty()
             val segSummary = vadOut.segments.joinToString("\n") {
                 "  • [${it.startMs}ms - ${it.endMs}ms] (${it.samples.size} samples)"
-            }.ifEmpty { "  (未检测到人声片段，测试音频可能为纯静音)" }
+            }.ifEmpty { "  <未检测到人声片段（可能为纯静音或漏检，不记为通过）>" }
             SingleModuleBenchResult(
                 moduleId = "vad",
                 moduleName = "1. Silero VAD v5",
-                status = BenchStatus.PASSED,
+                status = if (hasSpeechSegments) BenchStatus.PASSED else BenchStatus.SKIPPED,
                 loadMs = loadMs + vadOut.loadMs,
                 inferenceMs = vadOut.inferenceMs,
                 primaryMetricLabel = "RTF %.4f · %d段".format(vadOut.rtf, vadOut.segments.size),
                 totalPssDeltaKb = (mem1.totalPssKb - mem0.totalPssKb).coerceAtLeast(0),
                 nativeRssDeltaKb = (mem1.vmRssKb - mem0.vmRssKb).coerceAtLeast(0),
                 peakNativeRssKb = mem1.vmRssKb,
-                outputText = "音频时长 ${vadOut.audioDurationMs}ms, 切分 ${vadOut.segments.size} 段:\n$segSummary"
+                outputText = "音频时长 ${vadOut.audioDurationMs}ms, 切分 ${vadOut.segments.size} 段:\n$segSummary",
+                extraNotes = if (hasSpeechSegments) "" else "证据不足：未检测到人声片段",
+                errorMessage = if (hasSpeechSegments) null else "证据不足：未检测到人声片段，未记为通过"
             )
         }.getOrElse {
             SingleModuleBenchResult("vad", "1. Silero VAD v5", BenchStatus.FAILED, errorMessage = it.message)
@@ -118,8 +129,9 @@ class SingleModelBenchmarkSuite(
 
         // 2. KlangAI/pianissimo-da INT8 ASR
         update(SingleModuleBenchResult("asr", "2. pianissimo-da INT8 ASR", BenchStatus.RUNNING))
-        var recognizedDanishForMt = "Vi mødes klokken halv fire i uge 42 ved Øresundsbroen, budgettet er halvfems tusind kroner."
+        var asrActualDanishText: String? = null
         val asrRes = runCatching {
+            check(decoded.samples.isNotEmpty()) { "音频样本为空" }
             val asrDir = registry.resolveSlotDir(ModelSlot.ASR)
             val mem0 = SystemTelemetryCollector.sampleMemory()
             val loadMs = asrEngine.load(asrDir, asrThreads)
@@ -130,24 +142,31 @@ class SingleModelBenchmarkSuite(
             }
             val decOut = asrEngine.decode(asrDir, targetPcm, decoded.sampleRate, asrThreads)
             val mem1 = SystemTelemetryCollector.sampleMemory()
-            if (decOut.text.isNotBlank()) {
-                recognizedDanishForMt = decOut.text
+            val isNonBlank = decOut.text.isNotBlank()
+            if (isNonBlank) {
+                asrActualDanishText = decOut.text
             }
-            val entities = DanishEntityEngine.extractEntities(decOut.text)
+            val entities = if (isNonBlank) DanishEntityEngine.extractEntities(decOut.text) else emptyList()
             val entitySummary = if (entities.isEmpty()) "无触发实体" else entities.joinToString(", ") {
                 "${it.normalizedDisplay}${it.cnyApprox?.let { c -> " ($c)" } ?: ""}"
             }
             SingleModuleBenchResult(
                 moduleId = "asr",
                 moduleName = "2. pianissimo-da INT8 ASR",
-                status = BenchStatus.PASSED,
+                status = if (isNonBlank) BenchStatus.PASSED else BenchStatus.FAILED,
                 loadMs = loadMs,
                 inferenceMs = decOut.decodeMs,
-                primaryMetricLabel = "RTF %.4f · %d核".format(decOut.rtf, asrThreads),
+                primaryMetricLabel = if (isNonBlank) {
+                    "RTF %.4f · %d核".format(decOut.rtf, asrThreads)
+                } else {
+                    "空输出 · RTF %.4f · %d核".format(decOut.rtf, asrThreads)
+                },
                 totalPssDeltaKb = (mem1.totalPssKb - mem0.totalPssKb).coerceAtLeast(0),
                 nativeRssDeltaKb = (mem1.vmRssKb - mem0.vmRssKb).coerceAtLeast(0),
                 peakNativeRssKb = mem1.vmRssKb,
-                outputText = "丹麦语转写: \"${decOut.text.ifBlank { "<空输出（请导入真实丹麦语人声 WAV 验证词准率）>" }}\"\n实体解析: $entitySummary",
+                outputText = "丹麦语转写: \"${decOut.text.ifBlank { "<空输出>" }}\"\n实体解析: $entitySummary" +
+                    if (isNonBlank) "" else "\n状态说明: ASR 返回空输出，未冒充为预设句送入 MT",
+                errorMessage = if (isNonBlank) null else "ASR 返回空输出（请确认导入真实丹麦语人声 WAV）",
                 extraNotes = "置信度 %.2f · 音频 %dms".format(decOut.estimatedConfidence, decOut.audioDurationMs)
             )
         }.getOrElse {
@@ -156,42 +175,78 @@ class SingleModelBenchmarkSuite(
         update(asrRes)
 
         // 3. CAM++ 声纹特征提取
-        update(SingleModuleBenchResult("campp", "3. CAM++ 声纹提取", BenchStatus.RUNNING))
+        update(SingleModuleBenchResult("campp", "3. CAM++ 向量有效性与短句保护（未验身份）", BenchStatus.RUNNING))
         val camppRes = runCatching {
+            check(decoded.samples.isNotEmpty()) { "音频样本为空" }
             val spkDir = registry.resolveSlotDir(ModelSlot.SPEAKER)
             val mem0 = SystemTelemetryCollector.sampleMemory()
             val loadMs = camppEngine.load(spkDir, camppThreads)
-            val half = decoded.samples.size / 2
-            val sliceA = decoded.samples.copyOfRange(0, half.coerceAtLeast(16_000).coerceAtMost(decoded.samples.size))
-            val sliceB = if (decoded.samples.size >= 32_000) {
-                decoded.samples.copyOfRange(half, decoded.samples.size)
-            } else sliceA
-            val embA = camppEngine.extractEmbedding(spkDir, sliceA, decoded.sampleRate, camppThreads)
-            val embB = camppEngine.extractEmbedding(spkDir, sliceB, decoded.sampleRate, camppThreads)
-            // 同时验证 < 0.8s 跳过保护规则
-            val shortGuard = camppEngine.extractEmbedding(spkDir, decoded.samples.copyOf(8_000), decoded.sampleRate, camppThreads)
+            val minSegSamples = (decoded.sampleRate * 0.8).toInt().coerceAtLeast(1)
+            val abComparable = decoded.samples.size >= minSegSamples * 2
+            val embA = if (abComparable) {
+                val half = decoded.samples.size / 2
+                val sliceA = decoded.samples.copyOfRange(0, half)
+                camppEngine.extractEmbedding(spkDir, sliceA, decoded.sampleRate, camppThreads)
+            } else null
+            val embB = if (abComparable) {
+                val half = decoded.samples.size / 2
+                val sliceB = decoded.samples.copyOfRange(half, decoded.samples.size)
+                camppEngine.extractEmbedding(spkDir, sliceB, decoded.sampleRate, camppThreads)
+            } else null
+            // 短句(<0.8s)保护规则单独校验，不与有效向量或相似度混判
+            val shortLen = min(decoded.samples.size, (decoded.sampleRate * 0.5).toInt().coerceAtLeast(1))
+            val shortGuardChecked = shortLen < minSegSamples
+            val shortGuard = if (shortGuardChecked) {
+                camppEngine.extractEmbedding(spkDir, decoded.samples.copyOf(shortLen), decoded.sampleRate, camppThreads)
+            } else null
             val mem1 = SystemTelemetryCollector.sampleMemory()
-            val sim = if (embA.embedding != null && embB.embedding != null) {
-                CamppSpeakerEngine.cosineSimilarity(embA.embedding!!, embB.embedding!!)
-            } else 0f
+            val outcome = evaluateCamppCheck(
+                embA = embA?.embedding,
+                embB = embB?.embedding,
+                abComparable = abComparable,
+                shortGuardChecked = shortGuardChecked,
+                shortGuardEmbedding = shortGuard?.embedding,
+                shortGuardSkippedReason = shortGuard?.skippedReason,
+                similarityFn = { a, b -> CamppSpeakerEngine.cosineSimilarity(a, b) }
+            )
+            val simText = outcome.similarity?.let { "%.4f".format(it) } ?: "不可用"
+            val shortText = when {
+                !shortGuardChecked -> "未校验（音频不足以构造 <0.8s 样本）"
+                outcome.shortGuardOk -> "通过（已跳过: ${shortGuard?.skippedReason}）"
+                else -> "失败（未跳过，embeddingNonNull=${shortGuard?.embedding != null}, reason=${shortGuard?.skippedReason ?: "null"}）"
+            }
+            val inferMs = (embA?.extractMs ?: 0.0) + (embB?.extractMs ?: 0.0)
             SingleModuleBenchResult(
                 moduleId = "campp",
-                moduleName = "3. CAM++ 声纹提取",
-                status = BenchStatus.PASSED,
+                moduleName = "3. CAM++ 向量有效性与短句保护（未验身份）",
+                status = outcome.status,
                 loadMs = loadMs,
-                inferenceMs = embA.extractMs + embB.extractMs,
-                primaryMetricLabel = "dim=${embA.dim} · sim=%.3f".format(sim),
+                inferenceMs = inferMs,
+                primaryMetricLabel = if (outcome.similarity != null) {
+                    "dim=${outcome.vectorDim} · sim=%.3f".format(outcome.similarity)
+                } else {
+                    "dim=${outcome.vectorDim} · sim=N/A"
+                },
                 totalPssDeltaKb = (mem1.totalPssKb - mem0.totalPssKb).coerceAtLeast(0),
                 nativeRssDeltaKb = (mem1.vmRssKb - mem0.vmRssKb).coerceAtLeast(0),
                 peakNativeRssKb = mem1.vmRssKb,
-                outputText = "片段A/B 余弦相似度: %.4f (dim=%d)\n短句(<0.8s)保护校验: %s".format(
-                    sim,
-                    embA.dim,
-                    shortGuard.skippedReason ?: "未跳过"
-                )
+                outputText = buildString {
+                    appendLine("片段A/B 余弦相似度: $simText (dim=${outcome.vectorDim}, 可比=${outcome.abComparable})")
+                    appendLine("短句(<0.8s)保护单列: $shortText")
+                    if (outcome.issues.isNotEmpty()) {
+                        appendLine("问题: ${outcome.issues.joinToString("; ")}")
+                    }
+                    if (outcome.notes.isNotEmpty()) {
+                        append("说明: ${outcome.notes.joinToString("; ")}")
+                    }
+                },
+                errorMessage = outcome.issues.joinToString("; ").ifBlank {
+                    if (outcome.status == BenchStatus.SKIPPED) outcome.notes.joinToString("; ") else null
+                },
+                extraNotes = outcome.notes.joinToString(" · ")
             )
         }.getOrElse {
-            SingleModuleBenchResult("campp", "3. CAM++ 声纹提取", BenchStatus.FAILED, errorMessage = it.message)
+            SingleModuleBenchResult("campp", "3. CAM++ 向量有效性与短句保护（未验身份）", BenchStatus.FAILED, errorMessage = it.message)
         }
         update(camppRes)
 
@@ -202,28 +257,51 @@ class SingleModelBenchmarkSuite(
             val gguf = selectedGgufFile
                 ?: overview.selectedGgufPath?.let { File(it) }
                 ?: error("未找到 Hy-MT3-1.8B *.gguf 模型")
-            val detail = benchmarkSingleGguf(gguf, recognizedDanishForMt, mtThreads)
+            val mtInputText = asrActualDanishText ?: CANONICAL_WEEK42_SAMPLE_DA
+            val mtInputSource = if (asrActualDanishText != null) {
+                "ASR实际转写"
+            } else {
+                "内置第42周基准句（ASR空输出或失败，未冒充转写）"
+            }
+            val detail = benchmarkSingleGguf(
+                ggufFile = gguf,
+                sampleDanish = mtInputText,
+                mtThreads = mtThreads,
+                inputSourceLabel = mtInputSource
+            )
+            val eval = evaluateMtQuantDetail(
+                coldUsedPrefixCache = detail.coldUsedPrefixCache,
+                coldOutput = detail.coldDaToZhOutput,
+                warmOutput = detail.daToZhOutput,
+                zhToDaOutput = detail.zhToDaOutput
+            )
             val memNow = SystemTelemetryCollector.sampleMemory()
             SingleModuleBenchResult(
                 moduleId = "mt",
                 moduleName = "4. Hy-MT3-1.8B (${detail.variantTag})",
-                status = BenchStatus.PASSED,
+                status = if (eval.passed) BenchStatus.PASSED else BenchStatus.FAILED,
                 loadMs = detail.loadMs,
                 inferenceMs = detail.warmTotalMs,
-                primaryMetricLabel = "TTFT %.0fms · %.1f tok/s".format(detail.warmTtftMs, detail.tokensPerSec),
+                primaryMetricLabel = if (eval.passed) {
+                    "TTFT %.0fms · %.1f tok/s".format(detail.warmTtftMs, detail.tokensPerSec)
+                } else {
+                    "未通过 · TTFT %.0fms · %.1f tok/s".format(detail.warmTtftMs, detail.tokensPerSec)
+                },
                 totalPssDeltaKb = detail.totalPssDeltaKb,
                 nativeRssDeltaKb = detail.nativeRssDeltaKb,
                 peakNativeRssKb = memNow.vmRssKb,
                 outputText = buildString {
-                    val normalizedForMt = DanishEntityEngine.normalizeClockTrapsForMt(recognizedDanishForMt)
-                    appendLine("源文: $recognizedDanishForMt")
-                    if (normalizedForMt != recognizedDanishForMt) {
-                        appendLine("MT预归一化: $normalizedForMt")
-                    }
-                    appendLine("丹→中 (冷TTFT=${"%.1f".format(detail.coldTtftMs)}ms / KV复用TTFT=${"%.1f".format(detail.warmTtftMs)}ms): ${detail.daToZhOutput}")
-                    append("中→丹提词测试: ${detail.zhToDaOutput}")
+                    val normalizedForMt = HyMt3Engine.prepareMtSource(mtInputText.trim(), HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA)
+                    appendLine("输入来源: ${detail.inputSourceLabel}")
+                    appendLine("实际送入原文: ${detail.sentDanishSource}")
+                    appendLine("MT预归一化送入: ${if (normalizedForMt != mtInputText.trim()) normalizedForMt else "（与原文一致）"}")
+                    appendLine("丹→中 (冷启动, usedPrefixCache=${detail.coldUsedPrefixCache}, TTFT=${"%.1f".format(detail.coldTtftMs)}ms): ${detail.coldDaToZhOutput.ifBlank { "<空输出>" }}")
+                    appendLine("丹→中 (第二次, usedPrefixCache=${detail.warmUsedPrefixCache}, 复用 ${detail.cachedPrefixTokens} 词元, TTFT=${"%.1f".format(detail.warmTtftMs)}ms): ${detail.daToZhOutput.ifBlank { "<空输出>" }}")
+                    appendLine("中→丹 实际送入: ${detail.sentZhToDaSource}")
+                    append("中→丹 实际返回: ${detail.zhToDaOutput.ifBlank { "<空输出>" }}")
                 },
-                extraNotes = "${detail.fileName} · ${mtThreads}核"
+                errorMessage = if (eval.passed) null else eval.issues.joinToString("; "),
+                extraNotes = "${detail.fileName} · ${mtThreads}核 · ${detail.inputSourceLabel}"
             )
         }.getOrElse {
             SingleModuleBenchResult("mt", "4. Hy-MT3-1.8B 离线翻译", BenchStatus.FAILED, errorMessage = it.message)
@@ -291,17 +369,24 @@ class SingleModelBenchmarkSuite(
         val ocrRes = runCatching {
             val out = OcrBenchmarkRunner.runOnAssetOrUri(context, customImageUri)
             val memNow = SystemTelemetryCollector.sampleMemory()
+            val nonBlank = out.fullText.isNotBlank()
             SingleModuleBenchResult(
                 moduleId = "ocr",
                 moduleName = "6. ML Kit Latin 离线 OCR",
-                status = BenchStatus.PASSED,
+                status = if (nonBlank) BenchStatus.SKIPPED else BenchStatus.FAILED,
                 loadMs = out.initMs,
                 inferenceMs = out.recognizeMs,
-                primaryMetricLabel = "${out.candidateProperNouns.size} 专名候选 · æøå=${out.containsDanishLetters}",
+                primaryMetricLabel = if (nonBlank) {
+                    "${out.candidateProperNouns.size} 专名候选 · æøå=${out.containsDanishLetters}"
+                } else {
+                    "空输出"
+                },
                 totalPssDeltaKb = out.totalPssDeltaKb,
                 nativeRssDeltaKb = out.nativeRssDeltaKb,
                 peakNativeRssKb = memNow.vmRssKb,
-                outputText = "专名候选: ${out.candidateProperNouns.joinToString(", ")}\n完整识别文本:\n${out.fullText}"
+                outputText = "专名候选: ${out.candidateProperNouns.joinToString(", ")}\n完整识别文本:\n${out.fullText.ifBlank { "<空输出>" }}",
+                errorMessage = if (nonBlank) null else "ML Kit OCR 返回空文本",
+                extraNotes = "仅运行与非空检查；无基准真值（待固定原图核对）"
             )
         }.getOrElse {
             SingleModuleBenchResult("ocr", "6. ML Kit Latin 离线 OCR", BenchStatus.FAILED, errorMessage = it.message)
@@ -327,6 +412,7 @@ class SingleModelBenchmarkSuite(
                 delay(150)
 
                 val (zhEnAudio, audioLabel) = loadZhEnAudio(customZhEnAudioUri)
+                check(zhEnAudio.samples.isNotEmpty()) { "中英测试音频为空" }
                 val detail = benchmarkXAsr(
                     modelDir = xDir,
                     samples = zhEnAudio.samples,
@@ -334,22 +420,31 @@ class SingleModelBenchmarkSuite(
                     threads = asrThreads,
                     chunkSizeMs = 160
                 )
+                val nonBlank = detail.outputText.isNotBlank()
                 SingleModuleBenchResult(
                     moduleId = "xasr",
                     moduleName = "7. X-ASR 480ms 中英流式 (含卸载回落)",
-                    status = BenchStatus.PASSED,
+                    status = if (nonBlank) BenchStatus.PASSED else BenchStatus.FAILED,
                     loadMs = detail.loadMs,
                     inferenceMs = detail.totalInferMs,
-                    primaryMetricLabel = "RTF %.4f · P50 %.1fms · 回落 %.1fMB".format(
-                        detail.rtf,
-                        detail.chunkLatencyP50Ms,
-                        detail.unloadedNativeRssDropKb / 1024.0
-                    ),
+                    primaryMetricLabel = if (nonBlank) {
+                        "RTF %.4f · P50 %.1fms · 回落 %.1fMB".format(
+                            detail.rtf,
+                            detail.chunkLatencyP50Ms,
+                            detail.unloadedNativeRssDropKb / 1024.0
+                        )
+                    } else {
+                        "空输出 · RTF %.4f · 回落 %.1fMB".format(
+                            detail.rtf,
+                            detail.unloadedNativeRssDropKb / 1024.0
+                        )
+                    },
                     totalPssDeltaKb = detail.totalPssDeltaKb,
                     nativeRssDeltaKb = detail.nativeRssDeltaKb,
                     peakNativeRssKb = detail.peakNativeRssKb,
                     unloadedNativeRssDropKb = detail.unloadedNativeRssDropKb,
-                    outputText = "音频源: $audioLabel (${detail.audioDurationMs}ms)\n中英转写: \"${detail.outputText.ifBlank { "<空>" }}\"",
+                    outputText = "音频源: $audioLabel (${detail.audioDurationMs}ms)\n中英转写: \"${detail.outputText.ifBlank { "<空输出>" }}\"\n资源释放(独立报告): 回落 ${"%.1f".format(detail.unloadedNativeRssDropKb / 1024.0)}MB (阈值未配置)",
+                    errorMessage = if (nonBlank) null else "X-ASR 返回空输出",
                     extraNotes = "${detail.modeLabel} · $audioLabel · ${asrThreads}核"
                 )
             }
@@ -378,6 +473,7 @@ class SingleModelBenchmarkSuite(
                 delay(150)
 
                 val (zhEnAudio, audioLabel) = loadZhEnAudio(customZhEnAudioUri)
+                check(zhEnAudio.samples.isNotEmpty()) { "中英测试音频为空" }
                 val detail = benchmarkSenseVoice(
                     modelDir = svDir,
                     samples = zhEnAudio.samples,
@@ -385,22 +481,31 @@ class SingleModelBenchmarkSuite(
                     language = "auto",
                     threads = asrThreads
                 )
+                val nonBlank = detail.outputText.isNotBlank()
                 SingleModuleBenchResult(
                     moduleId = "sensevoice",
                     moduleName = "8. SenseVoice INT8 中英 (含卸载回落)",
-                    status = BenchStatus.PASSED,
+                    status = if (nonBlank) BenchStatus.PASSED else BenchStatus.FAILED,
                     loadMs = detail.loadMs,
                     inferenceMs = detail.totalInferMs,
-                    primaryMetricLabel = "RTF %.4f · %.0fms · 回落 %.1fMB".format(
-                        detail.rtf,
-                        detail.totalInferMs,
-                        detail.unloadedNativeRssDropKb / 1024.0
-                    ),
+                    primaryMetricLabel = if (nonBlank) {
+                        "RTF %.4f · %.0fms · 回落 %.1fMB".format(
+                            detail.rtf,
+                            detail.totalInferMs,
+                            detail.unloadedNativeRssDropKb / 1024.0
+                        )
+                    } else {
+                        "空输出 · RTF %.4f · 回落 %.1fMB".format(
+                            detail.rtf,
+                            detail.unloadedNativeRssDropKb / 1024.0
+                        )
+                    },
                     totalPssDeltaKb = detail.totalPssDeltaKb,
                     nativeRssDeltaKb = detail.nativeRssDeltaKb,
                     peakNativeRssKb = detail.peakNativeRssKb,
                     unloadedNativeRssDropKb = detail.unloadedNativeRssDropKb,
-                    outputText = "音频源: $audioLabel (${detail.audioDurationMs}ms)\n中英转写: \"${detail.outputText.ifBlank { "<空>" }}\"",
+                    outputText = "音频源: $audioLabel (${detail.audioDurationMs}ms)\n中英转写: \"${detail.outputText.ifBlank { "<空输出>" }}\"\n资源释放(独立报告): 回落 ${"%.1f".format(detail.unloadedNativeRssDropKb / 1024.0)}MB (阈值未配置)",
+                    errorMessage = if (nonBlank) null else "SenseVoice 返回空输出",
                     extraNotes = "${detail.modeLabel} · $audioLabel · ${asrThreads}核"
                 )
             }
@@ -426,13 +531,13 @@ class SingleModelBenchmarkSuite(
             } else {
                 releaseAllEnginesForAudit()
                 val mem0 = SystemTelemetryCollector.sampleMemory()
-                val loadMs = engine.ensureLoaded()
+                val loadMs = engine.ensureLoaded(benchmarkLease = benchmarkLease)
                 require(loadMs >= 0.0) { "EmbeddingGemma 2 加载失败: ${ggufFile.name}" }
 
                 DkemMappedVectorIndex.open(embFile, verifyCrc32 = true).use { idx ->
                     val q1 = "退瓶子押金"
                     val encT0 = System.nanoTime()
-                    val v1 = engine.embedQuery(q1) ?: error("查询编码失败: $q1")
+                    val v1 = engine.embedQuery(q1, benchmarkLease = benchmarkLease) ?: error("查询编码失败: $q1")
                     val enc1Ms = (System.nanoTime() - encT0) / 1_000_000.0
                     val scanT0 = System.nanoTime()
                     val hits1 = idx.searchTopK(v1, topK = 10, minCosine = 0.25f)
@@ -440,7 +545,7 @@ class SingleModelBenchmarkSuite(
 
                     val q2 = "看病黄卡"
                     val encT1 = System.nanoTime()
-                    val v2 = engine.embedQuery(q2) ?: error("查询编码失败: $q2")
+                    val v2 = engine.embedQuery(q2, benchmarkLease = benchmarkLease) ?: error("查询编码失败: $q2")
                     val enc2Ms = (System.nanoTime() - encT1) / 1_000_000.0
                     val scanT1 = System.nanoTime()
                     val hits2 = idx.searchTopK(v2, topK = 10, minCosine = 0.25f)
@@ -449,22 +554,34 @@ class SingleModelBenchmarkSuite(
                     val memPeak = SystemTelemetryCollector.sampleMemory()
 
                     val entryMap = lexiconEngine?.lookupEntriesByIds((hits1 + hits2).map { it.entryId }) ?: emptyMap()
+                    val entryLemmaById = entryMap.mapValues { it.value.lemma }
                     val top1Labels = hits1.take(3).map { h ->
-                        val lemma = entryMap[h.entryId]?.lemma ?: "#${h.entryId}"
+                        val lemma = entryLemmaById[h.entryId] ?: "#${h.entryId}"
                         lemma to h.cosine
                     }
                     val top2Labels = hits2.take(3).map { h ->
-                        val lemma = entryMap[h.entryId]?.lemma ?: "#${h.entryId}"
+                        val lemma = entryLemmaById[h.entryId] ?: "#${h.entryId}"
                         lemma to h.cosine
                     }
 
-                    val bottleLemmas = setOf("flaskeautomat", "flaskesamler", "flaskedreng", "pant", "depositum", "flaske")
-                    val q1Ok = hits1.isNotEmpty() &&
-                        hits1.first().cosine >= 0.50f &&
-                        (entryMap.isEmpty() || hits1.take(10).any {
-                            entryMap[it.entryId]?.lemma?.lowercase() in bottleLemmas
-                        })
-                    val q2Ok = hits2.isNotEmpty() && hits2.first().cosine >= 0.45f
+                    // D03：召回核对与资源释放彻底分离；空映射记证据不足；沿用第一名相似度下限
+                    val q1Eval = evaluateLexiconRecallQuery(
+                        query = q1,
+                        hitIdsAndCosines = hits1.map { it.entryId to it.cosine },
+                        entryLemmaById = entryLemmaById,
+                        expectedLemmas = DEFAULT_Q1_BOTTLE_LEMMAS,
+                        topN = 3,
+                        minTop1Cosine = 0.50f
+                    )
+                    val q2Eval = evaluateLexiconRecallQuery(
+                        query = q2,
+                        hitIdsAndCosines = hits2.map { it.entryId to it.cosine },
+                        entryLemmaById = entryLemmaById,
+                        expectedLemmas = DEFAULT_Q2_CARD_LEMMAS,
+                        topN = 3,
+                        minTop1Cosine = 0.45f
+                    )
+                    val recallStatus = combineRecallStatuses(q1Eval, q2Eval)
 
                     engine.unload()
                     System.gc()
@@ -472,18 +589,20 @@ class SingleModelBenchmarkSuite(
                     delay(200)
                     val memAfter = SystemTelemetryCollector.sampleMemory()
                     val dropKb = (memPeak.vmRssKb - memAfter.vmRssKb).coerceAtLeast(0)
-                    val unloadOk = dropKb > 0L
                     val avgEncMs = (enc1Ms + enc2Ms) / 2.0
                     val avgScanMs = (scan1Ms + scan2Ms) / 2.0
 
                     fun fmtTop(items: List<Pair<String, Float>>): String =
                         items.joinToString(", ") { (w, s) -> "$w(${"%.0f%%".format(s * 100f)})" }
 
-                    val passed = q1Ok && q2Ok && unloadOk
+                    val recallError = when (recallStatus) {
+                        BenchStatus.PASSED -> null
+                        else -> "q1[${q1Eval.status.name}]: ${q1Eval.reason}; q2[${q2Eval.status.name}]: ${q2Eval.reason}"
+                    }
                     SingleModuleBenchResult(
                         moduleId = "embedding_gemma2",
                         moduleName = "9. EmbeddingGemma 2 (270M Q8_0 + DKEM 256d)",
-                        status = if (passed) BenchStatus.PASSED else BenchStatus.FAILED,
+                        status = recallStatus,
                         loadMs = loadMs,
                         inferenceMs = avgEncMs + avgScanMs,
                         primaryMetricLabel = "编码 %.1fms · DKEM %.1fms · 回落 %.1fMB".format(
@@ -496,15 +615,21 @@ class SingleModelBenchmarkSuite(
                         peakNativeRssKb = memPeak.vmRssKb,
                         unloadedNativeRssDropKb = dropKb,
                         outputText = "索引词数: ${idx.count} (${idx.dim}d, CRC32校验通过)\n" +
+                            "词条映射数: ${entryMap.size} (lexiconEngine=${if (lexiconEngine != null) "已接入" else "未接入"})\n" +
+                            "召回校验(独立判定): q1=${q1Eval.status.name} (${q1Eval.reason}) | q2=${q2Eval.status.name} (${q2Eval.reason})\n" +
                             "查询1 \"$q1\" Top-3: ${fmtTop(top1Labels)}\n" +
                             "查询2 \"$q2\" Top-3: ${fmtTop(top2Labels)}\n" +
-                            "卸载后 VmRSS 回落 ${"%.1f".format(dropKb / 1024.0)}MB (PSS ${memPeak.totalPssKb / 1024}→${memAfter.totalPssKb / 1024}MB)",
-                        errorMessage = if (passed) null else "语义检出/卸载未达标 (q1Ok=$q1Ok, q2Ok=$q2Ok, unloadOk=$unloadOk)",
-                        extraNotes = "${ggufFile.name} · ${embFile.name}"
+                            "资源释放(独立报告，不参与召回判定): 卸载后 VmRSS 回落 ${"%.1f".format(dropKb / 1024.0)}MB (PSS ${memPeak.totalPssKb / 1024}→${memAfter.totalPssKb / 1024}MB；回落阈值未配置)",
+                        errorMessage = recallError,
+                        extraNotes = "${ggufFile.name} · ${embFile.name} · 第一名相似度下限 0.50 / 0.45，内存回落单列"
                     )
                 }
             }
         }.getOrElse { err ->
+            if (err is CancellationException) {
+                withContext(NonCancellable) { runCatching { gemmaEmbeddingEngine?.unload() } }
+                throw err
+            }
             runCatching { gemmaEmbeddingEngine?.unload() }
             SingleModuleBenchResult(
                 moduleId = "embedding_gemma2",
@@ -516,7 +641,7 @@ class SingleModelBenchmarkSuite(
         update(embRes)
 
         // 10. P12 Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)
-        update(SingleModuleBenchResult("xiaomi_ocr_0", "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)", BenchStatus.RUNNING))
+        update(SingleModuleBenchResult("xiaomi_ocr_0", "10. Xiaomi-OCR-0 合成图全文五行核对", BenchStatus.RUNNING))
         val vlmOcrRes = runCatching {
             val ocrModel = registry.resolveOcrModelFile()
             val ocrMmproj = registry.resolveOcrMmprojFile()
@@ -524,39 +649,57 @@ class SingleModelBenchmarkSuite(
             if (ocrModel == null || ocrMmproj == null || engine == null) {
                 SingleModuleBenchResult(
                     moduleId = "xiaomi_ocr_0",
-                    moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                    moduleName = "10. Xiaomi-OCR-0 合成图全文五行核对",
                     status = BenchStatus.SKIPPED,
                     extraNotes = "未检测到 Xiaomi-OCR-0 GGUF 或 mmproj（可运行 scripts/push_p8_p9_assets.ps1）"
                 )
             } else {
                 releaseAllEnginesForAudit()
-                val res = OcrBenchmarkRunner.runP12VlmBench(engine)
-                val passed = res.fullText.isNotBlank() && res.containsDanishSpecialChars && res.unloadedNativeRssDropKb > 0
+                val res = OcrBenchmarkRunner.runP12VlmBench(engine, benchmarkLease = benchmarkLease)
+                val audit = res.fieldAudit ?: OcrBenchmarkRunner.evaluateP12SyntheticOcr(res.fullText)
+                val passed = audit.passed
+                val failSummary = buildList {
+                    if (!audit.nonBlank) add("返回空文本")
+                    audit.failedChecks.forEach { add("${it.name}(${it.detail})") }
+                }.joinToString("; ")
                 SingleModuleBenchResult(
                     moduleId = "xiaomi_ocr_0",
-                    moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                    moduleName = "10. Xiaomi-OCR-0 合成图全文五行核对",
                     status = if (passed) BenchStatus.PASSED else BenchStatus.FAILED,
                     loadMs = res.loadMs,
                     inferenceMs = res.recognizeMs,
-                    primaryMetricLabel = "推理 %.0fms · æ/ø/å=%s · 回落 %.1fMB".format(
+                    primaryMetricLabel = "推理 %.0fms · 行%d/%d · 回落 %.1fMB".format(
                         res.recognizeMs,
-                        if (res.containsDanishSpecialChars) "OK" else "MISS",
+                        audit.lineChecks.count { it.matched },
+                        audit.lineChecks.size,
                         res.unloadedNativeRssDropKb / 1024.0
                     ),
                     peakNativeRssKb = res.peakNativeRssKb,
                     unloadedNativeRssDropKb = res.unloadedNativeRssDropKb,
-                    outputText = "识别正文:\n${res.fullText.take(260)}\n" +
-                        "包含丹麦语 æ/ø/å: ${res.containsDanishSpecialChars} | 卸载后 VmRSS 回落 ${"%.1f".format(res.unloadedNativeRssDropKb / 1024.0)}MB " +
-                        "(PSS ${res.peakTotalPssKb / 1024}→${res.unloadedTotalPssKb / 1024}MB)",
-                    errorMessage = if (passed) null else "Xiaomi-OCR-0 丹麦语字符或卸载回落未达标",
-                    extraNotes = "${ocrModel.name} + ${ocrMmproj.name}"
+                    outputText = buildString {
+                        appendLine("裁切(ROI): 检测到 ${res.roiDetectedCount} 个区域（当前 runner 未保存单区域裁切图与区域OCR文本）")
+                        appendLine("识别全文(未截断):")
+                        appendLine(res.fullText.ifBlank { "<空输出>" })
+                        appendLine("词库纠正文本: 未执行（runP12VlmBench 仅调用 XiaomiOcrEngine.recognizeRgb）")
+                        appendLine("翻译文本: 未执行（runP12VlmBench 仅调用 XiaomiOcrEngine.recognizeRgb）")
+                        appendLine("分字段核对:")
+                        appendLine(audit.formatSummary())
+                        appendLine("包含丹麦语 æ/ø/å (仅参考，不单独判过): ${res.containsDanishSpecialChars}")
+                        append("资源释放(独立报告，不参与OCR判定): 卸载后 VmRSS 回落 ${"%.1f".format(res.unloadedNativeRssDropKb / 1024.0)}MB (PSS ${res.peakTotalPssKb / 1024}→${res.unloadedTotalPssKb / 1024}MB；回落阈值未配置)")
+                    },
+                    errorMessage = if (passed) null else "Xiaomi-OCR-0 分字段核对未通过: $failSummary",
+                    extraNotes = "${ocrModel.name} + ${ocrMmproj.name} · 未覆盖:方向/裁切文本/纠正/翻译 · 回落阈值未配置"
                 )
             }
         }.getOrElse { err ->
+            if (err is CancellationException) {
+                withContext(NonCancellable) { runCatching { xiaomiOcrEngine?.unload() } }
+                throw err
+            }
             runCatching { xiaomiOcrEngine?.unload() }
             SingleModuleBenchResult(
                 moduleId = "xiaomi_ocr_0",
-                moduleName = "10. Xiaomi-OCR-0 (0.8B Q5_K_M + ROI + 词库吸附)",
+                moduleName = "10. Xiaomi-OCR-0 合成图全文五行核对",
                 status = BenchStatus.FAILED,
                 errorMessage = err.message ?: err::class.java.simpleName
             )
@@ -812,7 +955,12 @@ class SingleModelBenchmarkSuite(
 
     suspend fun runQ4VsQ8Comparison(
         sampleDanishText: String,
-        mtThreads: Int
+        mtThreads: Int,
+        inputSourceLabel: String = if (sampleDanishText.isBlank() || sampleDanishText.trim() == CANONICAL_WEEK42_SAMPLE_DA) {
+            "内置第42周基准句"
+        } else {
+            "外部传入样本"
+        }
     ): MtComparisonResult = withContext(Dispatchers.Default) {
         val variants = registry.discoverAllGgufVariants()
         val q4File = variants.firstOrNull { it.quantizationTag == "Q4_K_M" }?.file
@@ -824,28 +972,64 @@ class SingleModelBenchmarkSuite(
             return@withContext MtComparisonResult(null, null, "mt_hymt3_1.8b 目录内未找到 Q4_K_M 或 Q8_0 GGUF 文件")
         }
 
-        val daText = sampleDanishText.ifBlank {
-            "Vi mødes klokken halv fire i uge 42 ved Øresundsbroen, og prisen er fireoghalvfems kroner."
+        val resolvedSourceLabel = if (sampleDanishText.isBlank()) "内置第42周基准句" else inputSourceLabel
+        val daText = sampleDanishText.trim().ifBlank { CANONICAL_WEEK42_SAMPLE_DA }
+        val issues = mutableListOf<String>()
+
+        mtEngine.release()
+        System.gc()
+        delay(200)
+        val q4Detail = q4File?.let { file ->
+            try {
+                val detail = benchmarkSingleGguf(file, daText, mtThreads, inputSourceLabel = resolvedSourceLabel)
+                val eval = evaluateMtQuantDetail(
+                    coldUsedPrefixCache = detail.coldUsedPrefixCache,
+                    coldOutput = detail.coldDaToZhOutput,
+                    warmOutput = detail.daToZhOutput,
+                    zhToDaOutput = detail.zhToDaOutput
+                )
+                if (!eval.passed) {
+                    issues += "${detail.variantTag}: ${eval.issues.joinToString("; ")}"
+                }
+                detail
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                issues += "Q4(${file.name}): ${t.message ?: t::class.java.simpleName}"
+                null
+            }
         }
-        runCatching {
-            mtEngine.release()
-            System.gc()
-            delay(200)
-            val q4Detail = q4File?.let { benchmarkSingleGguf(it, daText, mtThreads) }
-            mtEngine.release()
-            System.gc()
-            delay(200)
-            val q8Detail = q8File?.let { benchmarkSingleGguf(it, daText, mtThreads) }
-            MtComparisonResult(q4Detail, q8Detail)
-        }.getOrElse {
-            MtComparisonResult(null, null, it.message)
+        mtEngine.release()
+        System.gc()
+        delay(200)
+        val q8Detail = q8File?.let { file ->
+            try {
+                val detail = benchmarkSingleGguf(file, daText, mtThreads, inputSourceLabel = resolvedSourceLabel)
+                val eval = evaluateMtQuantDetail(
+                    coldUsedPrefixCache = detail.coldUsedPrefixCache,
+                    coldOutput = detail.coldDaToZhOutput,
+                    warmOutput = detail.daToZhOutput,
+                    zhToDaOutput = detail.zhToDaOutput
+                )
+                if (!eval.passed) {
+                    issues += "${detail.variantTag}: ${eval.issues.joinToString("; ")}"
+                }
+                detail
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                issues += "Q8(${file.name}): ${t.message ?: t::class.java.simpleName}"
+                null
+            }
         }
+        MtComparisonResult(q4Detail, q8Detail, issues.joinToString(" | ").ifBlank { null })
     }
 
     private suspend fun benchmarkSingleGguf(
         ggufFile: File,
         sampleDanish: String,
-        mtThreads: Int
+        mtThreads: Int,
+        inputSourceLabel: String = "外部传入样本"
     ): MtQuantBenchDetail {
         val glossary = listOf(
             MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥"),
@@ -854,27 +1038,31 @@ class SingleModelBenchmarkSuite(
         val mem0 = SystemTelemetryCollector.sampleMemory()
         val loadMs = mtEngine.load(ggufFile, nCtx = 2048, nThreads = mtThreads)
 
+        val scope = "benchmark:" + System.nanoTime()
         val coldRes = mtEngine.translate(
             sourceText = sampleDanish,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
             sourceLang = SpokenLanguage.DA,
             glossary = glossary,
-            usePrefixCache = false,
+            usePrefixCache = true,
+            cacheSessionId = scope,
+            onTokenStream = {},
             maxTokens = 256
         )
 
-        mtEngine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary)
         val warmRes = mtEngine.translate(
             sourceText = sampleDanish,
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
             sourceLang = SpokenLanguage.DA,
             glossary = glossary,
             usePrefixCache = true,
+            cacheSessionId = scope,
+            onTokenStream = {},
             maxTokens = 256
         )
 
         val zhToDa = mtEngine.translate(
-            sourceText = "请问去哥本哈根中央车站怎么走？",
+            sourceText = CANONICAL_ZH_TO_DA_SAMPLE,
             targetLang = HyMt3PromptBuilder.TARGET_DANISH,
             sourceLang = SpokenLanguage.ZH,
             glossary = emptyList(),
@@ -895,24 +1083,79 @@ class SingleModelBenchmarkSuite(
             tokensPerSec = warmRes.tokensPerSec,
             nativeRssDeltaKb = (mem1.vmRssKb - mem0.vmRssKb).coerceAtLeast(0),
             totalPssDeltaKb = (mem1.totalPssKb - mem0.totalPssKb).coerceAtLeast(0),
-            daToZhOutput = warmRes.translatedText.ifBlank { coldRes.translatedText },
-            zhToDaOutput = zhToDa.translatedText
+            daToZhOutput = warmRes.translatedText,
+            coldDaToZhOutput = coldRes.translatedText,
+            cachedPrefixTokens = warmRes.cachedPrefixTokens,
+            prefixWarmupMs = warmRes.prefixWarmupMs,
+            zhToDaOutput = zhToDa.translatedText,
+            coldFirstCallbackMs = coldRes.firstCallbackMs,
+            warmFirstCallbackMs = warmRes.firstCallbackMs,
+            coldCachePath = coldRes.cachePath,
+            warmCachePath = warmRes.cachePath,
+            coldUsedPrefixCache = coldRes.usedPrefixCache,
+            warmUsedPrefixCache = warmRes.usedPrefixCache,
+            inputSourceLabel = inputSourceLabel,
+            sentDanishSource = sampleDanish,
+            sentZhToDaSource = CANONICAL_ZH_TO_DA_SAMPLE
         )
     }
 
     /**
      * Hy-MT3-7B 离线上下文精校专项体检（严格互斥：测前释放全套 ASR/CAM++/1.8B MT，测后释放并校验回落）。
+     * 默认使用与 Q4/Q8 相同的第 42 周基准句，保留实际送入与实际返回文本。
      */
-    suspend fun runRefine7bSingleBench(mtThreads: Int): SingleModuleBenchResult = withContext(Dispatchers.Default) {
+    suspend fun runRefine7bSingleBench(
+        mtThreads: Int,
+        sampleDanishText: String = CANONICAL_WEEK42_SAMPLE_DA,
+        inputSourceLabel: String = if (sampleDanishText.isBlank() || sampleDanishText.trim() == CANONICAL_WEEK42_SAMPLE_DA) "内置第42周基准句" else "外部传入样本"
+    ): SingleModuleBenchResult = withContext(Dispatchers.Default) {
         val variant = registry.resolvePreferredRefine7bGguf()
             ?: return@withContext SingleModuleBenchResult(
                 moduleId = "mt_7b",
                 moduleName = "9. Hy-MT3-7B 离线精校",
                 status = BenchStatus.SKIPPED,
-                errorMessage = "未检测到 Hy-MT3-7B GGUF（请运行 scripts/download_and_push_hymt3_7b.ps1 拉取并推送至 mt_hymt3_7b/）"
+                errorMessage = "未检测到 Hy-MT3-7B GGUF（请运行 scripts/download_and_push_hymt3_7b.ps1 拉取并推送至 mt_hymt3_7b/）",
+                extraNotes = "未导入 Hy-MT3-7B 模型"
             )
 
+        val source = sampleDanishText.trim().ifBlank { CANONICAL_WEEK42_SAMPLE_DA }
+        val resolvedSourceLabel = if (sampleDanishText.isBlank()) "内置第42周基准句" else inputSourceLabel
+        var preparedSource: String? = null
+        val backgroundContext = resolveRefine7bBackgroundContext(source)
+        var rawOutput = ""
+        var loadMs = 0.0
+        var inferMs = 0.0
+        var ttftMs = 0.0
+        var tokensPerSec = 0.0
+        var pssDeltaKb = 0
+        var rssDeltaKb = 0
+        var peakRssKb = 0
+        var peakPssKb = 0
+        var afterPssKb = 0
+        var dropKb: Int? = null
+        val threads = mtThreads.coerceIn(2, 8)
+
+        fun buildOutputText(): String = buildString {
+            appendLine("模型: ${variant.file.name}")
+            appendLine("输入来源: $resolvedSourceLabel")
+            appendLine("实际送入原文: $source")
+            val normalizedLabel = when (val prepared = preparedSource) {
+                null -> "（未执行）"
+                source -> "（与原文一致）"
+                else -> prepared
+            }
+            appendLine("MT预归一化送入: $normalizedLabel")
+            appendLine("前文背景: $backgroundContext")
+            appendLine("实际返回: ${rawOutput.ifBlank { "<空输出>" }}")
+            val dropSnapshot = dropKb
+            if (dropSnapshot != null) {
+                append("资源释放(独立报告): 卸载后 VmRSS 回落 ${"%.1f".format(dropSnapshot / 1024.0)}MB (PSS ${peakPssKb / 1024}→${afterPssKb / 1024}MB；回落阈值未配置)")
+            }
+        }
+
         try {
+            val normalizedSource = HyMt3Engine.prepareMtSource(source, HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA)
+            preparedSource = normalizedSource
             asrEngine.release()
             xAsrEngine.release()
             senseVoiceEngine.release()
@@ -924,53 +1167,73 @@ class SingleModelBenchmarkSuite(
             delay(250)
 
             val memBase = SystemTelemetryCollector.sampleMemory()
-            val threads = mtThreads.coerceIn(2, 8)
-            val loadMs = mtEngine.load(variant.file, nCtx = 2048, nThreads = threads)
+            loadMs = mtEngine.load(variant.file, nCtx = 2048, nThreads = threads)
+            val terms = listOf(
+                MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥"),
+                MtGlossaryPair("København", "哥本哈根")
+            )
             val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
-                sourceText = "Vi rykker leveringen til uge 43 ved Øresundsbroen, så budgettet holder.",
-                backgroundContext = "[前文·Lars] Kan vi levere i uge 42? Budgettet er stramt i København.",
+                sourceText = normalizedSource,
+                backgroundContext = backgroundContext,
                 targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
-                glossary = listOf(
-                    MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥"),
-                    MtGlossaryPair("København", "哥本哈根")
-                )
+                glossary = terms
             )
             val res = mtEngine.translateWithRawPrompt(prompt, maxTokens = 256, priorityHigh = true)
+            rawOutput = res.translatedText
+            inferMs = res.prefillMs + res.decodeMs
+            ttftMs = res.ttftMs
+            tokensPerSec = res.tokensPerSec
             val memPeak = SystemTelemetryCollector.sampleMemory()
+            peakRssKb = memPeak.vmRssKb
+            peakPssKb = memPeak.totalPssKb
+            pssDeltaKb = (memPeak.totalPssKb - memBase.totalPssKb).coerceAtLeast(0)
+            rssDeltaKb = (memPeak.vmRssKb - memBase.vmRssKb).coerceAtLeast(0)
 
             mtEngine.release()
             System.gc()
             mtEngine.trimNativeMemory()
             delay(250)
             val memAfter = SystemTelemetryCollector.sampleMemory()
-            val dropKb = (memPeak.vmRssKb - memAfter.vmRssKb).coerceAtLeast(0)
+            afterPssKb = memAfter.totalPssKb
+            dropKb = (memPeak.vmRssKb - memAfter.vmRssKb).coerceAtLeast(0)
+
+            check(rawOutput.isNotBlank()) { "Hy-MT3-7B 返回空输出" }
+            HyMt3Engine.verifyRefinedWeek(source, HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA, rawOutput, terms)
 
             SingleModuleBenchResult(
                 moduleId = "mt_7b",
                 moduleName = "9. Hy-MT3-7B (${variant.quantizationTag} 上下文精校)",
                 status = BenchStatus.PASSED,
                 loadMs = loadMs,
-                inferenceMs = res.prefillMs + res.decodeMs,
+                inferenceMs = inferMs,
                 primaryMetricLabel = "TTFT %.0fms · %.1f tok/s · 回落 %.1fMB".format(
-                    res.ttftMs,
-                    res.tokensPerSec,
-                    dropKb / 1024.0
+                    ttftMs,
+                    tokensPerSec,
+                    (dropKb ?: 0) / 1024.0
                 ),
-                totalPssDeltaKb = (memPeak.totalPssKb - memBase.totalPssKb).coerceAtLeast(0),
-                nativeRssDeltaKb = (memPeak.vmRssKb - memBase.vmRssKb).coerceAtLeast(0),
-                peakNativeRssKb = memPeak.vmRssKb,
+                totalPssDeltaKb = pssDeltaKb,
+                nativeRssDeltaKb = rssDeltaKb,
+                peakNativeRssKb = peakRssKb,
                 unloadedNativeRssDropKb = dropKb,
-                outputText = "模型: ${variant.file.name}\n带上下文精校译文: ${res.translatedText}",
-                extraNotes = "${variant.file.name} · ${threads}核"
+                outputText = buildOutputText(),
+                extraNotes = "${variant.file.name} · ${threads}核 · $resolvedSourceLabel · 回落阈值未配置"
             )
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
             SingleModuleBenchResult(
                 moduleId = "mt_7b",
-                moduleName = "9. Hy-MT3-7B 离线精校",
+                moduleName = "9. Hy-MT3-7B (${variant.quantizationTag} 上下文精校)",
                 status = BenchStatus.FAILED,
-                errorMessage = t.message ?: t::class.java.simpleName
+                loadMs = loadMs,
+                inferenceMs = inferMs,
+                totalPssDeltaKb = pssDeltaKb,
+                nativeRssDeltaKb = rssDeltaKb,
+                peakNativeRssKb = peakRssKb,
+                unloadedNativeRssDropKb = dropKb,
+                outputText = buildOutputText(),
+                errorMessage = t.message ?: t::class.java.simpleName,
+                extraNotes = "${variant.file.name} · ${threads}核 · $resolvedSourceLabel"
             )
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) {
@@ -1138,18 +1401,35 @@ class SingleModelBenchmarkSuite(
                         decoded.samples
                     }
                     val decOut = asrEngine.decode(asrDir, pcm, decoded.sampleRate, asrThreads)
-                    val mtInput = decOut.text.ifBlank {
-                        "Vi mødes klokken halv ti ved Aarhus Universitet."
+                    if (decOut.text.isBlank()) {
+                        notesBuilder.append("$clipLabel ASR 转写为空，已跳过 E2E 串联（禁止备用句代填）；")
+                        Log.w(AUDIT_LOG_TAG, "E2E_SKIP_EMPTY_ASR clip=$clipLabel durMs=${decOut.audioDurationMs} asrMs=${"%.1f".format(decOut.decodeMs)}")
+                        continue
                     }
-                    val mtRes = mtEngine.translate(
-                        sourceText = mtInput,
-                        targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
-                        sourceLang = SpokenLanguage.DA,
-                        glossary = emptyList(),
-                        usePrefixCache = true,
-                        maxTokens = 256,
-                        priorityHigh = true
-                    )
+                    val mtInput = decOut.text
+                    val mtRes = try {
+                        mtEngine.translate(
+                            sourceText = mtInput,
+                            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                            sourceLang = SpokenLanguage.DA,
+                            glossary = emptyList(),
+                            usePrefixCache = true,
+                            maxTokens = 256,
+                            priorityHigh = true
+                        )
+                    } catch (e: TranslationReviewRequired) {
+                        val label = when (e) {
+                            is ClockReviewRequired -> "钟点"
+                            is WeekReviewRequired -> "周次"
+                        }
+                        notesBuilder.appendLine("$clipLabel ${label}需人工核对，未计入串联耗时（${e.reason}）")
+                        continue
+                    }
+                    if (mtRes.translatedText.isBlank()) {
+                        notesBuilder.append("$clipLabel MT 返回空输出，未计入有效 E2E 串联；")
+                        Log.w(AUDIT_LOG_TAG, "E2E_SKIP_EMPTY_MT clip=$clipLabel asrText=\"${decOut.text}\"")
+                        continue
+                    }
                     val memNow = SystemTelemetryCollector.sampleMemory()
                     val firstTokMs = decOut.decodeMs + mtRes.ttftMs
                     val totalE2eMs = decOut.decodeMs + mtRes.prefillMs + mtRes.decodeMs
@@ -1226,17 +1506,28 @@ class SingleModelBenchmarkSuite(
         val ttftMsList = mutableListOf<Double>()
         val decodeTpsList = mutableListOf<Double>()
         var dollarOut = ""
+        var reviewCount = 0
+        var clockReviewCount = 0
 
         sentences.forEachIndexed { idx, s ->
-            val res = mtEngine.translate(
-                sourceText = s,
-                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
-                sourceLang = SpokenLanguage.DA,
-                glossary = emptyList(),
-                usePrefixCache = true,
-                maxTokens = 192,
-                priorityHigh = true
-            )
+            val res = try {
+                mtEngine.translate(
+                    sourceText = s,
+                    targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                    sourceLang = SpokenLanguage.DA,
+                    glossary = emptyList(),
+                    usePrefixCache = true,
+                    maxTokens = 192,
+                    priorityHigh = true
+                )
+            } catch (e: TranslationReviewRequired) {
+                when (e) {
+                    is ClockReviewRequired -> clockReviewCount++
+                    is WeekReviewRequired -> reviewCount++
+                }
+                Log.w(AUDIT_LOG_TAG, "MT sample $idx excluded: ${e.reason}")
+                return@forEachIndexed
+            }
             if (idx == 0) {
                 dollarOut = res.translatedText
             }
@@ -1269,6 +1560,8 @@ class SingleModelBenchmarkSuite(
             vmRssMb = mem.vmRssKb / 1024.0,
             memAvailableMb = pf1.memAvailableKb / 1024.0,
             swapCachedMb = pf1.swapCachedKb / 1024.0,
+            weekReviewCount = reviewCount,
+            clockReviewCount = clockReviewCount,
             sampleDollarOutput = dollarOut
         )
     }
@@ -1291,6 +1584,12 @@ class SingleModelBenchmarkSuite(
 
     companion object {
         const val AUDIT_LOG_TAG = "DKAppAuditBench"
+        const val CANONICAL_WEEK42_SAMPLE_DA =
+            "Vi mødes klokken halv fire i uge 42 ved Øresundsbroen, og prisen er fireoghalvfems kroner."
+        const val CANONICAL_ZH_TO_DA_SAMPLE = "请问去哥本哈根中央车站怎么走？"
+        val DEFAULT_Q1_BOTTLE_LEMMAS: Set<String> =
+            setOf("pant")
+        val DEFAULT_Q2_CARD_LEMMAS = setOf("sundhedskort", "sygesikringsbevis")
     }
 
     private fun write16kMonoWav(samples: FloatArray, srcRate: Int, outFile: File) {
@@ -1334,4 +1633,227 @@ class SingleModelBenchmarkSuite(
             fos.write(pcm.array())
         }
     }
+}
+
+internal data class CamppEvalOutcome(
+    val status: BenchStatus,
+    val similarity: Float?,
+    val vectorDim: Int,
+    val shortGuardOk: Boolean,
+    val abComparable: Boolean,
+    val issues: List<String>,
+    val notes: List<String>
+)
+
+internal fun isValidSpeakerEmbedding(vec: FloatArray?): Boolean {
+    if (vec == null || vec.isEmpty()) return false
+    var hasNonZero = false
+    for (v in vec) {
+        if (!v.isFinite()) return false
+        if (v != 0f) hasNonZero = true
+    }
+    return hasNonZero
+}
+
+internal fun evaluateCamppCheck(
+    embA: FloatArray?,
+    embB: FloatArray?,
+    abComparable: Boolean,
+    shortGuardChecked: Boolean,
+    shortGuardEmbedding: FloatArray?,
+    shortGuardSkippedReason: String?,
+    similarityFn: (FloatArray, FloatArray) -> Float
+): CamppEvalOutcome {
+    val issues = mutableListOf<String>()
+    val notes = mutableListOf<String>()
+    val shortGuardOk = if (!shortGuardChecked) {
+        notes += "短句(<0.8s)保护未校验（音频采样不足）"
+        true
+    } else {
+        val skipped = shortGuardEmbedding == null && !shortGuardSkippedReason.isNullOrBlank()
+        if (!skipped) {
+            issues += "短句(<0.8s)保护未触发"
+        }
+        skipped
+    }
+
+    if (!abComparable) {
+        notes += "音频总长不足以切分两段互不重叠 >=0.8s 片段，未复制片段自比"
+        return CamppEvalOutcome(
+            status = if (issues.isNotEmpty()) BenchStatus.FAILED else BenchStatus.SKIPPED,
+            similarity = null,
+            vectorDim = 0,
+            shortGuardOk = shortGuardOk,
+            abComparable = false,
+            issues = issues,
+            notes = notes
+        )
+    }
+
+    val validA = isValidSpeakerEmbedding(embA)
+    val validB = isValidSpeakerEmbedding(embB)
+    if (!validA) issues += "片段A声纹向量为空、非有限或全零"
+    if (!validB) issues += "片段B声纹向量为空、非有限或全零"
+    val dim = embA?.size ?: embB?.size ?: 0
+    val sim = if (validA && validB) {
+        if (embA!!.size != embB!!.size) {
+            issues += "片段A/B声纹向量维度不一致 (${embA.size} vs ${embB.size})"
+            null
+        } else {
+            val raw = similarityFn(embA, embB)
+            if (raw.isFinite()) raw else {
+                issues += "片段A/B余弦相似度非有限值 ($raw)"
+                null
+            }
+        }
+    } else {
+        null
+    }
+    notes += "同人/异人相似度阈值: 留空未配置；未提供异人配对样本"
+    return CamppEvalOutcome(
+        status = if (issues.isEmpty()) BenchStatus.PASSED else BenchStatus.FAILED,
+        similarity = sim,
+        vectorDim = dim,
+        shortGuardOk = shortGuardOk,
+        abComparable = true,
+        issues = issues,
+        notes = notes
+    )
+}
+
+internal data class MtEvalOutcome(
+    val passed: Boolean,
+    val issues: List<String>
+)
+
+internal fun evaluateMtQuantDetail(
+    coldUsedPrefixCache: Boolean,
+    coldOutput: String,
+    warmOutput: String,
+    zhToDaOutput: String
+): MtEvalOutcome {
+    val issues = mutableListOf<String>()
+    if (coldUsedPrefixCache) issues += "冷启动意外命中前缀缓存"
+    if (coldOutput.isBlank()) issues += "冷启动丹→中返回为空"
+    if (warmOutput.isBlank()) issues += "第二次丹→中返回为空"
+    if (zhToDaOutput.isBlank()) issues += "中→丹返回为空"
+    return MtEvalOutcome(passed = issues.isEmpty(), issues = issues)
+}
+
+internal fun resolveRefine7bBackgroundContext(source: String): String {
+    val lower = source.lowercase()
+    return when {
+        lower.contains("uge 42") -> "[前文·Lars] Kan vi levere i uge 43? Budgettet er stramt i København."
+        lower.contains("uge 43") -> "[前文·Lars] Kan vi levere i uge 42? Budgettet er stramt i København."
+        else -> "[前文·Lars] Budgettet er stramt i København."
+    }
+}
+
+internal data class LexiconRecallOutcome(
+    val query: String,
+    val status: BenchStatus,
+    val top1Cosine: Float?,
+    val matchedLemma: String?,
+    val resolvedCount: Int,
+    val totalHits: Int,
+    val reason: String
+)
+
+internal fun <ID> evaluateLexiconRecallQuery(
+    query: String,
+    hitIdsAndCosines: List<Pair<ID, Float>>,
+    entryLemmaById: Map<ID, String?>,
+    expectedLemmas: Set<String>?,
+    topN: Int = 10,
+    minTop1Cosine: Float? = null
+): LexiconRecallOutcome {
+    val topHits = hitIdsAndCosines.take(topN)
+    if (topHits.isEmpty()) {
+        return LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.FAILED,
+            top1Cosine = null,
+            matchedLemma = null,
+            resolvedCount = 0,
+            totalHits = 0,
+            reason = "无召回结果"
+        )
+    }
+    val top1Cosine = topHits.first().second
+    val resolvedPairs = topHits.mapNotNull { (id, _) ->
+        entryLemmaById[id]?.takeIf { it.isNotBlank() }?.let { id to it }
+    }
+    val resolvedCount = resolvedPairs.size
+    val cosineFailed = !top1Cosine.isFinite() || minTop1Cosine != null && top1Cosine < minTop1Cosine
+    if (cosineFailed) {
+        return LexiconRecallOutcome(
+            query = query, status = BenchStatus.FAILED, top1Cosine = top1Cosine,
+            matchedLemma = null, resolvedCount = resolvedCount, totalHits = topHits.size,
+            reason = "第一名相似度无效或未达下限 ($top1Cosine / $minTop1Cosine)"
+        )
+    }
+    if (resolvedCount == 0) {
+        return LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.SKIPPED,
+            top1Cosine = top1Cosine,
+            matchedLemma = null,
+            resolvedCount = 0,
+            totalHits = topHits.size,
+            reason = "证据不足：词条映射为空或未解析到任何命中词条"
+        )
+    }
+    if (expectedLemmas.isNullOrEmpty()) {
+        return LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.SKIPPED,
+            top1Cosine = top1Cosine,
+            matchedLemma = null,
+            resolvedCount = resolvedCount,
+            totalHits = topHits.size,
+            reason = "证据不足：预期目标词条留空未核定，暂不判召回通过"
+        )
+    }
+    val normalizedExpected = expectedLemmas.map { it.lowercase() }.toSet()
+    val matchedLemma = resolvedPairs
+        .firstOrNull { (_, lemma) -> lemma.lowercase() in normalizedExpected }
+        ?.second
+    val unresolvedCount = topHits.size - resolvedCount
+
+
+    return when {
+        matchedLemma == null && unresolvedCount > 0 -> LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.SKIPPED,
+            top1Cosine = top1Cosine,
+            matchedLemma = null,
+            resolvedCount = resolvedCount,
+            totalHits = topHits.size,
+            reason = "证据不足：已解析 $resolvedCount/${topHits.size} 条且未命中预期词条，其余未解析"
+        )
+        matchedLemma == null -> LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.FAILED,
+            top1Cosine = top1Cosine,
+            matchedLemma = null,
+            resolvedCount = resolvedCount,
+            totalHits = topHits.size,
+            reason = "Top-${topHits.size} 未命中预期目标词条"
+        )
+        else -> LexiconRecallOutcome(
+            query = query,
+            status = BenchStatus.PASSED,
+            top1Cosine = top1Cosine,
+            matchedLemma = matchedLemma,
+            resolvedCount = resolvedCount,
+            totalHits = topHits.size,
+            reason = "Top-${topHits.size} 命中 '$matchedLemma'（相似度阈值: ${minTop1Cosine?.toString() ?: "留空未配置"}）"
+        )
+    }
+}
+
+internal fun combineRecallStatuses(vararg outcomes: LexiconRecallOutcome): BenchStatus {
+    if (outcomes.any { it.status == BenchStatus.FAILED }) return BenchStatus.FAILED
+    if (outcomes.any { it.status == BenchStatus.SKIPPED }) return BenchStatus.SKIPPED
+    return BenchStatus.PASSED
 }

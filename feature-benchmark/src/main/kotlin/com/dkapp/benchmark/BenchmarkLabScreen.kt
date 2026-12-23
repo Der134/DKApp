@@ -753,10 +753,11 @@ private fun MtComparisonCard(cmp: MtComparisonResult) {
                 HorizontalDivider()
                 Text("${q.variantTag} (${q.fileName})", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "加载 ${"%.0f".format(q.loadMs)}ms · 冷TTFT ${"%.1f".format(q.coldTtftMs)}ms · KV复用TTFT ${"%.1f".format(q.warmTtftMs)}ms · ${"%.1f".format(q.tokensPerSec)} tok/s · VmRSS +${"%.1f".format(q.nativeRssDeltaKb / 1024.0)}MB",
+                    "加载 ${"%.0f".format(q.loadMs)}ms · 冷TTFT ${"%.1f".format(q.coldTtftMs)}ms · 第二次TTFT ${"%.1f".format(q.warmTtftMs)}ms · ${"%.1f".format(q.tokensPerSec)} tok/s · VmRSS +${"%.1f".format(q.nativeRssDeltaKb / 1024.0)}MB",
                     style = MaterialTheme.typography.bodySmall
                 )
-                Text("丹→中: ${q.daToZhOutput}", style = MaterialTheme.typography.bodySmall)
+                Text("首次丹→中: ${q.coldDaToZhOutput}", style = MaterialTheme.typography.bodySmall)
+                Text("第二次丹→中（复用 ${q.cachedPrefixTokens} 词元）: ${q.daToZhOutput}", style = MaterialTheme.typography.bodySmall)
                 Text("中→丹: ${q.zhToDaOutput}", style = MaterialTheme.typography.bodySmall)
             }
             cmp.errorMessage?.let {

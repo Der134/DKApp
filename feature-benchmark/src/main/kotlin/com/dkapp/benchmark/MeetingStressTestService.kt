@@ -33,6 +33,7 @@ import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.dictionary.DanishVlmOcrPipeline
 import com.dkapp.dictionary.SqliteLexiconEngine
+import com.dkapp.mt.ClockReviewRequired
 import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.EngineLease
 import com.dkapp.mt.EngineOwner
@@ -41,6 +42,8 @@ import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.TranslationReviewRequired
+import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.mt.XiaomiOcrEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -98,7 +101,13 @@ data class StressLiveState(
     val lastMtTps: Double = 0.0,
     val totalM4aBytes: Long = 0L,
     val minuteSnapshots: List<StressMinuteSnapshot> = emptyList(),
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val emptyVadCount: Int = 0,
+    val emptyAsrCount: Int = 0,
+    val emptyMtCount: Int = 0,
+    val mtCompletedCount: Int = 0,
+    val encodedAudioMs: Long = 0L,
+    val isSyntheticSampleLoop: Boolean = true
 )
 
 object StressTestCoordinator {
@@ -264,10 +273,16 @@ class MeetingStressTestService : Service() {
                         peakNativeRssKb = 0,
                         totalM4aBytes = 0L,
                         minuteSnapshots = emptyList(),
+                        emptyVadCount = 0,
+                        emptyAsrCount = 0,
+                        emptyMtCount = 0,
+                        mtCompletedCount = 0,
+                        encodedAudioMs = 0L,
+                        isSyntheticSampleLoop = true,
                         statusMessage = when (asrMode) {
-                            "XASR_ZH_EN" -> "加载 VAD / X-ASR 480ms / Hy-MT3 引擎中..."
-                            "SENSEVOICE_ZH_EN" -> "加载 VAD / SenseVoice INT8 / Hy-MT3 引擎中..."
-                            else -> "加载 VAD / pianissimo-da / CAM++ / Hy-MT3 引擎中..."
+                            "XASR_ZH_EN" -> "循环样本压测(非真采集)：加载 VAD / X-ASR 480ms / Hy-MT3 引擎中..."
+                            "SENSEVOICE_ZH_EN" -> "循环样本压测(非真采集)：加载 VAD / SenseVoice INT8 / Hy-MT3 引擎中..."
+                            else -> "循环样本压测(非真采集)：加载 VAD / pianissimo-da / CAM++ / Hy-MT3 引擎中..."
                         }
                     )
                 }
@@ -290,13 +305,6 @@ class MeetingStressTestService : Service() {
                         MtGlossaryPair("København", "哥本哈根")
                     )
                 }
-                val stressWarmupTarget = if (isZhEnMode) {
-                    HyMt3PromptBuilder.TARGET_ENGLISH
-                } else {
-                    HyMt3PromptBuilder.TARGET_CHINESE
-                }
-                deps.mtEngine.warmupPrefix(stressWarmupTarget, glossary)
-
                 if (initState.config.enableM4aEncoding) {
                     encoder = M4aMediaCodecEncoder(outM4a, sampleRate = 16_000, bitRate = 32_000).apply {
                         start()
@@ -305,22 +313,39 @@ class MeetingStressTestService : Service() {
 
                 val targetSec = (initState.config.targetMinutes.coerceIn(1, 30)) * 60L
                 val tStartMs = System.currentTimeMillis()
+                val sampleRateHz = decoded.sampleRate.coerceAtLeast(1)
                 var lastMinuteCommitted = 0
                 var rounds = 0
+                var lastEffectiveAsrThreads = initState.config.asrThreads
+                var lastEffectiveMtThreads = initState.config.mtThreads
+                var encodedSamplesTotal = 0L
+                var totalVadSegments = 0
+                var totalEmptyVad = 0
+                var totalEmptyAsr = 0
+                var totalEmptyMt = 0
+                var totalMtOk = 0
+                var totalWeekReviews = 0
+                var totalClockReviews = 0
+                var totalThermalThrottled = 0
+                var sawSevereThermal = false
+                var recoveredFromSevereThermal = false
 
                 val minuteAsrMs = mutableListOf<Double>()
                 val minuteAsrRtf = mutableListOf<Double>()
                 val minuteMtTtft = mutableListOf<Double>()
+                val minuteCallbacks = mutableListOf<Double>()
+                var minuteCacheHits = 0
                 val minuteMtTps = mutableListOf<Double>()
                 var minPeakPss = 0
                 var minPeakRss = 0
                 var minThrottled = false
-
-                val fallbackSentences = listOf(
-                    "Vi mødes klokken halv fire i uge 42 ved Øresundsbroen.",
-                    "Budgettet er på halvfems tusind kroner for første fase i København.",
-                    "Kan vi bekræfte levering fem i halv fem på torsdag?"
-                )
+                var minuteWeekReviews = 0
+                var minuteClockReviews = 0
+                var minuteMtOk = 0
+                var minuteEmptyVad = 0
+                var minuteEmptyAsr = 0
+                var minuteEmptyMt = 0
+                var minuteVadSegments = 0
 
                 while (isActive) {
                     val live = StressTestCoordinator.state.value
@@ -330,122 +355,171 @@ class MeetingStressTestService : Service() {
 
                     val thermal = SystemTelemetryCollector.sampleThermal(this@MeetingStressTestService)
                     val isSevereThermal = SystemTelemetryCollector.isThermalSevereOrAbove(thermal.thermalStatus)
+                    if (isSevereThermal) {
+                        sawSevereThermal = true
+                    } else if (sawSevereThermal) {
+                        recoveredFromSevereThermal = true
+                    }
 
                     // 动态应用 MT 核数（息屏模拟或温度 >= LIGHT 降核保护）
                     val effectiveMtThreads = when {
                         cfg.simulateScreenOffThrottle -> cfg.mtThreads.coerceAtMost(2)
                         else -> cfg.mtThreads
                     }
+                    lastEffectiveAsrThreads = cfg.asrThreads
+                    lastEffectiveMtThreads = effectiveMtThreads
                     deps.mtEngine.setThreads(effectiveMtThreads)
 
-                    // 1. M4A 实时硬件编码写入
+                    // 1. M4A 实时硬件编码写入（仅循环样本写入，不等同连续真实采集）
                     if (cfg.enableM4aEncoding) {
                         encoder?.writeFloatSamples(decoded.samples)
+                        encodedSamplesTotal += decoded.samples.size.toLong()
                     }
 
-                    // 2. Silero VAD 切分
-                    val vadOut = deps.vadEngine.detectSegments(assets, decoded.samples, decoded.sampleRate)
-                    val speechSamples = vadOut.segments.firstOrNull()?.samples ?: decoded.samples
-
-                    // 3 & 4. 按选定 ASR 引擎执行识别（严格三选一互斥执行）
-                    val speechDurMs = (speechSamples.size * 1000L) / 16_000L
+                    // 2. Silero VAD 切分：保留全部人声分段（含尾段）；空检时不回退整段冒充语音
+                    val vadOut = deps.vadEngine.detectSegments(assets, decoded.samples, sampleRateHz)
+                    val speechSegments = selectStressSpeechSegments(vadOut.segments.map { it.samples })
                     var roundAsrMs = 0.0
-                    var roundAsrRtf = 0.0
-                    var recognizedText = ""
-                    val activeAsrThreads = cfg.asrThreads
-
-                    when (asrMode) {
-                        "XASR_ZH_EN" -> {
-                            val tAsr0 = System.nanoTime()
-                            deps.xAsrEngine.startStream()
-                            val stepSamples = 2560 // 160ms @ 16kHz
-                            var offset = 0
-                            var lastFull = ""
-                            while (offset < speechSamples.size) {
-                                val end = (offset + stepSamples).coerceAtMost(speechSamples.size)
-                                val slice = speechSamples.copyOfRange(offset, end)
-                                val step = deps.xAsrEngine.feedChunk(slice, 16_000)
-                                if (step.fullText.isNotBlank()) lastFull = step.fullText
-                                offset = end
-                            }
-                            val fin = deps.xAsrEngine.finishStream(16_000)
-                            if (fin.fullText.isNotBlank()) lastFull = fin.fullText
-                            roundAsrMs = (System.nanoTime() - tAsr0) / 1_000_000.0
-                            roundAsrRtf = if (speechDurMs > 0L) roundAsrMs / speechDurMs.toDouble() else 0.0
-                            recognizedText = lastFull
-                        }
-                        "SENSEVOICE_ZH_EN" -> {
-                            if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
-                                deps.senseVoiceEngine.decode(senseVoiceDir, speechSamples.copyOf(24_000), "auto", 16_000, cfg.asrThreads)
-                            }
-                            val asrOut = deps.senseVoiceEngine.decode(senseVoiceDir, speechSamples, "auto", 16_000, cfg.asrThreads)
-                            roundAsrMs = asrOut.decodeMs
-                            roundAsrRtf = asrOut.rtf
-                            recognizedText = asrOut.text
-                        }
-                        else -> {
-                            if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
-                                deps.asrEngine.decode(asrDir, speechSamples.copyOf(24_000), 16_000, cfg.asrThreads)
-                            }
-                            val asrOut = deps.asrEngine.decode(asrDir, speechSamples, 16_000, cfg.asrThreads)
-                            roundAsrMs = asrOut.decodeMs
-                            roundAsrRtf = asrOut.rtf
-                            recognizedText = asrOut.text
-                        }
-                    }
-                    minuteAsrMs += roundAsrMs
-                    minuteAsrRtf += roundAsrRtf
-
-                    // 5. CAM++ 声纹特征提取（非息屏模拟态）
-                    if (cfg.enableSpeakerEmbedding && !cfg.simulateScreenOffThrottle &&
-                        CamppSpeakerEngine.resolveModelFile(spkDir) != null
-                    ) {
-                        deps.camppEngine.extractEmbedding(spkDir, speechSamples, 16_000, cfg.camppThreads)
-                    }
-
-                    // 6. Hy-MT3 翻译（THERMAL_STATUS_SEVERE 时三级温控降级：跳过翻译保底录音）
+                    var roundSpeechDurMs = 0L
                     var mtTtft = 0.0
                     var mtTps = 0.0
-                    if (!isSevereThermal) {
-                        val fallbackText = if (isZhEnMode) {
-                            "Hello everyone, today we are testing real-time bilingual speech recognition with Hy-MT3."
-                        } else {
-                            fallbackSentences[rounds % fallbackSentences.size]
+                    val activeAsrThreads = cfg.asrThreads
+
+                    if (speechSegments.isEmpty()) {
+                        minuteEmptyVad++
+                        totalEmptyVad++
+                        if (isSevereThermal) {
+                            minThrottled = true
+                            totalThermalThrottled++
                         }
-                        val src = recognizedText.ifBlank { fallbackText }
-                        val sourceLangForRound: SpokenLanguage
-                        val targetLangForRound: String
-                        val useWarmCache: Boolean
-                        if (isZhEnMode) {
-                            val hasCjk = src.any { it.code in 0x4E00..0x9FFF }
-                            if (hasCjk) {
-                                sourceLangForRound = SpokenLanguage.ZH
-                                targetLangForRound = HyMt3PromptBuilder.TARGET_ENGLISH
-                                useWarmCache = true
-                            } else {
-                                sourceLangForRound = SpokenLanguage.EN
-                                targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
-                                useWarmCache = false
-                            }
-                        } else {
-                            sourceLangForRound = SpokenLanguage.DA
-                            targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
-                            useWarmCache = true
-                        }
-                        val mtOut = deps.mtEngine.translate(
-                            sourceText = src,
-                            targetLang = targetLangForRound,
-                            sourceLang = sourceLangForRound,
-                            glossary = glossary,
-                            usePrefixCache = useWarmCache,
-                            maxTokens = 160
-                        )
-                        mtTtft = mtOut.ttftMs
-                        mtTps = mtOut.tokensPerSec
-                        minuteMtTtft += mtTtft
-                        minuteMtTps += mtTps
                     } else {
-                        minThrottled = true
+                        minuteVadSegments += speechSegments.size
+                        totalVadSegments += speechSegments.size
+                        for (speechSamples in speechSegments) {
+                            // 3 & 4. 按选定 ASR 引擎逐段执行识别（严格三选一互斥执行，覆盖尾段）
+                            val segDurMs = (speechSamples.size * 1000L) / sampleRateHz.toLong()
+                            var segAsrMs = 0.0
+                            var recognizedText = ""
+
+                            when (asrMode) {
+                                "XASR_ZH_EN" -> {
+                                    val tAsr0 = System.nanoTime()
+                                    deps.xAsrEngine.startStream()
+                                    val stepSamples = ((160 * sampleRateHz) / 1000).coerceAtLeast(1280)
+                                    var offset = 0
+                                    var lastFull = ""
+                                    while (offset < speechSamples.size) {
+                                        val end = (offset + stepSamples).coerceAtMost(speechSamples.size)
+                                        val slice = speechSamples.copyOfRange(offset, end)
+                                        val step = deps.xAsrEngine.feedChunk(slice, sampleRateHz)
+                                        if (step.fullText.isNotBlank()) lastFull = step.fullText
+                                        offset = end
+                                    }
+                                    val fin = deps.xAsrEngine.finishStream(sampleRateHz)
+                                    if (fin.fullText.isNotBlank()) lastFull = fin.fullText
+                                    segAsrMs = (System.nanoTime() - tAsr0) / 1_000_000.0
+                                    recognizedText = lastFull
+                                }
+                                "SENSEVOICE_ZH_EN" -> {
+                                    if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
+                                        deps.senseVoiceEngine.decode(senseVoiceDir, speechSamples.copyOf(24_000), "auto", sampleRateHz, cfg.asrThreads)
+                                    }
+                                    val asrOut = deps.senseVoiceEngine.decode(senseVoiceDir, speechSamples, "auto", sampleRateHz, cfg.asrThreads)
+                                    segAsrMs = asrOut.decodeMs
+                                    recognizedText = asrOut.text
+                                }
+                                else -> {
+                                    if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
+                                        deps.asrEngine.decode(asrDir, speechSamples.copyOf(24_000), sampleRateHz, cfg.asrThreads)
+                                    }
+                                    val asrOut = deps.asrEngine.decode(asrDir, speechSamples, sampleRateHz, cfg.asrThreads)
+                                    segAsrMs = asrOut.decodeMs
+                                    recognizedText = asrOut.text
+                                }
+                            }
+                            roundAsrMs += segAsrMs
+                            roundSpeechDurMs += segDurMs
+
+                            // 5. CAM++ 声纹特征提取（非息屏模拟态）
+                            if (cfg.enableSpeakerEmbedding && !cfg.simulateScreenOffThrottle &&
+                                CamppSpeakerEngine.resolveModelFile(spkDir) != null
+                            ) {
+                                deps.camppEngine.extractEmbedding(spkDir, speechSamples, sampleRateHz, cfg.camppThreads)
+                            }
+
+                            // 6. Hy-MT3 翻译（禁止备用句代填；空识别或严重温控时显式跳过并计数）
+                            when (decideStressMtAction(recognizedText, isSevereThermal)) {
+                                StressMtAction.SKIP_THERMAL_SEVERE -> {
+                                    minThrottled = true
+                                    totalThermalThrottled++
+                                }
+                                StressMtAction.SKIP_EMPTY_ASR -> {
+                                    minuteEmptyAsr++
+                                    totalEmptyAsr++
+                                }
+                                StressMtAction.RUN -> {
+                                    val src = recognizedText.trim()
+                                    val sourceLangForRound: SpokenLanguage
+                                    val targetLangForRound: String
+                                    val useWarmCache: Boolean
+                                    if (isZhEnMode) {
+                                        val hasCjk = src.any { it.code in 0x4E00..0x9FFF }
+                                        if (hasCjk) {
+                                            sourceLangForRound = SpokenLanguage.ZH
+                                            targetLangForRound = HyMt3PromptBuilder.TARGET_ENGLISH
+                                            useWarmCache = true
+                                        } else {
+                                            sourceLangForRound = SpokenLanguage.EN
+                                            targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
+                                            useWarmCache = false
+                                        }
+                                    } else {
+                                        sourceLangForRound = SpokenLanguage.DA
+                                        targetLangForRound = HyMt3PromptBuilder.TARGET_CHINESE
+                                        useWarmCache = true
+                                    }
+                                    try {
+                                        val mtOut = deps.mtEngine.translate(
+                                            sourceText = src,
+                                            targetLang = targetLangForRound,
+                                            sourceLang = sourceLangForRound,
+                                            glossary = glossary,
+                                            usePrefixCache = useWarmCache,
+                                            cacheSessionId = "stress:$tStartMs",
+                                                onTokenStream = {},
+                                            maxTokens = 160
+                                        )
+                                        if (mtOut.translatedText.isBlank()) {
+                                            minuteEmptyMt++
+                                            totalEmptyMt++
+                                        } else {
+                                            mtTtft = mtOut.ttftMs
+                                            mtTps = mtOut.tokensPerSec
+                                            mtOut.firstCallbackMs?.let { minuteCallbacks.add(it) }
+                                        if (mtOut.usedPrefixCache) minuteCacheHits++
+                                        minuteMtTtft += mtTtft
+                                            minuteMtTps += mtTps
+                                            minuteMtOk++
+                                            totalMtOk++
+                                        }
+                                    } catch (e: TranslationReviewRequired) {
+                                        when (e) {
+                                            is ClockReviewRequired -> {
+                                                minuteClockReviews++
+                                                totalClockReviews++
+                                            }
+                                            is WeekReviewRequired -> {
+                                                minuteWeekReviews++
+                                                totalWeekReviews++
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        val roundAsrRtf = if (roundSpeechDurMs > 0L) roundAsrMs / roundSpeechDurMs.toDouble() else 0.0
+                        minuteAsrMs += roundAsrMs
+                        minuteAsrRtf += roundAsrRtf
                     }
 
                     rounds++
@@ -456,8 +530,9 @@ class MeetingStressTestService : Service() {
                     val curElapsed = (System.currentTimeMillis() - tStartMs) / 1000L
                     val curMin = (curElapsed / 60L).toInt()
                     val m4aSize = if (outM4a.exists()) outM4a.length() else 0L
+                    val encodedAudioMs = (encodedSamplesTotal * 1000L) / sampleRateHz.toLong()
 
-                    val newSnapshots = if (curMin > lastMinuteCommitted && minuteAsrMs.isNotEmpty()) {
+                    val newSnapshots = if (curMin > lastMinuteCommitted && (minuteAsrMs.isNotEmpty() || minuteEmptyVad > 0)) {
                         lastMinuteCommitted = curMin
                         val snap = StressMinuteSnapshot(
                             minuteIndex = curMin,
@@ -467,7 +542,7 @@ class MeetingStressTestService : Service() {
                             mtThreads = effectiveMtThreads,
                             asrP50Ms = percentile(minuteAsrMs, 0.50),
                             asrP95Ms = percentile(minuteAsrMs, 0.95),
-                            asrAvgRtf = minuteAsrRtf.average(),
+                            asrAvgRtf = if (minuteAsrRtf.isEmpty()) 0.0 else minuteAsrRtf.average(),
                             mtAvgTtftMs = if (minuteMtTtft.isEmpty()) 0.0 else minuteMtTtft.average(),
                             mtAvgTps = if (minuteMtTps.isEmpty()) 0.0 else minuteMtTps.average(),
                             totalPssPeakKb = minPeakPss,
@@ -475,13 +550,32 @@ class MeetingStressTestService : Service() {
                             batteryTempC = thermal.batteryTempC,
                             thermalStatusLabel = thermal.thermalStatusLabel,
                             batteryLevelPct = thermal.batteryLevelPct,
+                            weekReviewCount = minuteWeekReviews,
+                            clockReviewCount = minuteClockReviews,
                             thermalThrottled = minThrottled,
-                            simulatedScreenOff = cfg.simulateScreenOffThrottle
+                            simulatedScreenOff = cfg.simulateScreenOffThrottle,
+                            mtCompletedCount = minuteMtOk,
+                            mtAvgFirstCallbackMs = minuteCallbacks.takeIf { it.isNotEmpty() }?.average(),
+                            mtCacheHitCount = minuteCacheHits,
+                            emptyVadCount = minuteEmptyVad,
+                            emptyAsrCount = minuteEmptyAsr,
+                            emptyMtCount = minuteEmptyMt,
+                            vadSegmentCount = minuteVadSegments,
+                            isSyntheticSampleLoop = true
                         )
                         minuteAsrMs.clear()
                         minuteAsrRtf.clear()
                         minuteMtTtft.clear()
+                        minuteCallbacks.clear()
+                        minuteCacheHits = 0
                         minuteMtTps.clear()
+                        minuteWeekReviews = 0
+                        minuteClockReviews = 0
+                        minuteMtOk = 0
+                        minuteEmptyVad = 0
+                        minuteEmptyAsr = 0
+                        minuteEmptyMt = 0
+                        minuteVadSegments = 0
                         minPeakPss = 0
                         minPeakRss = 0
                         minThrottled = false
@@ -496,8 +590,9 @@ class MeetingStressTestService : Service() {
                         else -> "DA"
                     }
                     val statusText = buildString {
-                        append("压测进行中 ${curElapsed / 60}m${curElapsed % 60}s / ${cfg.targetMinutes}m")
+                        append("循环样本压测(非真采集) ${curElapsed / 60}m${curElapsed % 60}s / ${cfg.targetMinutes}m")
                         append(" · $engineTag/MT=${activeAsrThreads}/${effectiveMtThreads}核")
+                        append(" · 有效译文$totalMtOk/空VAD$totalEmptyVad/空ASR$totalEmptyAsr/空MT$totalEmptyMt")
                         append(" · 温度 ${"%.1f".format(thermal.batteryTempC)}°C (${thermal.thermalStatusLabel})")
                     }
 
@@ -514,6 +609,12 @@ class MeetingStressTestService : Service() {
                             lastMtTps = mtTps,
                             totalM4aBytes = m4aSize,
                             minuteSnapshots = newSnapshots,
+                            emptyVadCount = totalEmptyVad,
+                            emptyAsrCount = totalEmptyAsr,
+                            emptyMtCount = totalEmptyMt,
+                            mtCompletedCount = totalMtOk,
+                            encodedAudioMs = encodedAudioMs,
+                            isSyntheticSampleLoop = true,
                             statusMessage = statusText
                         )
                     }
@@ -523,28 +624,38 @@ class MeetingStressTestService : Service() {
                     delay(350L)
                 }
 
-                // 结束前若最后一分钟不足 60s 但有采集数据，补记末条快照
+                // 结束前若最后一分钟不足 60s 但有采集数据（含空 VAD），补记末条快照
                 val finalState = StressTestCoordinator.state.value
-                if (minuteAsrMs.isNotEmpty()) {
+                if (minuteAsrMs.isNotEmpty() || minuteEmptyVad > 0) {
                     val thermal = SystemTelemetryCollector.sampleThermal(this@MeetingStressTestService)
                     val finalSnap = StressMinuteSnapshot(
                         minuteIndex = finalState.minuteSnapshots.size + 1,
                         elapsedSec = (System.currentTimeMillis() - tStartMs) / 1000L,
                         roundsCompleted = rounds,
-                        asrThreads = finalState.config.asrThreads,
-                        mtThreads = finalState.config.mtThreads,
+                        asrThreads = lastEffectiveAsrThreads,
+                        mtThreads = lastEffectiveMtThreads,
                         asrP50Ms = percentile(minuteAsrMs, 0.50),
                         asrP95Ms = percentile(minuteAsrMs, 0.95),
-                        asrAvgRtf = minuteAsrRtf.average(),
+                        asrAvgRtf = if (minuteAsrRtf.isEmpty()) 0.0 else minuteAsrRtf.average(),
                         mtAvgTtftMs = if (minuteMtTtft.isEmpty()) 0.0 else minuteMtTtft.average(),
                         mtAvgTps = if (minuteMtTps.isEmpty()) 0.0 else minuteMtTps.average(),
-                        totalPssPeakKb = maxOf(minPeakPss, finalState.peakTotalPssKb),
-                        nativeRssPeakKb = maxOf(minPeakRss, finalState.peakNativeRssKb),
+                        totalPssPeakKb = minPeakPss,
+                        nativeRssPeakKb = minPeakRss,
                         batteryTempC = thermal.batteryTempC,
                         thermalStatusLabel = thermal.thermalStatusLabel,
                         batteryLevelPct = thermal.batteryLevelPct,
+                        weekReviewCount = minuteWeekReviews,
+                        clockReviewCount = minuteClockReviews,
                         thermalThrottled = minThrottled,
-                        simulatedScreenOff = finalState.config.simulateScreenOffThrottle
+                        simulatedScreenOff = finalState.config.simulateScreenOffThrottle,
+                        mtCompletedCount = minuteMtOk,
+                            mtAvgFirstCallbackMs = minuteCallbacks.takeIf { it.isNotEmpty() }?.average(),
+                            mtCacheHitCount = minuteCacheHits,
+                        emptyVadCount = minuteEmptyVad,
+                        emptyAsrCount = minuteEmptyAsr,
+                        emptyMtCount = minuteEmptyMt,
+                        vadSegmentCount = minuteVadSegments,
+                        isSyntheticSampleLoop = true
                     )
                     StressTestCoordinator.updateLive {
                         it.copy(minuteSnapshots = it.minuteSnapshots + finalSnap)
@@ -553,11 +664,30 @@ class MeetingStressTestService : Service() {
 
                 runCatching { encoder?.close() }
                 val finalM4aBytes = if (outM4a.exists()) outM4a.length() else 0L
+                val totalElapsedSec = (System.currentTimeMillis() - tStartMs) / 1000L
+                val finalEncodedAudioMs = (encodedSamplesTotal * 1000L) / sampleRateHz.toLong()
+                val thermalNote = if (sawSevereThermal) {
+                    "温控SEVERE触发=${totalThermalThrottled}段/恢复=${recoveredFromSevereThermal}"
+                } else {
+                    "温控SEVERE未触发(恢复路径未实测)"
+                }
+                val noValidOutput = totalMtOk == 0
                 StressTestCoordinator.updateLive {
                     it.copy(
                         isRunning = false,
                         totalM4aBytes = finalM4aBytes,
-                        statusMessage = "并发压测已完成（共 $rounds 轮，可导出报告）"
+                        emptyVadCount = totalEmptyVad,
+                        emptyAsrCount = totalEmptyAsr,
+                        emptyMtCount = totalEmptyMt,
+                        mtCompletedCount = totalMtOk,
+                        encodedAudioMs = finalEncodedAudioMs,
+                        isSyntheticSampleLoop = true,
+                        errorMessage = if (noValidOutput) {
+                            "循环样本压测未产出有效译文（空VAD=$totalEmptyVad, 空ASR=$totalEmptyAsr, 空MT=$totalEmptyMt, 热降级=$totalThermalThrottled, 周次待核=$totalWeekReviews, 钟点待核=$totalClockReviews）"
+                        } else {
+                            null
+                        },
+                        statusMessage = "循环样本压测结束(非连续真录音): 耗时 ${totalElapsedSec}s · 轮次 $rounds · 分段 $totalVadSegments · 有效译文 $totalMtOk · 空VAD $totalEmptyVad · 空ASR $totalEmptyAsr · 空MT $totalEmptyMt · 周次待核 $totalWeekReviews · 钟点待核 $totalClockReviews · 编码音频 ${finalEncodedAudioMs / 1000}s · $thermalNote"
                     )
                 }
             } catch (ce: CancellationException) {
@@ -680,3 +810,21 @@ class MeetingStressTestService : Service() {
         }
     }
 }
+
+internal enum class StressMtAction {
+    RUN,
+    SKIP_EMPTY_ASR,
+    SKIP_THERMAL_SEVERE
+}
+
+internal fun decideStressMtAction(
+    recognizedText: String,
+    isSevereThermal: Boolean
+): StressMtAction = when {
+    isSevereThermal -> StressMtAction.SKIP_THERMAL_SEVERE
+    recognizedText.isBlank() -> StressMtAction.SKIP_EMPTY_ASR
+    else -> StressMtAction.RUN
+}
+
+internal fun selectStressSpeechSegments(vadSegments: List<FloatArray>): List<FloatArray> =
+    vadSegments.filter { it.isNotEmpty() }

@@ -16,6 +16,7 @@ import com.dkapp.data.export.ZhEnAsrBenchDetail
 import com.dkapp.data.export.ZhEnAsrComparisonResult
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.model.ModelsOverview
+import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.EngineLease
 import com.dkapp.mt.EngineOwner
 import kotlinx.coroutines.CancellationException
@@ -229,7 +230,7 @@ class BenchmarkLabController(
         val lease = acquireBenchmarkLeaseOrReport() ?: return
         val stressCfg = StressTestCoordinator.state.value.config
         val selectedGguf = StressTestCoordinator.state.value.selectedGgufPath?.let { File(it) }
-        activeBenchJob = scope.launch {
+        activeBenchJob = launchWithBenchmarkLease(scope, deps.engineArbiter, lease) { activeLease ->
             _uiState.update {
                 it.copy(
                     isSingleRunning = true,
@@ -245,7 +246,8 @@ class BenchmarkLabController(
                     asrThreads = stressCfg.asrThreads,
                     mtThreads = stressCfg.mtThreads,
                     camppThreads = stressCfg.camppThreads,
-                    customZhEnAudioUri = _uiState.value.customZhEnAudioUri
+                    customZhEnAudioUri = _uiState.value.customZhEnAudioUri,
+                    benchmarkLease = activeLease
                 ) { msg, list ->
                     _uiState.update {
                         it.copy(
@@ -280,10 +282,8 @@ class BenchmarkLabController(
                         singleProgressText = "体检异常结束"
                     )
                 }
-            } finally {
-                withContext(NonCancellable) { deps.engineArbiter.release(lease) }
             }
-        }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
+        }
     }
 
     fun runXAsrStreamingBench() {
@@ -454,17 +454,29 @@ class BenchmarkLabController(
         }.also { j -> j.invokeOnCompletion { deps.engineArbiter.release(lease) } }
     }
 
+    private fun resolveSharedDanishBenchInput(): Pair<String, String> {
+        val asrResult = _uiState.value.singleResults.firstOrNull { it.moduleId == "asr" }
+        val extracted = asrResult
+            ?.takeIf { it.status == com.dkapp.data.export.BenchStatus.PASSED }
+            ?.outputText
+            ?.lineSequence()
+            ?.firstOrNull { it.startsWith("丹麦语转写: \"") && it.endsWith("\"") }
+            ?.removePrefix("丹麦语转写: \"")
+            ?.removeSuffix("\"")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() && !it.startsWith("<空输出") }
+        return if (extracted != null) {
+            extracted to "ASR实际转写"
+        } else {
+            SingleModelBenchmarkSuite.CANONICAL_WEEK42_SAMPLE_DA to "内置第42周基准句"
+        }
+    }
+
     fun runQ4VsQ8Comparison() {
         if (isAnyBenchmarkBusy()) return
         val lease = acquireBenchmarkLeaseOrReport() ?: return
         val mtThreads = StressTestCoordinator.state.value.config.mtThreads
-        val sampleText = _uiState.value.singleResults
-            .firstOrNull { it.moduleId == "asr" }
-            ?.outputText
-            ?.substringAfter("丹麦语转写: \"", "")
-            ?.substringBefore("\"", "")
-            ?.takeIf { it.isNotBlank() && !it.startsWith("<空输出") }
-            ?: ""
+        val (sampleText, sourceLabel) = resolveSharedDanishBenchInput()
 
         activeBenchJob = scope.launch {
             _uiState.update {
@@ -475,7 +487,11 @@ class BenchmarkLabController(
                 )
             }
             try {
-                val cmp = suite.runQ4VsQ8Comparison(sampleText, mtThreads)
+                val cmp = suite.runQ4VsQ8Comparison(
+                    sampleDanishText = sampleText,
+                    mtThreads = mtThreads,
+                    inputSourceLabel = sourceLabel
+                )
                 val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
                     SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
                 }
@@ -483,7 +499,7 @@ class BenchmarkLabController(
                     it.copy(
                         isComparisonRunning = false,
                         mtComparison = cmp,
-                        singleProgressText = if (cmp.errorMessage == null) "Q4 vs Q8 对比完成" else "对比失败",
+                        singleProgressText = if (cmp.errorMessage == null) "Q4 vs Q8 对比完成" else "对比存在未通过项",
                         lastError = cmp.errorMessage,
                         currentMemory = memAfter,
                         currentThermal = thermAfter
@@ -507,6 +523,7 @@ class BenchmarkLabController(
         if (isAnyBenchmarkBusy()) return
         val lease = acquireBenchmarkLeaseOrReport() ?: return
         val mtThreads = StressTestCoordinator.state.value.config.mtThreads
+        val (sampleText, sourceLabel) = resolveSharedDanishBenchInput()
         activeBenchJob = scope.launch {
             _uiState.update {
                 it.copy(
@@ -516,7 +533,11 @@ class BenchmarkLabController(
                 )
             }
             try {
-                val result = suite.runRefine7bSingleBench(mtThreads)
+                val result = suite.runRefine7bSingleBench(
+                    mtThreads = mtThreads,
+                    sampleDanishText = sampleText,
+                    inputSourceLabel = sourceLabel
+                )
                 val (memAfter, thermAfter) = withContext(Dispatchers.Default) {
                     SystemTelemetryCollector.sampleMemory() to SystemTelemetryCollector.sampleThermal(context)
                 }
@@ -527,7 +548,7 @@ class BenchmarkLabController(
                         singleResults = listOf(result) + filtered,
                         singleProgressText = when (result.status) {
                             com.dkapp.data.export.BenchStatus.PASSED -> "Hy-MT3-7B 单测完成 (${result.primaryMetricLabel})"
-                            com.dkapp.data.export.BenchStatus.SKIPPED -> "未导入 Hy-MT3-7B 模型"
+                            com.dkapp.data.export.BenchStatus.SKIPPED -> result.extraNotes.ifBlank { result.errorMessage ?: "Hy-MT3-7B 已跳过" }
                             else -> "Hy-MT3-7B 单测失败"
                         },
                         lastError = result.errorMessage,
@@ -631,3 +652,16 @@ class BenchmarkLabController(
         }
     }
 }
+
+internal fun launchWithBenchmarkLease(
+    scope: CoroutineScope,
+    arbiter: EngineExclusiveArbiter,
+    lease: EngineLease,
+    block: suspend (EngineLease) -> Unit
+): Job = scope.launch {
+    try {
+        block(lease)
+    } finally {
+        withContext(NonCancellable) { arbiter.release(lease) }
+    }
+}.also { j -> j.invokeOnCompletion { arbiter.release(lease) } }
