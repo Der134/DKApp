@@ -9,6 +9,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import kotlin.math.min
 
 class M4aEncoderTimeoutException(message: String) : IllegalStateException(message)
@@ -88,25 +89,59 @@ class M4aMediaCodecEncoder(
     private val sampleRate: Int = 16_000,
     private val bitRate: Int = 32_000,
     private val maxInputDequeueRetries: Int = 100,
-    private val inputTimeoutMs: Long = 1_000L
+    private val inputTimeoutMs: Long = 1_000L,
+    private val segmentIndex: Int? = null,
+    private val segmentStartSample: Long? = null,
+    private val isMainFile: Boolean = false,
+    private val exclusiveCreate: Boolean = false
 ) : AutoCloseable {
 
     private var codec: MediaCodec? = null
     private var muxer: MediaMuxer? = null
     private var outputRaf: RandomAccessFile? = null
+    private var ownsOutputFile: Boolean = false
     private var trackIndex: Int = -1
     private var muxerStarted = false
     private var totalSamplesWritten: Long = 0L
+    private var encodedPacketCount: Long = 0L
+    private var hasOddPcmBytes: Boolean = false
+    private var outputMime: String? = null
+    private var outputSampleRate: Int = -1
+    private var outputChannelCount: Int = -1
+    private var outputAacProfile: Int? = null
+    private var outputEncoderDelay: Int? = null
+    private var outputEncoderPadding: Int? = null
+    private var activeEncoderName: String? = null
     private val guard = EncoderInputWaitGuard(
         maxRetries = maxInputDequeueRetries.coerceAtLeast(1),
         timeoutNs = inputTimeoutMs.coerceAtLeast(50L) * 1_000_000L
     )
     private val lock = Any()
 
+    fun ownsOutputFile(): Boolean = synchronized(lock) { ownsOutputFile }
+
+    private fun deleteOwnedOutputFile() {
+        if (!ownsOutputFile) return
+        if (runCatching { Files.isSymbolicLink(outputFile.toPath()) }.getOrDefault(true)) return
+        runCatching { outputFile.delete() }
+    }
+
     fun start() {
         synchronized(lock) {
             if (codec != null) return
-            outputFile.parentFile?.mkdirs()
+            val useExclusive = exclusiveCreate || outputFile.name.endsWith(".part", ignoreCase = true)
+            val parentDir = outputFile.parentFile
+            if (useExclusive && parentDir != null && Files.isSymbolicLink(parentDir.toPath())) {
+                val msg = "输出父目录为符号链接，拒绝创建: ${parentDir.name}"
+                guard.markFailed(msg)
+                throw IOException(msg)
+            }
+            parentDir?.mkdirs()
+            if (useExclusive && parentDir != null && Files.isSymbolicLink(parentDir.toPath())) {
+                val msg = "输出父目录为符号链接，拒绝创建: ${parentDir.name}"
+                guard.markFailed(msg)
+                throw IOException(msg)
+            }
             val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
@@ -118,8 +153,19 @@ class M4aMediaCodecEncoder(
             try {
                 mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 mc.start()
-                raf = RandomAccessFile(outputFile, "rw")
-                raf.setLength(0L)
+                if (useExclusive) {
+                    // 排他新建：拒绝覆盖或截断既有文件/符号链接；失败时 ownsOutputFile 保持 false，绝不误删既有目标
+                    Files.createFile(outputFile.toPath())
+                    ownsOutputFile = true
+                    if (Files.isSymbolicLink(outputFile.toPath())) {
+                        throw IOException("输出路径为符号链接，拒绝打开: ${outputFile.name}")
+                    }
+                    raf = RandomAccessFile(outputFile, "rw")
+                } else {
+                    raf = RandomAccessFile(outputFile, "rw")
+                    ownsOutputFile = true
+                    raf.setLength(0L)
+                }
                 mx = MediaMuxer(raf.fd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             } catch (t: Throwable) {
                 runCatching { mx?.release() }
@@ -130,7 +176,8 @@ class M4aMediaCodecEncoder(
                 muxer = null
                 outputRaf = null
                 guard.markFailed(t.message ?: t.javaClass.simpleName)
-                runCatching { outputFile.delete() }
+                deleteOwnedOutputFile()
+                ownsOutputFile = false
                 throw t
             }
             codec = mc
@@ -139,6 +186,15 @@ class M4aMediaCodecEncoder(
             trackIndex = -1
             muxerStarted = false
             totalSamplesWritten = 0L
+            encodedPacketCount = 0L
+            hasOddPcmBytes = false
+            outputMime = null
+            outputSampleRate = -1
+            outputChannelCount = -1
+            outputAacProfile = null
+            outputEncoderDelay = null
+            outputEncoderPadding = null
+            activeEncoderName = runCatching { mc.name }.getOrNull()
             guard.markStarted()
         }
     }
@@ -183,6 +239,9 @@ class M4aMediaCodecEncoder(
                     inBuf.put(pcmBytes, offset, toWrite)
                     val ptsUs = (totalSamplesWritten * 1_000_000L) / sampleRate
                     mc.queueInputBuffer(inIdx, 0, toWrite, ptsUs, 0)
+                    if ((toWrite and 1) != 0) {
+                        hasOddPcmBytes = true
+                    }
                     totalSamplesWritten += toWrite / 2L
                     offset += toWrite
                 } else {
@@ -207,18 +266,29 @@ class M4aMediaCodecEncoder(
         }
     }
 
+    fun abort() {
+        synchronized(lock) {
+            releaseLocked(deleteOutput = true)
+        }
+    }
+
     private fun releaseLocked(deleteOutput: Boolean): Throwable? {
         if (guard.isClosed() && codec == null && muxer == null && outputRaf == null) {
-            if (deleteOutput) runCatching { outputFile.delete() }
+            if (deleteOutput) {
+                deleteOwnedOutputFile()
+                ownsOutputFile = false
+            }
             return null
         }
         guard.markClosed()
         var firstErr: Throwable? = null
+        var eosQueued = false
+        var eosReceived = false
+        var drainFailed = false
         val mc = codec
         if (mc != null) {
             if (!deleteOutput) {
                 runCatching {
-                    var eosQueued = false
                     for (attempt in 0 until 16) {
                         val inIdx = mc.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
@@ -229,43 +299,98 @@ class M4aMediaCodecEncoder(
                         }
                         drainEncoder(mc, endOfStream = false)
                     }
-                    drainEncoder(mc, endOfStream = eosQueued)
-                }.onFailure { if (firstErr == null) firstErr = it }
+                    if (eosQueued) {
+                        eosReceived = drainEncoder(mc, endOfStream = true)
+                    } else {
+                        drainEncoder(mc, endOfStream = false)
+                    }
+                }.onFailure {
+                    drainFailed = true
+                    if (firstErr == null) firstErr = it
+                }
             }
             runCatching { mc.stop() }
             runCatching { mc.release() }
             codec = null
         }
-        muxer?.let { mx ->
-            if (!deleteOutput && muxerStarted) {
-                runCatching { mx.stop() }.onFailure { if (firstErr == null) firstErr = it }
-            }
-            runCatching { mx.release() }
+        val eosIncomplete = !deleteOutput && totalSamplesWritten > 0L && (!eosQueued || !eosReceived)
+        if (eosIncomplete && firstErr == null) {
+            firstErr = IOException(
+                if (!eosQueued) {
+                    "M4A 编码器关闭时未能提交 EOS (samples=$totalSamplesWritten)"
+                } else {
+                    "M4A 编码器关闭时未收到 EOS (samples=$totalSamplesWritten)"
+                }
+            )
         }
         val shouldDeleteEmptyUnmuxed = (!deleteOutput && totalSamplesWritten > 0L && !muxerStarted)
         if (shouldDeleteEmptyUnmuxed && firstErr == null) {
             firstErr = IOException("M4A 编码器关闭时未产出有效封装帧 (samples=$totalSamplesWritten)")
         }
+        val shouldDeleteIncomplete = shouldDeleteEmptyUnmuxed || eosIncomplete || (!deleteOutput && drainFailed)
+        if (shouldDeleteIncomplete && firstErr != null) {
+            guard.markFailed(firstErr!!.message ?: "M4A 编码器封口不完整")
+        }
+        var muxerStoppedOk = false
+        muxer?.let { mx ->
+            if (!deleteOutput && !shouldDeleteIncomplete && muxerStarted) {
+                runCatching { mx.stop() }
+                    .onSuccess { muxerStoppedOk = true }
+                    .onFailure { if (firstErr == null) firstErr = it }
+            }
+            runCatching { mx.release() }
+        }
         muxer = null
         muxerStarted = false
         outputRaf?.let { raf ->
-            if (!deleteOutput && !shouldDeleteEmptyUnmuxed) {
+            if (!deleteOutput && !shouldDeleteIncomplete) {
+                if (muxerStoppedOk && eosQueued && eosReceived && !drainFailed) {
+                    val layout = M4aTimingTrailer.resolveEncoderLayout(
+                        inputSampleRate = sampleRate,
+                        outputMime = outputMime,
+                        outputSampleRate = outputSampleRate,
+                        outputChannelCount = outputChannelCount,
+                        outputAacProfile = outputAacProfile,
+                        outputEncoderDelay = outputEncoderDelay,
+                        outputEncoderPadding = outputEncoderPadding,
+                        validSampleCount = totalSamplesWritten,
+                        encodedPacketCount = encodedPacketCount,
+                        hasOddPcmBytes = hasOddPcmBytes,
+                        encoderName = activeEncoderName
+                    )
+                    if (layout != null && encodedPacketCount <= Int.MAX_VALUE.toLong()) {
+                        val trailer = M4aTimingTrailer(
+                            sampleRate = sampleRate,
+                            validSampleCount = totalSamplesWritten,
+                            primingSamples = layout.primingSamples,
+                            tailPaddingSamples = layout.tailPaddingSamples,
+                            encodedPacketCount = encodedPacketCount.toInt(),
+                            segmentIndex = segmentIndex,
+                            segmentStartSample = segmentStartSample,
+                            isMainFile = isMainFile
+                        )
+                        runCatching { M4aTimingTrailer.appendToOpenRaf(raf, trailer) }
+                    }
+                }
                 runCatching { raf.fd.sync() }.onFailure { if (firstErr == null) firstErr = it }
             }
             runCatching { raf.close() }
         }
         outputRaf = null
-        if (deleteOutput || shouldDeleteEmptyUnmuxed) {
-            runCatching { outputFile.delete() }
+        if (deleteOutput || shouldDeleteIncomplete) {
+            deleteOwnedOutputFile()
+            ownsOutputFile = false
         }
         return firstErr
     }
 
-    private fun drainEncoder(mc: MediaCodec, endOfStream: Boolean) {
+    private fun drainEncoder(mc: MediaCodec, endOfStream: Boolean): Boolean {
         val info = MediaCodec.BufferInfo()
-        val mx = muxer ?: return
+        val mx = muxer ?: return false
         var attempts = 0
-        while (attempts < 64) {
+        var outputCount = 0
+        var eosReceived = false
+        while (attempts < 64 && outputCount < 2048) {
             val outIdx = mc.dequeueOutputBuffer(info, if (endOfStream) 10_000L else 0L)
             when {
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
@@ -274,26 +399,55 @@ class M4aMediaCodecEncoder(
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!muxerStarted) {
-                        trackIndex = mx.addTrack(mc.outputFormat)
+                        val outFmt = mc.outputFormat
+                        outputMime = outFmt.getString(MediaFormat.KEY_MIME)
+                        outputSampleRate = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        } else -1
+                        outputChannelCount = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        } else -1
+                        outputAacProfile = extractAacProfile(outFmt)
+                        outputEncoderDelay = if (outFmt.containsKey(MediaFormat.KEY_ENCODER_DELAY)) {
+                            outFmt.getInteger(MediaFormat.KEY_ENCODER_DELAY)
+                        } else null
+                        outputEncoderPadding = if (outFmt.containsKey(MediaFormat.KEY_ENCODER_PADDING)) {
+                            outFmt.getInteger(MediaFormat.KEY_ENCODER_PADDING)
+                        } else null
+                        trackIndex = mx.addTrack(outFmt)
                         mx.start()
                         muxerStarted = true
                     }
                 }
                 outIdx >= 0 -> {
+                    outputCount++
                     val encoded = mc.getOutputBuffer(outIdx)
                     if (encoded != null && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
                         if (muxerStarted && trackIndex >= 0) {
                             encoded.position(info.offset)
                             encoded.limit(info.offset + info.size)
                             mx.writeSampleData(trackIndex, encoded, info)
+                            encodedPacketCount++
                         }
                     }
                     mc.releaseOutputBuffer(outIdx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        eosReceived = true
                         break
                     }
                 }
             }
         }
+        return eosReceived
+    }
+
+    private fun extractAacProfile(fmt: MediaFormat): Int? {
+        if (fmt.containsKey(MediaFormat.KEY_AAC_PROFILE)) {
+            return fmt.getInteger(MediaFormat.KEY_AAC_PROFILE)
+        }
+        val csd0 = fmt.getByteBuffer("csd-0") ?: return null
+        if (csd0.remaining() < 2) return null
+        val firstByte = csd0.get(csd0.position()).toInt() and 0xFF
+        return (firstByte and 0xF8) ushr 3
     }
 }

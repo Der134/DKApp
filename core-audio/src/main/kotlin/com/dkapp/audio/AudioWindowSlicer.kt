@@ -97,14 +97,17 @@ object AudioWindowSlicer {
                 WavAudioLoader.linearResample(chunk.monoSamples, chunk.sampleRate, srcRate)
             }
 
-            // 剥离首尾容器级 AAC priming delay / tail padding
+            // 剥离首尾容器级 AAC priming delay / tail padding（支持跨多帧累计前导延迟）
             var effectiveStart = chunkSrcStart
-            if (idx == 0 && delay > 0 && chunkSrcStart == 0L) {
-                val trim = minOf(delay, data.size)
-                data = data.copyOfRange(trim, data.size)
-                effectiveStart = 0L
-            } else if (delay > 0) {
-                effectiveStart = (chunkSrcStart - delay).coerceAtLeast(0L)
+            if (delay > 0) {
+                if (chunkSrcStart < delay.toLong()) {
+                    val skipFromChunk = (delay.toLong() - chunkSrcStart).coerceAtMost(data.size.toLong()).toInt()
+                    if (skipFromChunk >= data.size) continue
+                    data = data.copyOfRange(skipFromChunk, data.size)
+                    effectiveStart = 0L
+                } else {
+                    effectiveStart = chunkSrcStart - delay.toLong()
+                }
             }
             if (idx == lastChunkIdx && pad > 0 && data.isNotEmpty()) {
                 val keep = (data.size - pad).coerceAtLeast(0)

@@ -7,7 +7,9 @@ import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.AccessDeniedException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.atomic.AtomicInteger
@@ -61,6 +63,10 @@ fun interface SegmentEncoderFactory {
 
 interface SegmentFileOps {
     fun exists(file: File): Boolean = file.exists()
+    fun existsNoFollow(file: File): Boolean =
+        exists(file) ||
+            runCatching { Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(false) ||
+            runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
     fun length(file: File): Long = if (file.exists()) file.length() else 0L
     fun deleteFile(file: File): Boolean = !file.exists() || file.delete()
     fun syncFile(file: File) {
@@ -95,9 +101,27 @@ interface SegmentFileOps {
             false
         }
     }
+    fun moveNoReplace(src: File, dst: File): Boolean {
+        if (existsNoFollow(dst)) return false
+        return moveAtomic(src, dst)
+    }
 }
 
-object DefaultSegmentFileOps : SegmentFileOps
+object DefaultSegmentFileOps : SegmentFileOps {
+    override fun moveNoReplace(src: File, dst: File): Boolean {
+        if (existsNoFollow(dst)) return false
+        return try {
+            // 仅用于 JVM 纯单测同盘原子无覆盖发布；Android 生产路径须注入 AndroidSegmentFileOps (renameat2 JNI)
+            Files.createLink(dst.toPath(), src.toPath())
+            runCatching { Files.deleteIfExists(src.toPath()) }
+            true
+        } catch (_: FileAlreadyExistsException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+}
 
 data class SegmentMeta(
     val segmentIndex: Int,
@@ -142,6 +166,8 @@ class SegmentedM4aRecorder(
     private var currentEncoder: SegmentEncoder? = null
     private var currentPartFile: File? = null
     private var currentFinalFile: File? = null
+    private var currentJournal: SegmentPcmJournalWriter? = null
+    private var currentOwnsPartFile: Boolean = false
     private var currentIndex: Int = -1
     private var currentStartSample: Long = 0L
     private var currentSamplesInSegment: Long = 0L
@@ -181,19 +207,17 @@ class SegmentedM4aRecorder(
                     samples.copyOfRange(offset, offset + take)
                 }
                 val enc = currentEncoder ?: openNextSegmentLocked()
+                val chunkStartSample = currentStartSample + currentSamplesInSegment
                 try {
                     enc.writeFloatSamples(slice)
                 } catch (t: Throwable) {
                     val reason = t.message ?: t.javaClass.simpleName
                     abortCurrentSegmentLocked(reason, attemptedExtraSamples = slice.size)
-                    consecutiveFailures++
-                    if (consecutiveFailures >= maxConsecutiveFailures.coerceAtLeast(1)) {
-                        faulted = true
-                        faultReason = "连续分段编码失败 $consecutiveFailures 次: $reason"
-                    }
+                    recordFailureLocked(reason)
                     throw t
                 }
-                consecutiveFailures = 0
+                // 延迟至首个真实数据块写入私有日志（确保 startSample 已反映 advanceTimelineTo），不逐帧 fsync 且不中断正常录音
+                currentJournal?.appendFloatSamples(chunkStartSample, slice)
                 currentSamplesInSegment += slice.size
                 totalSamplesWritten += slice.size
                 timelineCursorSample = maxOf(timelineCursorSample, currentStartSample + currentSamplesInSegment)
@@ -255,29 +279,52 @@ class SegmentedM4aRecorder(
         }
     }
 
+    private fun recordFailureLocked(reason: String) {
+        consecutiveFailures++
+        if (consecutiveFailures >= maxConsecutiveFailures.coerceAtLeast(1)) {
+            faulted = true
+            faultReason = "连续分段编码或封口失败 $consecutiveFailures 次: $reason"
+        }
+    }
+
     private fun openNextSegmentLocked(): SegmentEncoder {
+        if (runCatching { Files.isSymbolicLink(segmentsDir.toPath()) }.getOrDefault(false)) {
+            val reason = "分段目录为符号链接，拒绝写入: ${segmentsDir.name}"
+            recordFailureLocked(reason)
+            throw IOException(reason)
+        }
         segmentsDir.mkdirs()
         val idx = nextSegmentIndex.getAndIncrement()
         val name = "seg_%06d.m4a".format(idx)
         val finalFile = File(segmentsDir, name)
         val partFile = File(segmentsDir, "$name.part")
+        val journalFile = File(segmentsDir, SegmentPcmJournal.journalFileName(name))
+        if (fileOps.existsNoFollow(finalFile) ||
+            fileOps.existsNoFollow(partFile) ||
+            fileOps.existsNoFollow(journalFile)
+        ) {
+            val reason = "分段同名文件已存在（含符号链接），拒绝覆盖: $name"
+            recordFailureLocked(reason)
+            throw IOException(reason)
+        }
         val enc = encoderFactory.create(partFile, sampleRate, bitRate)
         try {
             enc.start()
         } catch (t: Throwable) {
             runCatching { enc.close() }
-            runCatching { fileOps.deleteFile(partFile) }
-            consecutiveFailures++
             val reason = t.message ?: t.javaClass.simpleName
-            if (consecutiveFailures >= maxConsecutiveFailures.coerceAtLeast(1)) {
-                faulted = true
-                faultReason = "连续分段打开失败 $consecutiveFailures 次: $reason"
-            }
+            recordFailureLocked(reason)
             throw t
         }
         currentEncoder = enc
         currentPartFile = partFile
         currentFinalFile = finalFile
+        currentJournal = SegmentPcmJournalWriter(
+            file = journalFile,
+            segmentIndex = idx,
+            sampleRate = sampleRate
+        )
+        currentOwnsPartFile = true
         currentIndex = idx
         // 严格按单调时间轴游标分配下一段起点，避免中止段回滚后新段复用旧 startSample 覆盖缺口
         currentStartSample = timelineCursorSample
@@ -285,9 +332,17 @@ class SegmentedM4aRecorder(
         return enc
     }
 
+    private fun deleteOwnedRegularFile(file: File?, owned: Boolean) {
+        if (!owned || file == null) return
+        if (runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(true)) return
+        runCatching { fileOps.deleteFile(file) }
+    }
+
     private fun abortCurrentSegmentLocked(reason: String, attemptedExtraSamples: Int) {
         val enc = currentEncoder
         val part = currentPartFile
+        val ownsPart = currentOwnsPartFile
+        val journal = currentJournal
         val idx = currentIndex
         val startSample = currentStartSample
         val attemptedEnd = maxOf(startSample + currentSamplesInSegment, timelineCursorSample) + attemptedExtraSamples.toLong()
@@ -295,18 +350,21 @@ class SegmentedM4aRecorder(
         currentEncoder = null
         currentPartFile = null
         currentFinalFile = null
+        currentJournal = null
+        currentOwnsPartFile = false
         currentIndex = -1
         currentSamplesInSegment = 0L
         // 回滚已定稿有效采样计数，但单调推进时间轴游标以保留中止段缺口
         totalSamplesWritten = (totalSamplesWritten - (attemptedEnd - startSample - attemptedExtraSamples.toLong())).coerceAtLeast(0L)
         timelineCursorSample = maxOf(timelineCursorSample, attemptedEnd)
 
+        if (journal != null) {
+            runCatching { journal.close() }
+        }
         if (enc != null) {
             runCatching { enc.close() }
         }
-        if (part != null) {
-            runCatching { fileOps.deleteFile(part) }
-        }
+        deleteOwnedRegularFile(part, ownsPart)
         if (idx >= 0) {
             val info = SegmentAbortInfo(
                 segmentIndex = idx,
@@ -322,7 +380,9 @@ class SegmentedM4aRecorder(
     private fun finalizeCurrentSegmentLocked() {
         val enc = currentEncoder ?: return
         val part = currentPartFile
+        val ownsPart = currentOwnsPartFile
         val finalFile = currentFinalFile
+        val journal = currentJournal
         val idx = currentIndex
         val startSample = currentStartSample
         val wroteSamples = currentSamplesInSegment
@@ -331,27 +391,35 @@ class SegmentedM4aRecorder(
         currentEncoder = null
         currentPartFile = null
         currentFinalFile = null
+        currentJournal = null
+        currentOwnsPartFile = false
         currentIndex = -1
         currentSamplesInSegment = 0L
+
+        if (journal != null) {
+            runCatching { journal.close() }
+        }
 
         val closeRes = runCatching { enc.close() }
         if (closeRes.isFailure) {
             val cause = closeRes.exceptionOrNull()!!
-            if (part != null) runCatching { fileOps.deleteFile(part) }
+            deleteOwnedRegularFile(part, ownsPart)
             totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
             timelineCursorSample = maxOf(timelineCursorSample, endSample)
             val reason = "分段编码关闭失败: ${cause.message}"
+            recordFailureLocked(reason)
             val info = SegmentAbortInfo(idx, startSample, endSample, reason)
             abortedSegments += info
             runCatching { onSegmentAborted(info) }
             throw IOException(reason, cause)
         }
         if (wroteSamples <= 0L || part == null || finalFile == null || !fileOps.exists(part) || fileOps.length(part) <= 0L) {
-            if (part != null) runCatching { fileOps.deleteFile(part) }
+            deleteOwnedRegularFile(part, ownsPart)
             if (wroteSamples > 0L) {
                 totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
                 timelineCursorSample = maxOf(timelineCursorSample, endSample)
                 val reason = "分段输出文件缺失或为空: ${part?.name}"
+                recordFailureLocked(reason)
                 val info = SegmentAbortInfo(idx, startSample, endSample, reason)
                 abortedSegments += info
                 runCatching { onSegmentAborted(info) }
@@ -359,29 +427,48 @@ class SegmentedM4aRecorder(
             }
             return
         }
+        // 在 enc.close() 之后、syncFile 之前回填段号与真实起点；无合法尾 box（如假编码器/未知布局）时静默跳过
+        runCatching {
+            M4aTimingTrailer.patchSegmentMetadataIfPresent(
+                file = part,
+                segmentIndex = idx,
+                segmentStartSample = startSample,
+                expectedValidSampleCount = wroteSamples
+            )
+        }
         try {
             fileOps.syncFile(part)
         } catch (t: Throwable) {
-            runCatching { fileOps.deleteFile(part) }
+            deleteOwnedRegularFile(part, ownsPart)
             totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
             timelineCursorSample = maxOf(timelineCursorSample, endSample)
             val reason = "分段 fsync 失败: ${t.message}"
+            recordFailureLocked(reason)
             val info = SegmentAbortInfo(idx, startSample, endSample, reason)
             abortedSegments += info
             runCatching { onSegmentAborted(info) }
             throw IOException(reason, t)
         }
-        val moved = fileOps.moveAtomic(part, finalFile)
+        val moved = fileOps.moveNoReplace(part, finalFile)
         if (!moved) {
             totalSamplesWritten = (totalSamplesWritten - wroteSamples).coerceAtLeast(0L)
             timelineCursorSample = maxOf(timelineCursorSample, endSample)
-            val reason = "分段原子重命名失败: ${finalFile.name}"
+            val reason = "分段原子重命名失败（拒绝覆盖既有目标）: ${finalFile.name}"
+            recordFailureLocked(reason)
             val info = SegmentAbortInfo(idx, startSample, endSample, reason)
             abortedSegments += info
             runCatching { onSegmentAborted(info) }
             throw IOException(reason)
         }
         fileOps.syncDir(segmentsDir)
+        val publishedTrailer = M4aTimingTrailer.readVerified(finalFile)
+        val lacksRequiredStartForTagged = publishedTrailer != null &&
+            (publishedTrailer.segmentStartSample == null || publishedTrailer.segmentIndex == null)
+        // 无标记普通段或已回填精确范围的带标记段释放本实例临时 wal，避免长会积压；
+        // 若已带 trailer 却缺段号/起点（回填失败），保留 wal 供恢复时补齐精确范围。
+        if (journal != null && journal.ownsCreatedFile() && !lacksRequiredStartForTagged) {
+            deleteOwnedRegularFile(journal.file, owned = true)
+        }
         timelineCursorSample = maxOf(timelineCursorSample, endSample)
         consecutiveFailures = 0
         val meta = SegmentMeta(
@@ -404,7 +491,12 @@ class SegmentedM4aRecorder(
         const val DEFAULT_ROTATION_OVERHEAD_MS = 500L // 假设值，待双机实测标定
 
         val defaultFactory = SegmentEncoderFactory { partFile, sampleRate, bitRate ->
-            val enc = M4aMediaCodecEncoder(partFile, sampleRate = sampleRate, bitRate = bitRate)
+            val enc = M4aMediaCodecEncoder(
+                partFile,
+                sampleRate = sampleRate,
+                bitRate = bitRate,
+                exclusiveCreate = true
+            )
             object : SegmentEncoder {
                 override fun start() = enc.start()
                 override fun writeFloatSamples(samples: FloatArray) = enc.writeFloatSamples(samples)

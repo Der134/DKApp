@@ -238,10 +238,25 @@ object WavAudioLoader {
     /**
      * 按严格左闭右开 `[startSample, endSample)`（16 kHz 单声道采样索引）解码音频文件窗口（R03）：
      * - `.wav` 直接走纯 Kotlin WAV 解码与精确裁切；
+     * - 带有合法 [M4aTimingTrailer] 的本工程新 M4A 会将请求向媒体时间单次映射，并将覆盖坐标转回逻辑采样；
      * - 压缩容器（M4A 等）使用 `SEEK_TO_PREVIOUS_SYNC` 预读并通过 [AudioWindowSlicer] 精确裁切与报告覆盖完整性；
      * - `MediaExtractor` 与 `MediaCodec` 全路径在 `try/finally` 中释放，并设空闲迭代上限防死循环。
      */
-    fun decodeFileSampleWindowTo16kMono(file: File, startSample: Long, endSample: Long): SlicedAudioWindow {
+    fun decodeFileSampleWindowTo16kMono(file: File, startSample: Long, endSample: Long): SlicedAudioWindow =
+        decodeFileSampleWindowInternal(file, startSample, endSample, applyTimingTrailer = true)
+
+    /**
+     * 读取原始容器时间轴窗口（跳过 [M4aTimingTrailer] 逻辑映射），供合并管线自行核验包数与单次剥离前导使用，避免双扣。
+     */
+    fun decodeRawFileSampleWindowTo16kMono(file: File, startSample: Long, endSample: Long): SlicedAudioWindow =
+        decodeFileSampleWindowInternal(file, startSample, endSample, applyTimingTrailer = false)
+
+    private fun decodeFileSampleWindowInternal(
+        file: File,
+        startSample: Long,
+        endSample: Long,
+        applyTimingTrailer: Boolean
+    ): SlicedAudioWindow {
         val safeStart = startSample.coerceAtLeast(0L)
         val safeEnd = endSample.coerceAtLeast(safeStart)
         val expectedLong = safeEnd - safeStart
@@ -260,11 +275,11 @@ object WavAudioLoader {
             return decodeWavFileSampleWindow(file, safeStart, safeEnd)
         }
 
+        val trailer = if (applyTimingTrailer) M4aTimingTrailer.readVerified(file) else null
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         val chunks = mutableListOf<PcmFrameChunk>()
-        var encoderDelay = 0
-        var encoderPadding = 0
+        var plan = MediaWindowPlan(mediaStartSample = safeStart, mediaEndSample = safeEnd)
         try {
             extractor.setDataSource(file.absolutePath)
 
@@ -283,22 +298,68 @@ object WavAudioLoader {
                 return SlicedAudioWindow(FloatArray(0), expected, safeStart, safeStart, isComplete = false, truncatedAtEof = true)
             }
 
-            if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_DELAY)) {
-                encoderDelay = trackFormat.getInteger(MediaFormat.KEY_ENCODER_DELAY).coerceAtLeast(0)
-            }
-            if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_PADDING)) {
-                encoderPadding = trackFormat.getInteger(MediaFormat.KEY_ENCODER_PADDING).coerceAtLeast(0)
-            }
+            val sysEncoderDelay = if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_DELAY)) {
+                trackFormat.getInteger(MediaFormat.KEY_ENCODER_DELAY)
+            } else null
+            val sysEncoderPadding = if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_PADDING)) {
+                trackFormat.getInteger(MediaFormat.KEY_ENCODER_PADDING)
+            } else null
 
             extractor.selectTrack(audioTrackIdx)
             val trackMime = trackFormat.getString(MediaFormat.KEY_MIME)!!
             var srcSampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
 
-            val startUs = (safeStart * 1_000_000L) / TARGET_SAMPLE_RATE
-            val endUs = (safeEnd * 1_000_000L) / TARGET_SAMPLE_RATE
-            val seekTargetUs = (startUs - 100_000L).coerceAtLeast(0L)
+            val isRawAacContainer = trackMime == MediaFormat.MIMETYPE_AUDIO_AAC
+            plan = if (!applyTimingTrailer && isRawAacContainer) {
+                // 显式 raw 合并路径：不做窗口延迟/填充裁切，由调用方按源容器包数与尾标记单次剥离前导
+                MediaWindowPlan(
+                    mediaStartSample = safeStart,
+                    mediaEndSample = safeEnd,
+                    slicerEncoderDelay = 0,
+                    slicerEncoderPadding = 0,
+                    logicalOffsetSamples = 0L
+                )
+            } else {
+                M4aTimingCompensation.resolveMediaWindowPlan(
+                    logicalStartSample = safeStart,
+                    logicalEndSample = safeEnd,
+                    trailer = trailer,
+                    trackSampleRate = srcSampleRate,
+                    trackChannels = srcChannels,
+                    systemEncoderDelay = sysEncoderDelay,
+                    systemEncoderPadding = sysEncoderPadding
+                )
+            }
+            if (plan.skipDecodeEmpty) {
+                return M4aTimingCompensation.toLogicalWindow(
+                    raw = SlicedAudioWindow(FloatArray(0), expected, safeStart, safeStart, isComplete = false, truncatedAtEof = true),
+                    requestedStartSample = safeStart,
+                    requestedEndSample = safeEnd,
+                    plan = plan
+                )
+            }
+
+            val startUs = (plan.mediaStartSample * 1_000_000L) / TARGET_SAMPLE_RATE
+            val endUs = (plan.mediaEndSample * 1_000_000L) / TARGET_SAMPLE_RATE
+            val delayMarginUs = if (plan.slicerEncoderDelay > 0) {
+                (plan.slicerEncoderDelay.toLong() * 1_000_000L) / TARGET_SAMPLE_RATE
+            } else 0L
+            val seekTargetUs = (startUs - delayMarginUs - 100_000L).coerceAtLeast(0L)
+            val inputStopUs = endUs + delayMarginUs + 250_000L
+            val outputStopUs = endUs + delayMarginUs + 150_000L
             extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            // 仅对能确认的原始 AAC 容器且已由尾标记或 raw 合并路径接管裁切时，将交给解码器的延迟/填充清零，防止与手动裁切双扣；
+            // 未标记旧文件读取路径保持不变。
+            if (isRawAacContainer && (plan.appliedTrailer || !applyTimingTrailer)) {
+                if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_DELAY)) {
+                    trackFormat.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
+                }
+                if (trackFormat.containsKey(MediaFormat.KEY_ENCODER_PADDING)) {
+                    trackFormat.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
+                }
+            }
 
             val mc = MediaCodec.createDecoderByType(trackMime)
             codec = mc
@@ -321,7 +382,7 @@ object WavAudioLoader {
                         val inBuf = mc.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
                         val sampleTimeUs = extractor.sampleTime
-                        if (sampleSize < 0 || sampleTimeUs > endUs + 250_000L) {
+                        if (sampleSize < 0 || sampleTimeUs > inputStopUs) {
                             mc.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
@@ -351,8 +412,7 @@ object WavAudioLoader {
                             val frameBytes = srcChannels.coerceAtLeast(1) * 2
                             val chunkFrames = info.size / frameBytes
                             val chunkDurUs = (chunkFrames.toLong() * 1_000_000L) / srcSampleRate.coerceAtLeast(1)
-                            val keepFromUs = (startUs - 100_000L).coerceAtLeast(0L)
-                            if (chunkPtsUs + chunkDurUs >= keepFromUs) {
+                            if (chunkPtsUs + chunkDurUs >= seekTargetUs) {
                                 outBuf.position(info.offset)
                                 outBuf.limit(info.offset + info.size)
                                 val chunkBytes = ByteArray(info.size)
@@ -367,7 +427,7 @@ object WavAudioLoader {
                         }
                         mc.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 ||
-                            info.presentationTimeUs > endUs + 150_000L
+                            info.presentationTimeUs > outputStopUs
                         ) {
                             outputDone = true
                         }
@@ -386,13 +446,20 @@ object WavAudioLoader {
             runCatching { extractor.release() }
         }
 
-        return AudioWindowSlicer.sliceHalfOpen(
+        val rawWindow = AudioWindowSlicer.sliceHalfOpen(
             chunks = chunks,
-            targetStartSample = safeStart,
-            targetEndSample = safeEnd,
+            targetStartSample = plan.mediaStartSample,
+            targetEndSample = plan.mediaEndSample,
             targetSampleRate = TARGET_SAMPLE_RATE,
-            encoderDelaySamples = encoderDelay,
-            encoderPaddingSamples = encoderPadding
+            encoderDelaySamples = plan.slicerEncoderDelay,
+            encoderPaddingSamples = plan.slicerEncoderPadding,
+            totalSourceFrames = plan.totalSourceFrames
+        )
+        return M4aTimingCompensation.toLogicalWindow(
+            raw = rawWindow,
+            requestedStartSample = safeStart,
+            requestedEndSample = safeEnd,
+            plan = plan
         )
     }
 
