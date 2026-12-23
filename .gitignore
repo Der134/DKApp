@@ -26,13 +26,16 @@ __pycache__/
 keystore/
 *.jks
 *.keystore
-!core-asr/src/main/assets/models/silero_vad.onnx
+!core-asr/src/main/assets/models/
+/core-asr/src/main/assets/models/*
+!/core-asr/src/main/assets/models/silero_vad.onnx
 
 # P6 离线全量词典产出（>200MB/.gz）与蒸馏检查点，严禁提交至 Git
 dkapp_p6_lexicon/
 *.db
 *.db.gz
 *.jsonl*
+!/scripts/fixtures/p19_nonblind_405.jsonl
 
 # P7 离线语义向量索引与 P11 ASR 暂存目录
 dkapp_p7_embeddings/
@@ -49,3 +52,8 @@ dkapp_p16_ocr_real/
 
 # P19 本地只读历史快照缓存（严禁入 git）
 local_readonly_cache/
+
+# 本地训练包与设备核验材料
+/push/
+/verification_screenshots/
+/DKApp_当前研究进度.md

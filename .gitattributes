@@ -1,0 +1,10 @@
+# 原件含混合换行，逐字节保留。
+/DKApp_研发执行方案_v1.3.1.md -text whitespace=cr-at-eol
+/core-asr/src/main/assets/models/silero_vad.onnx binary
+
+/scripts/p17_mt_eval_fixes.py text eol=lf
+/scripts/p19_common.py text eol=lf
+/scripts/fixtures/p19_nonblind_405.jsonl text eol=lf
+/p19_eval_sets/*.jsonl text eol=lf
+/p19_eval_sets/*.json text eol=lf
+/docs/p8_stabilize/assets_manifest_v13.json text eol=lf
