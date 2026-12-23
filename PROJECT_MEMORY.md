@@ -11,7 +11,7 @@
 - **应用标识与 SDK 规格**（[app/build.gradle.kts](app/build.gradle.kts)）：
   - `applicationId`: `com.dkapp`
   - `compileSdk`: `36` | `minSdk`: `29` | `targetSdk`: `36`
-  - `versionCode`: `3` | `versionName`: `0.3.0-m3`
+  - `versionCode`: `4` | `versionName`: `0.3.0-p8.1`
   - `abiFilters`: 严格锁定 `"arm64-v8a"`
   - Java/Kotlin 兼容性：`JavaVersion.VERSION_17`
 - **本地构建工具链**：
@@ -19,7 +19,7 @@
   - NDK 工具链：`D:\Android\sdk\ndk\28.2.13676358`（含 `llvm-objdump.exe` / `llvm-nm.exe` 用于 ELF 16KB 对齐与符号隔离检查）
   - HF CLI：`F:\Program Files\Python314\Scripts\hf.exe` (`2.5.0`) + Python `urllib` 断点续传脚本
 - **GitHub 远程仓库与子模块**：
-  - 远端仓库：`https://github.com/Der134/DKApp`（Private 私有仓库，主分支 `main`）
+  - 远端仓库：`https://github.com/Der134/DKApp`（2026-12-23 核实为公开仓库，主分支 `main`）
   - 第三方 C++ 依赖：`third_party/llama.cpp` 通过 [.gitmodules](.gitmodules) 注册为 Git Submodule，源地址 `https://github.com/ggml-org/llama.cpp.git`（当前锁定提交 `7258196bf3df9cd7d78e8a00111f5412cf8c55da`）
 - **目标真机档案**：
   - 机型：OPPO Find X9 Ultra（ADB 序列号 `3B1647011PA00000`）
@@ -291,6 +291,7 @@
 | 2026-12-23 | **压测错误报告** | MeetingStressTestService 在编码器写入后才计时，封口失败进入错误状态。运行时锁定编码开关，BenchmarkReportExporter 将错误带入两种报告。 | 调试构建通过，合并清单无联网权限，393 项单元测试通过。 |
 | 2026-12-23 | **应用版本** | `app/build.gradle.kts` 版本号改为 `0.3.0-p8.1`，内部版本号为 4。仅标记 P8 工程快照，不作为 R38 实验版或真机验收依据。 | 调试构建通过，合并清单无联网权限，393 项单元测试通过。 |
 | 2026-12-23 | **构建目录复现** | core-data 与 core-mt 的 CMake 配置将编译机上的源码根路径映射为相对路径，固定内置模型许可文件的换行。 | 调试包解包确认原生库不含本机项目绝对路径，模型指纹与合并清单检查通过。 |
+| 2026-12-23 | **P8 与 R38 版本关联** | [工程快照及复核命令](docs/p8_stabilize/P8_0.3.0-p8.1.md) 关联代码、模型指纹、评测器和 R38 清单，隔离研究应用与实际交付。 | 核对 R38 的 118 份文件，复建调试包和未签名发布包。393 项单元测试及 21 项 Python 测试通过。设备迁移测试包仅编译。 |
 
 ## 11. 截至 2026-12-18 项目全景盘点：已解决 / 未解决问题 & 已尝试 / 未尝试技术路线
 
