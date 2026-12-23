@@ -75,6 +75,8 @@ interface DkStrings {
     val redecodeLabel: String
     val pendingTranslation: String
     val emptyTranslationPlaceholder: String
+    val checkClockInSource: String
+    val checkWeekInSource: String
     val liveDraftBadge: String
     val scrollToBottom: String
     val scrollToBottomUnseen: String
@@ -621,6 +623,8 @@ object DkStringsZh : DkStrings {
     override val redecodeLabel = "重解此句"
     override val pendingTranslation = "离线翻译中..."
     override val emptyTranslationPlaceholder = "（无译文输出）"
+    override val checkClockInSource = "钟点不完整，请核对丹麦语原文"
+    override val checkWeekInSource = "周次需人工核对，请对照丹麦语原文"
     override val liveDraftBadge = "实时 · 进行中"
     override val scrollToBottom = "回到底部"
     override val scrollToBottomUnseen = "回到底部 (%d)"
@@ -1087,6 +1091,8 @@ object DkStringsEn : DkStrings {
     override val redecodeLabel = "Re-decode"
     override val pendingTranslation = "Translating offline..."
     override val emptyTranslationPlaceholder = "(No translation)"
+    override val checkClockInSource = "Incomplete time. Check the Danish text."
+    override val checkWeekInSource = "Check the week number against the Danish text."
     override val liveDraftBadge = "Live · Streaming"
     override val scrollToBottom = "Latest"
     override val scrollToBottomUnseen = "Latest (%d)"

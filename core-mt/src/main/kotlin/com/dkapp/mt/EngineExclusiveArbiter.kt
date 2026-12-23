@@ -143,6 +143,22 @@ class EngineExclusiveArbiter {
     fun isHeldBy(lease: EngineLease?): Boolean =
         lease != null && synchronized(lock) { activeLease?.token == lease.token }
 
+    /**
+     * 仅当 [lease] 为本仲裁器当前活跃的真实 [EngineOwner.BENCHMARK] 租约实例时返回 true；
+     * 不改变原 [isHeldBy] 语义。
+     */
+    fun isHeldByBenchmark(lease: EngineLease?): Boolean =
+        lease != null && synchronized(lock) {
+            val cur = activeLease
+            cur === lease && cur.owner == EngineOwner.BENCHMARK
+        }
+
+    /**
+     * 辅助引擎统一门控：空授权沿用原独占保护，非空授权仅放行本轮真实 [EngineOwner.BENCHMARK] 租约（空闲亦拒绝无效授权）。
+     */
+    fun isAllowedForAuxiliary(lease: EngineLease?): Boolean =
+        if (lease == null) !isExclusiveNonLiveActive() else isHeldByBenchmark(lease)
+
     fun isExclusiveNonLiveActive(): Boolean {
         val o = currentOwner()
         return o == EngineOwner.REFINE_7B || o == EngineOwner.BENCHMARK

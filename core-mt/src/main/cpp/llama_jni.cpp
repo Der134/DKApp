@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "jni_utf8_utils.h"
@@ -33,9 +35,33 @@ struct LlamaSession {
     int32_t n_ctx = 2048;
     int32_t n_batch = 512;
     int32_t n_threads = 3;
-    int32_t prefix_tokens = 0;
+    std::vector<llama_token> prefix_tokens;
+    bool prefix_pending = false;
+    std::vector<llama_token> cached_input_tokens;
+    bool kv_dirty = false;
     ChatTemplateKind chat_template_kind = ChatTemplateKind::LLAMA_DEFAULT;
 };
+
+static bool supports_prefix_cache_template(const LlamaSession * s) {
+    return s != nullptr && (
+        s->chat_template_kind == ChatTemplateKind::HUNYUAN_USER_ASSISTANT ||
+        s->chat_template_kind == ChatTemplateKind::HUNYUAN_EXTRA0
+    );
+}
+
+static void clear_prefix_cache(LlamaSession * s) {
+    if (s == nullptr) return;
+    s->prefix_tokens.clear();
+    s->cached_input_tokens.clear();
+    s->prefix_pending = false;
+    if (s->ctx != nullptr) {
+        llama_memory_t mem = llama_get_memory(s->ctx);
+        if (mem != nullptr) {
+            llama_memory_clear(mem, false);
+        }
+    }
+    s->kv_dirty = false;
+}
 
 using dkapp_jni_utf8::jstring_to_utf8;
 using dkapp_jni_utf8::pop_complete_utf8_prefix;
@@ -50,36 +76,61 @@ static bool tokenize_text(
     const std::string & text,
     bool add_special,
     bool parse_special,
-    std::vector<llama_token> & out_tokens
+    std::vector<llama_token> & out_tokens,
+    int32_t capacity_hint = 0
 ) {
     if (text.empty()) {
         out_tokens.clear();
         return true;
     }
-    int32_t n = -llama_tokenize(
-        vocab,
-        text.c_str(),
-        static_cast<int32_t>(text.size()),
-        nullptr,
-        0,
-        add_special,
-        parse_special
-    );
-    if (n <= 0) {
+    if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        out_tokens.clear();
         return false;
     }
-    out_tokens.resize(static_cast<size_t>(n));
+    const int32_t text_len = static_cast<int32_t>(text.size());
+    // 单次分词：按字节长度预估容量（上限受 capacity_hint 约束），不足时仅按精确需求扩容重试一次。
+    const size_t min_guess = (text.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max() - 8))
+        ? (text.size() + 8)
+        : static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    size_t initial_cap = min_guess;
+    if (capacity_hint > 0 && static_cast<size_t>(capacity_hint) < initial_cap) {
+        initial_cap = static_cast<size_t>(capacity_hint);
+    }
+    initial_cap = std::max<size_t>(initial_cap, 16);
+    out_tokens.resize(initial_cap);
     int32_t actual = llama_tokenize(
         vocab,
         text.c_str(),
-        static_cast<int32_t>(text.size()),
+        text_len,
         out_tokens.data(),
         static_cast<int32_t>(out_tokens.size()),
         add_special,
         parse_special
     );
     if (actual < 0) {
-        return false;
+        if (actual == std::numeric_limits<int32_t>::min()) {
+            out_tokens.clear();
+            return false;
+        }
+        const int32_t needed = -actual;
+        if (needed <= 0) {
+            out_tokens.clear();
+            return false;
+        }
+        out_tokens.resize(static_cast<size_t>(needed));
+        actual = llama_tokenize(
+            vocab,
+            text.c_str(),
+            text_len,
+            out_tokens.data(),
+            static_cast<int32_t>(out_tokens.size()),
+            add_special,
+            parse_special
+        );
+        if (actual < 0) {
+            out_tokens.clear();
+            return false;
+        }
     }
     out_tokens.resize(static_cast<size_t>(actual));
     return true;
@@ -113,6 +164,7 @@ static bool eval_tokens_chunked(
         if (output_last_logits && is_final_chunk) {
             llama_batch_ext_set_output_logits(s->batch, chunk - 1, true);
         }
+        s->kv_dirty = true;
         const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
         if (rc != 0) {
             LOGE("llama_process failed with rc=%d at pos=%d", rc, start_pos + offset);
@@ -131,16 +183,6 @@ static std::string wrap_user_prefix(const LlamaSession * s, const std::string & 
         return std::string("<|startoftext|>") + prefix;
     }
     return prefix;
-}
-
-static std::string wrap_user_suffix(const LlamaSession * s, const std::string & suffix) {
-    if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_USER_ASSISTANT) {
-        return suffix + std::string("<｜hy_Assistant｜>");
-    }
-    if (s->chat_template_kind == ChatTemplateKind::HUNYUAN_EXTRA0) {
-        return suffix + std::string("<|extra_0|>");
-    }
-    return suffix;
 }
 
 static std::string wrap_full_user_prompt(const LlamaSession * s, const std::string & prompt) {
@@ -254,6 +296,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeInit(
         llama_backend_init();
     });
 
+    if (j_model_path == nullptr) return 0L;
     const char * model_path_c = env->GetStringUTFChars(j_model_path, nullptr);
     if (model_path_c == nullptr) return 0L;
     std::string model_path(model_path_c);
@@ -332,6 +375,7 @@ Java_com_dkapp_mt_LlamaBridge_nativeSetThreads(
     auto * s = reinterpret_cast<LlamaSession *>(handle);
     if (s == nullptr || s->ctx == nullptr) return;
     const int32_t clamped = std::max(1, std::min(8, static_cast<int32_t>(n_threads)));
+    if (s->n_threads != clamped) s->cached_input_tokens.clear();
     s->n_threads = clamped;
     llama_set_n_threads(s->ctx, clamped, clamped);
 }
@@ -341,105 +385,191 @@ Java_com_dkapp_mt_LlamaBridge_nativeWarmupPrefix(
     JNIEnv * env,
     jobject /* thiz */,
     jlong handle,
-    jstring j_prefix
+    jstring j_prefix,
+    jboolean prepare_only
 ) {
     auto * s = reinterpret_cast<LlamaSession *>(handle);
-    if (s == nullptr || s->ctx == nullptr || j_prefix == nullptr) return -1.0;
+    if (s == nullptr || s->ctx == nullptr) return -1.0;
+
+    // 显式预热开始或失败不得保留旧前缀状态
+    clear_prefix_cache(s);
+
+    if (j_prefix == nullptr) return -1.0;
 
     std::string prefix_raw;
     if (!jstring_to_utf8(env, j_prefix, prefix_raw)) return -1.0;
 
-    const std::string wrapped = wrap_user_prefix(s, prefix_raw);
-    const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
-    std::vector<llama_token> tokens;
-    if (!tokenize_text(s->vocab, wrapped, add_special, true, tokens) || tokens.empty()) {
-        return -1.0;
-    }
-    if (static_cast<int32_t>(tokens.size()) >= s->n_ctx - 64) {
-        return -2.0;
+    if (!supports_prefix_cache_template(s)) {
+        return -4.0;
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    llama_memory_clear(llama_get_memory(s->ctx), false);
+    const std::string wrapped = wrap_user_prefix(s, prefix_raw);
+    std::vector<llama_token> tokens;
+    if (!tokenize_text(s->vocab, wrapped, false, true, tokens, s->n_ctx) || tokens.empty()) {
+        return -1.0;
+    }
+    if (tokens.size() >= static_cast<size_t>(s->n_ctx - 64)) {
+        return -2.0;
+    }
+
+    if (prepare_only) {
+        // Seed the prefix from the first full prefill instead of evaluating two batches.
+        s->prefix_tokens = std::move(tokens);
+        s->prefix_pending = true;
+        return ms_since(t0);
+    }
     if (!eval_tokens_chunked(s, tokens, 0, false)) {
-        s->prefix_tokens = 0;
+        clear_prefix_cache(s);
         return -3.0;
     }
-    s->prefix_tokens = static_cast<int32_t>(tokens.size());
+    s->prefix_tokens = std::move(tokens);
     return ms_since(t0);
 }
 
-JNIEXPORT void JNICALL
-Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
+JNIEXPORT jint JNICALL
+Java_com_dkapp_mt_LlamaBridge_nativeTranslateScoped(
     JNIEnv * env,
     jobject /* thiz */,
     jlong handle,
     jstring j_prompt_or_suffix,
     jboolean use_prefix_cache,
+    jintArray input_reuse,
     jint max_tokens,
     jobject sink
 ) {
     auto * s = reinterpret_cast<LlamaSession *>(handle);
     if (s == nullptr || s->ctx == nullptr || j_prompt_or_suffix == nullptr) {
+        if (s != nullptr) {
+            clear_prefix_cache(s);
+        }
         report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "LlamaSession 未初始化");
-        return;
+        return 0;
     }
 
     std::string input_text;
     if (!jstring_to_utf8(env, j_prompt_or_suffix, input_text)) {
-        if (env->ExceptionCheck()) return;
+        clear_prefix_cache(s);
+        if (env->ExceptionCheck()) return 0;
         report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "输入字符串转换失败");
-        return;
+        return 0;
     }
 
     const auto t_start = std::chrono::steady_clock::now();
 
-    const bool can_use_prefix = (use_prefix_cache == JNI_TRUE && s->prefix_tokens > 0);
-    std::vector<llama_token> tokens;
-    llama_pos start_pos = 0;
+    // 始终按原 full 模板统一分词；仅在严格校验通过且 seq_rm 成功时复用已预热前缀
+    const std::string full_wrapped = wrap_full_user_prompt(s, input_text);
+    const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
+    std::vector<llama_token> full_tokens;
+    if (!tokenize_text(s->vocab, full_wrapped, add_special, true, full_tokens, s->n_ctx) || full_tokens.empty()) {
+        clear_prefix_cache(s);
+        report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "Prompt 分词失败");
+        return 0;
+    }
+    const double tokenize_ms = ms_since(t_start);
 
-    if (can_use_prefix) {
-        const std::string suffix_wrapped = wrap_user_suffix(s, input_text);
-        if (!tokenize_text(s->vocab, suffix_wrapped, false, true, tokens) || tokens.empty()) {
-            report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "Suffix 分词失败");
-            return;
+    if (max_tokens <= 0 || full_tokens.size() >= static_cast<size_t>(s->n_ctx - 2)) {
+        const int32_t full_count = static_cast<int32_t>(
+            std::min<size_t>(full_tokens.size(), static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        );
+        clear_prefix_cache(s);
+        report_metrics(env, sink, full_count, 0, 0.0, 0.0, 0.0, 0.0, "", "上下文长度不足");
+        return 0;
+    }
+
+    const auto t_cache_op = std::chrono::steady_clock::now();
+    llama_memory_t mem = llama_get_memory(s->ctx);
+    const bool template_ok = supports_prefix_cache_template(s);
+    const bool has_prefix = !s->prefix_tokens.empty();
+    const bool longer_than_prefix = has_prefix && (full_tokens.size() > s->prefix_tokens.size());
+    const bool prefix_equal = longer_than_prefix &&
+        std::equal(s->prefix_tokens.begin(), s->prefix_tokens.end(), full_tokens.begin());
+    const bool candidate_reuse = (use_prefix_cache == JNI_TRUE) && template_ok && prefix_equal;
+
+    const bool allow_extend = candidate_reuse && input_reuse != nullptr;
+    int32_t static_reused_tokens = 0;
+    int32_t extended_reused_tokens = 0;
+    int32_t reused_prefix_tokens = 0;
+    llama_pos start_pos = 0;
+    std::vector<llama_token> tokens;
+    const char * cache_path = "miss";
+
+    const bool seed_prefix = candidate_reuse && s->prefix_pending;
+    s->prefix_pending = false;
+    if (seed_prefix) {
+        cache_path = "seed";
+    } else if (candidate_reuse) {
+        if (mem != nullptr && s->kv_dirty) {
+            const size_t static_len = s->prefix_tokens.size();
+            size_t target_reuse_len = static_len;
+            const bool cached_input_valid = allow_extend &&
+                !s->cached_input_tokens.empty() &&
+                s->cached_input_tokens.size() >= static_len &&
+                std::equal(s->prefix_tokens.begin(), s->prefix_tokens.end(), s->cached_input_tokens.begin());
+            if (cached_input_valid) {
+                // Keep at least the last input token to recompute logits and exclude all prior output tokens.
+                const size_t max_reuse = std::min(s->cached_input_tokens.size(), full_tokens.size() - 1);
+                while (target_reuse_len < max_reuse &&
+                       s->cached_input_tokens[target_reuse_len] == full_tokens[target_reuse_len]) {
+                    ++target_reuse_len;
+                }
+            }
+            const llama_pos reuse_pos = static_cast<llama_pos>(target_reuse_len);
+            if (llama_memory_seq_rm(mem, 0, reuse_pos, -1)) {
+                static_reused_tokens = static_cast<int32_t>(static_len);
+                extended_reused_tokens = static_cast<int32_t>(target_reuse_len - static_len);
+                reused_prefix_tokens = static_cast<int32_t>(target_reuse_len);
+                start_pos = reuse_pos;
+                tokens.assign(
+                    full_tokens.begin() + static_cast<std::vector<llama_token>::difference_type>(target_reuse_len),
+                    full_tokens.end()
+                );
+                cache_path = (extended_reused_tokens > 0) ? "hit_extended" : "hit";
+            } else {
+                cache_path = "seq_rm_fail";
+            }
+        } else {
+            cache_path = mem == nullptr ? "no_mem" : "kv_not_dirty";
         }
-        llama_memory_t mem = llama_get_memory(s->ctx);
-        if (!llama_memory_seq_rm(mem, 0, s->prefix_tokens, -1)) {
-            llama_memory_clear(mem, false);
-            s->prefix_tokens = 0;
-            report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "KV 前缀缓存裁剪失败，请重新预热");
-            return;
-        }
-        start_pos = s->prefix_tokens;
+    } else if (use_prefix_cache != JNI_TRUE) {
+        cache_path = "disabled";
+    } else if (!template_ok) {
+        cache_path = "unsupported_template";
+    } else if (!has_prefix) {
+        cache_path = "no_prefix";
+    } else if (!longer_than_prefix) {
+        cache_path = "len_le_prefix";
     } else {
-        llama_memory_clear(llama_get_memory(s->ctx), false);
-        s->prefix_tokens = 0;
-        const std::string full_wrapped = wrap_full_user_prompt(s, input_text);
-        const bool add_special = (s->chat_template_kind == ChatTemplateKind::LLAMA_DEFAULT);
-        if (!tokenize_text(s->vocab, full_wrapped, add_special, true, tokens) || tokens.empty()) {
-            report_metrics(env, sink, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "Prompt 分词失败");
-            return;
+        cache_path = "mismatch";
+    }
+
+    s->cached_input_tokens.clear();
+    if (reused_prefix_tokens == 0) {
+        // 未启用、未预热、模板不支持、前缀 token 失配或 seq_rm 失败：完整安全重建 KV 并如实返回 0
+        if (!seed_prefix) s->prefix_tokens.clear();
+        if (mem != nullptr && s->kv_dirty) {
+            llama_memory_clear(mem, false);
+            s->kv_dirty = false;
         }
         start_pos = 0;
+        tokens = std::move(full_tokens);
     }
+    const double cache_op_ms = ms_since(t_cache_op);
 
+    const size_t full_size = static_cast<size_t>(start_pos) + tokens.size();
     const int32_t prompt_token_count = static_cast<int32_t>(tokens.size());
-    const int32_t remaining = s->n_ctx - start_pos - prompt_token_count - 2;
-    if (remaining <= 0 || max_tokens <= 0) {
-        llama_memory_clear(llama_get_memory(s->ctx), false);
-        s->prefix_tokens = 0;
-        report_metrics(env, sink, prompt_token_count, 0, 0.0, 0.0, 0.0, 0.0, "", "上下文长度不足");
-        return;
-    }
+    const int32_t remaining = s->n_ctx - static_cast<int32_t>(full_size) - 2;
     const int32_t max_predict = std::min(static_cast<int32_t>(max_tokens), remaining);
 
+    const auto t_eval_start = std::chrono::steady_clock::now();
     if (!eval_tokens_chunked(s, tokens, start_pos, true)) {
-        s->prefix_tokens = 0;
+        clear_prefix_cache(s);
         report_metrics(env, sink, prompt_token_count, 0, 0.0, 0.0, 0.0, 0.0, "", "Prefill 解码失败");
-        return;
+        return 0;
     }
-    const double prefill_ms = ms_since(t_start);
+    const auto t_eval_end = std::chrono::steady_clock::now();
+    const double eval_ms = std::chrono::duration<double, std::milli>(t_eval_end - t_eval_start).count();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t_eval_end - t_start).count();
 
     // 与云端 llama-server 主门禁对齐：greedy + repeat_penalty 1.05, last_n=64
     auto sparams = llama_sampler_chain_default_params();
@@ -450,9 +580,21 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
     jclass sink_cls = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
+    if (env->ExceptionCheck()) {
+        if (sink_cls != nullptr) env->DeleteLocalRef(sink_cls);
+        clear_prefix_cache(s);
+        llama_sampler_free(smpl);
+        return 0;
+    }
     jmethodID on_token_mid = sink_cls != nullptr
         ? env->GetMethodID(sink_cls, "onToken", "(Ljava/lang/String;)V")
         : nullptr;
+    if (env->ExceptionCheck()) {
+        env->DeleteLocalRef(sink_cls);
+        clear_prefix_cache(s);
+        llama_sampler_free(smpl);
+        return 0;
+    }
 
     std::string full_output;
     std::string pending_utf8;
@@ -460,6 +602,8 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
     bool had_callback_exception = false;
     int32_t generated = 0;
     double ttft_ms = prefill_ms;
+    double first_sample_ms = -1.0;
+    double first_utf8_ms = -1.0;
     llama_pos cur_pos = start_pos + prompt_token_count;
     const auto t_decode_start = std::chrono::steady_clock::now();
 
@@ -477,62 +621,72 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
             full_output.append(piece_buf, static_cast<size_t>(piece_len));
             pending_utf8.append(piece_buf, static_cast<size_t>(piece_len));
             if (generated == 0) {
-                ttft_ms = ms_since(t_start);
+                const auto t_first = std::chrono::steady_clock::now();
+                ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+                first_sample_ms = std::chrono::duration<double, std::milli>(t_first - t_eval_end).count();
             }
             if (on_token_mid != nullptr && sink != nullptr) {
                 const std::string ready = pop_complete_utf8_prefix(pending_utf8);
                 if (!ready.empty()) {
+                    if (first_utf8_ms < 0.0) {
+                        first_utf8_ms = ms_since(t_start);
+                    }
                     jstring j_piece = utf8_to_jstring(env, ready);
                     if (j_piece != nullptr) {
                         env->CallVoidMethod(sink, on_token_mid, j_piece);
                         env->DeleteLocalRef(j_piece);
                         if (env->ExceptionCheck()) {
                             had_callback_exception = true;
-                            s->prefix_tokens = 0;
-                            llama_memory_clear(llama_get_memory(s->ctx), false);
+                            clear_prefix_cache(s);
                             break;
                         }
                     } else if (env->ExceptionCheck()) {
                         had_callback_exception = true;
-                        s->prefix_tokens = 0;
-                        llama_memory_clear(llama_get_memory(s->ctx), false);
+                        clear_prefix_cache(s);
                         break;
                     }
                 }
             }
         } else if (generated == 0) {
-            ttft_ms = ms_since(t_start);
+            const auto t_first = std::chrono::steady_clock::now();
+            ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+            first_sample_ms = std::chrono::duration<double, std::milli>(t_first - t_eval_end).count();
         }
         generated++;
 
         llama_batch_ext_clear(s->batch);
         const int32_t idx = llama_batch_ext_add_token(s->batch, 0, next_id);
-        llama_batch_ext_set_pos(s->batch, idx, &cur_pos);
-        llama_batch_ext_set_output_logits(s->batch, 0, true);
+        if (idx < 0 || !llama_batch_ext_set_pos(s->batch, idx, &cur_pos)) {
+            decode_error = "Decode batch 写入失败";
+            clear_prefix_cache(s);
+            break;
+        }
+        llama_batch_ext_set_output_logits(s->batch, idx, true);
+        s->kv_dirty = true;
         const int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->batch);
         if (rc != 0) {
             decode_error = std::string("Decode 解码失败 (rc=") + std::to_string(rc) + ")";
-            s->prefix_tokens = 0;
-            llama_memory_clear(llama_get_memory(s->ctx), false);
+            clear_prefix_cache(s);
             break;
         }
         cur_pos++;
     }
 
-    if (!had_callback_exception && !pending_utf8.empty() && on_token_mid != nullptr && sink != nullptr) {
+    if (!had_callback_exception && decode_error.empty() && !pending_utf8.empty() && on_token_mid != nullptr && sink != nullptr) {
+        if (first_utf8_ms < 0.0) {
+            first_utf8_ms = ms_since(t_start);
+        }
         jstring j_tail = utf8_to_jstring(env, pending_utf8);
         if (j_tail != nullptr) {
             env->CallVoidMethod(sink, on_token_mid, j_tail);
             env->DeleteLocalRef(j_tail);
             if (env->ExceptionCheck()) {
                 had_callback_exception = true;
-                s->prefix_tokens = 0;
-                llama_memory_clear(llama_get_memory(s->ctx), false);
+                clear_prefix_cache(s);
             }
         } else if (env->ExceptionCheck()) {
             had_callback_exception = true;
-            s->prefix_tokens = 0;
-            llama_memory_clear(llama_get_memory(s->ctx), false);
+            clear_prefix_cache(s);
         }
     }
 
@@ -543,8 +697,14 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
     llama_sampler_free(smpl);
 
     if (had_callback_exception) {
+        LOGI(
+            "translate path=%s status=callback_err threads=%d ctx=%d batch=%d tmpl=%d full_tok=%zu reused_tok=%d eval_tok=%d gen_tok=%d tok_ms=%.2f cache_op_ms=%.2f eval_ms=%.2f prefill_ms=%.2f first_sample_ms=%.2f ttft_ms=%.2f first_utf8_ms=%.2f decode_ms=%.2f tps=%.2f static_tok=%d ext_tok=%d",
+            cache_path, s->n_threads, s->n_ctx, s->n_batch, static_cast<int>(s->chat_template_kind),
+            full_size, reused_prefix_tokens, prompt_token_count, generated,
+            tokenize_ms, cache_op_ms, eval_ms, prefill_ms, first_sample_ms, ttft_ms, first_utf8_ms, decode_ms, tps, static_reused_tokens, extended_reused_tokens
+        );
         // 保留并传播原始 Java/Kotlin 回调异常，绝不静默上报成功
-        return;
+        return 0;
     }
 
     report_metrics(
@@ -559,6 +719,35 @@ Java_com_dkapp_mt_LlamaBridge_nativeTranslate(
         full_output,
         decode_error
     );
+    const bool metrics_exception = env->ExceptionCheck();
+    if (metrics_exception) {
+        clear_prefix_cache(s);
+    }
+    LOGI(
+        "translate path=%s status=%s threads=%d ctx=%d batch=%d tmpl=%d full_tok=%zu reused_tok=%d eval_tok=%d gen_tok=%d tok_ms=%.2f cache_op_ms=%.2f eval_ms=%.2f prefill_ms=%.2f first_sample_ms=%.2f ttft_ms=%.2f first_utf8_ms=%.2f decode_ms=%.2f tps=%.2f static_tok=%d ext_tok=%d",
+        cache_path,
+        metrics_exception ? "metrics_err" : (decode_error.empty() ? "ok" : "decode_err"),
+        s->n_threads, s->n_ctx, s->n_batch, static_cast<int>(s->chat_template_kind),
+        full_size, reused_prefix_tokens, prompt_token_count, generated,
+        tokenize_ms, cache_op_ms, eval_ms, prefill_ms, first_sample_ms, ttft_ms, first_utf8_ms, decode_ms, tps, static_reused_tokens, extended_reused_tokens
+    );
+    if (metrics_exception) {
+        return 0;
+    }
+    if (!decode_error.empty()) return 0;
+    if (extended_reused_tokens > 0) {
+        const jint extra = extended_reused_tokens;
+        env->SetIntArrayRegion(input_reuse, 0, 1, &extra);
+        if (env->ExceptionCheck()) {
+            clear_prefix_cache(s);
+            return 0;
+        }
+    }
+    if (allow_extend && (seed_prefix || reused_prefix_tokens > 0)) {
+        s->cached_input_tokens = seed_prefix ? std::move(tokens) : std::move(full_tokens);
+    }
+    // -1 records a successful full prefill retained for the next request. No tokens reused.
+    return seed_prefix ? -1 : static_cast<jint>(reused_prefix_tokens);
 }
 
 JNIEXPORT void JNICALL

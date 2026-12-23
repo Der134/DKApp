@@ -116,7 +116,7 @@ class AppContainer(context: Context) {
                     releaseInactivePiperIfIdle()
                 }
             },
-            isAllowedToRunProvider = { !engineArbiter.isExclusiveNonLiveActive() }
+            isAllowedToRunProvider = { lease -> engineArbiter.isAllowedForAuxiliary(lease) }
         )
     }
 
@@ -141,7 +141,7 @@ class AppContainer(context: Context) {
                     releaseInactivePiperIfIdle()
                 }
             },
-            isAllowedToRunExtraProvider = { !engineArbiter.isExclusiveNonLiveActive() }
+            isAllowedToRunExtraProvider = { lease -> engineArbiter.isAllowedForAuxiliary(lease) }
         )
     }
 

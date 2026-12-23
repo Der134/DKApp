@@ -193,4 +193,14 @@ class DanishEntityEngineTest {
         assertEquals("kl. 07:30", DanishMtPreNormalizer.normalizeForMt("klokken\u00A0halv\u00A0otte", "中文"))
         assertEquals("Linje\nkl. 07:30", DanishMtPreNormalizer.normalizeForMt("Linje\nkl. halv otte", "中文"))
     }
+
+    @Test
+    fun incompleteClockDoesNotPinAnIsolatedPrefixOrSuffix() {
+        fun times(text: String) = DanishEntityEngine.extractEntities(text)
+            .filter { it.type == EntityType.TIME }.map { it.normalizedDisplay }
+
+        assertTrue(times("kl. 0.00.4").isEmpty())
+        assertEquals(listOf("09:30"), times("kl. 9:30 lokal tid 0:2:30 UTC"))
+        assertEquals(listOf("09:30", "02:30"), times("kl. 9:30 lokal tid 02:30 UTC"))
+    }
 }

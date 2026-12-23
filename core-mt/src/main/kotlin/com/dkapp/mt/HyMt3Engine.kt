@@ -7,22 +7,63 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.coroutines.resume
 
+private val CONTROL_MARKERS = listOf(
+    "<｜hy_place▁holder▁no▁2｜>",
+    "<｜hy_Assistant｜>",
+    "<|eos|>",
+    "<|extra_0|>",
+    "<|startoftext|>"
+)
+
+private fun cleanOutput(raw: String): String {
+    var cleaned = raw
+    for (marker in CONTROL_MARKERS) {
+        cleaned = cleaned.replace(marker, "")
+    }
+    return cleaned.trim()
+}
+
+private fun startsWithPartialControlMarker(raw: CharSequence, start: Int): Boolean {
+    val tailLength = raw.length - start
+    return CONTROL_MARKERS.any { marker ->
+        tailLength < marker.length && marker.regionMatches(0, raw, start, tailLength)
+    }
+}
+
+/** One request, one stream. Only the visible subtitle observes these provisional pieces. */
+class LiveTranslationText : (String) -> Unit {
+    private val raw = StringBuilder()
+    private val visible = MutableStateFlow("")
+    val text = visible.asStateFlow()
+
+    override fun invoke(piece: String) {
+        raw.append(piece)
+        // A special marker may span multiple native callbacks.
+        val start = raw.lastIndexOf("<")
+        val end = if (start >= 0 && startsWithPartialControlMarker(raw, start)) start else raw.length
+        visible.value = cleanOutput(raw.substring(0, end))
+    }
+}
+
 internal interface NativeLlamaBridge {
     fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
     fun nativeSetThreads(handle: Long, nThreads: Int)
-    fun nativeWarmupPrefix(handle: Long, prefix: String): Double
-    fun nativeTranslate(
+    fun nativeWarmupPrefix(handle: Long, prefix: String, prepareOnly: Boolean): Double
+    fun nativeTranslateScoped(
         handle: Long,
         promptOrSuffix: String,
         usePrefixCache: Boolean,
+        inputReuse: IntArray?,
         maxTokens: Int,
         sink: TranslateSink
-    )
+    ): Int
     fun nativeRelease(handle: Long)
     fun nativeTrimMemory()
 }
@@ -36,14 +77,15 @@ internal class LlamaBridge : NativeLlamaBridge {
 
     external override fun nativeInit(modelPath: String, nCtx: Int, nThreads: Int): Long
     external override fun nativeSetThreads(handle: Long, nThreads: Int)
-    external override fun nativeWarmupPrefix(handle: Long, prefix: String): Double
-    external override fun nativeTranslate(
+    external override fun nativeWarmupPrefix(handle: Long, prefix: String, prepareOnly: Boolean): Double
+    external override fun nativeTranslateScoped(
         handle: Long,
         promptOrSuffix: String,
         usePrefixCache: Boolean,
+        inputReuse: IntArray?,
         maxTokens: Int,
         sink: TranslateSink
-    )
+    ): Int
     external override fun nativeRelease(handle: Long)
     external override fun nativeTrimMemory()
 }
@@ -71,7 +113,27 @@ data class MtTranslationResult(
     val decodeMs: Double,
     val tokensPerSec: Double,
     val usedPrefixCache: Boolean,
-    val injectedGlossaryTerms: Int = 0
+    val injectedGlossaryTerms: Int = 0,
+    val cachedPrefixTokens: Int = 0,
+    val prefixWarmupMs: Double = 0.0,
+    val originalWeekOutput: String? = null,
+    val cachePath: String = "DISABLED",
+    val threadCount: Int = 0,
+    val gateWaitMs: Double = 0.0,
+    // Preparation includes prefix warmup. Execution and callback clocks start after gate admission.
+    val prepareMs: Double = 0.0,
+    val wallTotalMs: Double = 0.0,
+    val firstCallbackMs: Double? = null,
+    // Included in cachedPrefixTokens. Zero when only the static prompt was reused.
+    val additionalCachedTokens: Int = 0
+)
+
+private data class PrefixCacheKey(
+    val sessionScope: String?,
+    val sourceLang: SpokenLanguage?,
+    val targetLang: String,
+    val expectedPrefix: String,
+    val isGenericWarmup: Boolean
 )
 
 /**
@@ -91,9 +153,15 @@ class HyMt3Engine internal constructor(
     @Volatile
     private var loadedPath: String? = null
     @Volatile
+    private var loadedCtx: Int = 0
+    @Volatile
+    private var loadedLength: Long = -1L
+    @Volatile
+    private var loadedLastModified: Long = -1L
+    @Volatile
     private var currentThreads: Int = 4
     @Volatile
-    private var warmedPrefix: String? = null
+    private var warmedPrefix: PrefixCacheKey? = null
 
     @Volatile
     var glossaryLemmaResolver: GlossaryHitFilter.LemmaResolver? = null
@@ -114,7 +182,15 @@ class HyMt3Engine internal constructor(
                 "GGUF 模型文件不存在: ${modelFile.absolutePath}"
             }
             val threads = nThreads.coerceIn(1, 8)
-            if (handle != 0L && loadedPath == modelFile.absolutePath) {
+            val requestedCtx = nCtx.coerceAtLeast(512)
+            val fileLength = modelFile.length()
+            val fileLastModified = modelFile.lastModified()
+            if (handle != 0L &&
+                loadedPath == modelFile.absolutePath &&
+                loadedCtx == requestedCtx &&
+                loadedLength == fileLength &&
+                loadedLastModified == fileLastModified
+            ) {
                 if (currentThreads != threads) {
                     bridge.nativeSetThreads(handle, threads)
                     currentThreads = threads
@@ -123,17 +199,26 @@ class HyMt3Engine internal constructor(
             }
 
             val t0 = System.nanoTime()
-            if (handle != 0L) {
-                bridge.nativeRelease(handle)
+            try {
+                if (handle != 0L) {
+                    bridge.nativeRelease(handle)
+                }
+            } finally {
                 handle = 0L
+                loadedPath = null
+                loadedCtx = 0
+                loadedLength = -1L
+                loadedLastModified = -1L
+                warmedPrefix = null
             }
-            loadedPath = null
-            warmedPrefix = null
 
-            val h = bridge.nativeInit(modelFile.absolutePath, nCtx, threads)
+            val h = bridge.nativeInit(modelFile.absolutePath, requestedCtx, threads)
             check(h != 0L) { "Hy-MT3 GGUF 初始化失败: ${modelFile.name}" }
             handle = h
             loadedPath = modelFile.absolutePath
+            loadedCtx = requestedCtx
+            loadedLength = fileLength
+            loadedLastModified = fileLastModified
             currentThreads = threads
             (System.nanoTime() - t0) / 1_000_000.0
         }
@@ -142,15 +227,15 @@ class HyMt3Engine internal constructor(
     suspend fun setThreads(nThreads: Int) = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
             val threads = nThreads.coerceIn(1, 8)
-            currentThreads = threads
             if (handle != 0L) {
                 bridge.nativeSetThreads(handle, threads)
             }
+            currentThreads = threads
         }
     }
 
     /**
-     * 预热 Hy-MT3 静态翻译前缀（术语改为逐句命中后动态注入，静态前缀不再包含术语）。
+     * 预热 Hy-MT3 通用空术语静态翻译前缀（不得注入未命中术语）。
      */
     suspend fun warmupPrefix(
         targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
@@ -158,10 +243,18 @@ class HyMt3Engine internal constructor(
     ): Double = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
             check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+            warmedPrefix = null
             val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, emptyList())
-            val ms = bridge.nativeWarmupPrefix(handle, prefix)
+            val ms = bridge.nativeWarmupPrefix(handle, prefix, prepareOnly = false)
             check(ms >= 0.0) { "KV 前缀预热失败 (code=$ms)" }
-            warmedPrefix = prefix
+            currentCoroutineContext().ensureActive()
+            warmedPrefix = PrefixCacheKey(
+                sessionScope = null,
+                sourceLang = null,
+                targetLang = targetLang,
+                expectedPrefix = prefix,
+                isGenericWarmup = true
+            )
             ms
         }
     }
@@ -174,56 +267,94 @@ class HyMt3Engine internal constructor(
         usePrefixCache: Boolean = true,
         maxTokens: Int = 512,
         priorityHigh: Boolean = false,
+        cacheSessionId: String? = null,
+        reuseLiveInput: Boolean = false,
         onTokenStream: ((String) -> Unit)? = null
-    ): MtTranslationResult = gate.withGate(highPriority = priorityHigh) {
-        withContext(dispatcher) {
-            check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
-            val cleanSource = sourceText.trim()
-            if (cleanSource.isEmpty()) {
-                return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
-            }
+    ): MtTranslationResult {
+        val tSubmit = System.nanoTime()
+        return gate.withGate(highPriority = priorityHigh) {
+            withContext(dispatcher) {
+                val tExec = System.nanoTime()
+                val gateWaitMs = (tExec - tSubmit) / 1_000_000.0
+                val activeThreads = currentThreads
+                check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+                val cleanSource = sourceText.trim()
+                if (cleanSource.isEmpty()) {
+                    return@withContext MtTranslationResult(
+                        translatedText = "",
+                        promptTokens = 0,
+                        generatedTokens = 0,
+                        prefillMs = 0.0,
+                        ttftMs = 0.0,
+                        decodeMs = 0.0,
+                        tokensPerSec = 0.0,
+                        usedPrefixCache = false,
+                        cachePath = "EMPTY",
+                        threadCount = activeThreads,
+                        gateWaitMs = gateWaitMs,
+                        wallTotalMs = (System.nanoTime() - tExec) / 1_000_000.0
+                    )
+                }
 
-            // 仅明确源语种为丹麦语（DA）时才启用丹麦语词形归一、外名反查与 MT 预归一化（D04）
-            val isDanishSource = (sourceLang == SpokenLanguage.DA)
-            val effective = GlossaryHitFilter.select(
-                source = cleanSource,
-                glossary = glossary,
-                targetLang = targetLang,
-                resolver = if (isDanishSource) glossaryLemmaResolver else null,
-                exonymLookup = if (isDanishSource) exonymLookup else null
-            )
-            val wantCache = usePrefixCache && effective.isEmpty()
-            val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)
-            if (wantCache && warmedPrefix != expectedPrefix) {
-                val ms = bridge.nativeWarmupPrefix(handle, expectedPrefix)
-                warmedPrefix = if (ms >= 0.0) expectedPrefix else null
-            }
+                // 仅明确源语种为丹麦语（DA）时才启用丹麦语词形归一、外名反查与 MT 预归一化（D04）
+                val isDanishSource = (sourceLang == SpokenLanguage.DA)
+                val effective = GlossaryHitFilter.select(
+                    source = cleanSource,
+                    glossary = glossary,
+                    targetLang = targetLang,
+                    resolver = if (isDanishSource) glossaryLemmaResolver else null,
+                    exonymLookup = if (isDanishSource) exonymLookup else null
+                )
+                val week = CalendarWeekTranslation.from(cleanSource, targetLang, sourceLang)
+                val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)
+                val sessionScope = cacheSessionId?.takeUnless { it.isBlank() }
+                val key = PrefixCacheKey(sessionScope, sourceLang, targetLang, expectedPrefix, false)
+                val previous = warmedPrefix
+                warmedPrefix = null
+                val usedGenericWarmup = previous?.isGenericWarmup == true &&
+                    previous.expectedPrefix == expectedPrefix && previous.targetLang == targetLang
+                val alreadyWarm = previous == key || usedGenericWarmup
+                val warmup = if (usePrefixCache && !alreadyWarm) {
+                    bridge.nativeWarmupPrefix(handle, expectedPrefix, prepareOnly = true)
+                } else 0.0
+                val applyPrefixCache = usePrefixCache && warmup >= 0.0
+                val prefixWarmupMs = warmup.coerceAtLeast(0.0)
 
-            val applyPrefixCache = wantCache && (warmedPrefix == expectedPrefix)
-            val mtSource = if (isDanishSource) {
-                DanishMtPreNormalizer.normalizeForMt(cleanSource, targetLang)
-            } else {
-                cleanSource
-            }
-            val inputToNative = if (applyPrefixCache) {
-                mtSource
-            } else {
-                expectedPrefix + mtSource
-            }
+                val mtSource = if (isDanishSource) {
+                    DanishMtPreNormalizer.normalizeForMt(week?.prepared ?: cleanSource, targetLang)
+                } else {
+                    cleanSource
+                }
+                // 始终向 nativeTranslateScoped 传入完整前缀 + 源文本，绝不裸传后缀
+                val inputToNative = expectedPrefix + mtSource
 
-            var result: MtTranslationResult? = null
-            var nativeErr: String? = null
-            var succeeded = false
-
-            try {
-                bridge.nativeTranslate(
+                var result: MtTranslationResult? = null
+                var nativeErr: String? = null
+                var firstCallbackMs: Double? = null
+                fun emitPiece(piece: String) {
+                    val cb = onTokenStream ?: return
+                    if (firstCallbackMs == null && piece.any { !it.isWhitespace() }) {
+                        firstCallbackMs = (System.nanoTime() - tExec) / 1_000_000.0
+                    }
+                    cb(piece)
+                }
+                val prepareMs = (System.nanoTime() - tExec) / 1_000_000.0
+                val translationContext = currentCoroutineContext()
+                translationContext.ensureActive()
+                // Live preview/commit may extend a static hit. Week checks retain static-only prefill.
+                val inputReuse = if (reuseLiveInput && applyPrefixCache && week == null &&
+                    sessionScope != null && sourceLang != null && sourceLang != SpokenLanguage.ZH_EN_AUTO
+                ) IntArray(1) else null
+                val cacheResult = bridge.nativeTranslateScoped(
                     handle = handle,
                     promptOrSuffix = inputToNative,
                     usePrefixCache = applyPrefixCache,
+                    inputReuse = inputReuse,
                     maxTokens = maxTokens,
                     sink = object : TranslateSink {
                         override fun onToken(piece: String) {
-                            onTokenStream?.invoke(piece)
+                            translationContext.ensureActive()
+                            if (week == null) emitPiece(piece)
                         }
 
                         override fun onMetrics(
@@ -247,25 +378,60 @@ class HyMt3Engine internal constructor(
                                     ttftMs = ttftMs,
                                     decodeMs = decodeMs,
                                     tokensPerSec = tokensPerSec,
-                                    usedPrefixCache = applyPrefixCache,
-                                    injectedGlossaryTerms = effective.size
+                                    usedPrefixCache = false,
+                                    injectedGlossaryTerms = effective.size,
+                                    cachedPrefixTokens = 0,
+                                    prefixWarmupMs = prefixWarmupMs
                                 )
                             }
                         }
                     }
                 )
-                succeeded = (nativeErr == null && result != null)
-            } finally {
-                // 仅当成功复用有效前缀时保留 warmedPrefix；未复用、原生报错、回调抛错或取消一律清空（DK-V3-03/04）
-                if (!applyPrefixCache || !succeeded) {
-                    warmedPrefix = null
+                currentCoroutineContext().ensureActive()
+                if (nativeErr != null) {
+                    error("Hy-MT3 推理异常: $nativeErr")
                 }
+                var translation = requireNotNull(result) { "Hy-MT3 未返回推理结果" }
+                // JNI returns -1 for a newly retained prefix, 0 for no cache, >0 for actual reuse.
+                val cacheValidHit = applyPrefixCache && alreadyWarm && cacheResult > 0
+                val cacheSeeded = applyPrefixCache && !alreadyWarm && cacheResult == -1
+                val extraTokens = if (cacheValidHit) inputReuse?.first() ?: 0 else 0
+                check(extraTokens == 0 || extraTokens in 1 until cacheResult)
+                val cachePath = when {
+                    !usePrefixCache -> "DISABLED"
+                    warmup < 0.0 -> "WARMUP_FAILED"
+                    extraTokens > 0 -> "HIT_EXTENDED"
+                    cacheValidHit -> if (usedGenericWarmup) "HIT_GENERIC" else "HIT"
+                    cacheSeeded -> "SEED"
+                    cacheResult == 0 -> "MISS_FALLBACK"
+                    else -> "INVALID_CODE"
+                }
+                if (cacheSeeded || cacheValidHit) warmedPrefix = key
+                if (week != null) {
+                    val raw = translation.translatedText
+                    val verified = week.canonicalOutput(raw, mtSource)
+                    week.verify(mtSource, verified, effective)
+                    if (verified != raw) translation = translation.copy(translatedText = verified, originalWeekOutput = raw)
+                    if (onTokenStream != null) {
+                        val retained = warmedPrefix
+                        warmedPrefix = null
+                        translationContext.ensureActive()
+                        emitPiece(translation.translatedText)
+                        warmedPrefix = retained
+                    }
+                }
+                translation.copy(
+                    usedPrefixCache = cacheValidHit,
+                    cachedPrefixTokens = if (cacheValidHit) cacheResult else 0,
+                    cachePath = cachePath,
+                    additionalCachedTokens = extraTokens,
+                    threadCount = activeThreads,
+                    gateWaitMs = gateWaitMs,
+                    prepareMs = prepareMs,
+                    wallTotalMs = (System.nanoTime() - tExec) / 1_000_000.0,
+                    firstCallbackMs = firstCallbackMs
+                )
             }
-
-            if (nativeErr != null) {
-                error("Hy-MT3 推理异常: $nativeErr")
-            }
-            requireNotNull(result) { "Hy-MT3 未返回推理结果" }
         }
     }
 
@@ -277,85 +443,117 @@ class HyMt3Engine internal constructor(
         maxTokens: Int = 512,
         priorityHigh: Boolean = false,
         onTokenStream: ((String) -> Unit)? = null
-    ): MtTranslationResult = gate.withGate(highPriority = priorityHigh) {
-        withContext(dispatcher) {
-            check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
-            val cleanPrompt = fullPrompt.trim()
-            if (cleanPrompt.isEmpty()) {
-                return@withContext MtTranslationResult("", 0, 0, 0.0, 0.0, 0.0, 0.0, false)
-            }
+    ): MtTranslationResult {
+        val tSubmit = System.nanoTime()
+        return gate.withGate(highPriority = priorityHigh) {
+            withContext(dispatcher) {
+                val tExec = System.nanoTime()
+                val gateWaitMs = (tExec - tSubmit) / 1_000_000.0
+                val activeThreads = currentThreads
+                check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
+                val cleanPrompt = fullPrompt.trim()
+                if (cleanPrompt.isEmpty()) {
+                    return@withContext MtTranslationResult(
+                        translatedText = "",
+                        promptTokens = 0,
+                        generatedTokens = 0,
+                        prefillMs = 0.0,
+                        ttftMs = 0.0,
+                        decodeMs = 0.0,
+                        tokensPerSec = 0.0,
+                        usedPrefixCache = false,
+                        cachePath = "EMPTY",
+                        threadCount = activeThreads,
+                        gateWaitMs = gateWaitMs,
+                        wallTotalMs = (System.nanoTime() - tExec) / 1_000_000.0
+                    )
+                }
 
-            var result: MtTranslationResult? = null
-            var nativeErr: String? = null
+                var result: MtTranslationResult? = null
+                var nativeErr: String? = null
+                var firstCallbackMs: Double? = null
+                val prepareMs = (System.nanoTime() - tExec) / 1_000_000.0
 
-            try {
-                bridge.nativeTranslate(
-                    handle = handle,
-                    promptOrSuffix = cleanPrompt,
-                    usePrefixCache = false,
-                    maxTokens = maxTokens,
-                    sink = object : TranslateSink {
-                        override fun onToken(piece: String) {
-                            onTokenStream?.invoke(piece)
-                        }
+                val translationContext = currentCoroutineContext()
+                translationContext.ensureActive()
+                try {
+                    bridge.nativeTranslateScoped(
+                        handle = handle,
+                        promptOrSuffix = cleanPrompt,
+                        usePrefixCache = false,
+                        inputReuse = null,
+                        maxTokens = maxTokens,
+                        sink = object : TranslateSink {
+                            override fun onToken(piece: String) {
+                                translationContext.ensureActive()
+                                val cb = onTokenStream ?: return
+                                if (firstCallbackMs == null && piece.any { !it.isWhitespace() }) {
+                                    firstCallbackMs = (System.nanoTime() - tExec) / 1_000_000.0
+                                }
+                                cb(piece)
+                            }
 
-                        override fun onMetrics(
-                            promptTokens: Int,
-                            generatedTokens: Int,
-                            prefillMs: Double,
-                            ttftMs: Double,
-                            decodeMs: Double,
-                            tokensPerSec: Double,
-                            fullText: String,
-                            error: String?
-                        ) {
-                            if (!error.isNullOrBlank()) {
-                                nativeErr = error
-                            } else {
-                                result = MtTranslationResult(
-                                    translatedText = cleanOutput(fullText),
-                                    promptTokens = promptTokens,
-                                    generatedTokens = generatedTokens,
-                                    prefillMs = prefillMs,
-                                    ttftMs = ttftMs,
-                                    decodeMs = decodeMs,
-                                    tokensPerSec = tokensPerSec,
-                                    usedPrefixCache = false
-                                )
+                            override fun onMetrics(
+                                promptTokens: Int,
+                                generatedTokens: Int,
+                                prefillMs: Double,
+                                ttftMs: Double,
+                                decodeMs: Double,
+                                tokensPerSec: Double,
+                                fullText: String,
+                                error: String?
+                            ) {
+                                if (!error.isNullOrBlank()) {
+                                    nativeErr = error
+                                } else {
+                                    result = MtTranslationResult(
+                                        translatedText = cleanOutput(fullText),
+                                        promptTokens = promptTokens,
+                                        generatedTokens = generatedTokens,
+                                        prefillMs = prefillMs,
+                                        ttftMs = ttftMs,
+                                        decodeMs = decodeMs,
+                                        tokensPerSec = tokensPerSec,
+                                        usedPrefixCache = false
+                                    )
+                                }
                             }
                         }
-                    }
+                    )
+                } finally {
+                    // 完整提示词路径始终清空前缀缓存标记（无论成功、原生报错或回调异常）
+                    warmedPrefix = null
+                }
+
+                if (nativeErr != null) {
+                    error("Hy-MT3 推理异常: $nativeErr")
+                }
+                requireNotNull(result) { "Hy-MT3 未返回推理结果" }.copy(
+                    cachePath = "RAW",
+                    threadCount = activeThreads,
+                    gateWaitMs = gateWaitMs,
+                    prepareMs = prepareMs,
+                    wallTotalMs = (System.nanoTime() - tExec) / 1_000_000.0,
+                    firstCallbackMs = firstCallbackMs
                 )
-            } finally {
-                // 完整提示词路径始终清空前缀缓存标记（无论成功、原生报错或回调异常）
-                warmedPrefix = null
             }
-
-            if (nativeErr != null) {
-                error("Hy-MT3 推理异常: $nativeErr")
-            }
-            requireNotNull(result) { "Hy-MT3 未返回推理结果" }
         }
-    }
-
-    private fun cleanOutput(raw: String): String {
-        return raw
-            .replace("<｜hy_place▁holder▁no▁2｜>", "")
-            .replace("<｜hy_Assistant｜>", "")
-            .replace("<|eos|>", "")
-            .replace("<|extra_0|>", "")
-            .replace("<|startoftext|>", "")
-            .trim()
     }
 
     suspend fun release() = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
-            if (handle != 0L) {
-                bridge.nativeRelease(handle)
+            try {
+                if (handle != 0L) {
+                    bridge.nativeRelease(handle)
+                }
+            } finally {
                 handle = 0L
+                loadedPath = null
+                loadedCtx = 0
+                loadedLength = -1L
+                loadedLastModified = -1L
+                warmedPrefix = null
             }
-            loadedPath = null
-            warmedPrefix = null
         }
     }
 
@@ -366,6 +564,11 @@ class HyMt3Engine internal constructor(
     }
 
     companion object {
+        fun verifyRefinedWeek(source: String, target: String, lang: SpokenLanguage?, output: String, glossary: List<MtGlossaryPair>) {
+            val week = CalendarWeekTranslation.from(source, target, lang) ?: return
+            week.verify(DanishMtPreNormalizer.normalizeForMt(week.prepared, target), output, glossary)
+        }
+
         /**
          * 统一 MT 源句预归一化入口（D04）：仅明确为丹麦语（DA）时调用 [DanishMtPreNormalizer.normalizeForMt]。
          * 供 [DictionaryAiHelper] 等无法直接依赖 `core-danish-nlp` 的模块复用同一规则，不改动模块依赖图。
@@ -376,7 +579,8 @@ class HyMt3Engine internal constructor(
             sourceLang: SpokenLanguage?
         ): String {
             return if (sourceLang == SpokenLanguage.DA) {
-                DanishMtPreNormalizer.normalizeForMt(sourceText, targetLang)
+                val week = CalendarWeekTranslation.from(sourceText, targetLang, sourceLang)
+                DanishMtPreNormalizer.normalizeForMt(week?.prepared ?: sourceText, targetLang)
             } else {
                 sourceText
             }

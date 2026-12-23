@@ -39,7 +39,7 @@ class GemmaEmbeddingEngine(
     private val idleUnloadMs: Long = 180_000L,
     private val maxIdleThreads: Int = 6,
     private val onBeforeLoadGuard: (suspend () -> Unit)? = null,
-    private val isAllowedToRunProvider: () -> Boolean = { true }
+    private val isAllowedToRunProvider: (EngineLease?) -> Boolean = { it == null }
 ) {
     private val mutex = Mutex()
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -94,13 +94,13 @@ class GemmaEmbeddingEngine(
     /**
      * 确保模型已加载；返回本次加载耗时（ms），若已加载返回 0.0，文件缺失或加载失败返回 -1.0。
      */
-    suspend fun ensureLoaded(): Double = withContext(Dispatchers.Default) {
-        if (!isAllowedToRunProvider()) return@withContext -1.0
+    suspend fun ensureLoaded(benchmarkLease: EngineLease? = null): Double = withContext(Dispatchers.Default) {
+        if (!isAllowedToRunProvider(benchmarkLease)) return@withContext -1.0
         if (handle == 0L) {
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
-            if (!isAllowedToRunProvider()) return@withLock -1.0
+            if (!isAllowedToRunProvider(benchmarkLease)) return@withLock -1.0
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock -1.0
             if (handle != 0L && loadedPath == file.absolutePath) {
@@ -126,25 +126,33 @@ class GemmaEmbeddingEngine(
         }
     }
 
-    suspend fun embedQuery(rawQuery: String, dim: Int = DEFAULT_DIM): FloatArray? {
+    suspend fun embedQuery(
+        rawQuery: String,
+        dim: Int = DEFAULT_DIM,
+        benchmarkLease: EngineLease? = null
+    ): FloatArray? {
         val clean = rawQuery.trim()
         if (clean.isEmpty()) return null
-        return encodePrompt(formatQueryPrompt(clean), dim)
+        return encodePrompt(formatQueryPrompt(clean), dim, benchmarkLease)
     }
 
     suspend fun embedDocument(title: String, text: String, dim: Int = DEFAULT_DIM): FloatArray? {
         val clean = text.trim()
         if (clean.isEmpty()) return null
-        return encodePrompt(formatDocumentPrompt(title, clean), dim)
+        return encodePrompt(formatDocumentPrompt(title, clean), dim, null)
     }
 
-    private suspend fun encodePrompt(prompt: String, dim: Int): FloatArray? = withContext(Dispatchers.Default) {
-        if (!isAllowedToRunProvider()) return@withContext null
+    private suspend fun encodePrompt(
+        prompt: String,
+        dim: Int,
+        benchmarkLease: EngineLease? = null
+    ): FloatArray? = withContext(Dispatchers.Default) {
+        if (!isAllowedToRunProvider(benchmarkLease)) return@withContext null
         if (handle == 0L) {
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
-            if (!isAllowedToRunProvider()) return@withLock null
+            if (!isAllowedToRunProvider(benchmarkLease)) return@withLock null
             val file = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
                 ?: return@withLock null
             val threads = resolveActiveThreads()

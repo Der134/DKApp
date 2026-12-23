@@ -51,7 +51,7 @@ class XiaomiOcrEngine(
     private val idleUnloadMs: Long = 120_000L,
     private val maxIdleThreads: Int = 6,
     private val onBeforeLoadGuard: (suspend () -> Unit)? = null,
-    private val isAllowedToRunExtraProvider: () -> Boolean = { true }
+    private val isAllowedToRunExtraProvider: (EngineLease?) -> Boolean = { it == null }
 ) {
     private val mutex = Mutex()
     private val timerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -75,20 +75,21 @@ class XiaomiOcrEngine(
 
     fun isLoaded(): Boolean = handle != 0L
 
-    fun isAllowedToRunVlm(): Boolean = !isRecordingActiveProvider() && isAllowedToRunExtraProvider()
+    fun isAllowedToRunVlm(benchmarkLease: EngineLease? = null): Boolean =
+        !isRecordingActiveProvider() && isAllowedToRunExtraProvider(benchmarkLease)
 
     /**
      * 确保视觉模型与 mmproj 就绪；已加载返回 0.0，缺失/录音拒载/失败返回 -1.0。
      */
-    suspend fun ensureLoaded(): Double = withContext(Dispatchers.Default) {
-        if (!isAllowedToRunVlm()) {
+    suspend fun ensureLoaded(benchmarkLease: EngineLease? = null): Double = withContext(Dispatchers.Default) {
+        if (!isAllowedToRunVlm(benchmarkLease)) {
             return@withContext -1.0
         }
         if (handle == 0L) {
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
-            if (!isAllowedToRunVlm()) {
+            if (!isAllowedToRunVlm(benchmarkLease)) {
                 return@withLock -1.0
             }
             val model = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }
@@ -131,9 +132,10 @@ class XiaomiOcrEngine(
         rgbBytes: ByteArray,
         width: Int,
         height: Int,
-        maxPredictTokens: Int = DEFAULT_FULL_MAX_TOKENS
+        maxPredictTokens: Int = DEFAULT_FULL_MAX_TOKENS,
+        benchmarkLease: EngineLease? = null
     ): String? = withContext(Dispatchers.Default) {
-        if (!isAllowedToRunVlm()) {
+        if (!isAllowedToRunVlm(benchmarkLease)) {
             return@withContext null
         }
         if (width <= 0 || height <= 0 || rgbBytes.size.toLong() != width.toLong() * height.toLong() * 3L) {
@@ -143,7 +145,7 @@ class XiaomiOcrEngine(
             onBeforeLoadGuard?.invoke()
         }
         mutex.withLock {
-            if (!isAllowedToRunVlm()) {
+            if (!isAllowedToRunVlm(benchmarkLease)) {
                 return@withLock null
             }
             val model = modelFileProvider()?.takeIf { it.isFile && it.length() > 1024L }

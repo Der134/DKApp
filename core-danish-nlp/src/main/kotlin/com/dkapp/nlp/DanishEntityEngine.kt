@@ -115,7 +115,7 @@ object DanishEntityEngine {
         RegexOption.IGNORE_CASE
     )
     private val explicitClockRegex = Regex(
-        """(?<![a-zæøåé0-9_])(?:kl\.?|klokken)${HWS}*(\d{1,2})[:.](\d{2})(?![a-zæøåé0-9_])|(?<![a-zæøåé0-9_])([01]?\d|2[0-3]):([0-5]\d)(?![a-zæøåé0-9_])""",
+        """(?<![a-zæøåé0-9_])(?:kl\.?|klokken)${HWS}*(\d{1,2})[:.](\d{2})(?![a-zæøåé0-9_]|[.:：]\d(?!\d))|(?<![a-zæøåé0-9_])(?<!\d[:：])([01]?\d|2[0-3]):([0-5]\d)(?![a-zæøåé0-9_]|[.:：]\d(?!\d))""",
         RegexOption.IGNORE_CASE
     )
 
