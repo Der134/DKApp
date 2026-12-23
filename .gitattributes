@@ -1,6 +1,7 @@
 # 原件含混合换行，逐字节保留。
 /DKApp_研发执行方案_v1.3.1.md -text whitespace=cr-at-eol
 /core-asr/src/main/assets/models/silero_vad.onnx binary
+/core-asr/src/main/assets/silero_vad.LICENSE.txt text eol=lf
 
 /scripts/p17_mt_eval_fixes.py text eol=lf
 /scripts/p19_common.py text eol=lf

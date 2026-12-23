@@ -30,6 +30,9 @@ set(GGML_CPU_KLEIDIAI ${DKAPP_ENABLE_KLEIDIAI} CACHE BOOL "" FORCE)
 # 严禁静态加入 +sve/+sve2，避免 Oryon 无 SVE 单元导致运行时 SIGILL
 set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+fp16+bf16+i8mm" CACHE STRING "" FORCE)
 
+get_filename_component(DKAPP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+add_compile_options("-ffile-prefix-map=${DKAPP_ROOT}=.")
+
 add_compile_options(-O3 -g0 -DNDEBUG -ffunction-sections -fdata-sections)
 
 set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
