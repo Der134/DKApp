@@ -38,12 +38,29 @@ class BenchmarkReportExporterTest {
             singleResults = emptyList(),
             mtComparison = null,
             stressConfig = stressCfg,
-            stressMinutes = emptyList(),
+            stressMinutes = listOf(
+                StressMinuteSnapshot(
+                    minuteIndex = 1, elapsedSec = 60, roundsCompleted = 0, asrThreads = 4, mtThreads = 4,
+                    asrP50Ms = 0.0, asrP95Ms = 0.0, asrAvgRtf = 0.0, mtAvgTtftMs = 0.0, mtAvgTps = 0.0,
+                    totalPssPeakKb = 0, nativeRssPeakKb = 0, batteryTempC = 0f, thermalStatusLabel = "UNKNOWN",
+                    batteryLevelPct = 0, thermalThrottled = false, simulatedScreenOff = false
+                )
+            ),
             zhEnComparison = ZhEnAsrComparisonResult(xAsrStreaming = xasr, senseVoiceOffline = null)
         )
 
         assertEquals("XASR_ZH_EN", stressCfg.asrEngineMode)
         val md = BenchmarkReportExporter.toMarkdown(report)
+        val reviewed = report.copy(stressMinutes = listOf(
+            report.stressMinutes.single().copy(weekReviewCount = 1, clockReviewCount = 3)
+        ))
+        val reviewMd = BenchmarkReportExporter.toMarkdown(reviewed)
+        assertTrue(reviewMd.contains("周次需人工核对 1 次"))
+        assertTrue(reviewMd.contains("钟点需人工核对 3 次"))
+        assertTrue(reviewMd.contains("有效译文 0"))
+        assertTrue(md.contains("循环样本"))
+        assertTrue(md.contains("有效译文 0"))
+        assertTrue(md.contains("未测"))
         assertTrue(md.contains("中英轻量 ASR 对比"))
         assertTrue(md.contains("X-ASR 480ms INT8"))
         assertTrue(md.contains("0.0310"))

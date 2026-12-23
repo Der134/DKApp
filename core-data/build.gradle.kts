@@ -6,12 +6,21 @@ plugins {
 android {
     namespace = "com.dkapp.data"
     compileSdk = 36
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         minSdk = 29
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles("consumer-rules.pro")
         ndk {
             abiFilters += "arm64-v8a"
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 
@@ -26,6 +35,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":core-audio"))
     implementation(project(":core-asr"))
     implementation(project(":core-mt"))
     implementation(project(":core-danish-nlp"))

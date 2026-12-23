@@ -51,7 +51,19 @@ data class MtQuantBenchDetail(
     val nativeRssDeltaKb: Int,
     val totalPssDeltaKb: Int,
     val daToZhOutput: String,
-    val zhToDaOutput: String
+    val zhToDaOutput: String,
+    val coldDaToZhOutput: String = "",
+    val cachedPrefixTokens: Int = 0,
+    val prefixWarmupMs: Double = 0.0,
+    val coldUsedPrefixCache: Boolean = false,
+    val warmUsedPrefixCache: Boolean = false,
+    val inputSourceLabel: String = "",
+    val sentDanishSource: String = "",
+    val sentZhToDaSource: String = "",
+    val coldFirstCallbackMs: Double? = null,
+    val warmFirstCallbackMs: Double? = null,
+    val coldCachePath: String = "",
+    val warmCachePath: String = ""
 )
 
 data class MtComparisonResult(
@@ -112,7 +124,17 @@ data class StressMinuteSnapshot(
     val thermalStatusLabel: String,
     val batteryLevelPct: Int,
     val thermalThrottled: Boolean,
-    val simulatedScreenOff: Boolean
+    val simulatedScreenOff: Boolean,
+    val weekReviewCount: Int = 0,
+    val mtCompletedCount: Int = 0,
+    val emptyVadCount: Int = 0,
+    val emptyAsrCount: Int = 0,
+    val emptyMtCount: Int = 0,
+    val vadSegmentCount: Int = 0,
+    val mtAvgFirstCallbackMs: Double? = null,
+    val mtCacheHitCount: Int = 0,
+    val isSyntheticSampleLoop: Boolean = true,
+    val clockReviewCount: Int = 0
 )
 
 data class BenchmarkReport(
@@ -154,7 +176,9 @@ data class Sm8850ThreadBenchRow(
     val vmRssMb: Double,
     val memAvailableMb: Double,
     val swapCachedMb: Double,
-    val sampleDollarOutput: String = ""
+    val sampleDollarOutput: String = "",
+    val weekReviewCount: Int = 0,
+    val clockReviewCount: Int = 0
 )
 
 data class P9P8E2eBenchRow(

@@ -116,12 +116,23 @@ object BenchmarkReportExporter {
                         put("asrAvgRtf", m.asrAvgRtf)
                         put("mtAvgTtftMs", m.mtAvgTtftMs)
                         put("mtAvgTps", m.mtAvgTps)
+                        put("weekReviewCount", m.weekReviewCount)
                         put("totalPssPeakKb", m.totalPssPeakKb)
                         put("nativeRssPeakKb", m.nativeRssPeakKb)
                         put("batteryTempC", m.batteryTempC.toDouble())
                         put("thermalStatusLabel", m.thermalStatusLabel)
                         put("batteryLevelPct", m.batteryLevelPct)
                         put("thermalThrottled", m.thermalThrottled)
+                        put("weekReviewCount", m.weekReviewCount)
+                        put("clockReviewCount", m.clockReviewCount)
+                        put("mtCompletedCount", m.mtCompletedCount)
+                        put("emptyVadCount", m.emptyVadCount)
+                        put("emptyAsrCount", m.emptyAsrCount)
+                        put("emptyMtCount", m.emptyMtCount)
+                        put("vadSegmentCount", m.vadSegmentCount)
+                        put("isSyntheticSampleLoop", m.isSyntheticSampleLoop)
+                        put("mtCacheHitCount", m.mtCacheHitCount)
+                        put("mtAvgFirstCallbackMs", m.mtAvgFirstCallbackMs)
                         put("simulatedScreenOff", m.simulatedScreenOff)
                     })
                 }
@@ -151,6 +162,8 @@ object BenchmarkReportExporter {
                                 put("memAvailableMb", r.memAvailableMb)
                                 put("swapCachedMb", r.swapCachedMb)
                                 put("sampleDollarOutput", r.sampleDollarOutput)
+                                put("weekReviewCount", r.weekReviewCount)
+                                put("clockReviewCount", r.clockReviewCount)
                             })
                         }
                     })
@@ -193,6 +206,18 @@ object BenchmarkReportExporter {
         put("nativeRssDeltaKb", d.nativeRssDeltaKb)
         put("totalPssDeltaKb", d.totalPssDeltaKb)
         put("daToZhOutput", d.daToZhOutput)
+        put("coldDaToZhOutput", d.coldDaToZhOutput)
+        put("cachedPrefixTokens", d.cachedPrefixTokens)
+        put("prefixWarmupMs", d.prefixWarmupMs)
+        put("coldUsedPrefixCache", d.coldUsedPrefixCache)
+        put("warmUsedPrefixCache", d.warmUsedPrefixCache)
+        put("coldFirstCallbackMs", d.coldFirstCallbackMs)
+        put("warmFirstCallbackMs", d.warmFirstCallbackMs)
+        put("coldCachePath", d.coldCachePath)
+        put("warmCachePath", d.warmCachePath)
+        put("inputSourceLabel", d.inputSourceLabel)
+        put("sentDanishSource", d.sentDanishSource)
+        put("sentZhToDaSource", d.sentZhToDaSource)
         put("zhToDaOutput", d.zhToDaOutput)
     }
 
@@ -245,11 +270,11 @@ object BenchmarkReportExporter {
         report.mtComparison?.let { cmp ->
             sb.appendLine("## 2. Hy-MT3-1.8B Q4_K_M vs Q8_0 对比")
             sb.appendLine()
-            sb.appendLine("| 量化 | 文件名 | 加载 | 冷TTFT | KV复用TTFT | 生成速率 | VmRSS 增量 | 丹→中译文 |")
+            sb.appendLine("| 量化 | 文件名 | 加载 | 冷TTFT | 第二次TTFT / 复用词元 / 缓存路径 / 首个非空回调(毫秒) | 生成速率 | VmRSS 增量 | 丹→中译文 |")
             sb.appendLine("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |")
             listOfNotNull(cmp.q4, cmp.q8).forEach { q ->
                 sb.appendLine(
-                    "| ${q.variantTag} | ${q.fileName} | ${"%.0f".format(q.loadMs)} ms | ${"%.1f".format(q.coldTtftMs)} ms | ${"%.1f".format(q.warmTtftMs)} ms | ${"%.1f".format(q.tokensPerSec)} tok/s | ${"%.1f".format(q.nativeRssDeltaKb / 1024.0)} MB | ${q.daToZhOutput.replace("\n", " ")} |"
+                    "| ${q.variantTag} | ${q.fileName} | ${"%.0f".format(q.loadMs)} ms | ${"%.1f".format(q.coldTtftMs)} ms | ${"%.1f".format(q.warmTtftMs)} ms / ${q.cachedPrefixTokens} / ${q.warmCachePath} / ${q.warmFirstCallbackMs ?: "未测"} | ${"%.1f".format(q.tokensPerSec)} tok/s | ${"%.1f".format(q.nativeRssDeltaKb / 1024.0)} MB | 首次 ${q.coldDaToZhOutput.replace("\n", " ")} / 第二次 ${q.daToZhOutput.replace("\n", " ")} |"
                 )
             }
             sb.appendLine()
@@ -271,16 +296,24 @@ object BenchmarkReportExporter {
         if (report.stressMinutes.isNotEmpty()) {
             sb.appendLine("## 3. 模拟会议并发与温控压测时序（共 ${report.stressMinutes.size} 分钟）")
             sb.appendLine()
+            val omitted = report.stressMinutes.sumOf { it.weekReviewCount }
+            if (omitted > 0) sb.appendLine("周次需人工核对 $omitted 次，已从翻译均值中排除。")
+            val clockOmitted = report.stressMinutes.sumOf { it.clockReviewCount }
+            if (clockOmitted > 0) sb.appendLine("钟点需人工核对 $clockOmitted 次，已从翻译均值中排除。")
             report.stressConfig?.let {
                 sb.appendLine("- **初始配比**：ASR=${it.asrThreads}核, MT=${it.mtThreads}核, CAM++=${it.camppThreads}核 | M4A 落盘大小：${"%.2f".format(report.stressTotalM4aBytes / (1024.0 * 1024.0))} MB")
                 sb.appendLine()
             }
-            sb.appendLine("| 分钟 | 核数(ASR/MT) | ASR P50/P95 | ASR RTF | MT TTFT | MT tok/s | 峰值VmRSS | 峰值PSS | 电池温度 | 热状态 | 电量 |")
+            sb.appendLine("| 分钟 | 核数(ASR/MT) | ASR P50/P95 | ASR RTF | MT TTFT / 首个非空回调(毫秒) | MT tok/s | 峰值VmRSS | 峰值PSS | 电池温度 | 热状态 | 电量 |")
             sb.appendLine("| ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: |")
             for (m in report.stressMinutes) {
                 sb.appendLine(
-                    "| ${m.minuteIndex} | ${m.asrThreads}/${m.mtThreads} | ${"%.0f".format(m.asrP50Ms)}/${"%.0f".format(m.asrP95Ms)} ms | ${"%.3f".format(m.asrAvgRtf)} | ${"%.0f".format(m.mtAvgTtftMs)} ms | ${"%.1f".format(m.mtAvgTps)} | ${"%.0f".format(m.nativeRssPeakKb / 1024.0)} MB | ${"%.0f".format(m.totalPssPeakKb / 1024.0)} MB | ${"%.1f".format(m.batteryTempC)} °C | ${m.thermalStatusLabel}${if (m.thermalThrottled) "(降级)" else ""} | ${m.batteryLevelPct}% |"
+                    "| ${m.minuteIndex} | ${m.asrThreads}/${m.mtThreads} | ${"%.0f".format(m.asrP50Ms)}/${"%.0f".format(m.asrP95Ms)} ms | ${"%.3f".format(m.asrAvgRtf)} | ${"%.0f".format(m.mtAvgTtftMs)} ms / ${m.mtAvgFirstCallbackMs ?: "未测"} | ${"%.1f".format(m.mtAvgTps)} | ${"%.0f".format(m.nativeRssPeakKb / 1024.0)} MB | ${"%.0f".format(m.totalPssPeakKb / 1024.0)} MB | ${"%.1f".format(m.batteryTempC)} °C | ${m.thermalStatusLabel}${if (m.thermalThrottled) "(降级)" else ""} | ${m.batteryLevelPct}% |"
                 )
+            }
+            for (m in report.stressMinutes) {
+                val source = if (m.isSyntheticSampleLoop) "循环样本" else "其他来源"
+                sb.appendLine("- 第 ${m.minuteIndex} 分钟（$source）分段 ${m.vadSegmentCount}，有效译文 ${m.mtCompletedCount}，缓存命中 ${m.mtCacheHitCount}，空 VAD/ASR/MT ${m.emptyVadCount}/${m.emptyAsrCount}/${m.emptyMtCount}，周次待核 ${m.weekReviewCount}，钟点待核 ${m.clockReviewCount}")
             }
             sb.appendLine()
         }
@@ -294,6 +327,10 @@ object BenchmarkReportExporter {
             }
             sb.appendLine()
             if (audit.mtRows.isNotEmpty()) {
+                val omitted = audit.mtRows.sumOf { it.weekReviewCount }
+                if (omitted > 0) sb.appendLine("周次需人工核对 $omitted 次，已从线程测试统计中排除。")
+                val clockOmitted = audit.mtRows.sumOf { it.clockReviewCount }
+                if (clockOmitted > 0) sb.appendLine("钟点需人工核对 $clockOmitted 次，已从线程测试统计中排除。")
                 sb.appendLine("| 模型 | 量化 | 核数 | Prefill(ms) | Prefill tok/s | TTFT(ms) | Decode P50/Min(tok/s) | Δminflt | Δmajflt | PSS(MB) | MemAvail(MB) | SwapCached(MB) |")
                 sb.appendLine("| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |")
                 for (r in audit.mtRows) {

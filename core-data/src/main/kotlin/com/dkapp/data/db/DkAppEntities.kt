@@ -51,6 +51,8 @@ object ProcessingStates {
 object AudioSegmentStates {
     const val WRITING = "WRITING"
     const val FINALIZED = "FINALIZED"
+    /** 由磁盘孤段探测时长推估边界，非采集时精确采样范围，不得作为已知精确边界导出。 */
+    const val FINALIZED_ESTIMATED = "FINALIZED_ESTIMATED"
     const val MERGED = "MERGED"
     const val CORRUPT = "CORRUPT"
 }

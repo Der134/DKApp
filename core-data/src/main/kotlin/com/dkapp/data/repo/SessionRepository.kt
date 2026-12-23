@@ -379,21 +379,14 @@ class SessionRepository(
         utteranceId: String,
         entities: List<DanishEntity>
     ) {
-        pinnedEntityDao.deleteByUtterance(utteranceId)
-        val pinned = entities.filter { it.shouldPin }.mapIndexed { idx, ent ->
-            PinnedEntityRecord(
-                id = "${utteranceId}_e$idx",
-                sessionId = sessionId,
-                utteranceId = utteranceId,
-                entityType = ent.type.name,
-                rawDanish = ent.rawDanish,
-                normalizedDisplay = ent.normalizedDisplay,
-                cnyApprox = ent.cnyApprox
-            )
-        }
-        if (pinned.isNotEmpty()) {
-            pinnedEntityDao.insertAll(pinned)
-        }
+        replacePinnedEntitiesAtomically(
+            sessionId = sessionId,
+            utteranceId = utteranceId,
+            entities = entities,
+            runInTransaction = { block -> db.withTransaction { block() } },
+            deleteByUtterance = { id -> pinnedEntityDao.deleteByUtterance(id) },
+            insertAll = { records -> pinnedEntityDao.insertAll(records) }
+        )
     }
 
     suspend fun listDefaultGlossaryTerms(): List<GlossaryTermEntity> = glossaryDao.listDefaultEnabledTerms()
@@ -420,6 +413,31 @@ class SessionRepository(
 
     suspend fun listPendingUtterances(sessionId: String): List<UtteranceEntity> =
         utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.PENDING)
+
+    suspend fun listFailedUtterances(sessionId: String): List<UtteranceEntity> =
+        utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.FAILED)
+
+    /**
+     * C05：仅在用户显式重试时将空译失败句原子转回 PENDING 并同步待补计数，
+     * 避免自动后台补处理在永久失败句上无限循环，且保留已有译文/人工修订与其他字段。
+     */
+    suspend fun requeueFailedUtterancesForRetry(sessionId: String): Int = db.withTransaction {
+        val failed = utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.FAILED)
+        val retryable = selectRetryableFailedUtterances(failed)
+        if (retryable.isEmpty()) return@withTransaction 0
+        for (u in retryable) {
+            utteranceDao.upsertUtterance(
+                u.copy(
+                    translationState = TranslationStates.PENDING,
+                    failureReason = preservePinnedFailureReasons(u.failureReason)
+                )
+            )
+        }
+        val pendingTotal = pendingAudioRangeDao.countPendingBySession(sessionId) +
+            utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.PENDING).size
+        sessionDao.updatePendingCatchUpCount(sessionId, pendingTotal.coerceAtLeast(0))
+        retryable.size
+    }
 
     suspend fun updatePendingCatchUpCount(sessionId: String, count: Int) {
         sessionDao.updatePendingCatchUpCount(sessionId, count.coerceAtLeast(0))
@@ -545,13 +563,23 @@ class SessionRepository(
         storageCoordinator.deleteSession(sessionId)
     }
 
-    suspend fun saveCustomQuickPhrase(category: String, chineseText: String, danishText: String) {
+    suspend fun saveCustomQuickPhrase(
+        category: String,
+        chineseText: String,
+        danishText: String,
+        languageCode: String? = null
+    ) {
+        val now = System.currentTimeMillis()
         val phrase = QuickPhraseEntity(
-            id = "custom_${System.currentTimeMillis()}",
+            id = QuickPhraseCachePolicy.buildCustomPhraseId(
+                languageCode = languageCode,
+                nowMs = now,
+                uniqueSuffix = UUID.randomUUID().toString().take(4)
+            ),
             category = category.ifBlank { "日常" },
             chineseText = chineseText.trim(),
             cachedDanishText = danishText.trim(),
-            sortOrder = 1000 + (System.currentTimeMillis() % 100_000).toInt()
+            sortOrder = 1000 + (now % 100_000).toInt()
         )
         quickPhraseDao.upsert(phrase)
     }
@@ -605,3 +633,88 @@ class SessionRepository(
         storageCoordinator.cleanupExpiredDailyAudio(retentionDays)
     }
 }
+
+/**
+ * C14：先完成钉选实体列表构建，再在单个 Room 事务内原子执行删插；保留空列表清空语义。
+ */
+internal suspend fun replacePinnedEntitiesAtomically(
+    sessionId: String,
+    utteranceId: String,
+    entities: List<DanishEntity>,
+    runInTransaction: suspend (suspend () -> Unit) -> Unit,
+    deleteByUtterance: suspend (String) -> Unit,
+    insertAll: suspend (List<PinnedEntityRecord>) -> Unit
+) {
+    val pinned = entities.filter { it.shouldPin }.mapIndexed { idx, ent ->
+        PinnedEntityRecord(
+            id = "${utteranceId}_e$idx",
+            sessionId = sessionId,
+            utteranceId = utteranceId,
+            entityType = ent.type.name,
+            rawDanish = ent.rawDanish,
+            normalizedDisplay = ent.normalizedDisplay,
+            cnyApprox = ent.cnyApprox
+        )
+    }
+    runInTransaction {
+        deleteByUtterance(utteranceId)
+        if (pinned.isNotEmpty()) {
+            insertAll(pinned)
+        }
+    }
+}
+
+/**
+ * C10：无须修改数据库表结构，通过短语 ID 前缀识别 cachedDanishText 的真实语种：
+ * - 内置 `qp_*` 默认为丹麦语（若未来扩展 `qp_en_*` 则为英语）；
+ * - 新收藏自定义短语按 `custom_da_*` / `custom_en_*` 显式区分；
+ * - 历史 `custom_<ts>` 未记录语种，返回 null 交由调用方提示重新翻译，严禁错用或错播。
+ */
+object QuickPhraseCachePolicy {
+    fun normalizeSupportedLanguageCode(languageCode: String?): String? =
+        when (languageCode?.trim()?.lowercase(Locale.US)) {
+            "da" -> "da"
+            "en" -> "en"
+            else -> null
+        }
+
+    fun buildCustomPhraseId(languageCode: String?, nowMs: Long, uniqueSuffix: String): String {
+        val norm = normalizeSupportedLanguageCode(languageCode)
+        val suffix = uniqueSuffix.trim().takeIf { it.isNotEmpty() }?.let { "_$it" }.orEmpty()
+        return if (norm != null) {
+            "custom_${norm}_${nowMs}${suffix}"
+        } else {
+            "custom_${nowMs}${suffix}"
+        }
+    }
+
+    fun resolveCachedLanguageCode(phrase: QuickPhraseEntity): String? =
+        resolveCachedLanguageCode(phrase.id)
+
+    fun resolveCachedLanguageCode(phraseId: String): String? = when {
+        phraseId.startsWith("custom_en_") -> "en"
+        phraseId.startsWith("custom_da_") -> "da"
+        phraseId.startsWith("qp_en_") -> "en"
+        phraseId.startsWith("qp_") -> "da"
+        else -> null
+    }
+}
+
+fun preservePinnedFailureReasons(existingFailureReason: String?): String? =
+    existingFailureReason
+        ?.split(";")
+        ?.map { it.trim() }
+        ?.filter { it.startsWith("PINNED_ENTITIES_FAILED:") }
+        ?.distinct()
+        ?.joinToString(";")
+        ?.ifBlank { null }
+
+/**
+ * C05：仅筛选用户显式重试时可安全重入 PENDING 的空译失败句，绝不覆盖已有译文或人工修订。
+ */
+fun selectRetryableFailedUtterances(failed: List<UtteranceEntity>): List<UtteranceEntity> =
+    failed.filter { u ->
+        u.translationState == TranslationStates.FAILED &&
+            u.danishCorrected.isNotBlank() &&
+            u.chineseTranslation.isBlank()
+    }
