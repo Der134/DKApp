@@ -19,8 +19,9 @@
 
 1. **规则与术语校验器自检**：复用 [p18_common.py](../scripts/p18_common.py) 的 `run_rule_and_glossary_self_check`：
    - 参考译文在 `p18_rule_pass`（含简繁体/中拉丁字符比例与长句照抄检测）上的通过率必须达到阈值（当前 $\ge 0.98$）；
+   - **P18 取证升级项（多行漏译与数字保留门控）**：P18 实测暴露旧版 `p18_rule_pass` 仅做脚本与照抄检查，`alpha_1.00`（P8.1）在 `p16_wild_real_150` 上有 `22–25/104`（`21.2%–24.0%`）多行翻完首行即提前 `<EOS>` 截断（`<0.35`~`<0.50` 参考长度）、`dev_17` 上有 `7–9/17`（`41.2%–52.9%`）截断，旧版规则却仍打出 `1.0000`。P19 须在规则校验中硬性补齐：**多行原文（$\ge 2$ 行）译文长度比/换行漏译门控** 与 **数字保留一致性校验**；
    - 空输出必须 $100\%$ 判失败，原文照抄（如带数字的丹麦语原文直接充当中文译文）判失败率必须 $\ge 0.95$；
-   - Glossary 校验器对参考译文应全数命中，删去 `must_contain` 词条后命中应清零，替换冻结同义词时应呈现“宽松通过、严格不通过”。
+   - Glossary 校验器对参考译文应全数命中，删去 `must_contain` 词条后命中应清零，替换冻结同义词时应呈现“宽松通过、严格不通过”（构建探针时跳过 `mc in variant` 的超集变体）。
 2. **神经指标排序自检**：复用 `evaluate_metricx_ordering`：
    - 正常译文分数须系统性优于“原文照抄”（`mx_copy > mx_ref + 1.0` 比例 $\ge 0.95$）与“截断一半译文”（`mx_trunc > mx_ref` 比例 $\ge 0.90$）。
 3. **术语同义词表冻结**：P18 使用的 `FROZEN_LENIENT_SYNONYMS` 及其对应文件校验和（`P17_MT_EVAL_FIXES_SHA256`）在单轮实验期间严禁改动；阈值只允许依据参考译文与探针自检结果调整，严禁根据候选模型输出反向修改门禁标准。
@@ -34,7 +35,7 @@
 | 维度 | 取值空间 |
 |---|---|
 | **领域** | 交通出行、食品包装标签、医疗健康、市政政务、日常对话 |
-| **语言现象** | 否定与极性反转、名词/动词屈折变形、长复合词、数字/时间/星期/货币、常见假朋友、专有名词与多术语重叠 |
+| **语言现象** | 否定与极性反转、名词/动词屈折变形、长复合词、数字/时间/星期/货币、**丹麦欧式楼层制（`stuen`/`st.`=1楼、`1. sal`=2楼、`kælder`=地下室）**、常见假朋友、专有名词与多术语重叠 |
 | **输入通道** | 干净文本（Clean）、OCR 实际识别文本、ASR 实际识别文本 |
 | **翻译方向** | `DA → ZH`、`ZH → DA`、`DA → EN`（及必要清洁锚点 `EN → DA`） |
 
@@ -63,10 +64,11 @@
 
 训练与推理之间的任何隐式格式或解码差异都会造成真实效果折损，P19 管线须逐项校验以下端云一致性：
 
-1. **Prompt 模板逐字节一致**：训练、云端评测与端侧 `HyMt3PromptBuilder` 使用完全一致的指令前缀与术语注入格式，特殊控制符（`HY_BOS_ID=120000`、`HY_EOS_ID=120020` 等）在词表和 GGUF 头部硬校验。
-2. **术语注入分布对齐**：训练集中带术语提示的样本，其术语数量分布、词条是否实际出现于原文、以及在提示中的排列顺序，必须与端侧 [GlossaryHitFilter.kt](../core-mt/src/main/kotlin/com/dkapp/mt/GlossaryHitFilter.kt) 的运行时行为一致（仅注入原文词面或 `inflections` 词形命中项，按原文出现顺序排列，单句上限 `MAX_TERMS = 4`）。
-3. **解码与惩罚边界一致**：端侧 `llama_jni.cpp` 与云端验收统一使用 `greedy` + `repeat_penalty = 1.05`（仅作用于最近 64 个**新生成** token，绝不惩罚 prompt token）。
-4. **OCR 输入管线一致**：OCR 派生训练与评测样本严格对齐端侧 `1008px` 缩放（`28px` patch 对齐）、`should_run_roi_pass` 门控（全图非空且字母数字 $< 120$）及 `Mode 4`（Sellers 模糊去重 + Snapper v2 + 可选 `dk_ocr_aux.db` 边车）。
+1. **Prompt 模板与 BOS `120000` 五端对齐**：训练、云端 BF16、C++ 批测器（[main.cpp](../tools/p18_jni_batch_eval/main.cpp)）、`llama-imatrix` 校准文件与端侧 JNI（[llama_jni.cpp](../core-mt/src/main/cpp/llama_jni.cpp) `Commit #14 375c8d3`）必须统一使用 `<｜hy_begin▁of▁sentence｜><｜hy_User｜>{prompt}<｜hy_Assistant｜>`（`[120000, 120006, ..., 120007]`），并在 `HUNYUAN_USER_ASSISTANT` 的 `wrap_user_prefix` 与 `wrap_full_user_prompt` 双路径设 `add_special=false, parse_special=true`（严禁改动 `wrap_user_suffix`），杜绝 GGUF `add_bos_token=False` 导致的静默丢 BOS。
+2. **HunYuanDenseV1 左填充漂移防护**：P18 Phase 4a 实测确认 `HunYuanDenseV1ForCausalLM` 在 `batch_size=48` 左填充下（即便显式传入 `position_ids`）仍与 `batch_size=1` 输出存在漂移，已自动回退 `bs=1`。P19 所有 BF16 推理与评测必须保留 32 样本左填充一致性门控，或强制使用等长分桶 / `batch_size=1`。
+3. **术语注入分布对齐**：训练集中带术语提示的样本，其术语数量分布、词条是否实际出现于原文、以及在提示中的排列顺序，必须与端侧 [GlossaryHitFilter.kt](../core-mt/src/main/kotlin/com/dkapp/mt/GlossaryHitFilter.kt) 的运行时行为一致（仅注入原文词面或 `inflections` 词形命中项，按原文出现顺序排列，单句上限 `MAX_TERMS = 4`）。
+4. **解码与惩罚边界一致**：端侧 `llama_jni.cpp` 与云端验收统一使用 `greedy` + `repeat_penalty = 1.05`（仅作用于最近 64 个**新生成** token，绝不惩罚 prompt token）。
+5. **OCR 输入管线与 OTSL 清洗一致**：OCR 派生训练与评测样本严格对齐端侧 `1008px` 缩放（`28px` patch 对齐）、`should_run_roi_pass` 门控（全图非空且字母数字 $< 120$）及 `Mode 4`（Sellers 模糊去重 + Snapper v2 + 可选 `dk_ocr_aux.db` 边车），并在 `clean_vlm_ocr_text` 与端侧 `OcrPostProcessor` 中清洗 `Xiaomi-OCR-0` OTSL 表格循环尾标签（`<fcel>` / `<ecel>` / `<nl>` / `><`）。
 
 ---
 
@@ -75,6 +77,7 @@
 1. **保留通用能力 Replay**：在注入纠错、术语或特定场景数据时，必须保留一定比例的干净多方向通用翻译与语音样本作为 replay 锚点，严控单模块挤压整体分布。
 2. **配比消融先行**：各域配比本身视作核心超参进行对照消融；在多组专家 LoRA 就绪时，优先用零训练权重空间混合（`alpha`-sweep）作为低成本配比代理探针。
 3. **词典例句比例上限**：`A_lexicon` 模块（`A_lexicon_bilingual`）在最终训练混合集中的占比上限锁定为 **$\le 40\%$**，避免再次压缩孤立短词、复杂句法与长上下文输出分布。
+4. **多行文本硬性配比（防单行 `\n → <EOS>` 过拟合）**：P18 取证表明 P8.1（`alpha=1.00`）虽在单行 `p12_wild` 表现优异（`6.30` vs P8.2 `7.30`），但在多行真实拍图 `p16_wild_real_150`（均值 `10.27` 非空 OCR 行）与 `dev_17`（均值 `5.47` 非空 OCR 行）上分别出现 `22–25/104` 与 `7–9/17` 的“翻完首行遇换行即吐 `<EOS>`”灾难性截断；现役 P8 `Q8_0` 补 BOS 后虽单句全面占优但亦残留 `4–6/104` 例首行早停。P19 训练集须硬性配置 **25%–35% 多行文本样本**，长度与分段方式严格对齐端侧 [DictionaryAiHelper.kt](../core-dictionary/src/main/kotlin/com/dkapp/dictionary/DictionaryAiHelper.kt#L138) 的 `maxChunkChars = 260` 分块策略。
 
 ---
 
@@ -105,7 +108,13 @@
 
 1. **CoRal 数据授权与抗 ASR 噪声翻译数据**：待完成 Hugging Face `CoRal` 授权并拉取合规对话子集后，评测利用现役 P11 ASR 在真实方言/自然对话上的转写输出配对教师译文，观察能否弥补 `p11_coral` 的语音级联差距。
 2. **三教师投票回收 P16 淘汰难图**：待评测在原两视觉教师（`Qwen3.8-27B` + `Gemma-4-31B-it`）之外引入第三名专注文档/OCR 的模型（如 `PaddleOCR-VL` / `GLM-OCR`）构成三票制（3 选 2 一致），尝试安全回收被双票规则误弃的表格、反光与复杂版式真图。
-3. **重建无泄漏 Glossary 评测集**：待构建完全未在 P8 训练集出现、规模 **$n \ge 80$** 的全新术语测试集（覆盖屈折变形、复合词与多术语共现），取代存在历史泄漏的旧 `holdout_160` glossary 子集。
+3. **重建无泄漏 Glossary 评测集**：待构建完全未在 P8 训练集出现、规模 **$n \ge 80$** 的全新术语测试集（覆盖屈折变形、复合词与多术语共现），取代存在历史泄漏的旧 `holdout_160` glossary 子集。**P18 取证硬约束**：严禁同句内出现“共享地理/实体前缀”的重叠术语对（如 P18 `item_18` 全场 `9/9` 模型因 `Københavns Lufthavn, Kastrup` 自然去重判败、`item_34` 因 `奥胡斯中央车站` + `奥胡斯轻轨` 重叠判败），避免把自然译文与短语同义改写（如 `item_35` `一点儿也不` vs `完全搞不明白`）误判为术语失效。
 4. **7B 原版与 `TranslateGemma-4B` 同场对照**：待在同一套盲测集、MetricX 与跨家族指标下，将微调后的 `1.8B` 与未微调 `Hy-MT3-7B`（`tmpl_kind=2`）及 `TranslateGemma-4B` 做同场精度与端侧吞吐比较，评估会后精校模块路线。
 5. **`parakeet-tdt-0.6b-v3` 与五集丹麦语 ASR 基准对照**：待在丹麦语 ASR 公开五基准测试集（`CoRal conversation`、`CoRal read aloud`、`Common Voice 17`、`FLEURS`、`ftspeech`）上系统评测 `pianissimo-da` 与 `parakeet-tdt-0.6b-v3`（INT8 `sherpa-onnx`），明确口语与方言差距。
-6. **最低量化档位切换验证（`IQ4_NL` / `Q4_0`）**：鉴于已核实 `llama.cpp` ARM CPU 重排路径覆盖 `IQ4_NL` 与 `Q4_0` 而不覆盖 `IQ4_XS`（实测玄戒 O1 首字延迟 `722 ms` vs `Q4_K_M` `262 ms`），待结合 P18 `IQ4_NL` 观测结果与真机速度/功耗实测，决定 P19 最低档位是否从 `IQ4_XS` 切换为 `IQ4_NL` 或 `Q4_0`。
+6. **最低量化档位切换验证（`IQ4_NL` / `Q4_0`）**：鉴于已核实 `llama.cpp` ARM CPU 重排路径覆盖 `IQ4_NL` 与 `Q4_0` 而不覆盖 `IQ4_XS`（实测玄戒 O1 首字延迟 `722 ms` vs `Q4_K_M` `262 ms`），待结合 P19 候选模型及真机速度/功耗实测，决定最低档位是否从 `IQ4_XS` 切换为 `IQ4_NL` 或 `Q4_0`。
+7. **丹麦欧式楼层制专项覆盖**：将欧式楼层映射（`stuen`/`st.` = 1楼、`1. sal` = 2楼、`2. sal` = 3楼、`kælder` = 地下室；参考 P18 `p18_wiki_0392` `CAFE PÅ 1. SAL`）纳入街道标识评测子集与训练语义校验。
+8. **丹麦语大规模分类专有名词边车库（许可隔离 + 三路分流架构）**：
+   - **数据源与许可硬隔离**：优先采用 **Wikidata (`CC0`)** + 丹麦官方 **SDFI / DAR 地址与地名库 (`CC BY 4.0`)**；若引入 **OpenFoodFacts (`ODbL 1.0`)** 品牌/产品词条，**必须严格隔离在独立可选边车 DB** 中，**严禁合入 `dk_lexicon_full_p14.db` 与 `.emb`**。
+   - **10 类标准化中文种类标签（`category_zh`）**：对齐 P18 `p18_ref_annotations.json` v2：`品牌`、`子品牌/产品线`、`商户/餐厅/场所`、`公司/企业`、`地名/街道/地理实体`、`交通线路/站点`、`人名`、`机构/赛事/项目`、`生物拉丁学名/农作物品种`、`网址/代码/制度标识`。
+   - **端侧三路分流**：① 全量专名进 `DanishOcrLexiconSnapper v2` 抗误吸白名单；② 全量专名在点词弹窗展示中文种类标签；③ **仅对“具有固定非字面中文译名（exonym）”的精选子集**（如 `Rødovre -> 勒藻厄`、`Amager -> 阿迈厄`、`Limfjorden -> 利姆峡湾`）注入 `HyMt3PromptBuilder`（`MAX_TERMS = 4`），避免把原样保留拉丁拼写的品牌强行注入术语槽位污染译文或击穿 JNI KV 前缀缓存。
+9. **OTSL `<fcel>/<ecel>/<nl>` 循环尾清洗**：针对 P18 `p16_wild_real_150` 中 `p18_off_5712878286732` / `p18_off_5712878294454` 暴露的 `Xiaomi-OCR-0` OTSL 表格循环尾，在 `clean_vlm_ocr_text` 与端侧 `OcrPostProcessor` 中补齐正则剥离与防循环截断测试。

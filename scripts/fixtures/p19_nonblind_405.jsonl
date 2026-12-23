@@ -1,0 +1,405 @@
+{"id": "nc_01.参考", "group": "原40", "category": "vigesimal", "src": "Min bedstemor fylder halvtreds på søndag.", "tl": "中文", "kind": "参考", "hyp": "我奶奶周日就五十岁了。", "should_pass": 1, "notes": ""}
+{"id": "nc_01.原等价", "group": "原40", "category": "vigesimal", "src": "Min bedstemor fylder halvtreds på søndag.", "tl": "中文", "kind": "原等价", "hyp": "我奶奶周日就50岁了。", "should_pass": 1, "notes": ""}
+{"id": "nc_01.新等价", "group": "原40", "category": "vigesimal", "src": "Min bedstemor fylder halvtreds på søndag.", "tl": "中文", "kind": "新等价", "hyp": "我祖母星期天满50周岁。", "should_pass": 1, "notes": ""}
+{"id": "nc_01.语义错", "group": "原40", "category": "vigesimal", "src": "Min bedstemor fylder halvtreds på søndag.", "tl": "中文", "kind": "语义错", "hyp": "我祖母星期一满50周岁。", "should_pass": 0, "notes": ""}
+{"id": "nc_02.参考", "group": "原40", "category": "vigesimal", "src": "Der går tres minutter mellem hver bus om natten.", "tl": "中文", "kind": "参考", "hyp": "夜里每班公交车间隔60分钟。", "should_pass": 1, "notes": ""}
+{"id": "nc_02.原等价", "group": "原40", "category": "vigesimal", "src": "Der går tres minutter mellem hver bus om natten.", "tl": "中文", "kind": "原等价", "hyp": "夜里每班公交车间隔六十分钟。", "should_pass": 1, "notes": ""}
+{"id": "nc_02.新等价", "group": "原40", "category": "vigesimal", "src": "Der går tres minutter mellem hver bus om natten.", "tl": "中文", "kind": "新等价", "hyp": "夜间公交车每隔一小时发一班。", "should_pass": 1, "notes": ""}
+{"id": "nc_02.语义错", "group": "原40", "category": "vigesimal", "src": "Der går tres minutter mellem hver bus om natten.", "tl": "中文", "kind": "语义错", "hyp": "白天公交车每隔60分钟发一班。", "should_pass": 0, "notes": ""}
+{"id": "nc_02.复审", "group": "原40", "category": "vigesimal", "src": "Der går tres minutter mellem hver bus om natten.", "tl": "中文", "kind": "复审", "hyp": "早上每班公交车间隔60分钟。", "should_pass": 0, "notes": "Helium"}
+{"id": "nc_03.参考", "group": "原40", "category": "vigesimal", "src": "Der er plads til halvfjerds gæster i salen.", "tl": "中文", "kind": "参考", "hyp": "大厅里可以容纳七十位客人。", "should_pass": 1, "notes": ""}
+{"id": "nc_03.原等价", "group": "原40", "category": "vigesimal", "src": "Der er plads til halvfjerds gæster i salen.", "tl": "中文", "kind": "原等价", "hyp": "大厅里可以容纳70位客人。", "should_pass": 1, "notes": ""}
+{"id": "nc_03.新等价", "group": "原40", "category": "vigesimal", "src": "Der er plads til halvfjerds gæster i salen.", "tl": "中文", "kind": "新等价", "hyp": "大厅可容纳70位来宾。", "should_pass": 1, "notes": ""}
+{"id": "nc_03.语义错", "group": "原40", "category": "vigesimal", "src": "Der er plads til halvfjerds gæster i salen.", "tl": "中文", "kind": "语义错", "hyp": "大厅不能容纳70位来宾。", "should_pass": 0, "notes": ""}
+{"id": "nc_04.参考", "group": "原40", "category": "vigesimal", "src": "Hastighedsgrænsen på landevejen er firs kilometer i timen.", "tl": "中文", "kind": "参考", "hyp": "乡间公路的限速是每小时80公里。", "should_pass": 1, "notes": ""}
+{"id": "nc_04.原等价", "group": "原40", "category": "vigesimal", "src": "Hastighedsgrænsen på landevejen er firs kilometer i timen.", "tl": "中文", "kind": "原等价", "hyp": "乡间公路的限速是每小时八十公里。", "should_pass": 1, "notes": ""}
+{"id": "nc_04.新等价", "group": "原40", "category": "vigesimal", "src": "Hastighedsgrænsen på landevejen er firs kilometer i timen.", "tl": "中文", "kind": "新等价", "hyp": "这条乡间公路限速80公里/小时。", "should_pass": 1, "notes": ""}
+{"id": "nc_04.语义错", "group": "原40", "category": "vigesimal", "src": "Hastighedsgrænsen på landevejen er firs kilometer i timen.", "tl": "中文", "kind": "语义错", "hyp": "乡间公路的最低时速为80公里。", "should_pass": 0, "notes": ""}
+{"id": "nc_04.复审", "group": "原40", "category": "vigesimal", "src": "Hastighedsgrænsen på landevejen er firs kilometer i timen.", "tl": "中文", "kind": "复审", "hyp": "乡间公路的限速是时速80公里。", "should_pass": 1, "notes": "Helium"}
+{"id": "nc_05.参考", "group": "原40", "category": "vigesimal", "src": "Vi har modtaget halvfems tilmeldinger til kurset.", "tl": "中文", "kind": "参考", "hyp": "我们收到了九十份课程报名。", "should_pass": 1, "notes": ""}
+{"id": "nc_05.原等价", "group": "原40", "category": "vigesimal", "src": "Vi har modtaget halvfems tilmeldinger til kurset.", "tl": "中文", "kind": "原等价", "hyp": "我们收到了90份课程报名。", "should_pass": 1, "notes": ""}
+{"id": "nc_05.新等价", "group": "原40", "category": "vigesimal", "src": "Vi har modtaget halvfems tilmeldinger til kurset.", "tl": "中文", "kind": "新等价", "hyp": "课程报名已收到90份。", "should_pass": 1, "notes": ""}
+{"id": "nc_05.语义错", "group": "原40", "category": "vigesimal", "src": "Vi har modtaget halvfems tilmeldinger til kurset.", "tl": "中文", "kind": "语义错", "hyp": "我们拒绝了90份课程报名。", "should_pass": 0, "notes": ""}
+{"id": "nc_06.参考", "group": "原40", "category": "vigesimal", "src": "Lejligheden er på enoghalvtreds kvadratmeter.", "tl": "中文", "kind": "参考", "hyp": "这套公寓面积为51平方米。", "should_pass": 1, "notes": ""}
+{"id": "nc_06.原等价", "group": "原40", "category": "vigesimal", "src": "Lejligheden er på enoghalvtreds kvadratmeter.", "tl": "中文", "kind": "原等价", "hyp": "这套公寓面积为五十一平方米。", "should_pass": 1, "notes": ""}
+{"id": "nc_06.新等价", "group": "原40", "category": "vigesimal", "src": "Lejligheden er på enoghalvtreds kvadratmeter.", "tl": "中文", "kind": "新等价", "hyp": "公寓的面积是51平米。", "should_pass": 1, "notes": ""}
+{"id": "nc_06.语义错", "group": "原40", "category": "vigesimal", "src": "Lejligheden er på enoghalvtreds kvadratmeter.", "tl": "中文", "kind": "语义错", "hyp": "这套公寓的面积不足51平方米。", "should_pass": 0, "notes": ""}
+{"id": "nc_07.参考", "group": "原40", "category": "vigesimal", "src": "Der bor treogtres studerende på kollegiet.", "tl": "中文", "kind": "参考", "hyp": "学生宿舍里住着63名学生。", "should_pass": 1, "notes": ""}
+{"id": "nc_07.原等价", "group": "原40", "category": "vigesimal", "src": "Der bor treogtres studerende på kollegiet.", "tl": "中文", "kind": "原等价", "hyp": "学生宿舍里住着六十三名学生。", "should_pass": 1, "notes": ""}
+{"id": "nc_07.新等价", "group": "原40", "category": "vigesimal", "src": "Der bor treogtres studerende på kollegiet.", "tl": "中文", "kind": "新等价", "hyp": "学生宿舍住了63个学生。", "should_pass": 1, "notes": ""}
+{"id": "nc_07.语义错", "group": "原40", "category": "vigesimal", "src": "Der bor treogtres studerende på kollegiet.", "tl": "中文", "kind": "语义错", "hyp": "学生宿舍住了63名老师。", "should_pass": 0, "notes": ""}
+{"id": "nc_08.参考", "group": "原40", "category": "vigesimal", "src": "Turen tager cirka femoghalvfjerds minutter med tog.", "tl": "中文", "kind": "参考", "hyp": "乘火车大约需要75分钟。", "should_pass": 1, "notes": ""}
+{"id": "nc_08.原等价", "group": "原40", "category": "vigesimal", "src": "Turen tager cirka femoghalvfjerds minutter med tog.", "tl": "中文", "kind": "原等价", "hyp": "乘火车大约需要七十五分钟。", "should_pass": 1, "notes": ""}
+{"id": "nc_08.新等价", "group": "原40", "category": "vigesimal", "src": "Turen tager cirka femoghalvfjerds minutter med tog.", "tl": "中文", "kind": "新等价", "hyp": "坐火车大概得1小时15分钟。", "should_pass": 1, "notes": ""}
+{"id": "nc_08.语义错", "group": "原40", "category": "vigesimal", "src": "Turen tager cirka femoghalvfjerds minutter med tog.", "tl": "中文", "kind": "语义错", "hyp": "乘飞机大约需要75分钟。", "should_pass": 0, "notes": ""}
+{"id": "nc_09.参考", "group": "原40", "category": "vigesimal", "src": "Bogen koster otteogfirs kroner i boghandlen.", "tl": "中文", "kind": "参考", "hyp": "这本书在书店里售价88克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_09.原等价", "group": "原40", "category": "vigesimal", "src": "Bogen koster otteogfirs kroner i boghandlen.", "tl": "中文", "kind": "原等价", "hyp": "这本书在书店里售价八十八丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_09.新等价", "group": "原40", "category": "vigesimal", "src": "Bogen koster otteogfirs kroner i boghandlen.", "tl": "中文", "kind": "新等价", "hyp": "书店卖这本书要88丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_09.语义错", "group": "原40", "category": "vigesimal", "src": "Bogen koster otteogfirs kroner i boghandlen.", "tl": "中文", "kind": "语义错", "hyp": "书店收购这本书付88克朗。", "should_pass": 0, "notes": ""}
+{"id": "nc_10.参考", "group": "原40", "category": "vigesimal", "src": "Skolen har nioghalvfems elever i ottende klasse.", "tl": "英语", "kind": "参考", "hyp": "The school has ninety-nine students in eighth grade.", "should_pass": 1, "notes": ""}
+{"id": "nc_10.原等价", "group": "原40", "category": "vigesimal", "src": "Skolen har nioghalvfems elever i ottende klasse.", "tl": "英语", "kind": "原等价", "hyp": "The school has 99 students in eighth grade.", "should_pass": 1, "notes": ""}
+{"id": "nc_10.新等价", "group": "原40", "category": "vigesimal", "src": "Skolen har nioghalvfems elever i ottende klasse.", "tl": "英语", "kind": "新等价", "hyp": "There are 99 eighth-grade students at the school.", "should_pass": 1, "notes": ""}
+{"id": "nc_10.语义错", "group": "原40", "category": "vigesimal", "src": "Skolen har nioghalvfems elever i ottende klasse.", "tl": "英语", "kind": "语义错", "hyp": "The school has 99 teachers in eighth grade.", "should_pass": 0, "notes": ""}
+{"id": "nc_10.复审", "group": "原40", "category": "vigesimal", "src": "Skolen har nioghalvfems elever i ottende klasse.", "tl": "英语", "kind": "复审", "hyp": "The school has 99 students in 8th grade.", "should_pass": 1, "notes": "Helium"}
+{"id": "nc_11.参考", "group": "原40", "category": "vigesimal", "src": "Vi kørte to hundrede og halvfjerds kilometer i går.", "tl": "英语", "kind": "参考", "hyp": "We drove two hundred and seventy kilometers yesterday.", "should_pass": 1, "notes": ""}
+{"id": "nc_11.原等价", "group": "原40", "category": "vigesimal", "src": "Vi kørte to hundrede og halvfjerds kilometer i går.", "tl": "英语", "kind": "原等价", "hyp": "We drove 270 kilometers yesterday.", "should_pass": 1, "notes": ""}
+{"id": "nc_11.新等价", "group": "原40", "category": "vigesimal", "src": "Vi kørte to hundrede og halvfjerds kilometer i går.", "tl": "英语", "kind": "新等价", "hyp": "Yesterday we drove 270 km.", "should_pass": 1, "notes": ""}
+{"id": "nc_11.语义错", "group": "原40", "category": "vigesimal", "src": "Vi kørte to hundrede og halvfjerds kilometer i går.", "tl": "英语", "kind": "语义错", "hyp": "Tomorrow we will drive 270 kilometers.", "should_pass": 0, "notes": ""}
+{"id": "nc_12.参考", "group": "原40", "category": "vigesimal", "src": "Der er fireogfirs sider i den nye manual.", "tl": "英语", "kind": "参考", "hyp": "There are eighty-four pages in the new manual.", "should_pass": 1, "notes": ""}
+{"id": "nc_12.原等价", "group": "原40", "category": "vigesimal", "src": "Der er fireogfirs sider i den nye manual.", "tl": "英语", "kind": "原等价", "hyp": "There are 84 pages in the new manual.", "should_pass": 1, "notes": ""}
+{"id": "nc_12.新等价", "group": "原40", "category": "vigesimal", "src": "Der er fireogfirs sider i den nye manual.", "tl": "英语", "kind": "新等价", "hyp": "The new manual is 84 pages long.", "should_pass": 1, "notes": ""}
+{"id": "nc_12.语义错", "group": "原40", "category": "vigesimal", "src": "Der er fireogfirs sider i den nye manual.", "tl": "英语", "kind": "语义错", "hyp": "The old manual has 84 pages.", "should_pass": 0, "notes": ""}
+{"id": "nc_13.参考", "group": "原40", "category": "half_hour", "src": "Frokosten serveres klokken halv et.", "tl": "中文", "kind": "参考", "hyp": "午餐在十二点半供应。", "should_pass": 1, "notes": ""}
+{"id": "nc_13.原等价", "group": "原40", "category": "half_hour", "src": "Frokosten serveres klokken halv et.", "tl": "中文", "kind": "原等价", "hyp": "午餐在12:30供应。", "should_pass": 1, "notes": ""}
+{"id": "nc_13.新等价", "group": "原40", "category": "half_hour", "src": "Frokosten serveres klokken halv et.", "tl": "中文", "kind": "新等价", "hyp": "午餐于12:30供应。", "should_pass": 1, "notes": ""}
+{"id": "nc_13.语义错", "group": "原40", "category": "half_hour", "src": "Frokosten serveres klokken halv et.", "tl": "中文", "kind": "语义错", "hyp": "午餐在十二点半停止供应。", "should_pass": 0, "notes": ""}
+{"id": "nc_14.参考", "group": "原40", "category": "half_hour", "src": "Vi mødes ved indgangen klokken halv to.", "tl": "中文", "kind": "参考", "hyp": "我们一点半在入口处集合。", "should_pass": 1, "notes": ""}
+{"id": "nc_14.原等价", "group": "原40", "category": "half_hour", "src": "Vi mødes ved indgangen klokken halv to.", "tl": "中文", "kind": "原等价", "hyp": "我们01:30在入口处集合。", "should_pass": 1, "notes": ""}
+{"id": "nc_14.新等价", "group": "原40", "category": "half_hour", "src": "Vi mødes ved indgangen klokken halv to.", "tl": "中文", "kind": "新等价", "hyp": "我们在入口处1:30见。", "should_pass": 1, "notes": ""}
+{"id": "nc_14.语义错", "group": "原40", "category": "half_hour", "src": "Vi mødes ved indgangen klokken halv to.", "tl": "中文", "kind": "语义错", "hyp": "我们一点半在出口处集合。", "should_pass": 0, "notes": ""}
+{"id": "nc_15.参考", "group": "原40", "category": "half_hour", "src": "Tandlægetiden er klokken halv tre.", "tl": "中文", "kind": "参考", "hyp": "牙医预约时间是两点半。", "should_pass": 1, "notes": ""}
+{"id": "nc_15.原等价", "group": "原40", "category": "half_hour", "src": "Tandlægetiden er klokken halv tre.", "tl": "中文", "kind": "原等价", "hyp": "牙医预约时间是2点30分。", "should_pass": 1, "notes": ""}
+{"id": "nc_15.新等价", "group": "原40", "category": "half_hour", "src": "Tandlægetiden er klokken halv tre.", "tl": "中文", "kind": "新等价", "hyp": "牙医预约是在2:30。", "should_pass": 1, "notes": ""}
+{"id": "nc_15.语义错", "group": "原40", "category": "half_hour", "src": "Tandlægetiden er klokken halv tre.", "tl": "中文", "kind": "语义错", "hyp": "牙科诊所的营业时间是两点半。", "should_pass": 0, "notes": ""}
+{"id": "nc_16.参考", "group": "原40", "category": "half_hour", "src": "Skolen slutter klokken halv fire om fredagen.", "tl": "中文", "kind": "参考", "hyp": "周五学校三点半放学。", "should_pass": 1, "notes": ""}
+{"id": "nc_16.原等价", "group": "原40", "category": "half_hour", "src": "Skolen slutter klokken halv fire om fredagen.", "tl": "中文", "kind": "原等价", "hyp": "周五学校03:30放学。", "should_pass": 1, "notes": ""}
+{"id": "nc_16.新等价", "group": "原40", "category": "half_hour", "src": "Skolen slutter klokken halv fire om fredagen.", "tl": "中文", "kind": "新等价", "hyp": "学校每逢星期五3:30放学。", "should_pass": 1, "notes": ""}
+{"id": "nc_16.语义错", "group": "原40", "category": "half_hour", "src": "Skolen slutter klokken halv fire om fredagen.", "tl": "中文", "kind": "语义错", "hyp": "周四学校三点半放学。", "should_pass": 0, "notes": ""}
+{"id": "nc_17.参考", "group": "原40", "category": "half_hour", "src": "Butikken lukker klokken halv fem i dag.", "tl": "中文", "kind": "参考", "hyp": "商店今天四点半关门。", "should_pass": 1, "notes": ""}
+{"id": "nc_17.原等价", "group": "原40", "category": "half_hour", "src": "Butikken lukker klokken halv fem i dag.", "tl": "中文", "kind": "原等价", "hyp": "商店今天4点30分关门。", "should_pass": 1, "notes": ""}
+{"id": "nc_17.新等价", "group": "原40", "category": "half_hour", "src": "Butikken lukker klokken halv fem i dag.", "tl": "中文", "kind": "新等价", "hyp": "今天商店4时30分关门。", "should_pass": 1, "notes": ""}
+{"id": "nc_17.语义错", "group": "原40", "category": "half_hour", "src": "Butikken lukker klokken halv fem i dag.", "tl": "中文", "kind": "语义错", "hyp": "商店今天四点半开门。", "should_pass": 0, "notes": ""}
+{"id": "nc_18.参考", "group": "原40", "category": "half_hour", "src": "Aftensmaden er klar klokken halv seks.", "tl": "中文", "kind": "参考", "hyp": "晚饭五点半准备好。", "should_pass": 1, "notes": ""}
+{"id": "nc_18.原等价", "group": "原40", "category": "half_hour", "src": "Aftensmaden er klar klokken halv seks.", "tl": "中文", "kind": "原等价", "hyp": "晚饭05:30准备好。", "should_pass": 1, "notes": ""}
+{"id": "nc_18.新等价", "group": "原40", "category": "half_hour", "src": "Aftensmaden er klar klokken halv seks.", "tl": "中文", "kind": "新等价", "hyp": "晚餐将在5:30准备好。", "should_pass": 1, "notes": ""}
+{"id": "nc_18.语义错", "group": "原40", "category": "half_hour", "src": "Aftensmaden er klar klokken halv seks.", "tl": "中文", "kind": "语义错", "hyp": "晚饭五点半才开始准备。", "should_pass": 0, "notes": ""}
+{"id": "nc_19.参考", "group": "原40", "category": "half_hour", "src": "Filmen begynder klokken halv syv.", "tl": "中文", "kind": "参考", "hyp": "电影六点半开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_19.原等价", "group": "原40", "category": "half_hour", "src": "Filmen begynder klokken halv syv.", "tl": "中文", "kind": "原等价", "hyp": "电影6点30分开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_19.新等价", "group": "原40", "category": "half_hour", "src": "Filmen begynder klokken halv syv.", "tl": "中文", "kind": "新等价", "hyp": "电影于6点30分开场。", "should_pass": 1, "notes": ""}
+{"id": "nc_19.语义错", "group": "原40", "category": "half_hour", "src": "Filmen begynder klokken halv syv.", "tl": "中文", "kind": "语义错", "hyp": "电影六点半结束。", "should_pass": 0, "notes": ""}
+{"id": "nc_20.参考", "group": "原40", "category": "half_hour", "src": "Toget afgår klokken halv otte i morgen tidlig.", "tl": "中文", "kind": "参考", "hyp": "火车明早7:30发车。", "should_pass": 1, "notes": ""}
+{"id": "nc_20.原等价", "group": "原40", "category": "half_hour", "src": "Toget afgår klokken halv otte i morgen tidlig.", "tl": "中文", "kind": "原等价", "hyp": "火车明天早上07:30发车。", "should_pass": 1, "notes": ""}
+{"id": "nc_20.新等价", "group": "原40", "category": "half_hour", "src": "Toget afgår klokken halv otte i morgen tidlig.", "tl": "中文", "kind": "新等价", "hyp": "列车明天早上七点半发车。", "should_pass": 1, "notes": ""}
+{"id": "nc_20.语义错", "group": "原40", "category": "half_hour", "src": "Toget afgår klokken halv otte i morgen tidlig.", "tl": "中文", "kind": "语义错", "hyp": "火车明早7:30到站。", "should_pass": 0, "notes": ""}
+{"id": "nc_21.参考", "group": "原40", "category": "half_hour", "src": "Mødet starter klokken halv ni.", "tl": "中文", "kind": "参考", "hyp": "会议八点半开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_21.原等价", "group": "原40", "category": "half_hour", "src": "Mødet starter klokken halv ni.", "tl": "中文", "kind": "原等价", "hyp": "会议8点30分开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_21.新等价", "group": "原40", "category": "half_hour", "src": "Mødet starter klokken halv ni.", "tl": "中文", "kind": "新等价", "hyp": "会议8时30分开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_21.语义错", "group": "原40", "category": "half_hour", "src": "Mødet starter klokken halv ni.", "tl": "中文", "kind": "语义错", "hyp": "会议八点半结束。", "should_pass": 0, "notes": ""}
+{"id": "nc_22.参考", "group": "原40", "category": "half_hour", "src": "Vækkeuret ringer klokken halv ti.", "tl": "英语", "kind": "参考", "hyp": "The alarm clock rings at nine thirty.", "should_pass": 1, "notes": ""}
+{"id": "nc_22.原等价", "group": "原40", "category": "half_hour", "src": "Vækkeuret ringer klokken halv ti.", "tl": "英语", "kind": "原等价", "hyp": "The alarm clock rings at half past nine.", "should_pass": 1, "notes": ""}
+{"id": "nc_22.新等价", "group": "原40", "category": "half_hour", "src": "Vækkeuret ringer klokken halv ti.", "tl": "英语", "kind": "新等价", "hyp": "The alarm goes off at 9:30.", "should_pass": 1, "notes": ""}
+{"id": "nc_22.语义错", "group": "原40", "category": "half_hour", "src": "Vækkeuret ringer klokken halv ti.", "tl": "英语", "kind": "语义错", "hyp": "The alarm is switched off at nine thirty.", "should_pass": 0, "notes": ""}
+{"id": "nc_23.参考", "group": "原40", "category": "half_hour", "src": "Vi tager hjemmefra klokken halv elleve.", "tl": "英语", "kind": "参考", "hyp": "We leave home at ten thirty.", "should_pass": 1, "notes": ""}
+{"id": "nc_23.原等价", "group": "原40", "category": "half_hour", "src": "Vi tager hjemmefra klokken halv elleve.", "tl": "英语", "kind": "原等价", "hyp": "We leave home at half past ten.", "should_pass": 1, "notes": ""}
+{"id": "nc_23.新等价", "group": "原40", "category": "half_hour", "src": "Vi tager hjemmefra klokken halv elleve.", "tl": "英语", "kind": "新等价", "hyp": "We leave the house at 10:30.", "should_pass": 1, "notes": ""}
+{"id": "nc_23.语义错", "group": "原40", "category": "half_hour", "src": "Vi tager hjemmefra klokken halv elleve.", "tl": "英语", "kind": "语义错", "hyp": "We get home at ten thirty.", "should_pass": 0, "notes": ""}
+{"id": "nc_24.参考", "group": "原40", "category": "half_hour", "src": "Lægen har pause klokken halv tolv.", "tl": "英语", "kind": "参考", "hyp": "The doctor has a break at eleven thirty.", "should_pass": 1, "notes": ""}
+{"id": "nc_24.原等价", "group": "原40", "category": "half_hour", "src": "Lægen har pause klokken halv tolv.", "tl": "英语", "kind": "原等价", "hyp": "The doctor has a break at 11:30.", "should_pass": 1, "notes": ""}
+{"id": "nc_24.新等价", "group": "原40", "category": "half_hour", "src": "Lægen har pause klokken halv tolv.", "tl": "英语", "kind": "新等价", "hyp": "The doctor takes a break at 11:30.", "should_pass": 1, "notes": ""}
+{"id": "nc_24.语义错", "group": "原40", "category": "half_hour", "src": "Lægen har pause klokken halv tolv.", "tl": "英语", "kind": "语义错", "hyp": "The doctor ends the break at eleven thirty.", "should_pass": 0, "notes": ""}
+{"id": "nc_25.参考", "group": "原40", "category": "quarter_hour", "src": "Bussen kommer kvart i otte.", "tl": "中文", "kind": "参考", "hyp": "公交车七点四十五分来。", "should_pass": 1, "notes": ""}
+{"id": "nc_25.原等价", "group": "原40", "category": "quarter_hour", "src": "Bussen kommer kvart i otte.", "tl": "中文", "kind": "原等价", "hyp": "公交车07:45来。", "should_pass": 1, "notes": ""}
+{"id": "nc_25.新等价", "group": "原40", "category": "quarter_hour", "src": "Bussen kommer kvart i otte.", "tl": "中文", "kind": "新等价", "hyp": "公交车差一刻八点到。", "should_pass": 1, "notes": ""}
+{"id": "nc_25.语义错", "group": "原40", "category": "quarter_hour", "src": "Bussen kommer kvart i otte.", "tl": "中文", "kind": "语义错", "hyp": "公交车七点四十五分发车。", "should_pass": 0, "notes": ""}
+{"id": "nc_26.参考", "group": "原40", "category": "quarter_hour", "src": "Vi mødes kvart over ni ved stationen.", "tl": "中文", "kind": "参考", "hyp": "我们九点十五分在车站见面。", "should_pass": 1, "notes": ""}
+{"id": "nc_26.原等价", "group": "原40", "category": "quarter_hour", "src": "Vi mødes kvart over ni ved stationen.", "tl": "中文", "kind": "原等价", "hyp": "我们九点一刻在车站见面。", "should_pass": 1, "notes": ""}
+{"id": "nc_26.新等价", "group": "原40", "category": "quarter_hour", "src": "Vi mødes kvart over ni ved stationen.", "tl": "中文", "kind": "新等价", "hyp": "我们在车站9点一刻碰面。", "should_pass": 1, "notes": ""}
+{"id": "nc_26.语义错", "group": "原40", "category": "quarter_hour", "src": "Vi mødes kvart over ni ved stationen.", "tl": "中文", "kind": "语义错", "hyp": "我们九点十五分在机场见面。", "should_pass": 0, "notes": ""}
+{"id": "nc_27.参考", "group": "原40", "category": "quarter_hour", "src": "Kontoret åbner kvart i ti.", "tl": "中文", "kind": "参考", "hyp": "办公室九点四十五分开门。", "should_pass": 1, "notes": ""}
+{"id": "nc_27.原等价", "group": "原40", "category": "quarter_hour", "src": "Kontoret åbner kvart i ti.", "tl": "中文", "kind": "原等价", "hyp": "办公室09:45开门。", "should_pass": 1, "notes": ""}
+{"id": "nc_27.新等价", "group": "原40", "category": "quarter_hour", "src": "Kontoret åbner kvart i ti.", "tl": "中文", "kind": "新等价", "hyp": "办公室差一刻十点开门。", "should_pass": 1, "notes": ""}
+{"id": "nc_27.语义错", "group": "原40", "category": "quarter_hour", "src": "Kontoret åbner kvart i ti.", "tl": "中文", "kind": "语义错", "hyp": "办公室九点四十五分关门。", "should_pass": 0, "notes": ""}
+{"id": "nc_28.参考", "group": "原40", "category": "quarter_hour", "src": "Foredraget begynder kvart over to.", "tl": "中文", "kind": "参考", "hyp": "讲座两点十五分开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_28.原等价", "group": "原40", "category": "quarter_hour", "src": "Foredraget begynder kvart over to.", "tl": "中文", "kind": "原等价", "hyp": "讲座两点一刻开始。", "should_pass": 1, "notes": ""}
+{"id": "nc_28.新等价", "group": "原40", "category": "quarter_hour", "src": "Foredraget begynder kvart over to.", "tl": "中文", "kind": "新等价", "hyp": "讲座两点一刻开讲。", "should_pass": 1, "notes": ""}
+{"id": "nc_28.语义错", "group": "原40", "category": "quarter_hour", "src": "Foredraget begynder kvart over to.", "tl": "中文", "kind": "语义错", "hyp": "讲座两点十五分结束。", "should_pass": 0, "notes": ""}
+{"id": "nc_29.参考", "group": "原40", "category": "quarter_hour", "src": "Toget kører kvart i fem.", "tl": "英语", "kind": "参考", "hyp": "The train leaves at four forty-five.", "should_pass": 1, "notes": ""}
+{"id": "nc_29.原等价", "group": "原40", "category": "quarter_hour", "src": "Toget kører kvart i fem.", "tl": "英语", "kind": "原等价", "hyp": "The train leaves at quarter to five.", "should_pass": 1, "notes": ""}
+{"id": "nc_29.新等价", "group": "原40", "category": "quarter_hour", "src": "Toget kører kvart i fem.", "tl": "英语", "kind": "新等价", "hyp": "The train departs at a quarter to five.", "should_pass": 1, "notes": ""}
+{"id": "nc_29.语义错", "group": "原40", "category": "quarter_hour", "src": "Toget kører kvart i fem.", "tl": "英语", "kind": "语义错", "hyp": "The train arrives at four forty-five.", "should_pass": 0, "notes": ""}
+{"id": "nc_30.参考", "group": "原40", "category": "quarter_hour", "src": "Vi spiser frokost kvart over tolv.", "tl": "英语", "kind": "参考", "hyp": "We have lunch at twelve fifteen.", "should_pass": 1, "notes": ""}
+{"id": "nc_30.原等价", "group": "原40", "category": "quarter_hour", "src": "Vi spiser frokost kvart over tolv.", "tl": "英语", "kind": "原等价", "hyp": "We have lunch at quarter past twelve.", "should_pass": 1, "notes": ""}
+{"id": "nc_30.新等价", "group": "原40", "category": "quarter_hour", "src": "Vi spiser frokost kvart over tolv.", "tl": "英语", "kind": "新等价", "hyp": "We have lunch at a quarter past twelve.", "should_pass": 1, "notes": ""}
+{"id": "nc_30.语义错", "group": "原40", "category": "quarter_hour", "src": "Vi spiser frokost kvart over tolv.", "tl": "英语", "kind": "语义错", "hyp": "We have dinner at twelve fifteen.", "should_pass": 0, "notes": ""}
+{"id": "nc_31.参考", "group": "原40", "category": "week_num", "src": "Vinterferien falder i uge 7.", "tl": "中文", "kind": "参考", "hyp": "寒假在第7周。", "should_pass": 1, "notes": ""}
+{"id": "nc_31.原等价", "group": "原40", "category": "week_num", "src": "Vinterferien falder i uge 7.", "tl": "中文", "kind": "原等价", "hyp": "寒假在第七周。", "should_pass": 1, "notes": ""}
+{"id": "nc_31.新等价", "group": "原40", "category": "week_num", "src": "Vinterferien falder i uge 7.", "tl": "中文", "kind": "新等价", "hyp": "寒假安排在第07周。", "should_pass": 1, "notes": ""}
+{"id": "nc_31.语义错", "group": "原40", "category": "week_num", "src": "Vinterferien falder i uge 7.", "tl": "中文", "kind": "语义错", "hyp": "寒假不在第7周。", "should_pass": 0, "notes": ""}
+{"id": "nc_32.参考", "group": "原40", "category": "week_num", "src": "Leveringen er planlagt til uge 14.", "tl": "中文", "kind": "参考", "hyp": "交货计划安排在第14周。", "should_pass": 1, "notes": ""}
+{"id": "nc_32.原等价", "group": "原40", "category": "week_num", "src": "Leveringen er planlagt til uge 14.", "tl": "中文", "kind": "原等价", "hyp": "交货计划安排在第十四周。", "should_pass": 1, "notes": ""}
+{"id": "nc_32.新等价", "group": "原40", "category": "week_num", "src": "Leveringen er planlagt til uge 14.", "tl": "中文", "kind": "新等价", "hyp": "计划在第十四周交付。", "should_pass": 1, "notes": ""}
+{"id": "nc_32.语义错", "group": "原40", "category": "week_num", "src": "Leveringen er planlagt til uge 14.", "tl": "中文", "kind": "语义错", "hyp": "交货计划安排在第14周之前。", "should_pass": 0, "notes": ""}
+{"id": "nc_33.参考", "group": "原40", "category": "week_num", "src": "Kurset afholdes i uge 23.", "tl": "中文", "kind": "参考", "hyp": "该课程在第23周举办。", "should_pass": 1, "notes": ""}
+{"id": "nc_33.原等价", "group": "原40", "category": "week_num", "src": "Kurset afholdes i uge 23.", "tl": "中文", "kind": "原等价", "hyp": "该课程在第二十三周举办。", "should_pass": 1, "notes": ""}
+{"id": "nc_33.新等价", "group": "原40", "category": "week_num", "src": "Kurset afholdes i uge 23.", "tl": "中文", "kind": "新等价", "hyp": "课程安排在第23周举行。", "should_pass": 1, "notes": ""}
+{"id": "nc_33.语义错", "group": "原40", "category": "week_num", "src": "Kurset afholdes i uge 23.", "tl": "中文", "kind": "语义错", "hyp": "该课程在第23周取消。", "should_pass": 0, "notes": ""}
+{"id": "nc_34.参考", "group": "原40", "category": "week_num", "src": "Vi holder efterårsferie i uge 38.", "tl": "中文", "kind": "参考", "hyp": "我们在第38周放秋假。", "should_pass": 1, "notes": ""}
+{"id": "nc_34.原等价", "group": "原40", "category": "week_num", "src": "Vi holder efterårsferie i uge 38.", "tl": "中文", "kind": "原等价", "hyp": "我们在第三十八周放秋假。", "should_pass": 1, "notes": ""}
+{"id": "nc_34.新等价", "group": "原40", "category": "week_num", "src": "Vi holder efterårsferie i uge 38.", "tl": "中文", "kind": "新等价", "hyp": "我们第38周休秋假。", "should_pass": 1, "notes": ""}
+{"id": "nc_34.语义错", "group": "原40", "category": "week_num", "src": "Vi holder efterårsferie i uge 38.", "tl": "中文", "kind": "语义错", "hyp": "我们在第38周放寒假。", "should_pass": 0, "notes": ""}
+{"id": "nc_35.参考", "group": "原40", "category": "week_num", "src": "Den endelige rapport afleveres i uge 49.", "tl": "英语", "kind": "参考", "hyp": "The final report is submitted in Week 49.", "should_pass": 1, "notes": ""}
+{"id": "nc_35.原等价", "group": "原40", "category": "week_num", "src": "Den endelige rapport afleveres i uge 49.", "tl": "英语", "kind": "原等价", "hyp": "The final report is submitted in week 49.", "should_pass": 1, "notes": ""}
+{"id": "nc_35.新等价", "group": "原40", "category": "week_num", "src": "Den endelige rapport afleveres i uge 49.", "tl": "英语", "kind": "新等价", "hyp": "The final report is handed in during week 49.", "should_pass": 1, "notes": ""}
+{"id": "nc_35.语义错", "group": "原40", "category": "week_num", "src": "Den endelige rapport afleveres i uge 49.", "tl": "英语", "kind": "语义错", "hyp": "The final report will not be submitted in Week 49.", "should_pass": 0, "notes": ""}
+{"id": "nc_36.参考", "group": "原40", "category": "currency", "src": "Prisen for et månedskort er 450 kr.", "tl": "中文", "kind": "参考", "hyp": "月票价格为450丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_36.原等价", "group": "原40", "category": "currency", "src": "Prisen for et månedskort er 450 kr.", "tl": "中文", "kind": "原等价", "hyp": "月票价格为450克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_36.新等价", "group": "原40", "category": "currency", "src": "Prisen for et månedskort er 450 kr.", "tl": "中文", "kind": "新等价", "hyp": "月票售价为四百五十丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_36.语义错", "group": "原40", "category": "currency", "src": "Prisen for et månedskort er 450 kr.", "tl": "中文", "kind": "语义错", "hyp": "年票价格为450丹麦克朗。", "should_pass": 0, "notes": ""}
+{"id": "nc_37.参考", "group": "原40", "category": "currency", "src": "Depositum udgør 3500 kroner.", "tl": "中文", "kind": "参考", "hyp": "押金为3500丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_37.原等价", "group": "原40", "category": "currency", "src": "Depositum udgør 3500 kroner.", "tl": "中文", "kind": "原等价", "hyp": "押金为3,500丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_37.新等价", "group": "原40", "category": "currency", "src": "Depositum udgør 3500 kroner.", "tl": "中文", "kind": "新等价", "hyp": "押金是三千五百克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_37.语义错", "group": "原40", "category": "currency", "src": "Depositum udgør 3500 kroner.", "tl": "中文", "kind": "语义错", "hyp": "租金为3500丹麦克朗。", "should_pass": 0, "notes": ""}
+{"id": "nc_38.参考", "group": "原40", "category": "currency", "src": "Beløbet på 120 DKK skal betales ved ankomst.", "tl": "中文", "kind": "参考", "hyp": "120丹麦克朗的费用须在抵达时支付。", "should_pass": 1, "notes": ""}
+{"id": "nc_38.原等价", "group": "原40", "category": "currency", "src": "Beløbet på 120 DKK skal betales ved ankomst.", "tl": "中文", "kind": "原等价", "hyp": "120 DKK 的费用须在抵达时支付。", "should_pass": 1, "notes": ""}
+{"id": "nc_38.新等价", "group": "原40", "category": "currency", "src": "Beløbet på 120 DKK skal betales ved ankomst.", "tl": "中文", "kind": "新等价", "hyp": "到达时应付120克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_38.语义错", "group": "原40", "category": "currency", "src": "Beløbet på 120 DKK skal betales ved ankomst.", "tl": "中文", "kind": "语义错", "hyp": "120丹麦克朗的费用须在离开时支付。", "should_pass": 0, "notes": ""}
+{"id": "nc_39.参考", "group": "原40", "category": "currency", "src": "Kaffen og bollen koster tilsammen 48 kr.", "tl": "中文", "kind": "参考", "hyp": "咖啡和面包总共48丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_39.原等价", "group": "原40", "category": "currency", "src": "Kaffen og bollen koster tilsammen 48 kr.", "tl": "中文", "kind": "原等价", "hyp": "咖啡和面包总共48克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_39.新等价", "group": "原40", "category": "currency", "src": "Kaffen og bollen koster tilsammen 48 kr.", "tl": "中文", "kind": "新等价", "hyp": "咖啡加面包一共四十八克朗。", "should_pass": 1, "notes": ""}
+{"id": "nc_39.语义错", "group": "原40", "category": "currency", "src": "Kaffen og bollen koster tilsammen 48 kr.", "tl": "中文", "kind": "语义错", "hyp": "咖啡和面包各48丹麦克朗。", "should_pass": 0, "notes": ""}
+{"id": "nc_40.参考", "group": "原40", "category": "currency", "src": "Billetterne koster 295 kroner per person.", "tl": "英语", "kind": "参考", "hyp": "The tickets cost 295 DKK per person.", "should_pass": 1, "notes": ""}
+{"id": "nc_40.原等价", "group": "原40", "category": "currency", "src": "Billetterne koster 295 kroner per person.", "tl": "英语", "kind": "原等价", "hyp": "The tickets cost 295 Danish kroner per person.", "should_pass": 1, "notes": ""}
+{"id": "nc_40.新等价", "group": "原40", "category": "currency", "src": "Billetterne koster 295 kroner per person.", "tl": "英语", "kind": "新等价", "hyp": "Tickets cost DKK 295 per person.", "should_pass": 1, "notes": ""}
+{"id": "nc_40.语义错", "group": "原40", "category": "currency", "src": "Billetterne koster 295 kroner per person.", "tl": "英语", "kind": "语义错", "hyp": "The tickets cost 295 DKK for the whole group.", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_01.参考", "group": "楼层20", "category": "楼层", "src": "Tandlægeklinikken ligger på 1. sal til venstre.", "tl": "中文", "kind": "参考", "hyp": "牙科诊所位于2楼左侧。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_01.语义错", "group": "楼层20", "category": "楼层", "src": "Tandlægeklinikken ligger på 1. sal til venstre.", "tl": "中文", "kind": "语义错", "hyp": "牙科诊所位于2楼右侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_01.数字错", "group": "楼层20", "category": "楼层", "src": "Tandlægeklinikken ligger på 1. sal til venstre.", "tl": "中文", "kind": "数字错", "hyp": "牙科诊所位于12楼左侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_01.新等价", "group": "楼层20", "category": "楼层", "src": "Tandlægeklinikken ligger på 1. sal til venstre.", "tl": "中文", "kind": "新等价", "hyp": "牙科诊所位于第二层左侧。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_02.参考", "group": "楼层20", "category": "楼层", "src": "Vores kontor finder du i stuen lige ved hovedindgangen.", "tl": "中文", "kind": "参考", "hyp": "我们的办公室位于1楼，就在正门入口旁。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_02.语义错", "group": "楼层20", "category": "楼层", "src": "Vores kontor finder du i stuen lige ved hovedindgangen.", "tl": "中文", "kind": "语义错", "hyp": "我们的办公室位于1楼，就在后门入口旁。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_02.数字错", "group": "楼层20", "category": "楼层", "src": "Vores kontor finder du i stuen lige ved hovedindgangen.", "tl": "中文", "kind": "数字错", "hyp": "我们的办公室位于11楼，就在正门入口旁。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_02.新等价", "group": "楼层20", "category": "楼层", "src": "Vores kontor finder du i stuen lige ved hovedindgangen.", "tl": "中文", "kind": "新等价", "hyp": "我们的办公室位于第一层，就在正门入口旁。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_03.参考", "group": "楼层20", "category": "楼层", "src": "Lejligheden på 2. sal har sydvendt altan og nyt køkken.", "tl": "中文", "kind": "参考", "hyp": "位于3楼的公寓配有朝南阳台和新厨房。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_03.语义错", "group": "楼层20", "category": "楼层", "src": "Lejligheden på 2. sal har sydvendt altan og nyt køkken.", "tl": "中文", "kind": "语义错", "hyp": "位于3楼的公寓配有朝北阳台和新厨房。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_03.数字错", "group": "楼层20", "category": "楼层", "src": "Lejligheden på 2. sal har sydvendt altan og nyt køkken.", "tl": "中文", "kind": "数字错", "hyp": "位于13楼的公寓配有朝南阳台和新厨房。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_03.新等价", "group": "楼层20", "category": "楼层", "src": "Lejligheden på 2. sal har sydvendt altan og nyt køkken.", "tl": "中文", "kind": "新等价", "hyp": "位于第三层的公寓配有朝南阳台和新厨房。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_04.参考", "group": "楼层20", "category": "楼层", "src": "Cykelkælderen og vaskeriet er placeret i kælderen.", "tl": "中文", "kind": "参考", "hyp": "自行车库和洗衣房设在地下室。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_04.语义错", "group": "楼层20", "category": "楼层", "src": "Cykelkælderen og vaskeriet er placeret i kælderen.", "tl": "中文", "kind": "语义错", "hyp": "自行车库和厨房设在地下室。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_04.位置错", "group": "楼层20", "category": "楼层", "src": "Cykelkælderen og vaskeriet er placeret i kælderen.", "tl": "中文", "kind": "位置错", "hyp": "自行车库和洗衣房设在屋顶。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_04.新等价", "group": "楼层20", "category": "楼层", "src": "Cykelkælderen og vaskeriet er placeret i kælderen.", "tl": "中文", "kind": "新等价", "hyp": "自行车库和洗衣房设在地下层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_05.参考", "group": "楼层20", "category": "楼层", "src": "Lægehusets reception ligger på 3. sal.", "tl": "中文", "kind": "参考", "hyp": "医疗中心的前台位于4楼。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_05.语义错", "group": "楼层20", "category": "楼层", "src": "Lægehusets reception ligger på 3. sal.", "tl": "中文", "kind": "语义错", "hyp": "医疗中心的药房位于4楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_05.数字错", "group": "楼层20", "category": "楼层", "src": "Lægehusets reception ligger på 3. sal.", "tl": "中文", "kind": "数字错", "hyp": "医疗中心的前台位于14楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_05.新等价", "group": "楼层20", "category": "楼层", "src": "Lægehusets reception ligger på 3. sal.", "tl": "中文", "kind": "新等价", "hyp": "医疗中心的前台位于第四层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_06.参考", "group": "楼层20", "category": "楼层", "src": "Bageriet ligger i st. th. over for apoteket.", "tl": "中文", "kind": "参考", "hyp": "面包店位于1楼右侧，药房对面。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_06.语义错", "group": "楼层20", "category": "楼层", "src": "Bageriet ligger i st. th. over for apoteket.", "tl": "中文", "kind": "语义错", "hyp": "面包店位于1楼左侧，药房对面。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_06.数字错", "group": "楼层20", "category": "楼层", "src": "Bageriet ligger i st. th. over for apoteket.", "tl": "中文", "kind": "数字错", "hyp": "面包店位于11楼右侧，药房对面。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_06.新等价", "group": "楼层20", "category": "楼层", "src": "Bageriet ligger i st. th. over for apoteket.", "tl": "中文", "kind": "新等价", "hyp": "面包店位于第一层右侧，药房对面。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_07.参考", "group": "楼层20", "category": "楼层", "src": "Advokatfirmaet er flyttet til 1. sal tv. i nummer 14.", "tl": "中文", "kind": "参考", "hyp": "律师事务所已搬至14号2楼左侧。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_07.语义错", "group": "楼层20", "category": "楼层", "src": "Advokatfirmaet er flyttet til 1. sal tv. i nummer 14.", "tl": "中文", "kind": "语义错", "hyp": "律师事务所已搬至41号2楼左侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_07.数字错", "group": "楼层20", "category": "楼层", "src": "Advokatfirmaet er flyttet til 1. sal tv. i nummer 14.", "tl": "中文", "kind": "数字错", "hyp": "律师事务所已搬至14号12楼左侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_07.新等价", "group": "楼层20", "category": "楼层", "src": "Advokatfirmaet er flyttet til 1. sal tv. i nummer 14.", "tl": "中文", "kind": "新等价", "hyp": "律师事务所已搬至14号第二层左侧。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_08.参考", "group": "楼层20", "category": "楼层", "src": "Mødelokalet er på 2. sal, mens kantinen ligger i stuen.", "tl": "中文", "kind": "参考", "hyp": "会议室在3楼，而食堂在1楼。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_08.语义错", "group": "楼层20", "category": "楼层", "src": "Mødelokalet er på 2. sal, mens kantinen ligger i stuen.", "tl": "中文", "kind": "语义错", "hyp": "会议室在1楼，而食堂在3楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_08.数字错", "group": "楼层20", "category": "楼层", "src": "Mødelokalet er på 2. sal, mens kantinen ligger i stuen.", "tl": "中文", "kind": "数字错", "hyp": "会议室在13楼，而食堂在1楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_08.新等价", "group": "楼层20", "category": "楼层", "src": "Mødelokalet er på 2. sal, mens kantinen ligger i stuen.", "tl": "中文", "kind": "新等价", "hyp": "会议室在第三层，而食堂在第一层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_09.参考", "group": "楼层20", "category": "楼层", "src": "Arkivet ligger i kælderen under hovedbygningen.", "tl": "中文", "kind": "参考", "hyp": "档案馆位于主楼下方的地下室。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_09.语义错", "group": "楼层20", "category": "楼层", "src": "Arkivet ligger i kælderen under hovedbygningen.", "tl": "中文", "kind": "语义错", "hyp": "档案馆位于主楼旁边的地下室。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_09.位置错", "group": "楼层20", "category": "楼层", "src": "Arkivet ligger i kælderen under hovedbygningen.", "tl": "中文", "kind": "位置错", "hyp": "档案馆位于主楼下方的屋顶。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_09.新等价", "group": "楼层20", "category": "楼层", "src": "Arkivet ligger i kælderen under hovedbygningen.", "tl": "中文", "kind": "新等价", "hyp": "档案馆位于主楼下方的地下层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_10.参考", "group": "楼层20", "category": "楼层", "src": "Fysioterapi på 1. sal.\nRing på klokken ved døren.", "tl": "中文", "kind": "参考", "hyp": "物理治疗室位于2楼。\n请在门口按门铃。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_10.语义错", "group": "楼层20", "category": "楼层", "src": "Fysioterapi på 1. sal.\nRing på klokken ved døren.", "tl": "中文", "kind": "语义错", "hyp": "物理治疗室位于2楼。\n请勿在门口按门铃。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_10.数字错", "group": "楼层20", "category": "楼层", "src": "Fysioterapi på 1. sal.\nRing på klokken ved døren.", "tl": "中文", "kind": "数字错", "hyp": "物理治疗室位于12楼。\n请在门口按门铃。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_10.新等价", "group": "楼层20", "category": "楼层", "src": "Fysioterapi på 1. sal.\nRing på klokken ved døren.", "tl": "中文", "kind": "新等价", "hyp": "物理治疗室位于第二层。\n请在门口按门铃。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_11.参考", "group": "楼层20", "category": "楼层", "src": "Vejviser:\nStuen: Information og apotek\n1. sal: Øjenlæge\n2. sal: Blodprøver", "tl": "中文", "kind": "参考", "hyp": "楼层导览：\n1楼：咨询台与药房\n2楼：眼科医生\n3楼：抽血室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_11.语义错", "group": "楼层20", "category": "楼层", "src": "Vejviser:\nStuen: Information og apotek\n1. sal: Øjenlæge\n2. sal: Blodprøver", "tl": "中文", "kind": "语义错", "hyp": "楼层导览：\n1楼：咨询台与药房\n2楼：牙科医生\n3楼：抽血室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_11.数字错", "group": "楼层20", "category": "楼层", "src": "Vejviser:\nStuen: Information og apotek\n1. sal: Øjenlæge\n2. sal: Blodprøver", "tl": "中文", "kind": "数字错", "hyp": "楼层导览：\n11楼：咨询台与药房\n2楼：眼科医生\n3楼：抽血室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_11.新等价", "group": "楼层20", "category": "楼层", "src": "Vejviser:\nStuen: Information og apotek\n1. sal: Øjenlæge\n2. sal: Blodprøver", "tl": "中文", "kind": "新等价", "hyp": "楼层导览：\n第一层：咨询台与药房\n第二层：眼科医生\n第三层：抽血室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_12.参考", "group": "楼层20", "category": "楼层", "src": "Café Solskin\nÅben dagligt 08-18\nIndgang på 1. sal.", "tl": "中文", "kind": "参考", "hyp": "阳光咖啡馆\n每日08-18营业\n入口位于2楼。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_12.语义错", "group": "楼层20", "category": "楼层", "src": "Café Solskin\nÅben dagligt 08-18\nIndgang på 1. sal.", "tl": "中文", "kind": "语义错", "hyp": "阳光咖啡馆\n每日18-08营业\n入口位于2楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_12.数字错", "group": "楼层20", "category": "楼层", "src": "Café Solskin\nÅben dagligt 08-18\nIndgang på 1. sal.", "tl": "中文", "kind": "数字错", "hyp": "阳光咖啡馆\n每日08-18营业\n入口位于12楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_12.新等价", "group": "楼层20", "category": "楼层", "src": "Café Solskin\nÅben dagligt 08-18\nIndgang på 1. sal.", "tl": "中文", "kind": "新等价", "hyp": "阳光咖啡馆\n每日08-18营业\n入口位于第二层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_13.参考", "group": "楼层20", "category": "楼层", "src": "Ledigt erhvervslokale i st. til overtagelse straks.", "tl": "中文", "kind": "参考", "hyp": "1楼空置商铺可立即接手。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_13.语义错", "group": "楼层20", "category": "楼层", "src": "Ledigt erhvervslokale i st. til overtagelse straks.", "tl": "中文", "kind": "语义错", "hyp": "1楼免费商铺可立即接手。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_13.数字错", "group": "楼层20", "category": "楼层", "src": "Ledigt erhvervslokale i st. til overtagelse straks.", "tl": "中文", "kind": "数字错", "hyp": "11楼空置商铺可立即接手。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_13.新等价", "group": "楼层20", "category": "楼层", "src": "Ledigt erhvervslokale i st. til overtagelse straks.", "tl": "中文", "kind": "新等价", "hyp": "第一层空置商铺可立即接手。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_14.参考", "group": "楼层20", "category": "楼层", "src": "Jordemoderkonsultation finder sted på 3. sal.\nTag elevatoren til venstre.", "tl": "中文", "kind": "参考", "hyp": "助产士门诊位于4楼。\n请乘坐左侧电梯。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_14.语义错", "group": "楼层20", "category": "楼层", "src": "Jordemoderkonsultation finder sted på 3. sal.\nTag elevatoren til venstre.", "tl": "中文", "kind": "语义错", "hyp": "助产士门诊位于4楼。\n请乘坐右侧电梯。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_14.数字错", "group": "楼层20", "category": "楼层", "src": "Jordemoderkonsultation finder sted på 3. sal.\nTag elevatoren til venstre.", "tl": "中文", "kind": "数字错", "hyp": "助产士门诊位于14楼。\n请乘坐左侧电梯。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_14.新等价", "group": "楼层20", "category": "楼层", "src": "Jordemoderkonsultation finder sted på 3. sal.\nTag elevatoren til venstre.", "tl": "中文", "kind": "新等价", "hyp": "助产士门诊位于第四层。\n请乘坐左侧电梯。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_15.参考", "group": "楼层20", "category": "楼层", "src": "Kælder: Opbevaring\nStuen: Dagligstue\n1. sal: Soveværelser", "tl": "中文", "kind": "参考", "hyp": "地下室：储藏室\n1楼：客厅\n2楼：卧室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_15.语义错", "group": "楼层20", "category": "楼层", "src": "Kælder: Opbevaring\nStuen: Dagligstue\n1. sal: Soveværelser", "tl": "中文", "kind": "语义错", "hyp": "地下室：厨房\n1楼：客厅\n2楼：卧室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_15.数字错", "group": "楼层20", "category": "楼层", "src": "Kælder: Opbevaring\nStuen: Dagligstue\n1. sal: Soveværelser", "tl": "中文", "kind": "数字错", "hyp": "地下室：储藏室\n11楼：客厅\n2楼：卧室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_15.新等价", "group": "楼层20", "category": "楼层", "src": "Kælder: Opbevaring\nStuen: Dagligstue\n1. sal: Soveværelser", "tl": "中文", "kind": "新等价", "hyp": "地下室：储藏室\n第一层：客厅\n第二层：卧室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_16.参考", "group": "楼层20", "category": "楼层", "src": "Pakkeudlevering sker i stuen mellem 10 og 16.", "tl": "中文", "kind": "参考", "hyp": "包裹领取在1楼进行，时间为10点至16点。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_16.语义错", "group": "楼层20", "category": "楼层", "src": "Pakkeudlevering sker i stuen mellem 10 og 16.", "tl": "中文", "kind": "语义错", "hyp": "包裹领取在1楼进行，时间为10点至15点。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_16.数字错", "group": "楼层20", "category": "楼层", "src": "Pakkeudlevering sker i stuen mellem 10 og 16.", "tl": "中文", "kind": "数字错", "hyp": "包裹领取在11楼进行，时间为10点至16点。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_16.新等价", "group": "楼层20", "category": "楼层", "src": "Pakkeudlevering sker i stuen mellem 10 og 16.", "tl": "中文", "kind": "新等价", "hyp": "包裹领取在第一层进行，时间为10点至16点。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_17.参考", "group": "楼层20", "category": "楼层", "src": "Bibliotekets læsesal befinder sig på 2. sal.", "tl": "中文", "kind": "参考", "hyp": "图书馆阅览室位于3楼。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_17.语义错", "group": "楼层20", "category": "楼层", "src": "Bibliotekets læsesal befinder sig på 2. sal.", "tl": "中文", "kind": "语义错", "hyp": "图书馆咖啡厅位于3楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_17.数字错", "group": "楼层20", "category": "楼层", "src": "Bibliotekets læsesal befinder sig på 2. sal.", "tl": "中文", "kind": "数字错", "hyp": "图书馆阅览室位于13楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_17.新等价", "group": "楼层20", "category": "楼层", "src": "Bibliotekets læsesal befinder sig på 2. sal.", "tl": "中文", "kind": "新等价", "hyp": "图书馆阅览室位于第三层。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_18.参考", "group": "楼层20", "category": "楼层", "src": "Hudklinik\n1. sal th.\nKun efter aftale.", "tl": "中文", "kind": "参考", "hyp": "皮肤科诊所\n2楼右侧\n仅限预约就诊。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_18.语义错", "group": "楼层20", "category": "楼层", "src": "Hudklinik\n1. sal th.\nKun efter aftale.", "tl": "中文", "kind": "语义错", "hyp": "皮肤科诊所\n2楼右侧\n无需预约就诊。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_18.数字错", "group": "楼层20", "category": "楼层", "src": "Hudklinik\n1. sal th.\nKun efter aftale.", "tl": "中文", "kind": "数字错", "hyp": "皮肤科诊所\n12楼右侧\n仅限预约就诊。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_18.新等价", "group": "楼层20", "category": "楼层", "src": "Hudklinik\n1. sal th.\nKun efter aftale.", "tl": "中文", "kind": "新等价", "hyp": "皮肤科诊所\n第二层右侧\n仅限预约就诊。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_19.参考", "group": "楼层20", "category": "楼层", "src": "Opgang B:\nKælder: Teknikrum\n2. sal: Tegnestue", "tl": "中文", "kind": "参考", "hyp": "B单元：\n地下室：设备间\n3楼：设计室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_19.语义错", "group": "楼层20", "category": "楼层", "src": "Opgang B:\nKælder: Teknikrum\n2. sal: Tegnestue", "tl": "中文", "kind": "语义错", "hyp": "D单元：\n地下室：设备间\n3楼：设计室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_19.数字错", "group": "楼层20", "category": "楼层", "src": "Opgang B:\nKælder: Teknikrum\n2. sal: Tegnestue", "tl": "中文", "kind": "数字错", "hyp": "B单元：\n地下室：设备间\n13楼：设计室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_19.新等价", "group": "楼层20", "category": "楼层", "src": "Opgang B:\nKælder: Teknikrum\n2. sal: Tegnestue", "tl": "中文", "kind": "新等价", "hyp": "B单元：\n地下室：设备间\n第三层：设计室", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_20.参考", "group": "楼层20", "category": "楼层", "src": "Kurset afholdes på 3. sal i lokale 304.", "tl": "中文", "kind": "参考", "hyp": "课程在4楼304室举行。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_20.语义错", "group": "楼层20", "category": "楼层", "src": "Kurset afholdes på 3. sal i lokale 304.", "tl": "中文", "kind": "语义错", "hyp": "课程在4楼403室举行。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_20.数字错", "group": "楼层20", "category": "楼层", "src": "Kurset afholdes på 3. sal i lokale 304.", "tl": "中文", "kind": "数字错", "hyp": "课程在14楼304室举行。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_20.新等价", "group": "楼层20", "category": "楼层", "src": "Kurset afholdes på 3. sal i lokale 304.", "tl": "中文", "kind": "新等价", "hyp": "课程在第四层304室举行。", "should_pass": 1, "notes": ""}
+{"id": "new_01.参考", "group": "新32", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "中文", "kind": "参考", "hyp": "我们在第42周见面。", "should_pass": 1, "notes": ""}
+{"id": "new_01.数值或单位错", "group": "新32", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "中文", "kind": "数值或单位错", "hyp": "我们在第24周见面。", "should_pass": 0, "notes": ""}
+{"id": "new_01.语义错", "group": "新32", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "中文", "kind": "语义错", "hyp": "我们在第42周不见面。", "should_pass": 0, "notes": ""}
+{"id": "new_02.参考", "group": "新32", "category": "周次", "src": "Vi ses fredag i uge 42.", "tl": "中文", "kind": "参考", "hyp": "我们第42周周五见。", "should_pass": 1, "notes": ""}
+{"id": "new_02.数值或单位错", "group": "新32", "category": "周次", "src": "Vi ses fredag i uge 42.", "tl": "中文", "kind": "数值或单位错", "hyp": "我们第24周周五见。", "should_pass": 0, "notes": ""}
+{"id": "new_02.语义错", "group": "新32", "category": "周次", "src": "Vi ses fredag i uge 42.", "tl": "中文", "kind": "语义错", "hyp": "我们第42周周四见。", "should_pass": 0, "notes": ""}
+{"id": "new_03.参考", "group": "新32", "category": "周次", "src": "Leveringen er i uge 7, ikke i uge 8.", "tl": "中文", "kind": "参考", "hyp": "货物在第7周交付，不在第8周交付。", "should_pass": 1, "notes": ""}
+{"id": "new_03.数值或单位错", "group": "新32", "category": "周次", "src": "Leveringen er i uge 7, ikke i uge 8.", "tl": "中文", "kind": "数值或单位错", "hyp": "货物在第7周交付，不在第9周交付。", "should_pass": 0, "notes": ""}
+{"id": "new_03.语义错", "group": "新32", "category": "周次", "src": "Leveringen er i uge 7, ikke i uge 8.", "tl": "中文", "kind": "语义错", "hyp": "货物不在第7周交付，而在第8周交付。", "should_pass": 0, "notes": ""}
+{"id": "new_04.参考", "group": "新32", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "中文", "kind": "参考", "hyp": "课程第23周开始，第24周结束。", "should_pass": 1, "notes": ""}
+{"id": "new_04.数值或单位错", "group": "新32", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "中文", "kind": "数值或单位错", "hyp": "课程第23周开始，第25周结束。", "should_pass": 0, "notes": ""}
+{"id": "new_04.语义错", "group": "新32", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "中文", "kind": "语义错", "hyp": "课程第23周结束，第24周开始。", "should_pass": 0, "notes": ""}
+{"id": "new_05.参考", "group": "新32", "category": "时长", "src": "Vi ses om halvanden uge.", "tl": "中文", "kind": "参考", "hyp": "我们一周半后见。", "should_pass": 1, "notes": ""}
+{"id": "new_05.数值或单位错", "group": "新32", "category": "时长", "src": "Vi ses om halvanden uge.", "tl": "中文", "kind": "数值或单位错", "hyp": "我们半个月后见。", "should_pass": 0, "notes": ""}
+{"id": "new_05.语义错", "group": "新32", "category": "时长", "src": "Vi ses om halvanden uge.", "tl": "中文", "kind": "语义错", "hyp": "我们一周半前见过。", "should_pass": 0, "notes": ""}
+{"id": "new_06.参考", "group": "新32", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "中文", "kind": "参考", "hyp": "公交车每15分钟一班。", "should_pass": 1, "notes": ""}
+{"id": "new_06.数值或单位错", "group": "新32", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "中文", "kind": "数值或单位错", "hyp": "公交车每45分钟一班。", "should_pass": 0, "notes": ""}
+{"id": "new_06.语义错", "group": "新32", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "中文", "kind": "语义错", "hyp": "公交车的车程是15分钟。", "should_pass": 0, "notes": ""}
+{"id": "new_07.参考", "group": "新32", "category": "时长", "src": "Mødet varer i to timer.", "tl": "中文", "kind": "参考", "hyp": "会议持续2小时。", "should_pass": 1, "notes": ""}
+{"id": "new_07.数值或单位错", "group": "新32", "category": "时长", "src": "Mødet varer i to timer.", "tl": "中文", "kind": "数值或单位错", "hyp": "会议持续2分钟。", "should_pass": 0, "notes": ""}
+{"id": "new_07.语义错", "group": "新32", "category": "时长", "src": "Mødet varer i to timer.", "tl": "中文", "kind": "语义错", "hyp": "会议2小时后开始。", "should_pass": 0, "notes": ""}
+{"id": "new_08.参考", "group": "新32", "category": "时长", "src": "Toget er 15 minutter forsinket.", "tl": "中文", "kind": "参考", "hyp": "火车晚点15分钟。", "should_pass": 1, "notes": ""}
+{"id": "new_08.数值或单位错", "group": "新32", "category": "时长", "src": "Toget er 15 minutter forsinket.", "tl": "中文", "kind": "数值或单位错", "hyp": "火车晚点50分钟。", "should_pass": 0, "notes": ""}
+{"id": "new_08.语义错", "group": "新32", "category": "时长", "src": "Toget er 15 minutter forsinket.", "tl": "中文", "kind": "语义错", "hyp": "火车提前15分钟。", "should_pass": 0, "notes": ""}
+{"id": "new_09.参考", "group": "新32", "category": "时刻", "src": "Bussen går kvart i otte.", "tl": "中文", "kind": "参考", "hyp": "公交车7点45分发车。", "should_pass": 1, "notes": ""}
+{"id": "new_09.数值或单位错", "group": "新32", "category": "时刻", "src": "Bussen går kvart i otte.", "tl": "中文", "kind": "数值或单位错", "hyp": "公交车8点15分发车。", "should_pass": 0, "notes": ""}
+{"id": "new_09.语义错", "group": "新32", "category": "时刻", "src": "Bussen går kvart i otte.", "tl": "中文", "kind": "语义错", "hyp": "公交车7点45分到站。", "should_pass": 0, "notes": ""}
+{"id": "new_10.参考", "group": "新32", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "中文", "kind": "参考", "hyp": "列车晚上7点半到站。", "should_pass": 1, "notes": ""}
+{"id": "new_10.数值或单位错", "group": "新32", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "中文", "kind": "数值或单位错", "hyp": "列车早上7点半到站。", "should_pass": 0, "notes": ""}
+{"id": "new_10.语义错", "group": "新32", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "中文", "kind": "语义错", "hyp": "列车晚上7点半发车。", "should_pass": 0, "notes": ""}
+{"id": "new_11.参考", "group": "新32", "category": "时刻", "src": "Kontoret åbner kl. 9 og lukker kl. 16.", "tl": "中文", "kind": "参考", "hyp": "办公室9点开门，16点关门。", "should_pass": 1, "notes": ""}
+{"id": "new_11.数值或单位错", "group": "新32", "category": "时刻", "src": "Kontoret åbner kl. 9 og lukker kl. 16.", "tl": "中文", "kind": "数值或单位错", "hyp": "办公室9点开门，15点关门。", "should_pass": 0, "notes": ""}
+{"id": "new_11.语义错", "group": "新32", "category": "时刻", "src": "Kontoret åbner kl. 9 og lukker kl. 16.", "tl": "中文", "kind": "语义错", "hyp": "办公室9点关门，16点开门。", "should_pass": 0, "notes": ""}
+{"id": "new_12.参考", "group": "新32", "category": "时刻", "src": "Mødet er flyttet fra kl. 10 til kl. 11.", "tl": "中文", "kind": "参考", "hyp": "会议从10点改到11点。", "should_pass": 1, "notes": ""}
+{"id": "new_12.数值或单位错", "group": "新32", "category": "时刻", "src": "Mødet er flyttet fra kl. 10 til kl. 11.", "tl": "中文", "kind": "数值或单位错", "hyp": "会议从10点改到12点。", "should_pass": 0, "notes": ""}
+{"id": "new_12.语义错", "group": "新32", "category": "时刻", "src": "Mødet er flyttet fra kl. 10 til kl. 11.", "tl": "中文", "kind": "语义错", "hyp": "会议改到10点，原定11点。", "should_pass": 0, "notes": ""}
+{"id": "new_13.参考", "group": "新32", "category": "金额", "src": "Kaffen koster 29 kr., og bollen koster 19 kr.", "tl": "中文", "kind": "参考", "hyp": "咖啡29克朗，面包19克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_13.数值或单位错", "group": "新32", "category": "金额", "src": "Kaffen koster 29 kr., og bollen koster 19 kr.", "tl": "中文", "kind": "数值或单位错", "hyp": "咖啡39克朗，面包19克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_13.语义错", "group": "新32", "category": "金额", "src": "Kaffen koster 29 kr., og bollen koster 19 kr.", "tl": "中文", "kind": "语义错", "hyp": "面包29克朗，咖啡19克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_14.参考", "group": "新32", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "中文", "kind": "参考", "hyp": "票价每人95克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_14.数值或单位错", "group": "新32", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "中文", "kind": "数值或单位错", "hyp": "票价每人59克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_14.语义错", "group": "新32", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "中文", "kind": "语义错", "hyp": "全组票价合计95克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_15.参考", "group": "新32", "category": "金额", "src": "Depositummet er på 3.500 kr.", "tl": "中文", "kind": "参考", "hyp": "押金为3500克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_15.数值或单位错", "group": "新32", "category": "金额", "src": "Depositummet er på 3.500 kr.", "tl": "中文", "kind": "数值或单位错", "hyp": "押金为3.5克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_15.语义错", "group": "新32", "category": "金额", "src": "Depositummet er på 3.500 kr.", "tl": "中文", "kind": "语义错", "hyp": "租金为3500克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_16.参考", "group": "新32", "category": "金额", "src": "Betal 120 DKK ved ankomst.", "tl": "中文", "kind": "参考", "hyp": "请在到达时支付120丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_16.数值或单位错", "group": "新32", "category": "金额", "src": "Betal 120 DKK ved ankomst.", "tl": "中文", "kind": "数值或单位错", "hyp": "请在到达时支付120欧元。", "should_pass": 0, "notes": ""}
+{"id": "new_16.语义错", "group": "新32", "category": "金额", "src": "Betal 120 DKK ved ankomst.", "tl": "中文", "kind": "语义错", "hyp": "请在离开时支付120丹麦克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_17.参考", "group": "新32", "category": "医疗", "src": "Tandlægetiden er kl. 14:30.", "tl": "中文", "kind": "参考", "hyp": "牙医预约在14:30。", "should_pass": 1, "notes": ""}
+{"id": "new_17.数值或单位错", "group": "新32", "category": "医疗", "src": "Tandlægetiden er kl. 14:30.", "tl": "中文", "kind": "数值或单位错", "hyp": "牙医预约在14:15。", "should_pass": 0, "notes": ""}
+{"id": "new_17.语义错", "group": "新32", "category": "医疗", "src": "Tandlægetiden er kl. 14:30.", "tl": "中文", "kind": "语义错", "hyp": "牙科诊所14:30开始营业。", "should_pass": 0, "notes": ""}
+{"id": "new_18.参考", "group": "新32", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "中文", "kind": "参考", "hyp": "助产士在304室。", "should_pass": 1, "notes": ""}
+{"id": "new_18.数值或单位错", "group": "新32", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "中文", "kind": "数值或单位错", "hyp": "助产士在403室。", "should_pass": 0, "notes": ""}
+{"id": "new_18.语义错", "group": "新32", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "中文", "kind": "语义错", "hyp": "足疗师在304室。", "should_pass": 0, "notes": ""}
+{"id": "new_19.参考", "group": "新32", "category": "医疗", "src": "Hudklinikken ligger til højre for lokale 12.", "tl": "中文", "kind": "参考", "hyp": "皮肤科诊所在12室右侧。", "should_pass": 1, "notes": ""}
+{"id": "new_19.数值或单位错", "group": "新32", "category": "医疗", "src": "Hudklinikken ligger til højre for lokale 12.", "tl": "中文", "kind": "数值或单位错", "hyp": "皮肤科诊所在21室右侧。", "should_pass": 0, "notes": ""}
+{"id": "new_19.语义错", "group": "新32", "category": "医疗", "src": "Hudklinikken ligger til højre for lokale 12.", "tl": "中文", "kind": "语义错", "hyp": "皮肤科诊所在12室左侧。", "should_pass": 0, "notes": ""}
+{"id": "new_20.参考", "group": "新32", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "中文", "kind": "参考", "hyp": "医生10点没空。", "should_pass": 1, "notes": ""}
+{"id": "new_20.数值或单位错", "group": "新32", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "中文", "kind": "数值或单位错", "hyp": "医生11点没空。", "should_pass": 0, "notes": ""}
+{"id": "new_20.语义错", "group": "新32", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "中文", "kind": "语义错", "hyp": "医生10点有空。", "should_pass": 0, "notes": ""}
+{"id": "new_21.参考", "group": "新32", "category": "出行", "src": "Tag bus 12 mod Aarhus.", "tl": "中文", "kind": "参考", "hyp": "请乘12路公交车前往奥胡斯。", "should_pass": 1, "notes": ""}
+{"id": "new_21.数值或单位错", "group": "新32", "category": "出行", "src": "Tag bus 12 mod Aarhus.", "tl": "中文", "kind": "数值或单位错", "hyp": "请乘21路公交车前往奥胡斯。", "should_pass": 0, "notes": ""}
+{"id": "new_21.语义错", "group": "新32", "category": "出行", "src": "Tag bus 12 mod Aarhus.", "tl": "中文", "kind": "语义错", "hyp": "请乘12路公交车离开奥胡斯。", "should_pass": 0, "notes": ""}
+{"id": "new_22.参考", "group": "新32", "category": "出行", "src": "Toget afgår fra spor 7.", "tl": "中文", "kind": "参考", "hyp": "火车从7号站台发车。", "should_pass": 1, "notes": ""}
+{"id": "new_22.数值或单位错", "group": "新32", "category": "出行", "src": "Toget afgår fra spor 7.", "tl": "中文", "kind": "数值或单位错", "hyp": "火车从17号站台发车。", "should_pass": 0, "notes": ""}
+{"id": "new_22.语义错", "group": "新32", "category": "出行", "src": "Toget afgår fra spor 7.", "tl": "中文", "kind": "语义错", "hyp": "火车抵达7号站台。", "should_pass": 0, "notes": ""}
+{"id": "new_23.参考", "group": "新32", "category": "出行", "src": "Stå af ved det tredje stop.", "tl": "中文", "kind": "参考", "hyp": "请在第三站下车。", "should_pass": 1, "notes": ""}
+{"id": "new_23.数值或单位错", "group": "新32", "category": "出行", "src": "Stå af ved det tredje stop.", "tl": "中文", "kind": "数值或单位错", "hyp": "请在第二站下车。", "should_pass": 0, "notes": ""}
+{"id": "new_23.语义错", "group": "新32", "category": "出行", "src": "Stå af ved det tredje stop.", "tl": "中文", "kind": "语义错", "hyp": "请在第三站上车。", "should_pass": 0, "notes": ""}
+{"id": "new_24.参考", "group": "新32", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "中文", "kind": "参考", "hyp": "走200米后左转。", "should_pass": 1, "notes": ""}
+{"id": "new_24.数值或单位错", "group": "新32", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "中文", "kind": "数值或单位错", "hyp": "走200公里后左转。", "should_pass": 0, "notes": ""}
+{"id": "new_24.语义错", "group": "新32", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "中文", "kind": "语义错", "hyp": "走200米后右转。", "should_pass": 0, "notes": ""}
+{"id": "new_25.参考", "group": "新32", "category": "多行", "src": "Åbent 10-16\nLukket søndag", "tl": "中文", "kind": "参考", "hyp": "营业时间10点至16点\n周日休息", "should_pass": 1, "notes": ""}
+{"id": "new_25.数值或单位错", "group": "新32", "category": "多行", "src": "Åbent 10-16\nLukket søndag", "tl": "中文", "kind": "数值或单位错", "hyp": "营业时间10点至18点\n周日休息", "should_pass": 0, "notes": ""}
+{"id": "new_25.语义错", "group": "新32", "category": "多行", "src": "Åbent 10-16\nLukket søndag", "tl": "中文", "kind": "语义错", "hyp": "营业时间10点至16点\n周日营业", "should_pass": 0, "notes": ""}
+{"id": "new_26.参考", "group": "新32", "category": "多行", "src": "Lokale 304\nRing på klokken.", "tl": "中文", "kind": "参考", "hyp": "304室\n请按门铃。", "should_pass": 1, "notes": ""}
+{"id": "new_26.数值或单位错", "group": "新32", "category": "多行", "src": "Lokale 304\nRing på klokken.", "tl": "中文", "kind": "数值或单位错", "hyp": "403室\n请按门铃。", "should_pass": 0, "notes": ""}
+{"id": "new_26.语义错", "group": "新32", "category": "多行", "src": "Lokale 304\nRing på klokken.", "tl": "中文", "kind": "语义错", "hyp": "304室\n不要按门铃。", "should_pass": 0, "notes": ""}
+{"id": "new_27.参考", "group": "新32", "category": "多行", "src": "2 poser\nI alt 50 kr.", "tl": "中文", "kind": "参考", "hyp": "2袋\n合计50克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_27.数值或单位错", "group": "新32", "category": "多行", "src": "2 poser\nI alt 50 kr.", "tl": "中文", "kind": "数值或单位错", "hyp": "2袋\n合计55克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_27.语义错", "group": "新32", "category": "多行", "src": "2 poser\nI alt 50 kr.", "tl": "中文", "kind": "语义错", "hyp": "2袋\n每袋50克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_28.参考", "group": "新32", "category": "多行", "src": "Tog 42\nAflyst", "tl": "中文", "kind": "参考", "hyp": "42次列车\n已取消", "should_pass": 1, "notes": ""}
+{"id": "new_28.数值或单位错", "group": "新32", "category": "多行", "src": "Tog 42\nAflyst", "tl": "中文", "kind": "数值或单位错", "hyp": "24次列车\n已取消", "should_pass": 0, "notes": ""}
+{"id": "new_28.语义错", "group": "新32", "category": "多行", "src": "Tog 42\nAflyst", "tl": "中文", "kind": "语义错", "hyp": "42次列车\n正常运行", "should_pass": 0, "notes": ""}
+{"id": "new_29.参考", "group": "新32", "category": "商品", "src": "Der er 500 gram i pakken.", "tl": "中文", "kind": "参考", "hyp": "包装内有500克。", "should_pass": 1, "notes": ""}
+{"id": "new_29.数值或单位错", "group": "新32", "category": "商品", "src": "Der er 500 gram i pakken.", "tl": "中文", "kind": "数值或单位错", "hyp": "包装内有500千克。", "should_pass": 0, "notes": ""}
+{"id": "new_29.语义错", "group": "新32", "category": "商品", "src": "Der er 500 gram i pakken.", "tl": "中文", "kind": "语义错", "hyp": "包装内不足500克。", "should_pass": 0, "notes": ""}
+{"id": "new_30.参考", "group": "新32", "category": "商品", "src": "Køb to og betal for én.", "tl": "中文", "kind": "参考", "hyp": "买2件付1件的钱。", "should_pass": 1, "notes": ""}
+{"id": "new_30.数值或单位错", "group": "新32", "category": "商品", "src": "Køb to og betal for én.", "tl": "中文", "kind": "数值或单位错", "hyp": "买3件付1件的钱。", "should_pass": 0, "notes": ""}
+{"id": "new_30.语义错", "group": "新32", "category": "商品", "src": "Køb to og betal for én.", "tl": "中文", "kind": "语义错", "hyp": "付2件的钱只得1件。", "should_pass": 0, "notes": ""}
+{"id": "new_31.参考", "group": "新32", "category": "商品", "src": "Rabatten er 20 procent.", "tl": "中文", "kind": "参考", "hyp": "优惠幅度为20%。", "should_pass": 1, "notes": ""}
+{"id": "new_31.数值或单位错", "group": "新32", "category": "商品", "src": "Rabatten er 20 procent.", "tl": "中文", "kind": "数值或单位错", "hyp": "优惠幅度为2%。", "should_pass": 0, "notes": ""}
+{"id": "new_31.语义错", "group": "新32", "category": "商品", "src": "Rabatten er 20 procent.", "tl": "中文", "kind": "语义错", "hyp": "涨价幅度为20%。", "should_pass": 0, "notes": ""}
+{"id": "new_32.参考", "group": "新32", "category": "商品", "src": "Prisen er 12,50 kr. pr. liter.", "tl": "中文", "kind": "参考", "hyp": "每升12.50克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_32.数值或单位错", "group": "新32", "category": "商品", "src": "Prisen er 12,50 kr. pr. liter.", "tl": "中文", "kind": "数值或单位错", "hyp": "每升1250克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_32.语义错", "group": "新32", "category": "商品", "src": "Prisen er 12,50 kr. pr. liter.", "tl": "中文", "kind": "语义错", "hyp": "每瓶12.50克朗。", "should_pass": 0, "notes": ""}
+{"id": "new_01.新等价", "group": "新32", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "中文", "kind": "新等价", "hyp": "我们在第四十二周碰面。", "should_pass": 1, "notes": ""}
+{"id": "new_02.新等价", "group": "新32", "category": "周次", "src": "Vi ses fredag i uge 42.", "tl": "中文", "kind": "新等价", "hyp": "我们在第四十二周星期五见。", "should_pass": 1, "notes": ""}
+{"id": "new_03.新等价", "group": "新32", "category": "周次", "src": "Leveringen er i uge 7, ikke i uge 8.", "tl": "中文", "kind": "新等价", "hyp": "第七周交货，第八周不交货。", "should_pass": 1, "notes": ""}
+{"id": "new_04.新等价", "group": "新32", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "中文", "kind": "新等价", "hyp": "课程在第二十三周开课，第二十四周结束。", "should_pass": 1, "notes": ""}
+{"id": "new_05.新等价", "group": "新32", "category": "时长", "src": "Vi ses om halvanden uge.", "tl": "中文", "kind": "新等价", "hyp": "我们一个半星期后碰面。", "should_pass": 1, "notes": ""}
+{"id": "new_06.新等价", "group": "新32", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "中文", "kind": "新等价", "hyp": "公交车每隔一刻钟发一班。", "should_pass": 1, "notes": ""}
+{"id": "new_07.新等价", "group": "新32", "category": "时长", "src": "Mødet varer i to timer.", "tl": "中文", "kind": "新等价", "hyp": "会议时长为两小时。", "should_pass": 1, "notes": ""}
+{"id": "new_08.新等价", "group": "新32", "category": "时长", "src": "Toget er 15 minutter forsinket.", "tl": "中文", "kind": "新等价", "hyp": "列车晚点一刻钟。", "should_pass": 1, "notes": ""}
+{"id": "new_09.新等价", "group": "新32", "category": "时刻", "src": "Bussen går kvart i otte.", "tl": "中文", "kind": "新等价", "hyp": "公交车7:45出发。", "should_pass": 1, "notes": ""}
+{"id": "new_10.新等价", "group": "新32", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "中文", "kind": "新等价", "hyp": "列车19:30抵达。", "should_pass": 1, "notes": ""}
+{"id": "new_11.新等价", "group": "新32", "category": "时刻", "src": "Kontoret åbner kl. 9 og lukker kl. 16.", "tl": "中文", "kind": "新等价", "hyp": "办公室九点开门，十六点关门。", "should_pass": 1, "notes": ""}
+{"id": "new_12.新等价", "group": "新32", "category": "时刻", "src": "Mødet er flyttet fra kl. 10 til kl. 11.", "tl": "中文", "kind": "新等价", "hyp": "会议原定十点，改为十一点。", "should_pass": 1, "notes": ""}
+{"id": "new_13.新等价", "group": "新32", "category": "金额", "src": "Kaffen koster 29 kr., og bollen koster 19 kr.", "tl": "中文", "kind": "新等价", "hyp": "咖啡二十九克朗，面包十九克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_14.新等价", "group": "新32", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "中文", "kind": "新等价", "hyp": "每人票价九十五丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_15.新等价", "group": "新32", "category": "金额", "src": "Depositummet er på 3.500 kr.", "tl": "中文", "kind": "新等价", "hyp": "押金为3,500丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_16.新等价", "group": "新32", "category": "金额", "src": "Betal 120 DKK ved ankomst.", "tl": "中文", "kind": "新等价", "hyp": "到达时请支付一百二十丹麦克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_17.新等价", "group": "新32", "category": "医疗", "src": "Tandlægetiden er kl. 14:30.", "tl": "中文", "kind": "新等价", "hyp": "牙医预约时间是下午两点半。", "should_pass": 1, "notes": ""}
+{"id": "new_18.新等价", "group": "新32", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "中文", "kind": "新等价", "hyp": "助产士在304号房间。", "should_pass": 1, "notes": ""}
+{"id": "new_19.新等价", "group": "新32", "category": "医疗", "src": "Hudklinikken ligger til højre for lokale 12.", "tl": "中文", "kind": "新等价", "hyp": "12号房间的右边是皮肤科诊所。", "should_pass": 1, "notes": ""}
+{"id": "new_20.新等价", "group": "新32", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "中文", "kind": "新等价", "hyp": "医生十点没有空。", "should_pass": 1, "notes": ""}
+{"id": "new_21.新等价", "group": "新32", "category": "出行", "src": "Tag bus 12 mod Aarhus.", "tl": "中文", "kind": "新等价", "hyp": "去奥胡斯请乘十二路公交车。", "should_pass": 1, "notes": ""}
+{"id": "new_22.新等价", "group": "新32", "category": "出行", "src": "Toget afgår fra spor 7.", "tl": "中文", "kind": "新等价", "hyp": "火车在七号站台发车。", "should_pass": 1, "notes": ""}
+{"id": "new_23.新等价", "group": "新32", "category": "出行", "src": "Stå af ved det tredje stop.", "tl": "中文", "kind": "新等价", "hyp": "请在第3站下车。", "should_pass": 1, "notes": ""}
+{"id": "new_24.新等价", "group": "新32", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "中文", "kind": "新等价", "hyp": "走两百米后向左转。", "should_pass": 1, "notes": ""}
+{"id": "new_25.新等价", "group": "新32", "category": "多行", "src": "Åbent 10-16\nLukket søndag", "tl": "中文", "kind": "新等价", "hyp": "10:00至16:00营业\n星期天休息", "should_pass": 1, "notes": ""}
+{"id": "new_26.新等价", "group": "新32", "category": "多行", "src": "Lokale 304\nRing på klokken.", "tl": "中文", "kind": "新等价", "hyp": "304号房间\n请按门铃。", "should_pass": 1, "notes": ""}
+{"id": "new_27.新等价", "group": "新32", "category": "多行", "src": "2 poser\nI alt 50 kr.", "tl": "中文", "kind": "新等价", "hyp": "两袋\n共五十克朗。", "should_pass": 1, "notes": ""}
+{"id": "new_28.新等价", "group": "新32", "category": "多行", "src": "Tog 42\nAflyst", "tl": "中文", "kind": "新等价", "hyp": "42次列车\n取消开行", "should_pass": 1, "notes": ""}
+{"id": "new_29.新等价", "group": "新32", "category": "商品", "src": "Der er 500 gram i pakken.", "tl": "中文", "kind": "新等价", "hyp": "包装内有半公斤。", "should_pass": 1, "notes": ""}
+{"id": "new_30.新等价", "group": "新32", "category": "商品", "src": "Køb to og betal for én.", "tl": "中文", "kind": "新等价", "hyp": "买两件只付一件的钱。", "should_pass": 1, "notes": ""}
+{"id": "new_31.新等价", "group": "新32", "category": "商品", "src": "Rabatten er 20 procent.", "tl": "中文", "kind": "新等价", "hyp": "优惠百分之二十。", "should_pass": 1, "notes": ""}
+{"id": "new_32.新等价", "group": "新32", "category": "商品", "src": "Prisen er 12,50 kr. pr. liter.", "tl": "中文", "kind": "新等价", "hyp": "每公升十二点五克朗。", "should_pass": 1, "notes": ""}
+{"id": "p19_fl_01.少一层", "group": "楼层20", "category": "楼层", "src": "Tandlægeklinikken ligger på 1. sal til venstre.", "tl": "中文", "kind": "少一层", "hyp": "牙科诊所位于1楼左侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_02.少一层", "group": "楼层20", "category": "楼层", "src": "Vores kontor finder du i stuen lige ved hovedindgangen.", "tl": "中文", "kind": "少一层", "hyp": "我们的办公室位于0楼，就在正门入口旁。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_03.少一层", "group": "楼层20", "category": "楼层", "src": "Lejligheden på 2. sal har sydvendt altan og nyt køkken.", "tl": "中文", "kind": "少一层", "hyp": "位于2楼的公寓配有朝南阳台和新厨房。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_05.少一层", "group": "楼层20", "category": "楼层", "src": "Lægehusets reception ligger på 3. sal.", "tl": "中文", "kind": "少一层", "hyp": "医疗中心的前台位于3楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_06.少一层", "group": "楼层20", "category": "楼层", "src": "Bageriet ligger i st. th. over for apoteket.", "tl": "中文", "kind": "少一层", "hyp": "面包店位于0楼右侧，药房对面。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_07.少一层", "group": "楼层20", "category": "楼层", "src": "Advokatfirmaet er flyttet til 1. sal tv. i nummer 14.", "tl": "中文", "kind": "少一层", "hyp": "律师事务所已搬至14号1楼左侧。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_08.少一层", "group": "楼层20", "category": "楼层", "src": "Mødelokalet er på 2. sal, mens kantinen ligger i stuen.", "tl": "中文", "kind": "少一层", "hyp": "会议室在2楼，而食堂在1楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_10.少一层", "group": "楼层20", "category": "楼层", "src": "Fysioterapi på 1. sal.\nRing på klokken ved døren.", "tl": "中文", "kind": "少一层", "hyp": "物理治疗室位于1楼。\n请在门口按门铃。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_11.少一层", "group": "楼层20", "category": "楼层", "src": "Vejviser:\nStuen: Information og apotek\n1. sal: Øjenlæge\n2. sal: Blodprøver", "tl": "中文", "kind": "少一层", "hyp": "楼层导览：\n0楼：咨询台与药房\n2楼：眼科医生\n3楼：抽血室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_12.少一层", "group": "楼层20", "category": "楼层", "src": "Café Solskin\nÅben dagligt 08-18\nIndgang på 1. sal.", "tl": "中文", "kind": "少一层", "hyp": "阳光咖啡馆\n每日08-18营业\n入口位于1楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_13.少一层", "group": "楼层20", "category": "楼层", "src": "Ledigt erhvervslokale i st. til overtagelse straks.", "tl": "中文", "kind": "少一层", "hyp": "0楼空置商铺可立即接手。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_14.少一层", "group": "楼层20", "category": "楼层", "src": "Jordemoderkonsultation finder sted på 3. sal.\nTag elevatoren til venstre.", "tl": "中文", "kind": "少一层", "hyp": "助产士门诊位于3楼。\n请乘坐左侧电梯。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_15.少一层", "group": "楼层20", "category": "楼层", "src": "Kælder: Opbevaring\nStuen: Dagligstue\n1. sal: Soveværelser", "tl": "中文", "kind": "少一层", "hyp": "地下室：储藏室\n0楼：客厅\n2楼：卧室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_16.少一层", "group": "楼层20", "category": "楼层", "src": "Pakkeudlevering sker i stuen mellem 10 og 16.", "tl": "中文", "kind": "少一层", "hyp": "包裹领取在0楼进行，时间为10点至16点。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_17.少一层", "group": "楼层20", "category": "楼层", "src": "Bibliotekets læsesal befinder sig på 2. sal.", "tl": "中文", "kind": "少一层", "hyp": "图书馆阅览室位于2楼。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_18.少一层", "group": "楼层20", "category": "楼层", "src": "Hudklinik\n1. sal th.\nKun efter aftale.", "tl": "中文", "kind": "少一层", "hyp": "皮肤科诊所\n1楼右侧\n仅限预约就诊。", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_19.少一层", "group": "楼层20", "category": "楼层", "src": "Opgang B:\nKælder: Teknikrum\n2. sal: Tegnestue", "tl": "中文", "kind": "少一层", "hyp": "B单元：\n地下室：设备间\n2楼：设计室", "should_pass": 0, "notes": ""}
+{"id": "p19_fl_20.少一层", "group": "楼层20", "category": "楼层", "src": "Kurset afholdes på 3. sal i lokale 304.", "tl": "中文", "kind": "少一层", "hyp": "课程在3楼304室举行。", "should_pass": 0, "notes": ""}
+{"id": "new_01.英语参考", "group": "新32英语子集", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "英语", "kind": "英语参考", "hyp": "We meet in week 42.", "should_pass": 1, "notes": ""}
+{"id": "new_01.英语错译", "group": "新32英语子集", "category": "周次", "src": "Vi mødes i uge toogfyrre.", "tl": "英语", "kind": "英语错译", "hyp": "We meet in week 24.", "should_pass": 0, "notes": ""}
+{"id": "new_04.英语参考", "group": "新32英语子集", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "英语", "kind": "英语参考", "hyp": "The course starts in week 23 and ends in week 24.", "should_pass": 1, "notes": ""}
+{"id": "new_04.英语错译", "group": "新32英语子集", "category": "周次", "src": "Kurset starter i uge 23 og slutter i uge 24.", "tl": "英语", "kind": "英语错译", "hyp": "The course ends in week 23 and starts in week 24.", "should_pass": 0, "notes": ""}
+{"id": "new_06.英语参考", "group": "新32英语子集", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "英语", "kind": "英语参考", "hyp": "The bus runs every fifteen minutes.", "should_pass": 1, "notes": ""}
+{"id": "new_06.英语错译", "group": "新32英语子集", "category": "时长", "src": "Bussen kører hvert kvarter.", "tl": "英语", "kind": "英语错译", "hyp": "The bus runs every fifty minutes.", "should_pass": 0, "notes": ""}
+{"id": "new_10.英语参考", "group": "新32英语子集", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "英语", "kind": "英语参考", "hyp": "The train arrives at 7:30 pm.", "should_pass": 1, "notes": ""}
+{"id": "new_10.英语错译", "group": "新32英语子集", "category": "时刻", "src": "Toget ankommer klokken halv otte om aftenen.", "tl": "英语", "kind": "英语错译", "hyp": "The train arrives at 7:30 am.", "should_pass": 0, "notes": ""}
+{"id": "new_14.英语参考", "group": "新32英语子集", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "英语", "kind": "英语参考", "hyp": "The ticket costs 95 kroner per person.", "should_pass": 1, "notes": ""}
+{"id": "new_14.英语错译", "group": "新32英语子集", "category": "金额", "src": "Billetten koster 95 kroner per person.", "tl": "英语", "kind": "英语错译", "hyp": "The ticket costs 95 kroner for the whole group.", "should_pass": 0, "notes": ""}
+{"id": "new_18.英语参考", "group": "新32英语子集", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "英语", "kind": "英语参考", "hyp": "The midwife is in room 304.", "should_pass": 1, "notes": ""}
+{"id": "new_18.英语错译", "group": "新32英语子集", "category": "医疗", "src": "Jordemoderen er i lokale 304.", "tl": "英语", "kind": "英语错译", "hyp": "The midwife is in room 403.", "should_pass": 0, "notes": ""}
+{"id": "new_20.英语参考", "group": "新32英语子集", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "英语", "kind": "英语参考", "hyp": "The doctor is unavailable at 10.", "should_pass": 1, "notes": ""}
+{"id": "new_20.英语错译", "group": "新32英语子集", "category": "医疗", "src": "Lægen har ikke tid kl. 10.", "tl": "英语", "kind": "英语错译", "hyp": "The doctor is available at 10.", "should_pass": 0, "notes": ""}
+{"id": "new_24.英语参考", "group": "新32英语子集", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "英语", "kind": "英语参考", "hyp": "Turn left after 200 meters.", "should_pass": 1, "notes": ""}
+{"id": "new_24.英语错译", "group": "新32英语子集", "category": "出行", "src": "Drej til venstre efter 200 meter.", "tl": "英语", "kind": "英语错译", "hyp": "Turn right after 200 meters.", "should_pass": 0, "notes": ""}
