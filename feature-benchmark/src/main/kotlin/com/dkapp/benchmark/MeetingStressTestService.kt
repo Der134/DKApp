@@ -58,7 +58,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.ceil
@@ -305,7 +305,7 @@ class MeetingStressTestService : Service() {
                         MtGlossaryPair("København", "哥本哈根")
                     )
                 }
-                if (initState.config.enableM4aEncoding) {
+                if (StressTestCoordinator.state.value.config.enableM4aEncoding) {
                     encoder = M4aMediaCodecEncoder(outM4a, sampleRate = 16_000, bitRate = 32_000).apply {
                         start()
                     }
@@ -347,7 +347,8 @@ class MeetingStressTestService : Service() {
                 var minuteEmptyMt = 0
                 var minuteVadSegments = 0
 
-                while (isActive) {
+                while (true) {
+                    ensureActive()
                     val live = StressTestCoordinator.state.value
                     val cfg = live.config
                     val elapsedSec = (System.currentTimeMillis() - tStartMs) / 1000L
@@ -371,8 +372,8 @@ class MeetingStressTestService : Service() {
                     deps.mtEngine.setThreads(effectiveMtThreads)
 
                     // 1. M4A 实时硬件编码写入（仅循环样本写入，不等同连续真实采集）
-                    if (cfg.enableM4aEncoding) {
-                        encoder?.writeFloatSamples(decoded.samples)
+                    encoder?.let {
+                        it.writeFloatSamples(decoded.samples)
                         encodedSamplesTotal += decoded.samples.size.toLong()
                     }
 
@@ -529,7 +530,7 @@ class MeetingStressTestService : Service() {
 
                     val curElapsed = (System.currentTimeMillis() - tStartMs) / 1000L
                     val curMin = (curElapsed / 60L).toInt()
-                    val m4aSize = if (outM4a.exists()) outM4a.length() else 0L
+                    val m4aSize = if (encoder != null && outM4a.exists()) outM4a.length() else 0L
                     val encodedAudioMs = (encodedSamplesTotal * 1000L) / sampleRateHz.toLong()
 
                     val newSnapshots = if (curMin > lastMinuteCommitted && (minuteAsrMs.isNotEmpty() || minuteEmptyVad > 0)) {
@@ -662,8 +663,11 @@ class MeetingStressTestService : Service() {
                     }
                 }
 
-                runCatching { encoder?.close() }
-                val finalM4aBytes = if (outM4a.exists()) outM4a.length() else 0L
+                val completedEncoder = encoder
+                encoder = null
+                completedEncoder?.close()
+                ensureActive()
+                val finalM4aBytes = if (completedEncoder != null) outM4a.length() else 0L
                 val totalElapsedSec = (System.currentTimeMillis() - tStartMs) / 1000L
                 val finalEncodedAudioMs = (encodedSamplesTotal * 1000L) / sampleRateHz.toLong()
                 val thermalNote = if (sawSevereThermal) {
@@ -690,21 +694,20 @@ class MeetingStressTestService : Service() {
                         statusMessage = "循环样本压测结束(非连续真录音): 耗时 ${totalElapsedSec}s · 轮次 $rounds · 分段 $totalVadSegments · 有效译文 $totalMtOk · 空VAD $totalEmptyVad · 空ASR $totalEmptyAsr · 空MT $totalEmptyMt · 周次待核 $totalWeekReviews · 钟点待核 $totalClockReviews · 编码音频 ${finalEncodedAudioMs / 1000}s · $thermalNote"
                     )
                 }
-            } catch (ce: CancellationException) {
-                runCatching { encoder?.close() }
-                StressTestCoordinator.updateLive {
-                    it.copy(isRunning = false, statusMessage = "并发压测已取消")
-                }
-                throw ce
             } catch (t: Throwable) {
-                runCatching { encoder?.close() }
+                val closeError = runCatching { encoder?.close() }.exceptionOrNull()
+                closeError?.let(t::addSuppressed)
+                val failure = if (t is CancellationException) closeError else t
+                if (failure != null) android.util.Log.e("MeetingStress", "并发压测中断", t)
                 StressTestCoordinator.updateLive {
                     it.copy(
                         isRunning = false,
-                        errorMessage = t.message ?: "压测异常中断",
-                        statusMessage = "并发压测中断"
+                        totalM4aBytes = 0L,
+                        errorMessage = failure?.let { err -> err.message ?: err.javaClass.simpleName },
+                        statusMessage = if (failure == null) "并发压测已取消" else "并发压测中断"
                     )
                 }
+                if (t is CancellationException) throw t
             } finally {
                 withContext(NonCancellable) {
                     deps.engineArbiter.release(lease)
@@ -721,7 +724,7 @@ class MeetingStressTestService : Service() {
         stressJob = null
         releaseWakeLock()
         StressTestCoordinator.updateLive {
-            it.copy(isRunning = false, statusMessage = reason)
+            it.copy(isRunning = false, totalM4aBytes = 0L, statusMessage = reason)
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()

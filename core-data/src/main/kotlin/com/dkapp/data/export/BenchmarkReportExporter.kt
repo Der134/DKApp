@@ -51,6 +51,7 @@ object BenchmarkReportExporter {
             put("sdkInt", report.sdkInt)
             put("generatedAtIso", report.generatedAtIso)
             put("stressTotalM4aBytes", report.stressTotalM4aBytes)
+            report.stressErrorMessage?.let { put("stressErrorMessage", it) }
 
             put("singleResults", JSONArray().apply {
                 report.singleResults.forEach { r ->
@@ -293,6 +294,10 @@ object BenchmarkReportExporter {
             sb.appendLine()
         }
 
+        report.stressErrorMessage?.let {
+            sb.appendLine("**并发压测失败** $it")
+            sb.appendLine()
+        }
         if (report.stressMinutes.isNotEmpty()) {
             sb.appendLine("## 3. 模拟会议并发与温控压测时序（共 ${report.stressMinutes.size} 分钟）")
             sb.appendLine()
@@ -301,7 +306,10 @@ object BenchmarkReportExporter {
             val clockOmitted = report.stressMinutes.sumOf { it.clockReviewCount }
             if (clockOmitted > 0) sb.appendLine("钟点需人工核对 $clockOmitted 次，已从翻译均值中排除。")
             report.stressConfig?.let {
-                sb.appendLine("- **初始配比**：ASR=${it.asrThreads}核, MT=${it.mtThreads}核, CAM++=${it.camppThreads}核 | M4A 落盘大小：${"%.2f".format(report.stressTotalM4aBytes / (1024.0 * 1024.0))} MB")
+                sb.appendLine("- **初始配比**：ASR=${it.asrThreads}核, MT=${it.mtThreads}核, CAM++=${it.camppThreads}核")
+                if (report.stressErrorMessage == null && report.stressTotalM4aBytes > 0L) {
+                    sb.appendLine("- M4A 落盘大小：${"%.2f".format(report.stressTotalM4aBytes / (1024.0 * 1024.0))} MB")
+                }
                 sb.appendLine()
             }
             sb.appendLine("| 分钟 | 核数(ASR/MT) | ASR P50/P95 | ASR RTF | MT TTFT / 首个非空回调(毫秒) | MT tok/s | 峰值VmRSS | 峰值PSS | 电池温度 | 热状态 | 电量 |")

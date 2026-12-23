@@ -632,7 +632,8 @@ class BenchmarkLabController(
                 mtComparison = ui.mtComparison,
                 stressConfig = stress.config,
                 stressMinutes = stress.minuteSnapshots,
-                stressTotalM4aBytes = stress.totalM4aBytes,
+                stressTotalM4aBytes = if (stress.isRunning) 0L else stress.totalM4aBytes,
+                stressErrorMessage = stress.errorMessage,
                 zhEnComparison = ui.zhEnComparison,
                 sm8850Audit = ui.sm8850AuditSummary
             )

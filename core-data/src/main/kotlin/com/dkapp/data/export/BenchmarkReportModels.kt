@@ -150,7 +150,8 @@ data class BenchmarkReport(
     val stressMinutes: List<StressMinuteSnapshot>,
     val stressTotalM4aBytes: Long = 0L,
     val zhEnComparison: ZhEnAsrComparisonResult? = null,
-    val sm8850Audit: Sm8850AuditSummary? = null
+    val sm8850Audit: Sm8850AuditSummary? = null,
+    val stressErrorMessage: String? = null
 )
 
 data class ProcPageFaultSnapshot(

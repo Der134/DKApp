@@ -848,7 +848,7 @@ private fun StressTab(
                     ToggleRow("叠加 1.5s 灰字预览重解负载", cfg.enablePreviewReDecode) { checked ->
                         StressTestCoordinator.updateConfig { it.copy(enablePreviewReDecode = checked) }
                     }
-                    ToggleRow("叠加硬件 MediaCodec M4A 编码落盘", cfg.enableM4aEncoding) { checked ->
+                    ToggleRow("叠加硬件 MediaCodec M4A 编码落盘", cfg.enableM4aEncoding, enabled = !stressState.isRunning) { checked ->
                         StressTestCoordinator.updateConfig { it.copy(enableM4aEncoding = checked) }
                     }
                     ToggleRow("模拟息屏智能降频（停预览+MT限2核）", cfg.simulateScreenOffThrottle) { checked ->
@@ -918,14 +918,14 @@ private fun StressTab(
 }
 
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun ToggleRow(label: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }
 

@@ -49,6 +49,13 @@ class BenchmarkReportExporterTest {
             zhEnComparison = ZhEnAsrComparisonResult(xAsrStreaming = xasr, senseVoiceOffline = null)
         )
 
+        val error = "M4A 编码器封口失败"
+        val failed = report.copy(stressErrorMessage = error)
+        assertEquals(error, BenchmarkReportExporter.toJson(failed).getString("stressErrorMessage"))
+        assertTrue(BenchmarkReportExporter.toMarkdown(failed).contains(error))
+        assertTrue(!BenchmarkReportExporter.toMarkdown(failed).contains("M4A 落盘大小"))
+        assertTrue(BenchmarkReportExporter.toMarkdown(failed.copy(stressMinutes = emptyList())).contains(error))
+
         assertEquals("XASR_ZH_EN", stressCfg.asrEngineMode)
         val md = BenchmarkReportExporter.toMarkdown(report)
         val reviewed = report.copy(stressMinutes = listOf(
