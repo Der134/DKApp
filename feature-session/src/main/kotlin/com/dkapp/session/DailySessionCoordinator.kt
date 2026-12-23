@@ -57,8 +57,12 @@ import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.ocr.OfflineGlossaryOcr
 import com.dkapp.data.ocr.OfflineOcrExtraction
 import com.dkapp.data.prefs.AppSettings
+import com.dkapp.data.repo.AndroidSegmentFileOps
+import com.dkapp.data.repo.DefaultFileOps
 import com.dkapp.data.repo.M4aMergeSegment
+import com.dkapp.data.repo.M4aProbeResult
 import com.dkapp.data.repo.PendingRangePersistResult
+import com.dkapp.data.repo.QuickPhraseCachePolicy
 import com.dkapp.data.repo.RecordingSegmentAuditor
 import com.dkapp.data.repo.SampleSpan
 import com.dkapp.data.repo.SampleSpanOps
@@ -68,6 +72,7 @@ import com.dkapp.mt.EngineOwner
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.LiveAcquireResult
 import com.dkapp.mt.LiveReservation
+import com.dkapp.mt.LiveTranslationText
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
@@ -122,7 +127,14 @@ data class LiveDraftState(
     val chinesePreview: String,
     val isTranslating: Boolean = false,
     val fixedPreview: String = "",
-    val provisionalSuffix: String = ""
+    val provisionalSuffix: String = "",
+    val partialText: StateFlow<String>? = null
+)
+
+data class PendingTranslationText(
+    val sessionId: String,
+    val utteranceId: String,
+    val text: StateFlow<String>
 )
 
 data class SlowReplayState(
@@ -178,7 +190,8 @@ data class PromptSpeakState(
     val ttsRouteHint: PromptTtsRouteHint? = null,
     val ttsRouteNote: String = "",
     val selectedCategory: String = "全部",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val outputLang: SpokenLanguage? = null
 )
 
 data class DailySessionUiState(
@@ -218,6 +231,7 @@ data class DailySessionUiState(
     val alertKeywords: List<String> = emptyList(),
     val latestKeywordAlert: String? = null,
     val liveDraft: LiveDraftState? = null,
+    val pendingText: PendingTranslationText? = null,
     val redecodingUtteranceId: String? = null,
     val slowReplay: SlowReplayState = SlowReplayState(),
     val promptSpeak: PromptSpeakState = PromptSpeakState(),
@@ -231,7 +245,8 @@ private data class AudioFrameEvent(
     val rms: Float,
     val inputMuted: Boolean,
     val startSample: Long,
-    val endSample: Long
+    val endSample: Long,
+    val pauseBoundary: Boolean = false
 )
 
 private data class CommittedAudioSegment(
@@ -312,6 +327,7 @@ class DailySessionCoordinator(
     private var xAsrLiveJob: Job? = null
     private var previewJob: Job? = null
     private var warmupJob: Job? = null
+    private var promptTranslateJob: Job? = null
     private var timerJob: Job? = null
     private var ttsAutoUnloadJob: Job? = null
     private var utterancesCollectJob: Job? = null
@@ -393,7 +409,7 @@ class DailySessionCoordinator(
             },
             onDetachedDrained = {
                 if (!pauseLiveMt && currentThermalTier != ThermalTier.L3_SEVERE && !isStoppingSession.get()) {
-                    if (activeSession == null || asrReady.get()) {
+                    if (activeSession == null || engineReadiness.isAsrReady()) {
                         catchUpScheduler.kickIfEligible()
                     }
                 }
@@ -424,6 +440,7 @@ class DailySessionCoordinator(
     }
 
     private val engineLifecycleMutex = Mutex()
+    private val liveAsrDecodeMutex = Mutex()
     private val stopMutex = Mutex()
     private val vadMutex = Mutex()
     private val captureSwitchMutex = Mutex()
@@ -435,14 +452,24 @@ class DailySessionCoordinator(
     private val encodeDroppedFrames = AtomicLong(0L)
     private val vadDroppedFrames = AtomicLong(0L)
 
-    private val asrReady = AtomicBoolean(false)
-    private val mtReady = AtomicBoolean(false)
+    private val engineReadiness = EngineReadinessCoordinator()
     private val gtcrnReady = AtomicBoolean(false)
     private val camppReady = AtomicBoolean(false)
-    private val isStartingSession = AtomicBoolean(false)
+    private val sessionStart = SessionStartGuard()
+    private val expandAfterStart = AtomicBoolean(false)
     private val sessionStartedAtElapsedMs = AtomicLong(0L)
     private val playbackGeneration = AtomicLong(0L)
+    private val promptTranslateGeneration = AtomicLong(0L)
     private val vadEpochArchiveSample = AtomicLong(0L)
+    private val xAsrResetSeq = AtomicLong(0L)
+    private val previewFloor = AtomicLong(0L)
+    @Volatile
+    private var activeTempMtPreviewJob: Job? = null
+
+    private fun requestXAsrReset() {
+        xAsrResetSeq.incrementAndGet()
+        xAsrLiveChannel?.trySend(null)
+    }
     private val lastKeywordAlertAtMs = AtomicLong(0L)
     private val onlineSpeakerTracker = SpeakerClusteringEngine.OnlineTracker(
         similarityThreshold = SpeakerClusteringEngine.DEFAULT_ONLINE_ATTACH_THRESHOLD,
@@ -481,6 +508,7 @@ class DailySessionCoordinator(
         val loadedSelfVoice = loadSelfVoiceprintFromDisk()
         selfVoiceVector = loadedSelfVoice
         deps.preferences.setSelfVoiceEnrolled(loadedSelfVoice != null)
+        engineReadiness.invalidateAll(initSrc, initDst, initAsr)
         _uiState.update {
             it.copy(
                 sourceLang = initSrc,
@@ -564,23 +592,66 @@ class DailySessionCoordinator(
             normSrc == SpokenLanguage.EN && normDst == SpokenLanguage.ZH -> SpokenLanguage.EN
             else -> SpokenLanguage.DA
         }
-        val wasSameAsrKind = (_uiState.value.activeAsrKind == nextAsr)
+        val wasRunning = _uiState.value.isSessionRunning
+        val sid = activeSession?.id ?: _uiState.value.sessionId
+        val switchSample = if (sid != null) audioTimeline.totalSamplesWritten() else 0L
+        if (sid != null) {
+            // D04：按当前采样点记录语向切换边界，保持 sessionId 不变、录音不断流
+            previewFloor.set(switchSample)
+            languageTimeline.recordSwitch(switchSample, normSrc, normDst, nextAsr)
+        }
+        // C07：先同步推进代际并撤销旧引擎就绪态，再公布新语向，避免旧就绪态与新语向并存
+        val switchTicket = engineReadiness.beginSwitch(
+            source = normSrc,
+            target = normDst,
+            desiredAsr = nextAsr,
+            preserveLoadedAsrIfMatching = wasRunning
+        )
+        val badge = TrilingualLanguageRouter.pairBadge(normSrc, normDst)
+        if (wasRunning) {
+            previewJob?.cancel()
+        }
+        val promptTargetChanged = _uiState.value.promptSpeak.targetLang != defaultPromptTgt
+        val stopPromptTts = promptTargetChanged && _uiState.value.promptSpeak.isSynthesizingOrPlaying
+        if (promptTargetChanged) {
+            promptTranslateGeneration.incrementAndGet()
+            promptTranslateJob?.cancel()
+            promptTranslateJob = null
+            if (stopPromptTts) {
+                playbackGeneration.incrementAndGet()
+                deps.playbackManager.stopCurrentPlayback()
+                activeCapturer?.asrInputMuted = false
+            }
+        }
         _uiState.update {
+            val needSwitch = it.isSessionRunning && (switchTicket.needReloadAsr || switchTicket.needConfirmMt)
             it.copy(
                 sourceLang = normSrc,
                 targetLang = normDst,
                 activeAsrKind = nextAsr,
                 liveDraft = null,
+                pendingText = null,
+                isAsrInputMuted = if (stopPromptTts) false else it.isAsrInputMuted,
+                isWarmingModels = if (needSwitch) true else it.isWarmingModels,
+                engineReadyStatus = if (needSwitch) "正在切换至 $badge 引擎..." else it.engineReadyStatus,
                 errorMessage = null,
-                promptSpeak = it.promptSpeak.copy(targetLang = defaultPromptTgt)
+                promptSpeak = if (it.promptSpeak.targetLang != defaultPromptTgt) {
+                    it.promptSpeak.copy(
+                        targetLang = defaultPromptTgt,
+                        danishOutput = "",
+                        outputLang = null,
+                        isTranslating = false,
+                        isSynthesizingOrPlaying = false,
+                        errorMessage = null
+                    )
+                } else {
+                    it.promptSpeak
+                }
             )
         }
+        if (wasRunning) requestXAsrReset()
 
-        val sid = activeSession?.id ?: _uiState.value.sessionId
         if (sid != null) {
-            // D04：按当前采样点记录语向切换边界，保持 sessionId 不变、录音不断流
-            val switchSample = audioTimeline.totalSamplesWritten()
-            languageTimeline.recordSwitch(switchSample, normSrc, normDst, nextAsr)
             if (pauseLiveAsr) {
                 val stCur = _uiState.value
                 val keepOpen = ThermalPureRecordGuard.shouldRecordPureAudio(
@@ -595,8 +666,7 @@ class DailySessionCoordinator(
                 runCatching { deps.repository.updateSessionLanguagePair(sid, normSrc.code, normDst.code) }
             }
         }
-        if (_uiState.value.isSessionRunning) {
-            xAsrLiveChannel?.trySend(null)
+        if (_uiState.value.isSessionRunning && (switchTicket.needReloadAsr || switchTicket.needConfirmMt)) {
             warmupJob?.cancel()
             warmupJob = scope.launch {
                 engineLifecycleMutex.withLock {
@@ -606,7 +676,8 @@ class DailySessionCoordinator(
                         target = normDst,
                         asrKind = nextAsr,
                         loadCampp = _uiState.value.isMeetingUpgraded,
-                        forceReloadAsr = !wasSameAsrKind
+                        forceReloadAsr = switchTicket.needReloadAsr,
+                        expectedEpoch = switchTicket.epoch
                     )
                 }
             }
@@ -627,10 +698,36 @@ class DailySessionCoordinator(
         val settings = deps.preferences.current()
         val nextAsr = resolveCurrentAsrKind(st.sourceLang, settings.preferredZhEnAsr)
         val changed = st.activeAsrKind != nextAsr
-        _uiState.update { it.copy(activeAsrKind = nextAsr) }
+        val switchSample = if (st.isSessionRunning && changed) audioTimeline.totalSamplesWritten() else 0L
         if (st.isSessionRunning && changed) {
-            val switchSample = audioTimeline.totalSamplesWritten()
+            previewFloor.set(switchSample)
             languageTimeline.recordSwitch(switchSample, st.sourceLang, st.targetLang, nextAsr)
+        }
+        val switchTicket = if (changed || (st.isSessionRunning && !engineReadiness.isAsrReadyFor(nextAsr))) {
+            engineReadiness.beginSwitch(
+                source = st.sourceLang,
+                target = st.targetLang,
+                desiredAsr = nextAsr,
+                preserveLoadedAsrIfMatching = st.isSessionRunning
+            )
+        } else {
+            null
+        }
+        val needWarmup = st.isSessionRunning && switchTicket != null &&
+            (switchTicket.needReloadAsr || switchTicket.needConfirmMt)
+        if (needWarmup) {
+            previewJob?.cancel()
+        }
+        _uiState.update {
+            it.copy(
+                activeAsrKind = nextAsr,
+                liveDraft = if (needWarmup) null else it.liveDraft,
+                isWarmingModels = if (needWarmup) true else it.isWarmingModels,
+                engineReadyStatus = if (needWarmup) "正在切换识别引擎..." else it.engineReadyStatus
+            )
+        }
+        if (needWarmup && switchTicket != null) {
+            requestXAsrReset()
             if (pauseLiveAsr) {
                 val keepOpen = ThermalPureRecordGuard.shouldRecordPureAudio(
                     tier = currentThermalTier,
@@ -640,17 +737,18 @@ class DailySessionCoordinator(
                 )
                 splitAndFlushThermalL3Range(switchSample, keepOpen = keepOpen)
             }
-            xAsrLiveChannel?.trySend(null)
             warmupJob?.cancel()
             warmupJob = scope.launch {
                 engineLifecycleMutex.withLock {
+                    val curSt = _uiState.value
                     applyTrilingualEngineStateLocked(
                         settings = settings,
-                        source = st.sourceLang,
-                        target = st.targetLang,
+                        source = curSt.sourceLang,
+                        target = curSt.targetLang,
                         asrKind = nextAsr,
-                        loadCampp = st.isMeetingUpgraded,
-                        forceReloadAsr = true
+                        loadCampp = curSt.isMeetingUpgraded,
+                        forceReloadAsr = switchTicket.needReloadAsr,
+                        expectedEpoch = switchTicket.epoch
                     )
                 }
             }
@@ -667,8 +765,8 @@ class DailySessionCoordinator(
         catchUpScheduler.cancelAndAwait(timeoutMs = 3_000L)
         catchUpScheduler.awaitAllDetached()
         engineLifecycleMutex.withLock {
-            asrReady.set(false)
-            mtReady.set(false)
+            val st = _uiState.value
+            engineReadiness.invalidateAll(st.sourceLang, st.targetLang, st.activeAsrKind)
             gtcrnReady.set(false)
             camppReady.set(false)
             runCatching { deps.asrEngine.release() }
@@ -731,6 +829,35 @@ class DailySessionCoordinator(
         )
     }
 
+    fun isSessionStarting(): Boolean = sessionStart.isStarting()
+
+    internal fun expireIdleStart(): Boolean {
+        if (!sessionStart.expireIdle()) return false
+        _uiState.update { it.copy(errorMessage = "会话启动超时，请重试") }
+        return true
+    }
+
+    fun expandOverlayWhenRunning() {
+        expandAfterStart.set(true)
+        if (!sessionStart.isStarting()) consumeOverlayRequest()
+    }
+
+    private fun consumeOverlayRequest() {
+        if (expandAfterStart.getAndSet(false) && _uiState.value.isSessionRunning) {
+            try {
+                OverlayControlBridge.requestStartOrLaunchOverlay(appContext)
+            } catch (e: RuntimeException) {
+                _uiState.update { it.copy(errorMessage = "无法显示悬浮窗: ${e.message}") }
+            }
+        }
+    }
+
+    fun isStartBlockedByExclusiveTask(): Boolean = deps.engineArbiter.isExclusiveNonLiveActive()
+
+    fun canStartOrIsStarting(): Boolean =
+        sessionStart.isStarting() ||
+            (hasMicPermission() && isCoreModelsReady() && !deps.engineArbiter.isExclusiveNonLiveActive())
+
     private fun startSessionInternal(
         mode: String,
         customTitle: String?,
@@ -740,69 +867,104 @@ class DailySessionCoordinator(
         forceRestart: Boolean
     ) {
         if (!hasMicPermission()) {
+            if (!_uiState.value.isSessionRunning) {
+                AudioSessionService.stopService(appContext)
+            }
             _uiState.update { it.copy(errorMessage = "尚未授予麦克风权限，无法开始听译") }
             return
         }
         if (!isCoreModelsReady()) {
+            if (!_uiState.value.isSessionRunning) {
+                AudioSessionService.stopService(appContext)
+            }
             _uiState.update { it.copy(errorMessage = "离线核心模型尚未齐备，请先导入模型") }
             return
         }
+        if (isStoppingSession.get() || (encodeFaulted.get() && _uiState.value.isSessionRunning)) return
         if (_uiState.value.isSessionRunning && !forceRestart) {
             if (_uiState.value.isPaused) {
                 togglePauseResume()
             }
             return
         }
-        if (!isStartingSession.compareAndSet(false, true)) {
+        if (!sessionStart.begin()) {
             return
         }
 
         val previousSession = if (forceRestart) activeSession else null
 
         scope.launch {
-            if (forceRestart && previousSession != null) {
-                stopSessionAndAwait(statusMessage = "正在切换至新会话...")
-            }
-            startupRecoveryDone.await()
-            when (val acq = deps.engineArbiter.tryAcquireOrReserveLive()) {
-                is LiveAcquireResult.Blocked -> {
-                    _uiState.update {
-                        it.copy(errorMessage = "当前有 7B 精校或压测等独占任务运行中，请稍后再开始听译")
+            var acquiredInThisLaunch = false
+            try {
+                try {
+                    if (forceRestart) {
+                        if (previousSession != null) {
+                            stopMatchingSession("正在切换至新会话...", previousSession.id)
+                        } else {
+                            stopMutex.withLock { check(activeSession == null) }
+                        }
                     }
-                    isStartingSession.set(false)
+                    startupRecoveryDone.await()
+                    check(!sessionStart.expired()) { "会话启动超时" }
+                    when (val acq = deps.engineArbiter.tryAcquireOrReserveLive()) {
+                        is LiveAcquireResult.Blocked -> {
+                            if (!_uiState.value.isSessionRunning) {
+                                AudioSessionService.stopService(appContext)
+                            }
+                            _uiState.update {
+                                it.copy(errorMessage = "当前有 7B 精校或压测等独占任务运行中，请稍后再开始听译")
+                            }
+                            return@launch
+                        }
+                        is LiveAcquireResult.Acquired -> {
+                            activeEngineLease = acq.lease
+                            pendingLiveReservation = null
+                            acquiredInThisLaunch = true
+                        }
+                        is LiveAcquireResult.ReservedAwaitingCatchUp -> {
+                            activeEngineLease = null
+                            pendingLiveReservation = acq.reservation
+                            acquiredInThisLaunch = true
+                        }
+                    }
+                    val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
+                    val liveRes = pendingLiveReservation
+                    if (liveRes != null &&
+                        cancelRes !is CatchUpCancelResult.TimedOutStillBusy &&
+                        !catchUpScheduler.hasDetachedBusy()
+                    ) {
+                        val claimed = deps.engineArbiter.claimReservedLive(liveRes)
+                        if (claimed != null) {
+                            activeEngineLease = claimed
+                            pendingLiveReservation = null
+                        }
+                    }
+                    if (activeEngineLease == null ||
+                        cancelRes is CatchUpCancelResult.TimedOutStillBusy ||
+                        catchUpScheduler.hasDetachedBusy()
+                    ) {
+                        // 旧补处理仍在原生调用中：绝不阻塞正式开录，但保留 liveReservation 阻断 7B/Benchmark 并禁止无保护释放/重载
+                        engineReadiness.clearAsrReady()
+                        engineReadiness.clearMtReady()
+                    }
+                    runCatching { deps.onReleaseOcrEngine() }
+                } catch (t: Throwable) {
+                    if (acquiredInThisLaunch) {
+                        releaseLiveArbiterHold()
+                    }
+                    if (!_uiState.value.isSessionRunning) {
+                        AudioSessionService.stopService(appContext)
+                    }
+                    if (t is CancellationException) throw t
+                    _uiState.update {
+                        it.copy(
+                            isWarmingModels = false,
+                            errorMessage = "启动会话失败: ${t.message}"
+                        )
+                    }
                     return@launch
                 }
-                is LiveAcquireResult.Acquired -> {
-                    activeEngineLease = acq.lease
-                    pendingLiveReservation = null
-                }
-                is LiveAcquireResult.ReservedAwaitingCatchUp -> {
-                    activeEngineLease = null
-                    pendingLiveReservation = acq.reservation
-                }
-            }
-            val cancelRes = catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
-            val liveRes = pendingLiveReservation
-            if (liveRes != null &&
-                cancelRes !is CatchUpCancelResult.TimedOutStillBusy &&
-                !catchUpScheduler.hasDetachedBusy()
-            ) {
-                val claimed = deps.engineArbiter.claimReservedLive(liveRes)
-                if (claimed != null) {
-                    activeEngineLease = claimed
-                    pendingLiveReservation = null
-                }
-            }
-            if (activeEngineLease == null ||
-                cancelRes is CatchUpCancelResult.TimedOutStillBusy ||
-                catchUpScheduler.hasDetachedBusy()
-            ) {
-                // 旧补处理仍在原生调用中：绝不阻塞正式开录，但保留 liveReservation 阻断 7B/Benchmark 并禁止无保护释放/重载
-                asrReady.set(false)
-                mtReady.set(false)
-            }
-            runCatching { deps.onReleaseOcrEngine() }
-            try {
+                try {
                 if (_uiState.value.isSessionRunning && !forceRestart) {
                     releaseLiveArbiterHold()
                     return@launch
@@ -819,6 +981,7 @@ class DailySessionCoordinator(
                     _uiState.value.targetLang
                 )
                 val initAsr = resolveCurrentAsrKind(sessionLangPair.first, settings.preferredZhEnAsr)
+                check(!sessionStart.expired()) { "会话启动超时" }
                 val session = deps.repository.createSession(
                     mode = mode,
                     audioSource = AudioSources.MIC,
@@ -853,13 +1016,13 @@ class DailySessionCoordinator(
                 replayRingBuffer.clear()
                 archiveRingBuffer.clear()
                 audioTimeline.reset()
+                previewFloor.set(0L)
                 languageTimeline.reset(sessionLangPair.first, sessionLangPair.second, initAsr)
                 segmentReconciler.clearSession(session.id)
                 utteranceEntityCache.clear()
                 vadEpochArchiveSample.set(0L)
                 utteranceSampleMap.clear()
-                asrReady.set(false)
-                mtReady.set(false)
+                engineReadiness.invalidateAll(sessionLangPair.first, sessionLangPair.second, initAsr)
                 gtcrnReady.set(false)
                 camppReady.set(false)
                 lastKeywordAlertAtMs.set(0L)
@@ -883,6 +1046,7 @@ class DailySessionCoordinator(
                     sampleRate = 16_000,
                     bitRate = 32_000,
                     segmentDurationMs = SegmentedM4aRecorder.DEFAULT_SEGMENT_DURATION_MS,
+                    fileOps = AndroidSegmentFileOps,
                     onSegmentFinalized = { meta ->
                         if (!sessionGenerationGuard.isCurrent(sessionGen)) return@SegmentedM4aRecorder
                         val segEntity = AudioSegmentEntity(
@@ -971,6 +1135,7 @@ class DailySessionCoordinator(
                 commitChannel = commitCh
                 xAsrLiveChannel = xLiveCh
 
+                check(sessionStart.claimCapture()) { "会话启动超时" }
                 val cap = createLocalCapturer(currentAudioSource)
                 cap.highPassEnabled = settings.outdoorNoiseReduction
                 cap.asrInputMuted = false
@@ -1014,6 +1179,7 @@ class DailySessionCoordinator(
                         alertKeywords = KeywordAlertMatcher.parseKeywords(rawKeywords),
                         latestKeywordAlert = null,
                         liveDraft = null,
+                        pendingText = null,
                         errorMessage = null,
                         promptSpeak = it.promptSpeak.copy(isTtsAvailable = ttsReady)
                     )
@@ -1030,28 +1196,35 @@ class DailySessionCoordinator(
                 startAudioFrameLoop(frameCh, commitCh, xLiveCh)
                 startCommitPipelineLoop(commitCh)
                 startModelWarmupAsync(settings, loadCampp = nextCamppNeeded)
-            } catch (t: Throwable) {
-                runCatching { segmentedRecorder?.close() }
-                segmentedRecorder = null
-                activeSession = null
-                deps.onActiveSessionChanged(null)
-                releaseLiveArbiterHold()
-                _uiState.update {
-                    it.copy(
-                        isSessionRunning = false,
-                        isRecordingActive = false,
-                        isWarmingModels = false,
-                        errorMessage = "启动会话失败: ${t.message}"
-                    )
+                } catch (t: Throwable) {
+                    runCatching { activeCapturer?.stop() }
+                    activeCapturer = null
+                    runCatching { segmentedRecorder?.close() }
+                    segmentedRecorder = null
+                    activeSession = null
+                    deps.onActiveSessionChanged(null)
+                    releaseLiveArbiterHold()
+                    AudioSessionService.stopService(appContext)
+                    _uiState.update {
+                        it.copy(
+                            isSessionRunning = false,
+                            isRecordingActive = false,
+                            isWarmingModels = false,
+                            errorMessage = "启动会话失败: ${t.message}"
+                        )
+                    }
+                    if (t is CancellationException) throw t
                 }
             } finally {
-                isStartingSession.set(false)
+                sessionStart.finish()
+                consumeOverlayRequest()
             }
         }
     }
 
     fun togglePauseResume() {
         val st = _uiState.value
+        if (isStoppingSession.get() || (st.isSessionRunning && encodeFaulted.get())) return
         if (!st.isSessionRunning) {
             startNewDailySession()
             return
@@ -1065,9 +1238,12 @@ class DailySessionCoordinator(
         val nextPaused = !st.isPaused
         activeCapturer?.isPaused = nextPaused
         consecutiveZeroFrames.set(0)
+        if (nextPaused) previewJob?.cancel()
         _uiState.update {
             it.copy(
                 isPaused = nextPaused,
+                liveDraft = if (nextPaused) null else it.liveDraft,
+                pendingText = if (nextPaused) null else it.pendingText,
                 isRecordingActive = !nextPaused,
                 captureBlockReason = CaptureBlockReason.NONE,
                 waveformRms = if (nextPaused) 0f else it.waveformRms,
@@ -1080,43 +1256,19 @@ class DailySessionCoordinator(
                 catchUpScheduler.kickIfEligible()
             }
         } else {
-            flushOpenThermalL3Range(audioTimeline.totalSamplesWritten())
-            scope.launch {
-                val flushed = vadMutex.withLock {
-                    runCatching { deps.vadEngine.flushStreaming(16_000) }.getOrDefault(emptyList())
+            requestXAsrReset()
+            val boundary = audioTimeline.totalSamplesWritten()
+            previewFloor.set(boundary)
+            flushOpenThermalL3Range(boundary)
+            // 让该会话的帧循环在已入队音频之后刷尾，避免抢先读取采集游标。
+            val ch = audioFrameChannel ?: return
+            val marker = AudioFrameEvent(FloatArray(0), 0f, false, boundary, boundary, pauseBoundary = true)
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                try {
+                    ch.send(marker)
+                } catch (_: kotlinx.coroutines.channels.ClosedSendChannelException) {
+                    // 已停录，停录流程负责最后一次刷尾。
                 }
-                val stNow = _uiState.value
-                val endArch = audioTimeline.totalSamplesWritten()
-                val sid = activeSession?.id
-                for (seg in flushed) {
-                    val startArch = (endArch - seg.samples.size).coerceAtLeast(0L)
-                    val slices = languageTimeline.sliceByBoundaries(
-                        startSample = startArch,
-                        endSample = endArch,
-                        samples = seg.samples,
-                        fallbackSource = stNow.sourceLang,
-                        fallbackTarget = stNow.targetLang,
-                        fallbackAsr = stNow.activeAsrKind
-                    )
-                    for (slice in slices) {
-                        val seq = currentUtteranceSeq.incrementAndGet()
-                        if (sid != null) segmentReconciler.recordReceived(sid, seq)
-                        commitChannel?.trySend(
-                            CommittedAudioSegment(
-                                seqIndex = seq,
-                                startMs = audioTimeline.sampleToMs(slice.startSample),
-                                endMs = audioTimeline.sampleToMs(slice.endSample).coerceAtLeast(audioTimeline.sampleToMs(slice.startSample) + 50L),
-                                archiveStartSample = slice.startSample,
-                                archiveEndSample = slice.endSample,
-                                sourceLang = slice.sourceLang,
-                                targetLang = slice.targetLang,
-                                asrEngine = slice.asrEngine,
-                                samples = slice.samples
-                            )
-                        )
-                    }
-                }
-                _uiState.update { it.copy(liveDraft = null) }
             }
         }
     }
@@ -1128,13 +1280,22 @@ class DailySessionCoordinator(
         isStoppingSession.set(true)
         try {
         unregisterPowerAndThermalMonitors()
-        activeCapturer?.stop()
-        activeCapturer = null
-        if (currentAudioSource == AudioSources.PLAYBACK) {
-            currentAudioSource = AudioSources.MIC
-            _uiState.update { it.copy(activeAudioSource = AudioSources.MIC) }
+        captureSwitchMutex.withLock {
+            pendingConsentRequestId = null
+            activeCapturer?.stop()
+            activeCapturer = null
+            if (currentAudioSource == AudioSources.PLAYBACK) {
+                currentAudioSource = AudioSources.MIC
+                _uiState.update { it.copy(activeAudioSource = AudioSources.MIC) }
+            }
         }
+        playbackGeneration.incrementAndGet()
         deps.playbackManager.stopCurrentPlayback()
+        _uiState.update { st ->
+            if (st.promptSpeak.isSynthesizingOrPlaying) {
+                st.copy(promptSpeak = st.promptSpeak.copy(isSynthesizingOrPlaying = false))
+            } else st
+        }
         previewJob?.cancel()
         warmupJob?.cancel()
         timerJob?.cancel()
@@ -1199,13 +1360,16 @@ class DailySessionCoordinator(
             runCatching { deps.vadEngine.flushStreaming(16_000) }.getOrDefault(emptyList())
         }
         if (cCh != null && flushed.isNotEmpty()) {
-            val endArch = audioTimeline.totalSamplesWritten()
+            val endArch = archiveRingBuffer.totalSamplesWritten()
             for (seg in flushed) {
-                val startArch = (endArch - seg.samples.size).coerceAtLeast(0L)
+                val startArch = vadEpochArchiveSample.get() + seg.startSample
+                val count = minOf(seg.samples.size.toLong(), endArch - startArch)
+                if (count <= 0L) continue
+                val alignedSamples = if (count == seg.samples.size.toLong()) seg.samples else seg.samples.copyOf(count.toInt())
                 val slices = languageTimeline.sliceByBoundaries(
                     startSample = startArch,
-                    endSample = endArch,
-                    samples = seg.samples,
+                    endSample = startArch + count,
+                    samples = alignedSamples,
                     fallbackSource = stNow.sourceLang,
                     fallbackTarget = stNow.targetLang,
                     fallbackAsr = stNow.activeAsrKind
@@ -1266,7 +1430,7 @@ class DailySessionCoordinator(
         xAsrLiveChannel?.close()
         xAsrLiveChannel = null
 
-        utterancesCollectJob?.cancel()
+        utterancesCollectJob?.cancelAndJoin()
         speakersCollectJob?.cancel()
         pinnedCollectJob?.cancel()
 
@@ -1279,6 +1443,13 @@ class DailySessionCoordinator(
         val finalDurationMs = maxOf(elapsedMs, audioTimeline.sampleToMs(audioTimeline.totalSamplesWritten()))
         var mergeFailureReason: String? = null
         if (currentSession != null) {
+            _uiState.update { st ->
+                if (st.sessionId == currentSession.id && finalDurationMs > st.elapsedMs) {
+                    st.copy(elapsedMs = finalDurationMs)
+                } else {
+                    st
+                }
+            }
             val mergeOutcome = deps.repository.withSessionMergeLock(currentSession.id) {
                 mergeFinalizedSegmentsOnStop(
                     session = currentSession,
@@ -1313,7 +1484,10 @@ class DailySessionCoordinator(
                     }
                 }
                 is MergeStopResult.Partial -> {
-                    val partialDur = maxOf(finalDurationMs, mergeOutcome.durationMs)
+                    val partialDur = RecordingSegmentAuditor.resolvePartialStopDurationMs(
+                        timelineSamplesWritten = audioTimeline.totalSamplesWritten(),
+                        sampleRate = 16_000
+                    )
                     val txOk = try {
                         deps.repository.runInTransaction {
                             for (g in mergeOutcome.gaps) {
@@ -1364,9 +1538,17 @@ class DailySessionCoordinator(
                         false
                     }
                     if (txOk) {
-                        val gapSummary = "${mergeOutcome.gaps.size} 处缺口 / ${mergeOutcome.anomalies.size} 项异常"
+                        val statusText = if ("MERGED_COVERAGE_UNVERIFIED" in mergeOutcome.anomalies) {
+                            if (mergeOutcome.gaps.isEmpty()) {
+                                "主文件为未核实播放副本，封口原段已保留（导出 ZIP 将附带原段）"
+                            } else {
+                                "部分录音已保存（${mergeOutcome.gaps.size} 处已知缺口；主文件覆盖未核实，封口原段已保留）"
+                            }
+                        } else {
+                            "部分录音已保存（存在 ${mergeOutcome.gaps.size} 处缺口 / ${mergeOutcome.anomalies.size} 项异常，分段已保留）"
+                        }
                         _uiState.update {
-                            it.copy(errorMessage = "部分录音已保存（存在 $gapSummary，分段已保留）")
+                            it.copy(errorMessage = statusText)
                         }
                     }
                     runCatching {
@@ -1458,6 +1640,12 @@ class DailySessionCoordinator(
             }
         }
         val allSegs = byIndex.values.sortedBy { it.segmentIndex }
+        if (hadPersistFailure) {
+            return MergeStopResult.PendingRecovery(
+                reason = "待处理区间落盘失败，已保留分段待恢复",
+                retainedSegmentCount = allSegs.size
+            )
+        }
         val validIds = allSegs
             .filter { File(it.filePath).let { f -> f.exists() && f.length() > 0L } && it.state != AudioSegmentStates.CORRUPT }
             .map { it.id }
@@ -1514,60 +1702,74 @@ class DailySessionCoordinator(
             )
         }
         val targetFile = File(targetPath)
+        if (targetFile.exists()) {
+            // 已有旧主音频：严禁用未证明有效覆盖的新合并文件覆盖或删除旧主
+            val existingProbe = withContext(Dispatchers.IO) { deps.repository.probeM4a(targetFile) }
+            return if (existingProbe.valid && existingProbe.seekable && existingProbe.durationMs > 0L) {
+                val anomalies = (audit.anomalies + if (!existingProbe.coverageVerified) listOf("MERGED_COVERAGE_UNVERIFIED") else emptyList()).distinct()
+                MergeStopResult.Partial(
+                    durationMs = existingProbe.durationMs,
+                    segmentCount = audit.validSegments.size,
+                    gaps = audit.gaps,
+                    anomalies = anomalies
+                )
+            } else {
+                MergeStopResult.PendingRecovery(
+                    reason = "已存在旧主音频但不可播放，新合并输出覆盖未核实，已保留旧主与封口原段",
+                    retainedSegmentCount = audit.validSegments.size
+                )
+            }
+        }
         val tmpFile = File(targetFile.parentFile ?: appContext.filesDir, "${targetFile.name}.merge.tmp")
         var mergeError: String? = null
         val mergeRes = withContext(Dispatchers.IO) {
-            val res = deps.repository.probeAndMergeSegmentsTimeline(mergeInputs, tmpFile)
-            if (res.valid && res.seekable) {
-                val synced = runCatching {
-                    java.io.FileOutputStream(tmpFile, true).use { it.fd.sync() }
-                    true
-                }.onFailure { t ->
-                    mergeError = "合并临时文件 fsync 失败: ${t.message}"
-                }.getOrDefault(false)
+            val res = try {
+                deps.repository.probeAndMergeSegmentsTimeline(mergeInputs, tmpFile)
+            } catch (ce: CancellationException) {
+                DefaultFileOps.deleteFile(tmpFile)
+                throw ce
+            } catch (t: Throwable) {
+                DefaultFileOps.deleteFile(tmpFile)
+                return@withContext M4aProbeResult(
+                    valid = false,
+                    error = "分段合并异常: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+            if (res.valid && res.seekable && res.durationMs > 0L) {
+                val synced = DefaultFileOps.fsync(tmpFile)
                 if (!synced) {
-                    runCatching { tmpFile.delete() }
+                    mergeError = "合并临时文件 fsync 失败"
+                    DefaultFileOps.deleteFile(tmpFile)
                     return@withContext res.copy(valid = false, error = mergeError)
                 }
-                val moved = runCatching {
-                    java.nio.file.Files.move(
-                        tmpFile.toPath(),
-                        targetFile.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE
-                    )
-                    true
-                }.recoverCatching {
-                    java.nio.file.Files.move(
-                        tmpFile.toPath(),
-                        targetFile.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                    )
-                    true
-                }.onFailure { t ->
-                    mergeError = "合并文件原子重命名失败: ${t.message}"
-                }.getOrDefault(false)
+                val moved = DefaultFileOps.renameIfAbsent(tmpFile, targetFile)
                 if (!moved) {
-                    res.copy(valid = false, error = mergeError ?: "合并文件原子重命名失败")
+                    mergeError = "合并文件发布失败（目标已存在或当前存储不支持无覆盖原子发布），已保留原段待恢复"
+                    DefaultFileOps.deleteFile(tmpFile)
+                    res.copy(valid = false, error = mergeError)
                 } else {
                     res.copy(valid = true)
                 }
             } else {
-                runCatching { tmpFile.delete() }
-                res.copy(valid = false, error = res.error ?: "合并输出无效或不可定位")
+                DefaultFileOps.deleteFile(tmpFile)
+                res.copy(
+                    valid = false,
+                    error = res.error ?: if (res.durationMs <= 0L) "合并输出时长无效（<= 0 ms）" else "合并输出无效或不可定位"
+                )
             }
         }
-        if (mergeRes.valid && mergeRes.seekable) {
-            val effectiveDur = maxOf(mergeRes.durationMs, audit.validSegments.maxOf { it.endMs })
-            return if (audit.isComplete) {
+        if (mergeRes.valid && mergeRes.seekable && mergeRes.durationMs > 0L) {
+            return if (mergeRes.coverageVerified && audit.isComplete) {
+                val effectiveDur = maxOf(mergeRes.durationMs, audit.validSegments.maxOf { it.endMs })
                 MergeStopResult.Complete(durationMs = effectiveDur, segmentCount = audit.validSegments.size)
             } else {
-                // 部分录音：严禁删除任何已定稿分段文件
+                // 未证明有效覆盖或存在缺口/异常：严禁标记 COMPLETE/MERGED 或删除任何已定稿分段文件
+                val anomalies = (audit.anomalies + if (!mergeRes.coverageVerified) listOf("MERGED_COVERAGE_UNVERIFIED") else emptyList()).distinct()
                 MergeStopResult.Partial(
-                    durationMs = effectiveDur,
+                    durationMs = mergeRes.durationMs,
                     segmentCount = audit.validSegments.size,
                     gaps = audit.gaps,
-                    anomalies = audit.anomalies
+                    anomalies = anomalies
                 )
             }
         }
@@ -1612,7 +1814,8 @@ class DailySessionCoordinator(
         sourceLang: String?,
         targetLang: String?,
         asrEngine: String?,
-        reason: String
+        reason: String,
+        countFailure: Boolean = true
     ): PendingRangePersistResult {
         val now = System.currentTimeMillis()
         val entity = PendingAudioRangeEntity(
@@ -1653,15 +1856,15 @@ class DailySessionCoordinator(
                 }
             }
             is PendingRangePersistResult.Conflict -> {
-                pendingRangePersistFailures.incrementAndGet()
+                if (countFailure) pendingRangePersistFailures.incrementAndGet()
                 _uiState.update { it.copy(errorMessage = "待处理区间ID冲突: ${result.reason}") }
             }
             is PendingRangePersistResult.RetryableFailure -> {
-                pendingRangePersistFailures.incrementAndGet()
+                if (countFailure) pendingRangePersistFailures.incrementAndGet()
                 _uiState.update { it.copy(errorMessage = "待处理区间暂存失败（可重试）: ${result.reason}") }
             }
             is PendingRangePersistResult.FatalFailure -> {
-                pendingRangePersistFailures.incrementAndGet()
+                if (countFailure) pendingRangePersistFailures.incrementAndGet()
                 _uiState.update { it.copy(errorMessage = "待处理区间持久化失败: ${result.reason}") }
             }
         }
@@ -1690,14 +1893,30 @@ class DailySessionCoordinator(
     }
 
     suspend fun stopSessionAndAwait(statusMessage: String = "会话已结束并归档至本地数据库"): String? {
+        return stopMatchingSession(statusMessage, activeSession?.id)
+    }
+
+    private suspend fun stopMatchingSession(statusMessage: String, expectedId: String?): String? {
         return stopMutex.withLock {
             val currentSession = activeSession
+            if (currentSession?.id != expectedId) return@withLock null
             val elapsed = _uiState.value.elapsedMs
             val mergeFailure = drainAndFinalizePipelineLocked(currentSession, elapsed)
             if (deps.mtEngine.isLoaded()) {
                 runCatching { deps.mtEngine.setThreads(deps.preferences.current().idleMtThreads) }
             }
             AudioSessionService.stopService(appContext)
+            // Room 的最终通知可能晚于收尾取消订阅，归档完成后按落库状态刷新一次。
+            if (currentSession != null && _uiState.value.sessionId == currentSession.id) {
+                try {
+                    val rows = deps.repository.listUtterances(currentSession.id)
+                    publishUtterances(currentSession.id, sessionGenerationGuard.current(), rows)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    _uiState.update { it.copy(errorMessage = "末句状态刷新失败，请在复盘中核对：${err.message}") }
+                }
+            }
             if (mergeFailure != null) {
                 _uiState.update {
                     it.copy(
@@ -1712,6 +1931,7 @@ class DailySessionCoordinator(
                         isCamppLoaded = false,
                         waveformRms = 0f,
                         liveDraft = null,
+                        pendingText = null,
                         errorMessage = "录音合并失败，分段已保留待恢复：$mergeFailure",
                         engineReadyStatus = "录音合并失败，分段已保留待恢复：$mergeFailure"
                     )
@@ -1739,6 +1959,7 @@ class DailySessionCoordinator(
                     isCamppLoaded = false,
                     waveformRms = 0f,
                     liveDraft = null,
+                    pendingText = null,
                     engineReadyStatus = statusMessage
                 )
             }
@@ -1763,8 +1984,9 @@ class DailySessionCoordinator(
     }
 
     fun stopSession() {
+        val expectedId = activeSession?.id
         scope.launch {
-            stopSessionAndAwait()
+            stopMatchingSession("会话已结束并归档至本地数据库", expectedId)
         }
     }
 
@@ -1807,6 +2029,7 @@ class DailySessionCoordinator(
                     isRefiningSpeakers = false,
                     waveformRms = 0f,
                     liveDraft = null,
+                    pendingText = null,
                     engineReadyStatus = "会议已归档并完成全局声纹聚类"
                 )
             }
@@ -1952,18 +2175,11 @@ class DailySessionCoordinator(
     }
 
     /**
-     * 供外部词典/生词本注入新术语后立即重载 DB 术语表并刷新端侧 Hy-MT3 KV 前缀。
+     * 供外部词典/生词本注入新术语后立即重载 DB 术语表，下一句按实际命中词决定是否重建前缀。
      */
     fun refreshActiveGlossaryFromDb() {
         scope.launch {
             loadGlossaryFromDb()
-            if (mtReady.get()) {
-                val st = _uiState.value
-                val g = if (st.targetLang == SpokenLanguage.ZH) {
-                    activeMtGlossary
-                } else emptyList()
-                runCatching { deps.mtEngine.warmupPrefix(st.targetLang.mtTargetName, g) }
-            }
         }
     }
 
@@ -2061,12 +2277,7 @@ class DailySessionCoordinator(
                 if (deps.mtEngine.currentModelPath() != targetGguf.file.absolutePath) {
                     _uiState.update { it.copy(engineReadyStatus = "正在热切换 Hy-MT3 ${targetGguf.quantizationTag}...") }
                     runCatching {
-                        val st = _uiState.value
-                        val g = if (st.targetLang == SpokenLanguage.ZH) {
-                            activeMtGlossary
-                        } else emptyList()
                         deps.mtEngine.load(targetGguf.file, nCtx = 2048, nThreads = settings.mtThreads)
-                        deps.mtEngine.warmupPrefix(st.targetLang.mtTargetName, g)
                         _uiState.update {
                             it.copy(
                                 activeQuantTag = targetGguf.quantizationTag,
@@ -2236,6 +2447,7 @@ class DailySessionCoordinator(
     }
 
     fun closePromptSpeak() {
+        playbackGeneration.incrementAndGet()
         deps.playbackManager.stopCurrentPlayback()
         activeCapturer?.asrInputMuted = false
         _uiState.update {
@@ -2247,7 +2459,33 @@ class DailySessionCoordinator(
     }
 
     fun updatePromptChineseInput(text: String) {
-        _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(chineseInput = text, errorMessage = null)) }
+        val cur = _uiState.value.promptSpeak
+        if (cur.chineseInput.trim() == text.trim()) {
+            _uiState.update { it.copy(promptSpeak = it.promptSpeak.copy(chineseInput = text, errorMessage = null)) }
+            return
+        }
+        promptTranslateGeneration.incrementAndGet()
+        promptTranslateJob?.cancel()
+        promptTranslateJob = null
+        val stopTts = cur.isSynthesizingOrPlaying
+        if (stopTts) {
+            playbackGeneration.incrementAndGet()
+            deps.playbackManager.stopCurrentPlayback()
+            activeCapturer?.asrInputMuted = false
+        }
+        _uiState.update {
+            it.copy(
+                isAsrInputMuted = if (stopTts) false else it.isAsrInputMuted,
+                promptSpeak = it.promptSpeak.copy(
+                    chineseInput = text,
+                    danishOutput = "",
+                    outputLang = null,
+                    isTranslating = false,
+                    isSynthesizingOrPlaying = false,
+                    errorMessage = null
+                )
+            )
+        }
     }
 
     fun selectPromptCategory(cat: String) {
@@ -2256,11 +2494,26 @@ class DailySessionCoordinator(
 
     fun setPromptTargetLang(target: SpokenLanguage) {
         val safeTarget = if (target == SpokenLanguage.EN) SpokenLanguage.EN else SpokenLanguage.DA
+        val curPrompt = _uiState.value.promptSpeak
+        if (curPrompt.targetLang == safeTarget && curPrompt.errorMessage == null) return
+        promptTranslateGeneration.incrementAndGet()
+        promptTranslateJob?.cancel()
+        promptTranslateJob = null
+        val stopTts = curPrompt.isSynthesizingOrPlaying
+        if (stopTts) {
+            playbackGeneration.incrementAndGet()
+            deps.playbackManager.stopCurrentPlayback()
+            activeCapturer?.asrInputMuted = false
+        }
         _uiState.update {
             it.copy(
+                isAsrInputMuted = if (stopTts) false else it.isAsrInputMuted,
                 promptSpeak = it.promptSpeak.copy(
                     targetLang = safeTarget,
                     danishOutput = "",
+                    outputLang = null,
+                    isTranslating = false,
+                    isSynthesizingOrPlaying = false,
                     errorMessage = null
                 )
             )
@@ -2272,23 +2525,58 @@ class DailySessionCoordinator(
     }
 
     fun applyQuickPhrase(phrase: QuickPhraseEntity) {
+        val cachedLang = SpokenLanguage.fromCodeOrNull(QuickPhraseCachePolicy.resolveCachedLanguageCode(phrase))
+        val targetLang = _uiState.value.promptSpeak.targetLang
+        val decision = decideQuickPhraseApply(
+            phraseChinese = phrase.chineseText,
+            phraseCachedText = phrase.cachedDanishText,
+            cachedLang = cachedLang,
+            targetLang = targetLang
+        )
+        promptTranslateGeneration.incrementAndGet()
+        promptTranslateJob?.cancel()
+        promptTranslateJob = null
+        val stopTts = _uiState.value.promptSpeak.isSynthesizingOrPlaying
+        if (stopTts) {
+            playbackGeneration.incrementAndGet()
+            deps.playbackManager.stopCurrentPlayback()
+            activeCapturer?.asrInputMuted = false
+        }
         _uiState.update {
             it.copy(
+                isAsrInputMuted = if (stopTts) false else it.isAsrInputMuted,
                 promptSpeak = it.promptSpeak.copy(
-                    chineseInput = phrase.chineseText,
-                    danishOutput = phrase.cachedDanishText,
-                    errorMessage = null
+                    chineseInput = decision.chineseInput,
+                    danishOutput = decision.outputText,
+                    outputLang = decision.outputLang,
+                    isTranslating = false,
+                    isSynthesizingOrPlaying = false,
+                    errorMessage = decision.errorMessage
                 )
             )
         }
     }
 
     fun saveCurrentPromptAsQuickPhrase(category: String = "日常") {
-        val zh = _uiState.value.promptSpeak.chineseInput.trim()
-        val da = _uiState.value.promptSpeak.danishOutput.trim()
-        if (zh.isBlank() || da.isBlank()) return
+        val prompt = _uiState.value.promptSpeak
+        val zh = prompt.chineseInput.trim()
+        val outText = prompt.danishOutput.trim()
+        if (!canSavePromptPhrase(zh, outText, prompt.targetLang, prompt.outputLang, isTranslating = prompt.isTranslating)) {
+            if (zh.isNotBlank() && outText.isNotBlank()) {
+                val msg = if (prompt.isTranslating) {
+                    "正在生成译文，请完成后再收藏"
+                } else {
+                    "当前译文语种未确认，请先翻译后再收藏"
+                }
+                _uiState.update {
+                    it.copy(promptSpeak = it.promptSpeak.copy(errorMessage = msg))
+                }
+            }
+            return
+        }
+        val outLang = prompt.outputLang ?: return
         scope.launch {
-            deps.repository.saveCustomQuickPhrase(category, zh, da)
+            deps.repository.saveCustomQuickPhrase(category, zh, outText, outLang.code)
         }
     }
 
@@ -2299,12 +2587,33 @@ class DailySessionCoordinator(
         val zh = _uiState.value.promptSpeak.chineseInput.trim()
         if (zh.isEmpty()) return
         val promptTargetLang = _uiState.value.promptSpeak.targetLang
-        scope.launch {
+        val reqGen = promptTranslateGeneration.incrementAndGet()
+        promptTranslateJob?.cancel()
+        promptTranslateJob = scope.launch {
             _uiState.update {
-                it.copy(promptSpeak = it.promptSpeak.copy(isTranslating = true, danishOutput = "", errorMessage = null))
+                it.copy(
+                    promptSpeak = it.promptSpeak.copy(
+                        isTranslating = true,
+                        danishOutput = "",
+                        outputLang = null,
+                        errorMessage = null
+                    )
+                )
             }
-            runCatching {
-                ensureMtEngineLoaded()
+            try {
+                var cancelledBeforeTranslate = false
+                engineLifecycleMutex.withLock {
+                    if (promptTranslateGeneration.get() != reqGen) {
+                        cancelledBeforeTranslate = true
+                        return@withLock
+                    }
+                    ensureMtEngineLoaded(
+                        updateUiState = false,
+                        overrideTargetLang = promptTargetLang,
+                        overrideMtGlossary = emptyList()
+                    )
+                }
+                if (cancelledBeforeTranslate || promptTranslateGeneration.get() != reqGen) return@launch
                 val res = deps.mtEngine.translate(
                     sourceText = zh,
                     targetLang = promptTargetLang.mtTargetName,
@@ -2315,26 +2624,68 @@ class DailySessionCoordinator(
                     priorityHigh = true,
                     onTokenStream = { piece ->
                         _uiState.update { st ->
-                            st.copy(promptSpeak = st.promptSpeak.copy(danishOutput = st.promptSpeak.danishOutput + piece))
+                            if (promptTranslateGeneration.get() != reqGen || st.promptSpeak.targetLang != promptTargetLang) {
+                                st
+                            } else {
+                                st.copy(
+                                    promptSpeak = st.promptSpeak.copy(
+                                        danishOutput = st.promptSpeak.danishOutput + piece
+                                    )
+                                )
+                            }
                         }
                     }
                 )
+                if (promptTranslateGeneration.get() != reqGen) return@launch
+                if (res.translatedText.isBlank()) {
+                    _uiState.update { st ->
+                        if (st.promptSpeak.targetLang != promptTargetLang) st
+                        else st.copy(
+                            promptSpeak = st.promptSpeak.copy(
+                                danishOutput = "",
+                                outputLang = null,
+                                isTranslating = false,
+                                errorMessage = "提词翻译结果为空，请重试"
+                            )
+                        )
+                    }
+                    return@launch
+                }
                 _uiState.update { st ->
-                    st.copy(
+                    if (st.promptSpeak.targetLang != promptTargetLang) st
+                    else st.copy(
                         promptSpeak = st.promptSpeak.copy(
                             danishOutput = res.translatedText,
+                            outputLang = promptTargetLang,
                             isTranslating = false
                         )
                     )
                 }
-            }.onFailure { err ->
-                _uiState.update { st ->
-                    st.copy(
-                        promptSpeak = st.promptSpeak.copy(
-                            isTranslating = false,
-                            errorMessage = "提词翻译失败: ${err.message}"
+            } catch (ce: CancellationException) {
+                if (promptTranslateGeneration.get() == reqGen) {
+                    _uiState.update { st ->
+                        st.copy(
+                            promptSpeak = st.promptSpeak.copy(
+                                danishOutput = "",
+                                outputLang = null,
+                                isTranslating = false
+                            )
                         )
-                    )
+                    }
+                }
+                throw ce
+            } catch (err: Throwable) {
+                if (promptTranslateGeneration.get() == reqGen) {
+                    _uiState.update { st ->
+                        st.copy(
+                            promptSpeak = st.promptSpeak.copy(
+                                danishOutput = "",
+                                outputLang = null,
+                                isTranslating = false,
+                                errorMessage = "提词翻译失败: ${err.message}"
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -2344,8 +2695,21 @@ class DailySessionCoordinator(
      * 按需懒加载 Piper TTS 合成并朗读丹麦语；空闲 5 分钟后自动释放 C++ 内存。
      */
     fun playPromptTts(playToOtherPerson: Boolean) {
-        val danish = _uiState.value.promptSpeak.danishOutput.trim()
-        if (danish.isEmpty()) return
+        val prompt = _uiState.value.promptSpeak
+        if (!canPlayDanishPromptTts(prompt.targetLang, prompt.outputLang, prompt.danishOutput, isTranslating = prompt.isTranslating)) {
+            if (prompt.danishOutput.isNotBlank()) {
+                val msg = if (prompt.isTranslating) {
+                    "正在生成译文，请完成后再朗读"
+                } else {
+                    "当前文本不是已确认的丹麦语，已阻止使用丹麦语语音朗读"
+                }
+                _uiState.update {
+                    it.copy(promptSpeak = it.promptSpeak.copy(errorMessage = msg))
+                }
+            }
+            return
+        }
+        val danish = prompt.danishOutput.trim()
         ttsAutoUnloadJob?.cancel()
         val gen = playbackGeneration.incrementAndGet()
         val isRecActive = _uiState.value.isRecordingActive && !_uiState.value.isPaused
@@ -2370,25 +2734,34 @@ class DailySessionCoordinator(
             PromptTtsRouteHint.SPEAKER_MUTED -> "外放朗读中（实时收音已自动静音防回录）"
             PromptTtsRouteHint.SPEAKER_IDLE -> "外放朗读中"
         }
-        scope.launch {
-            _uiState.update {
-                it.copy(
-                    promptSpeak = it.promptSpeak.copy(
-                        isSynthesizingOrPlaying = true,
-                        hasEarpiece = hasEarpiece,
-                        headsetConnected = headsetConnected,
-                        errorMessage = null,
-                        ttsRouteHint = routeHint,
-                        ttsRouteNote = routeNote
-                    )
+        _uiState.update {
+            it.copy(
+                promptSpeak = it.promptSpeak.copy(
+                    isSynthesizingOrPlaying = true,
+                    hasEarpiece = hasEarpiece,
+                    headsetConnected = headsetConnected,
+                    errorMessage = null,
+                    ttsRouteHint = routeHint,
+                    ttsRouteNote = routeNote
                 )
-            }
+            )
+        }
+        scope.launch {
             try {
+                if (playbackGeneration.get() != gen) return@launch
                 val ttsDir = deps.registry.resolveSlotDir(ModelSlot.TTS)
                 if (!deps.piperEngine.isLoaded()) {
                     deps.piperEngine.load(ttsDir, numThreads = 2)
                 }
+                if (playbackGeneration.get() != gen) {
+                    scheduleTtsAutoUnload()
+                    return@launch
+                }
                 val syn = deps.piperEngine.synthesize(danish, speed = 0.96f)
+                if (playbackGeneration.get() != gen) {
+                    scheduleTtsAutoUnload()
+                    return@launch
+                }
                 deps.playbackManager.playTtsAudio(
                     samples = syn.samples,
                     sampleRate = syn.sampleRate,
@@ -2443,140 +2816,294 @@ class DailySessionCoordinator(
     fun redecodeUtterance(utteranceId: String) {
         val currentItem = _uiState.value.utterances.firstOrNull { it.entity.id == utteranceId } ?: return
         val session = activeSession ?: return
+        val sessionId = session.id
+        if (currentItem.entity.sessionId != sessionId) return
+        val sessionGen = sessionGenerationGuard.current()
+        fun isSameSession(): Boolean =
+            sessionGenerationGuard.isCurrent(sessionGen) && activeSession?.id == sessionId
+
         scope.launch {
-            _uiState.update { it.copy(redecodingUtteranceId = utteranceId) }
-            runCatching {
-                val range = utteranceSampleMap[utteranceId]
-                val paddingSamples = 2 * 16_000L
-                val expandedSamples = if (range != null) {
-                    archiveRingBuffer.readRangeByAbsoluteSamples(
-                        startSample = (range.first - paddingSamples).coerceAtLeast(0L),
-                        endSample = range.second + paddingSamples
-                    )
-                } else null
-
-                val audioForDecode = expandedSamples ?: run {
-                    // 环形缓冲已覆盖时回退尝试文件窗口（已结束会话可用）
-                    val path = session.audioPath
-                    if (!path.isNullOrBlank() && !_uiState.value.isSessionRunning) {
-                        WavAudioLoader.decodeFileWindowTo16kMono(
-                            File(path),
-                            startMs = (currentItem.entity.startMs - 2000L).coerceAtLeast(0L),
-                            endMs = currentItem.entity.endMs + 2000L
-                        )
-                    } else FloatArray(0)
-                }
-
-                if (audioForDecode.isEmpty()) {
-                    _uiState.update {
-                        it.copy(
-                            redecodingUtteranceId = null,
-                            errorMessage = "该句音频已滚出内存缓冲，请结束会话后在复盘页对 M4A 原声重解"
-                        )
-                    }
-                    return@launch
-                }
-
-                val settings = deps.preferences.current()
-                val stSnapshot = _uiState.value
-                // D04：严格读取该句落库时的语向与引擎归属；历史旧记录缺可靠语向保留 null（不臆断为 DA）
-                val segSrc = SpokenLanguage.fromCodeOrNull(currentItem.entity.sourceLang)
-                val segDst = SpokenLanguage.fromCodeOrNull(currentItem.entity.targetLang) ?: stSnapshot.targetLang
-                val decodeSrc = segSrc ?: stSnapshot.sourceLang
-                val decodeAsr = currentItem.entity.asrEngine
-                    ?.let { runCatching { ActiveAsrKind.valueOf(it) }.getOrNull() }
-                    ?: stSnapshot.activeAsrKind
-                val decodeRes = decodeWithActiveAsr(decodeAsr, decodeSrc, audioForDecode, settings.asrThreads)
-                val rawText = decodeRes.text.ifBlank { currentItem.entity.danishRaw }
-                val corrText = if (segSrc == SpokenLanguage.DA) {
-                    GlossaryFuzzyCorrector.correct(rawText, activeGlossaryEntries).correctedText
-                } else {
-                    rawText
-                }
-                val entities = if (segSrc == SpokenLanguage.DA) {
-                    DanishEntityEngine.extractEntities(
-                        corrText,
-                        dkkToCnyRate = settings.dkkToCnyRate,
-                        includeCnyApprox = true
-                    )
-                } else {
-                    emptyList()
-                }
-                val shouldSkipSameLang: Boolean
-                val effectiveTarget: SpokenLanguage
-                if (segSrc != null) {
-                    val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, segSrc, segDst)
-                    shouldSkipSameLang = route.shouldSkipSameLang
-                    effectiveTarget = route.effectiveTarget
-                } else {
-                    shouldSkipSameLang = false
-                    effectiveTarget = segDst
-                }
-                val finalState: String
-                val finalTranslation: String
-                if (shouldSkipSameLang) {
-                    finalState = TranslationStates.SAME_LANG
-                    finalTranslation = ""
-                } else {
-                    val activeGlossary = if (effectiveTarget == SpokenLanguage.ZH) {
-                        activeMtGlossary
-                    } else emptyList()
-                    ensureMtEngineLoaded()
-                    val mtRes = deps.mtEngine.translate(
-                        sourceText = corrText,
-                        targetLang = effectiveTarget.mtTargetName,
-                        sourceLang = segSrc,
-                        glossary = activeGlossary,
-                        usePrefixCache = true,
-                        maxTokens = 320,
-                        priorityHigh = true
-                    )
-                    finalState = TranslationStates.DONE
-                    finalTranslation = mtRes.translatedText
-                }
-
-                val updatedEntity = currentItem.entity.copy(
-                    danishRaw = rawText,
-                    danishCorrected = corrText,
-                    chineseTranslation = finalTranslation,
-                    translationState = finalState,
-                    avgConfidence = decodeRes.estimatedConfidence,
-                    isLowConfidence = false
-                )
-                deps.repository.upsertUtterance(updatedEntity)
-                deps.repository.replacePinnedEntitiesForUtterance(session.id, updatedEntity.id, entities)
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                _uiState.update { it.copy(errorMessage = "扩窗重解失败: ${err.message}") }
+            if (!isSameSession()) return@launch
+            _uiState.update {
+                if (it.sessionId == sessionId) it.copy(redecodingUtteranceId = utteranceId) else it
             }
-            _uiState.update { it.copy(redecodingUtteranceId = null) }
+            try {
+                runCatching {
+                    // D04/C06：严格使用该句落库时的语向与引擎归属，禁止在切语后退回当前语言或引擎
+                    val segSrc = SpokenLanguage.fromCodeOrNull(currentItem.entity.sourceLang)
+                    if (segSrc == null) {
+                        if (isSameSession()) {
+                            _uiState.update { it.copy(errorMessage = "该句原语向未知，未执行重解以保留原文与实体") }
+                        }
+                        return@launch
+                    }
+                    val segDst = SpokenLanguage.fromCodeOrNull(currentItem.entity.targetLang)
+                    if (segDst == null) {
+                        if (isSameSession()) {
+                            _uiState.update { it.copy(errorMessage = "该句目标语向缺失，未执行重解以保留原文与实体") }
+                        }
+                        return@launch
+                    }
+                    val decodeAsr = currentItem.entity.asrEngine
+                        ?.let { runCatching { ActiveAsrKind.valueOf(it) }.getOrNull() }
+                    if (decodeAsr == null) {
+                        if (isSameSession()) {
+                            _uiState.update { it.copy(errorMessage = "该句识别引擎归属缺失，未执行重解以保留原文与实体") }
+                        }
+                        return@launch
+                    }
+
+                    val stBeforeRead = _uiState.value
+                    val range = utteranceSampleMap[utteranceId]
+                    val boundariesSnap = languageTimeline.snapshotBoundaries()
+                    val utterancesSnap = stBeforeRead.utterances.map { it.entity }
+                    val paddingSamples = 2 * 16_000L
+
+                    val ringWindow = if (range != null) {
+                        RedecodeWindowPlanner.resolve(
+                            targetStartSample = range.first,
+                            targetEndSample = range.second,
+                            targetSourceLang = segSrc,
+                            targetUtteranceId = utteranceId,
+                            paddingSamples = paddingSamples,
+                            boundaries = boundariesSnap,
+                            utterances = utterancesSnap,
+                            lossGaps = vadLossGaps.toList(),
+                            sampleRate = 16_000,
+                            readExact = { s, e -> archiveRingBuffer.readExactRangeByAbsoluteSamples(s, e) }
+                        )
+                    } else {
+                        RedecodeWindowResult.Unavailable("MISSING_SAMPLE_RANGE")
+                    }
+
+                    val sessionAudioPath = session.audioPath
+                    val resolvedWindow: RedecodeWindowResult = when {
+                        ringWindow is RedecodeWindowResult.Ready -> ringWindow
+                        !_uiState.value.isSessionRunning && !sessionAudioPath.isNullOrBlank() -> {
+                            val targetStart = range?.first ?: ((currentItem.entity.startMs.coerceAtLeast(0L) * 16_000L) / 1_000L)
+                            val targetEnd = range?.second ?: ((currentItem.entity.endMs.coerceAtLeast(0L) * 16_000L) / 1_000L)
+                            val dbLossGaps = deps.repository.listAllPendingAudioRanges(sessionId)
+                                .filter { RecordingSegmentAuditor.isLossGapReason(it.reason) }
+                                .map { SampleSpan(it.startSample, it.endSample, it.reason) }
+                            val fileLossGaps = dbLossGaps + encodeLossGaps.toList()
+                            val audioFile = File(sessionAudioPath)
+                            RedecodeWindowPlanner.resolve(
+                                targetStartSample = targetStart,
+                                targetEndSample = targetEnd,
+                                targetSourceLang = segSrc,
+                                targetUtteranceId = utteranceId,
+                                paddingSamples = paddingSamples,
+                                boundaries = boundariesSnap,
+                                utterances = utterancesSnap,
+                                lossGaps = fileLossGaps,
+                                sampleRate = 16_000,
+                                readExact = { s, e ->
+                                    val w = WavAudioLoader.decodeFileSampleWindowTo16kMono(audioFile, s, e)
+                                    if (w.isComplete &&
+                                        w.coveredStartSample == s &&
+                                        w.coveredEndSample == e &&
+                                        w.samples.size.toLong() == e - s
+                                    ) {
+                                        w.samples
+                                    } else {
+                                        null
+                                    }
+                                }
+                            )
+                        }
+                        else -> ringWindow
+                    }
+
+                    if (!isSameSession()) return@launch
+                    if (resolvedWindow !is RedecodeWindowResult.Ready || resolvedWindow.samples.isEmpty()) {
+                        val reasonMsg = if ((resolvedWindow as? RedecodeWindowResult.Unavailable)?.reason == "TARGET_LANGUAGE_CONFLICT") {
+                            "该句音频区间与语向切换边界冲突，未执行重解以保留原文与实体"
+                        } else {
+                            "该句目标音频不完整、存在丢帧或已滚出内存缓冲，未执行重解以保留原文"
+                        }
+                        _uiState.update {
+                            it.copy(errorMessage = reasonMsg)
+                        }
+                        return@launch
+                    }
+
+                    val settings = deps.preferences.current()
+                    val decodeRes = liveAsrDecodeMutex.withLock {
+                        if (!isSameSession() ||
+                            decodeAsr != _uiState.value.activeAsrKind ||
+                            !engineReadiness.isAsrReadyFor(decodeAsr)
+                        ) {
+                            null
+                        } else {
+                            decodeWithActiveAsr(decodeAsr, segSrc, resolvedWindow.samples, settings.asrThreads)
+                        }
+                    }
+                    if (decodeRes == null) {
+                        if (isSameSession()) {
+                            _uiState.update { it.copy(errorMessage = "当前识别引擎已切换或未就绪，已中断重识别并保留原文与实体") }
+                        }
+                        return@launch
+                    }
+                    if (!isSameSession()) return@launch
+                    if (decodeRes.text.isBlank()) {
+                        _uiState.update { it.copy(errorMessage = "重识别结果为空，已保留原文与实体") }
+                        return@launch
+                    }
+                    val rawText = decodeRes.text
+                    val corrText = if (segSrc == SpokenLanguage.DA) {
+                        GlossaryFuzzyCorrector.correct(rawText, activeGlossaryEntries).correctedText
+                    } else {
+                        rawText
+                    }
+                    val entities = if (segSrc == SpokenLanguage.DA) {
+                        DanishEntityEngine.extractEntities(
+                            corrText,
+                            dkkToCnyRate = settings.dkkToCnyRate,
+                            includeCnyApprox = true
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    if (segSrc == SpokenLanguage.DA && hasRedecodeClockConflict(currentItem.entity.danishCorrected, corrText, entities)) {
+                        if (isSameSession()) {
+                            _uiState.update { it.copy(errorMessage = "两次识别的钟点不一致，已保留原文，请回听核对") }
+                        }
+                        return@launch
+                    }
+                    val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, segSrc, segDst)
+                    val finalState: String
+                    val finalTranslation: String
+                    if (route.shouldSkipSameLang) {
+                        finalState = TranslationStates.SAME_LANG
+                        finalTranslation = ""
+                    } else {
+                        val activeGlossary = if (route.effectiveTarget == SpokenLanguage.ZH) {
+                            activeMtGlossary
+                        } else emptyList()
+                        var abortedBeforeMt = false
+                        engineLifecycleMutex.withLock {
+                            if (!isSameSession()) {
+                                abortedBeforeMt = true
+                                return@withLock
+                            }
+                            ensureMtEngineLoaded(
+                                updateUiState = false,
+                                overrideTargetLang = route.effectiveTarget,
+                                overrideMtGlossary = activeGlossary
+                            )
+                        }
+                        if (abortedBeforeMt || !isSameSession()) return@launch
+                        val mtRes = deps.mtEngine.translate(
+                            sourceText = corrText,
+                            targetLang = route.effectiveTarget.mtTargetName,
+                            sourceLang = segSrc,
+                            glossary = activeGlossary,
+                            usePrefixCache = true,
+                            cacheSessionId = sessionId,
+                            maxTokens = 320,
+                            priorityHigh = true
+                        )
+                        if (!isSameSession()) return@launch
+                        if (mtRes.translatedText.isBlank()) {
+                            _uiState.update { it.copy(errorMessage = "重翻译结果为空，已保留原文与实体") }
+                            return@launch
+                        }
+                        finalState = TranslationStates.DONE
+                        finalTranslation = mtRes.translatedText
+                    }
+
+                    if (!isSameSession()) return@launch
+                    val updatedEntity = currentItem.entity.copy(
+                        danishRaw = rawText,
+                        danishCorrected = corrText,
+                        chineseTranslation = finalTranslation,
+                        translationState = finalState,
+                        avgConfidence = decodeRes.estimatedConfidence,
+                        isLowConfidence = decodeRes.estimatedConfidence < LOW_CONFIDENCE_THRESHOLD,
+                        failureReason = null
+                    )
+                    deps.repository.runInTransaction {
+                        deps.repository.upsertUtterance(updatedEntity)
+                        deps.repository.replacePinnedEntitiesForUtterance(sessionId, updatedEntity.id, entities)
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (isSameSession()) {
+                        _uiState.update { it.copy(errorMessage = "扩窗重解失败: ${err.message}") }
+                    }
+                }
+            } finally {
+                if (sessionGenerationGuard.isCurrent(sessionGen)) {
+                    _uiState.update {
+                        if (it.redecodingUtteranceId == utteranceId && it.sessionId == sessionId) {
+                            it.copy(redecodingUtteranceId = null)
+                        } else it
+                    }
+                }
+            }
         }
     }
 
     // ==================== 内部实时管线：音频采集 / VAD 双态 / 定稿翻译 ====================
 
     private fun startXAsrLiveStreamLoop(xLiveCh: Channel<Pair<Long, FloatArray>?>) {
+        val loopSessionId = activeSession?.id
         xAsrLiveJob?.cancel()
         xAsrLiveJob = scope.launch {
+            var handledResetSeq = xAsrResetSeq.get()
+            var activeStreamStartMs = -1L
             for (msg in xLiveCh) {
                 if (!isActive) break
-                if (msg == null) {
-                    runCatching { deps.xAsrEngine.resetStream() }
-                    continue
-                }
-                val stSnapshot = _uiState.value
-                if (stSnapshot.activeAsrKind != ActiveAsrKind.XASR_ZH_EN || !asrReady.get()) continue
-                val (startMs, chunk) = msg
+                val startMs = msg?.first ?: -1L
+                val chunk = msg?.second
+                val needReset = chunk == null || handledResetSeq != xAsrResetSeq.get()
+                val feedEpoch = if (chunk == null) null else engineReadiness.currentEpochForReadyAsr(ActiveAsrKind.XASR_ZH_EN)
+                val stSnap = _uiState.value
+                val validPre = chunk != null && feedEpoch != null && loopSessionId != null && !stSnap.isPaused &&
+                    activeSession?.id == loopSessionId && stSnap.sessionId == loopSessionId &&
+                    stSnap.liveDraft?.startMs == startMs && stSnap.activeAsrKind == ActiveAsrKind.XASR_ZH_EN
+                if (!validPre && !needReset) continue
                 runCatching {
-                    val step = deps.xAsrEngine.feedChunk(chunk, 16_000)
-                    if (!isActive) return@runCatching
+                    var feedResetSeq = -1L
+                    val step = liveAsrDecodeMutex.withLock {
+                        if (chunk == null || handledResetSeq != xAsrResetSeq.get() ||
+                            (activeStreamStartMs != -1L && activeStreamStartMs != startMs)
+                        ) {
+                            val seqAtReset = xAsrResetSeq.get()
+                            if (activeSession?.id == loopSessionId && engineReadiness.isAsrReadyFor(ActiveAsrKind.XASR_ZH_EN)) {
+                                deps.xAsrEngine.resetStream()
+                            }
+                            handledResetSeq = seqAtReset
+                            activeStreamStartMs = -1L
+                        }
+                        val curSt = _uiState.value
+                        if (!validPre || chunk == null || feedEpoch == null || curSt.isPaused ||
+                            activeSession?.id != loopSessionId || curSt.sessionId != loopSessionId ||
+                            curSt.liveDraft?.startMs != startMs || curSt.activeAsrKind != ActiveAsrKind.XASR_ZH_EN ||
+                            xAsrResetSeq.get() != handledResetSeq ||
+                            !engineReadiness.isEpochCurrent(feedEpoch) ||
+                            !engineReadiness.isAsrReadyFor(ActiveAsrKind.XASR_ZH_EN)
+                        ) return@withLock null
+                        feedResetSeq = handledResetSeq
+                        activeStreamStartMs = startMs
+                        deps.xAsrEngine.feedChunk(chunk, 16_000)
+                    } ?: return@runCatching
+                    if (!isActive || feedEpoch == null || xAsrResetSeq.get() != feedResetSeq ||
+                        !engineReadiness.isEpochCurrent(feedEpoch)
+                    ) return@runCatching
                     if (step.fixedText.isNotEmpty() || step.provisionalSuffix.isNotEmpty()) {
                         _uiState.update { st ->
-                            if (st.liveDraft == null || st.activeAsrKind != ActiveAsrKind.XASR_ZH_EN) st
+                            if (st.isPaused || activeSession?.id != loopSessionId ||
+                                st.sessionId != loopSessionId || st.liveDraft == null ||
+                                st.liveDraft.startMs != startMs || st.activeAsrKind != ActiveAsrKind.XASR_ZH_EN ||
+                                xAsrResetSeq.get() != feedResetSeq || !engineReadiness.isEpochCurrent(feedEpoch)
+                            ) st
                             else st.copy(
                                 liveDraft = st.liveDraft.copy(
                                     startMs = startMs,
                                     danishPreview = step.fullText,
+                                    chinesePreview = if (st.liveDraft.danishPreview != step.fullText) "" else st.liveDraft.chinesePreview,
+                                    partialText = null,
                                     fixedPreview = step.fixedText,
                                     provisionalSuffix = step.provisionalSuffix
                                 )
@@ -2646,20 +3173,17 @@ class DailySessionCoordinator(
                     if (recorder.isFaulted()) {
                         encodeFaulted.set(true)
                         val faultMsg = "录音编码器已熔断停止（${recorder.lastFaultReason()}）"
-                        activeCapturer?.stop()
-                        activeCapturer = null
-                        AudioSessionService.stopService(appContext)
+                        val faultSid = activeSession?.id ?: break
                         _uiState.update {
                             it.copy(
                                 isRecordingActive = false,
-                                isSessionRunning = false,
                                 errorMessage = faultMsg,
                                 engineReadyStatus = faultMsg
                             )
                         }
                         // R01：立即触发有序停录与部分分段保留，避免界面长期显示正常录音
                         scope.launch {
-                            stopSessionAndAwait(statusMessage = faultMsg)
+                            stopMatchingSession(faultMsg, faultSid)
                         }
                         break
                     } else {
@@ -2682,17 +3206,108 @@ class DailySessionCoordinator(
             val activeSpeechChunks = mutableListOf<FloatArray>()
             val xAsrChunkBuf = mutableListOf<Float>()
             var speechStartSessionMs = -1L
+            var speechOnsetMs = -1L
             var speechStartArchiveSample = -1L
             var lastCommittedEndArchiveSample = 0L
             var lastPreviewLaunchMs = 0L
             var lastTempMtLaunchMs = 0L
             var wasSpeaking = false
             var expectedNextSample = 0L
+            var observedXAsrResetSeq = xAsrResetSeq.get()
+
+            fun enqueueCommittedSegments(segments: List<VadSegment>, endArchSample: Long, epochSample: Long) {
+                val preRollSamples = 5_120L  // 320ms @ 16kHz，救回句首弱读词 Jeg / Hvor / Hun
+                val tailPadSamples = 1_920L  // 120ms @ 16kHz，防止句尾轻音被截断
+                val stNow = _uiState.value
+                val sidNow = activeSession?.id
+                val lossGapsSnap = vadLossGaps.toList()
+                val boundaries = languageTimeline.snapshotBoundaries()
+                for (seg in segments) {
+                    val resolved = resolveCommitAudioRange(
+                        epochSample = epochSample,
+                        segStartSample = seg.startSample.toLong(),
+                        segSamples = seg.samples,
+                        endArchSample = endArchSample,
+                        lastCommittedEndSample = lastCommittedEndArchiveSample,
+                        preRollSamples = preRollSamples,
+                        tailPadSamples = tailPadSamples,
+                        lossGaps = lossGapsSnap,
+                        languageBoundaries = boundaries,
+                        readExact = { s, e -> archiveRingBuffer.readExactRangeByAbsoluteSamples(s, e) }
+                    ) ?: continue
+                    lastCommittedEndArchiveSample = maxOf(lastCommittedEndArchiveSample, resolved.exactEndClamped)
+
+                    val slices = languageTimeline.sliceByBoundaries(
+                        startSample = resolved.startSample,
+                        endSample = resolved.endSample,
+                        samples = resolved.samples,
+                        fallbackSource = stNow.sourceLang,
+                        fallbackTarget = stNow.targetLang,
+                        fallbackAsr = stNow.activeAsrKind,
+                        snap = boundaries
+                    )
+                    for (slice in slices) {
+                        val startMs = audioTimeline.sampleToMs(slice.startSample)
+                        val endMs = audioTimeline.sampleToMs(slice.endSample).coerceAtLeast(startMs + 50L)
+                        val seq = currentUtteranceSeq.incrementAndGet()
+                        if (sidNow != null) segmentReconciler.recordReceived(sidNow, seq)
+                        commitCh.trySend(
+                            CommittedAudioSegment(
+                                seqIndex = seq,
+                                startMs = startMs,
+                                endMs = endMs,
+                                archiveStartSample = slice.startSample,
+                                archiveEndSample = slice.endSample,
+                                sourceLang = slice.sourceLang,
+                                targetLang = slice.targetLang,
+                                asrEngine = slice.asrEngine,
+                                samples = slice.samples
+                            )
+                        )
+                    }
+                }
+                activeSpeechChunks.clear()
+                xAsrChunkBuf.clear()
+                previewJob?.cancel()
+                wasSpeaking = false
+                speechStartSessionMs = -1L
+                speechStartArchiveSample = -1L
+                lastPreviewLaunchMs = 0L
+                lastTempMtLaunchMs = 0L
+                _uiState.update { it.copy(liveDraft = null) }
+                if (_uiState.value.activeAsrKind == ActiveAsrKind.XASR_ZH_EN) {
+                    requestXAsrReset()
+                    observedXAsrResetSeq = xAsrResetSeq.get()
+                }
+            }
 
             for (frame in frameCh) {
                 if (!isActive) break
+                if (frame.pauseBoundary) {
+                    val end = archiveRingBuffer.totalSamplesWritten()
+                    val epoch = vadEpochArchiveSample.get()
+                    try {
+                        val tail = vadMutex.withLock {
+                            val segments = deps.vadEngine.flushStreaming(16_000)
+                            deps.vadEngine.resetStreaming()
+                            vadEpochArchiveSample.set(end)
+                            segments
+                        }
+                        enqueueCommittedSegments(tail, end, epoch)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Exception) {
+                        _uiState.update { it.copy(errorMessage = "暂停时收尾失败，请在复盘中核对录音：${err.message}") }
+                    }
+                    continue
+                }
                 try {
                     val samples = frame.samples
+                    val curXReset = xAsrResetSeq.get()
+                    if (curXReset != observedXAsrResetSeq) {
+                        observedXAsrResetSeq = curXReset
+                        xAsrChunkBuf.clear()
+                    }
                     // 检测采集生产者与 VAD 消费端间的真实丢帧区间，保持时间轴零漂移并落盘待补识别区间
                     // 注：vadDroppedSamples 已在采集生产者端按真实丢帧累加，此处不再重复累加
                     val gap = frame.startSample - expectedNextSample
@@ -2706,11 +3321,13 @@ class DailySessionCoordinator(
                         if (wasSpeaking) {
                             activeSpeechChunks.clear()
                             xAsrChunkBuf.clear()
-                            xLiveCh.trySend(null)
+                            previewJob?.cancel()
                             wasSpeaking = false
                             speechStartSessionMs = -1L
                             speechStartArchiveSample = -1L
                             _uiState.update { it.copy(liveDraft = null) }
+                            requestXAsrReset()
+                            observedXAsrResetSeq = xAsrResetSeq.get()
                         }
                         // 无条件重置流式 VAD 并同步 epoch，防止 !wasSpeaking 期间发生丢帧导致时间轴偏移
                         vadMutex.withLock { deps.vadEngine.resetStreaming() }
@@ -2761,15 +3378,17 @@ class DailySessionCoordinator(
                         archiveRingBuffer.write(silence)
                         if (wasSpeaking) {
                             activeSpeechChunks.clear()
+                            previewJob?.cancel()
                             wasSpeaking = false
                             speechStartSessionMs = -1L
                             speechStartArchiveSample = -1L
-                            xLiveCh.trySend(null)
                             vadMutex.withLock {
                                 deps.vadEngine.resetStreaming()
                             }
                             vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
                             _uiState.update { it.copy(liveDraft = null) }
+                            requestXAsrReset()
+                            observedXAsrResetSeq = xAsrResetSeq.get()
                         } else {
                             vadEpochArchiveSample.addAndGet(samples.size.toLong())
                         }
@@ -2800,7 +3419,7 @@ class DailySessionCoordinator(
                         if (wasSpeaking) {
                             activeSpeechChunks.clear()
                             xAsrChunkBuf.clear()
-                            xLiveCh.trySend(null)
+                            previewJob?.cancel()
                             wasSpeaking = false
                             speechStartSessionMs = -1L
                             speechStartArchiveSample = -1L
@@ -2809,6 +3428,8 @@ class DailySessionCoordinator(
                             }
                             vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
                             _uiState.update { it.copy(liveDraft = null) }
+                            requestXAsrReset()
+                            observedXAsrResetSeq = xAsrResetSeq.get()
                         } else {
                             vadEpochArchiveSample.addAndGet(samples.size.toLong())
                         }
@@ -2817,61 +3438,6 @@ class DailySessionCoordinator(
 
                     val vadRes = vadMutex.withLock {
                         deps.vadEngine.acceptStreamingChunk(samples, 16_000)
-                    }
-
-                    fun enqueueCommittedSegments(segments: List<VadSegment>, endArchSample: Long, epochSample: Long) {
-                        val preRollSamples = 5_120L  // 320ms @ 16kHz，救回句首弱读词 Jeg / Hvor / Hun
-                        val tailPadSamples = 1_920L  // 120ms @ 16kHz，防止句尾轻音被截断
-                        val stNow = _uiState.value
-                        val sidNow = activeSession?.id
-                        for (seg in segments) {
-                            val exactStartArch = (epochSample + seg.startSample).coerceAtLeast(0L)
-                            val exactEndArch = (exactStartArch + seg.samples.size).coerceAtMost(endArchSample)
-                            val paddedStart = maxOf(lastCommittedEndArchiveSample, exactStartArch - preRollSamples)
-                            val paddedEnd = minOf(endArchSample, exactEndArch + tailPadSamples)
-                            val paddedAudio = archiveRingBuffer.readRangeByAbsoluteSamples(paddedStart, paddedEnd)
-                                ?: seg.samples
-                            lastCommittedEndArchiveSample = maxOf(lastCommittedEndArchiveSample, exactEndArch)
-
-                            val slices = languageTimeline.sliceByBoundaries(
-                                startSample = paddedStart,
-                                endSample = paddedEnd,
-                                samples = paddedAudio,
-                                fallbackSource = stNow.sourceLang,
-                                fallbackTarget = stNow.targetLang,
-                                fallbackAsr = stNow.activeAsrKind
-                            )
-                            for (slice in slices) {
-                                val startMs = audioTimeline.sampleToMs(slice.startSample)
-                                val endMs = audioTimeline.sampleToMs(slice.endSample).coerceAtLeast(startMs + 50L)
-                                val seq = currentUtteranceSeq.incrementAndGet()
-                                if (sidNow != null) segmentReconciler.recordReceived(sidNow, seq)
-                                commitCh.trySend(
-                                    CommittedAudioSegment(
-                                        seqIndex = seq,
-                                        startMs = startMs,
-                                        endMs = endMs,
-                                        archiveStartSample = slice.startSample,
-                                        archiveEndSample = slice.endSample,
-                                        sourceLang = slice.sourceLang,
-                                        targetLang = slice.targetLang,
-                                        asrEngine = slice.asrEngine,
-                                        samples = slice.samples
-                                    )
-                                )
-                            }
-                        }
-                        activeSpeechChunks.clear()
-                        xAsrChunkBuf.clear()
-                        if (_uiState.value.activeAsrKind == ActiveAsrKind.XASR_ZH_EN) {
-                            xLiveCh.trySend(null)
-                        }
-                        wasSpeaking = false
-                        speechStartSessionMs = -1L
-                        speechStartArchiveSample = -1L
-                        lastPreviewLaunchMs = 0L
-                        lastTempMtLaunchMs = 0L
-                        _uiState.update { it.copy(liveDraft = null) }
                     }
 
                     if (vadRes.completedSegments.isNotEmpty()) {
@@ -2883,22 +3449,31 @@ class DailySessionCoordinator(
                     }
 
                     val curAsrKind = _uiState.value.activeAsrKind
+                    val previewEnabled = allowLivePreview && !_uiState.value.isPaused &&
+                        !isStoppingSession.get() && frame.startSample >= previewFloor.get()
                     if (vadRes.isSpeechActive) {
-                        if (!wasSpeaking) {
+                        if (!wasSpeaking) speechOnsetMs = currentSessionMs
+                        if (!wasSpeaking || (previewEnabled && _uiState.value.liveDraft == null)) {
+                            activeSpeechChunks.clear()
+                            xAsrChunkBuf.clear()
                             wasSpeaking = true
+                            previewJob?.cancel()
                             speechStartSessionMs = currentSessionMs
                             speechStartArchiveSample = (archiveRingBuffer.totalSamplesWritten() - samples.size).coerceAtLeast(0L)
                             lastPreviewLaunchMs = System.currentTimeMillis()
                             lastTempMtLaunchMs = System.currentTimeMillis()
                             _uiState.update {
-                                if (allowLivePreview && it.liveDraft == null) {
+                                if (previewEnabled && !it.isPaused && it.liveDraft == null && frame.startSample >= previewFloor.get()) {
                                     it.copy(liveDraft = LiveDraftState(speechStartSessionMs, "...", "", false))
                                 } else it
                             }
                         }
                         activeSpeechChunks.add(samples)
 
-                        if (allowLivePreview && curAsrKind == ActiveAsrKind.XASR_ZH_EN && asrReady.get()) {
+                        if (previewEnabled &&
+                            curAsrKind == ActiveAsrKind.XASR_ZH_EN &&
+                            engineReadiness.isAsrReadyFor(ActiveAsrKind.XASR_ZH_EN)
+                        ) {
                             for (s in samples) xAsrChunkBuf.add(s)
                             if (xAsrChunkBuf.size >= 2560) {
                                 val slice = xAsrChunkBuf.toFloatArray()
@@ -2910,7 +3485,7 @@ class DailySessionCoordinator(
                         val now = System.currentTimeMillis()
                         val speechElapsedMs = currentSessionMs - speechStartSessionMs
                         // 会议模式 10 秒长独白强制软切，防止持续发言无限积压拖垮端侧延迟
-                        if (_uiState.value.isMeetingUpgraded && speechElapsedMs >= 10_000L) {
+                        if (_uiState.value.isMeetingUpgraded && currentSessionMs - speechOnsetMs >= 10_000L) {
                             val endArch = archiveRingBuffer.totalSamplesWritten()
                             val epochNow = vadEpochArchiveSample.get()
                             val flushed = vadMutex.withLock {
@@ -2923,26 +3498,35 @@ class DailySessionCoordinator(
                                 }
                                 vadEpochArchiveSample.set(archiveRingBuffer.totalSamplesWritten())
                             }
-                        } else if (allowLivePreview && curAsrKind != ActiveAsrKind.XASR_ZH_EN && now - lastPreviewLaunchMs >= 1_500L && asrReady.get()) {
+                        } else if (previewEnabled &&
+                            curAsrKind != ActiveAsrKind.XASR_ZH_EN &&
+                            now - lastPreviewLaunchMs >= 1_500L &&
+                            engineReadiness.isAsrReadyFor(curAsrKind)
+                        ) {
                             // SPEC 4.1：每 ~1.5 秒触发一次 conflated 灰色实时预览；日常 >4.0s 附带临时灰字译文
-                            lastPreviewLaunchMs = now
                             val shouldTempMt = !_uiState.value.isMeetingUpgraded &&
                                 speechElapsedMs >= 4_000L &&
                                 (now - lastTempMtLaunchMs >= 4_000L) &&
-                                mtReady.get() &&
+                                engineReadiness.isMtReadyFor(_uiState.value.targetLang) &&
                                 !pauseLiveMt
-                            if (shouldTempMt) lastTempMtLaunchMs = now
-                            val previewStart = maxOf(lastCommittedEndArchiveSample, speechStartArchiveSample - 5_120L)
-                            val snapshot = archiveRingBuffer.readRangeByAbsoluteSamples(
-                                previewStart,
-                                archiveRingBuffer.totalSamplesWritten()
-                            ) ?: concatChunks(activeSpeechChunks)
-                            launchConflatedPreview(speechStartSessionMs, snapshot, shouldTempMt)
+                            if (shouldTempMt || (activeTempMtPreviewJob?.isActive != true && _uiState.value.liveDraft?.isTranslating != true)) {
+                                lastPreviewLaunchMs = now
+                                if (shouldTempMt) lastTempMtLaunchMs = now
+                                val previewStart = maxOf(lastCommittedEndArchiveSample, speechStartArchiveSample - 5_120L, previewFloor.get())
+                                val snapshot = archiveRingBuffer.readRangeByAbsoluteSamples(
+                                    previewStart,
+                                    archiveRingBuffer.totalSamplesWritten()
+                                ) ?: if (speechStartArchiveSample >= previewFloor.get()) concatChunks(activeSpeechChunks) else continue
+                                launchConflatedPreview(speechStartSessionMs, snapshot, shouldTempMt)
+                            }
                         }
                     } else if (wasSpeaking && vadRes.completedSegments.isEmpty()) {
                         // VAD 等待尾停顿中
                         activeSpeechChunks.add(samples)
-                        if (allowLivePreview && curAsrKind == ActiveAsrKind.XASR_ZH_EN && asrReady.get()) {
+                        if (previewEnabled &&
+                            curAsrKind == ActiveAsrKind.XASR_ZH_EN &&
+                            engineReadiness.isAsrReadyFor(ActiveAsrKind.XASR_ZH_EN)
+                        ) {
                             for (s in samples) xAsrChunkBuf.add(s)
                             if (xAsrChunkBuf.size >= 2560) {
                                 val slice = xAsrChunkBuf.toFloatArray()
@@ -2954,22 +3538,36 @@ class DailySessionCoordinator(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    val endArch = audioTimeline.totalSamplesWritten()
-                    val startArch = (endArch - frame.samples.size).coerceAtLeast(0L)
+                    val stSnap = _uiState.value
+                    val slices = resolveVadErrorSlices(
+                        frameStartSample = frame.startSample,
+                        frameEndSample = frame.endSample,
+                        languageTimeline = languageTimeline,
+                        fallbackSource = stSnap.sourceLang,
+                        fallbackTarget = stSnap.targetLang,
+                        fallbackAsr = stSnap.activeAsrKind
+                    )
                     activeSession?.id?.let { sid ->
-                        val b = languageTimeline.activeAt(startArch)
-                        persistPendingAudioRange(
-                            sessionId = sid,
-                            seqIndex = currentUtteranceSeq.incrementAndGet(),
-                            startSample = startArch,
-                            endSample = endArch,
-                            startMs = audioTimeline.sampleToMs(startArch),
-                            endMs = audioTimeline.sampleToMs(endArch).coerceAtLeast(audioTimeline.sampleToMs(startArch) + 1L),
-                            sourceLang = b?.sourceLang?.code ?: _uiState.value.sourceLang.code,
-                            targetLang = b?.targetLang?.code ?: _uiState.value.targetLang.code,
-                            asrEngine = b?.asrEngine?.name ?: _uiState.value.activeAsrKind.name,
-                            reason = PendingAudioReasons.VAD_ERROR
-                        )
+                        for (r in slices) {
+                            val startMs = audioTimeline.sampleToMs(r.startSample)
+                            val endMs = AudioSegmentBounds.safeEndMs(
+                                startMs,
+                                audioTimeline.sampleToMs(r.endSample),
+                                minDurationMs = 1L
+                            )
+                            persistPendingAudioRange(
+                                sessionId = sid,
+                                seqIndex = currentUtteranceSeq.incrementAndGet(),
+                                startSample = r.startSample,
+                                endSample = r.endSample,
+                                startMs = startMs,
+                                endMs = endMs,
+                                sourceLang = r.sourceLang.code,
+                                targetLang = r.targetLang.code,
+                                asrEngine = r.asrEngine.name,
+                                reason = PendingAudioReasons.VAD_ERROR
+                            )
+                        }
                     }
                     _uiState.update { it.copy(errorMessage = "VAD 帧处理异常: ${t.message}") }
                 }
@@ -2979,39 +3577,71 @@ class DailySessionCoordinator(
 
     private fun launchConflatedPreview(startMs: Long, snapshot: FloatArray, triggerTempMt: Boolean) {
         if (snapshot.size < 4_000) return
+        val stAtLaunch = _uiState.value
+        if (stAtLaunch.isPaused || !allowLivePreview) return
+        if (!triggerTempMt && (activeTempMtPreviewJob?.isActive == true || stAtLaunch.liveDraft?.isTranslating == true)) return
+        val srcLang = stAtLaunch.sourceLang
+        val dstLang = stAtLaunch.targetLang
+        val asrKind = stAtLaunch.activeAsrKind
+        val previewEpoch = engineReadiness.currentEpochForReadyAsr(asrKind) ?: return
         previewJob?.cancel()
-        previewJob = scope.launch {
+        val job = scope.launch {
+            var stream: LiveTranslationText? = null
             try {
+                if (_uiState.value.isPaused || !allowLivePreview ||
+                    !engineReadiness.isEpochCurrent(previewEpoch) || !engineReadiness.isAsrReadyFor(asrKind)
+                ) {
+                    return@launch
+                }
                 val settings = deps.preferences.current()
                 val stSnap = _uiState.value
-                val srcLang = stSnap.sourceLang
-                val dstLang = stSnap.targetLang
-                val asrKind = stSnap.activeAsrKind
                 val asrInput = if (stSnap.outdoorNoiseReduction && gtcrnReady.get()) {
                     deps.gtcrnEngine.denoise(snapshot, 16_000)
                 } else snapshot
-                val res = decodeWithActiveAsr(asrKind, srcLang, asrInput, settings.asrThreads)
-                if (!isActive || res.text.isBlank()) return@launch
+                val res = liveAsrDecodeMutex.withLock {
+                    if (!engineReadiness.isEpochCurrent(previewEpoch) || !engineReadiness.isAsrReadyFor(asrKind)) {
+                        return@withLock null
+                    }
+                    decodeWithActiveAsr(asrKind, srcLang, asrInput, settings.asrThreads)
+                } ?: return@launch
+                if (!isActive || _uiState.value.isPaused || !allowLivePreview ||
+                    !engineReadiness.isEpochCurrent(previewEpoch) || res.text.isBlank()
+                ) return@launch
                 val corrText = if (srcLang == SpokenLanguage.DA) {
                     GlossaryFuzzyCorrector.correct(res.text, activeGlossaryEntries).correctedText
                 } else {
                     res.text
                 }
                 val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
-                val doTempMt = triggerTempMt && !route.shouldSkipSameLang
+                val doTempMt = triggerTempMt &&
+                    !route.shouldSkipSameLang &&
+                    engineReadiness.isMtReadyFor(dstLang)
+                val output = if (doTempMt) LiveTranslationText() else null
+                stream = output
                 _uiState.update { st ->
-                    if (st.liveDraft == null) st
+                    if (!isActive || st.isPaused || !allowLivePreview ||
+                        !engineReadiness.isEpochCurrent(previewEpoch) ||
+                        st.sessionId != stAtLaunch.sessionId || st.liveDraft?.startMs != startMs ||
+                        st.sourceLang != srcLang ||
+                        st.targetLang != dstLang ||
+                        st.activeAsrKind != asrKind
+                    ) st
                     else st.copy(
                         liveDraft = st.liveDraft.copy(
                             startMs = startMs,
                             danishPreview = corrText,
                             fixedPreview = "",
                             provisionalSuffix = corrText,
+                            chinesePreview = if (doTempMt || route.shouldSkipSameLang || st.liveDraft.danishPreview != corrText) "" else st.liveDraft.chinesePreview,
+                            partialText = output?.text,
                             isTranslating = doTempMt
                         )
                     )
                 }
-                if (doTempMt && isActive) {
+                if (output != null && _uiState.value.liveDraft?.partialText === output.text &&
+                    isActive && !_uiState.value.isPaused && allowLivePreview &&
+                    engineReadiness.isEpochCurrent(previewEpoch) && engineReadiness.isMtReadyFor(dstLang)
+                ) {
                     val g = if (route.effectiveTarget == SpokenLanguage.ZH) {
                         activeMtGlossary
                     } else emptyList()
@@ -3021,15 +3651,28 @@ class DailySessionCoordinator(
                         sourceLang = srcLang,
                         glossary = g,
                         usePrefixCache = true,
+                        cacheSessionId = stAtLaunch.sessionId,
+                        reuseLiveInput = true,
                         maxTokens = 160,
-                        priorityHigh = false
+                        priorityHigh = false,
+                        onTokenStream = output
                     )
-                    if (isActive) {
+                    if (isActive && engineReadiness.isEpochCurrent(previewEpoch)) {
                         _uiState.update { st ->
-                            if (st.liveDraft == null) st
+                            if (!isActive || st.isPaused || !allowLivePreview ||
+                                st.sessionId != stAtLaunch.sessionId ||
+                                st.liveDraft?.startMs != startMs ||
+                                st.liveDraft.danishPreview != corrText ||
+                                st.liveDraft.partialText !== output.text ||
+                                !engineReadiness.isEpochCurrent(previewEpoch) ||
+                                st.sourceLang != srcLang ||
+                                st.targetLang != dstLang ||
+                                st.activeAsrKind != asrKind
+                            ) st
                             else st.copy(
                                 liveDraft = st.liveDraft.copy(
                                     chinesePreview = mtRes.translatedText,
+                                    partialText = null,
                                     isTranslating = false
                                 )
                             )
@@ -3040,8 +3683,17 @@ class DailySessionCoordinator(
                 throw ce
             } catch (_: Throwable) {
                 // 实时预览失败不影响主定稿与录音
+            } finally {
+                stream?.let { owner ->
+                    _uiState.update { st ->
+                        if (st.liveDraft?.partialText !== owner.text) st
+                        else st.copy(liveDraft = st.liveDraft.copy(partialText = null, isTranslating = false))
+                    }
+                }
             }
         }
+        previewJob = job
+        if (triggerTempMt) activeTempMtPreviewJob = job
     }
 
     private fun startCommitPipelineLoop(commitCh: Channel<CommittedAudioSegment>) {
@@ -3058,7 +3710,39 @@ class DailySessionCoordinator(
                 val dstLang = seg.targetLang
                 val asrKind = seg.asrEngine
                 var handled = false
+                var pendingText: PendingTranslationText? = null
                 var savedUtterance: UtteranceEntity? = null
+                var pinnedErrorForUtt: String? = null
+                suspend fun handleUncommittedFailure(reasonTag: String): PreUpsertFailureResult =
+                    withContext(NonCancellable) {
+                        persistUncommittedSegmentFailure(
+                            sessionId = session.id,
+                            seqIndex = seg.seqIndex,
+                            reasonTag = reasonTag,
+                            reconciler = segmentReconciler,
+                            persistRange = { r ->
+                                persistPendingAudioRange(
+                                    sessionId = session.id,
+                                    seqIndex = seg.seqIndex,
+                                    startSample = seg.archiveStartSample,
+                                    endSample = seg.archiveEndSample,
+                                    startMs = seg.startMs,
+                                    endMs = seg.endMs,
+                                    sourceLang = srcLang.code,
+                                    targetLang = dstLang.code,
+                                    asrEngine = asrKind.name,
+                                    reason = r,
+                                    countFailure = false
+                                )
+                            },
+                            onPersistFailure = {
+                                pendingRangePersistFailures.incrementAndGet()
+                                runCatching {
+                                    deps.repository.updateRecoveryState(session.id, RecoveryStates.PENDING_RECOVERY)
+                                }
+                            }
+                        )
+                    }
                 try {
                     if (pauseLiveAsr) {
                         val pr = persistPendingAudioRange(
@@ -3106,10 +3790,13 @@ class DailySessionCoordinator(
                     // 有界等待 ASR 就绪（若旧补识别原生调用未退出则缩短至 1.5s，优先持久化待处理保录音）
                     val asrWaitMs = if (catchUpScheduler.hasDetachedBusy()) 1_500L else 15_000L
                     val asrWaitOk = withTimeoutOrNull(asrWaitMs) {
-                        while (!asrReady.get() && isActive) {
+                        while (!engineReadiness.isAsrReadyFor(asrKind) &&
+                            asrKind == _uiState.value.activeAsrKind &&
+                            isActive
+                        ) {
                             delay(50)
                         }
-                        asrReady.get()
+                        engineReadiness.isAsrReadyFor(asrKind) && asrKind == _uiState.value.activeAsrKind
                     } ?: false
                     if (!isActive) {
                         if (!handled) {
@@ -3134,6 +3821,27 @@ class DailySessionCoordinator(
                             }
                         }
                         break
+                    }
+                    if (asrKind != _uiState.value.activeAsrKind) {
+                        val pr = persistPendingAudioRange(
+                            sessionId = session.id,
+                            seqIndex = seg.seqIndex,
+                            startSample = seg.archiveStartSample,
+                            endSample = seg.archiveEndSample,
+                            startMs = seg.startMs,
+                            endMs = seg.endMs,
+                            sourceLang = srcLang.code,
+                            targetLang = dstLang.code,
+                            asrEngine = asrKind.name,
+                            reason = PendingAudioReasons.ENGINE_SWITCH_DEFERRED
+                        )
+                        if (pr.isPersisted) {
+                            segmentReconciler.markPendingAudio(session.id, seg.seqIndex, PendingAudioReasons.ENGINE_SWITCH_DEFERRED)
+                        } else {
+                            segmentReconciler.markBlankOrFailed(session.id, seg.seqIndex, "PERSIST_FAILED:${pr.rangeId}")
+                        }
+                        handled = true
+                        continue
                     }
                     if (!asrWaitOk) {
                         val pr = persistPendingAudioRange(
@@ -3163,7 +3871,34 @@ class DailySessionCoordinator(
                         deps.gtcrnEngine.denoise(seg.samples, 16_000)
                     } else seg.samples
 
-                    val decodeRes = decodeWithActiveAsr(asrKind, srcLang, audioForAsr, settings.asrThreads)
+                    val decodeRes = liveAsrDecodeMutex.withLock {
+                        if (asrKind != _uiState.value.activeAsrKind || !engineReadiness.isAsrReadyFor(asrKind)) {
+                            null
+                        } else {
+                            decodeWithActiveAsr(asrKind, srcLang, audioForAsr, settings.asrThreads)
+                        }
+                    }
+                    if (decodeRes == null) {
+                        val pr = persistPendingAudioRange(
+                            sessionId = session.id,
+                            seqIndex = seg.seqIndex,
+                            startSample = seg.archiveStartSample,
+                            endSample = seg.archiveEndSample,
+                            startMs = seg.startMs,
+                            endMs = seg.endMs,
+                            sourceLang = srcLang.code,
+                            targetLang = dstLang.code,
+                            asrEngine = asrKind.name,
+                            reason = PendingAudioReasons.ENGINE_SWITCH_DEFERRED
+                        )
+                        if (pr.isPersisted) {
+                            segmentReconciler.markPendingAudio(session.id, seg.seqIndex, PendingAudioReasons.ENGINE_SWITCH_DEFERRED)
+                        } else {
+                            segmentReconciler.markBlankOrFailed(session.id, seg.seqIndex, "PERSIST_FAILED:${pr.rangeId}")
+                        }
+                        handled = true
+                        continue
+                    }
                     if (decodeRes.text.isBlank()) {
                         segmentReconciler.markBlankOrFailed(session.id, seg.seqIndex, "BLANK_ASR")
                         handled = true
@@ -3254,9 +3989,8 @@ class DailySessionCoordinator(
                         triggerKeywordHaptics(matchedKeyword)
                     }
 
-                    val isLowConf = decodeRes.estimatedConfidence < 0.55f
+                    val isLowConf = decodeRes.estimatedConfidence < LOW_CONFIDENCE_THRESHOLD
                     val uttId = "u_${session.id.take(6)}_${seg.seqIndex}_${UUID.randomUUID().toString().take(4)}"
-                    utteranceSampleMap[uttId] = seg.archiveStartSample to seg.archiveEndSample
 
                     val route = TrilingualLanguageRouter.resolveTranslationDecision(corrText, srcLang, dstLang)
                     val skipMtForSelfOrSameLang = matchedSelfVoice || route.shouldSkipSameLang
@@ -3281,12 +4015,25 @@ class DailySessionCoordinator(
                         processingState = ProcessingStates.COMMITTED,
                         failureReason = null
                     )
-                    // 逐句先落盘定稿源语言与实体（Room WAL）
-                    deps.repository.upsertUtterance(pendingEntity)
-                    deps.repository.replacePinnedEntitiesForUtterance(session.id, uttId, entities)
-                    savedUtterance = pendingEntity
-                    handled = true
-                    segmentReconciler.markCommitted(session.id, seg.seqIndex)
+                    // 逐句先落盘定稿源语言（Room WAL），成功后立即标记已提交再单独执行实体钉选，防止钉选失败触发重复入队
+                    val saveRes = saveUtteranceThenPinEntities(
+                        utterance = pendingEntity,
+                        reconciler = segmentReconciler,
+                        upsertUtterance = { deps.repository.upsertUtterance(it) },
+                        replacePinnedEntities = {
+                            deps.repository.replacePinnedEntitiesForUtterance(session.id, uttId, entities)
+                        },
+                        onCommitted = { saved ->
+                            utteranceSampleMap[uttId] = seg.archiveStartSample to seg.archiveEndSample
+                            savedUtterance = saved
+                            handled = true
+                        }
+                    )
+                    val pinnedError = saveRes.pinnedError
+                    pinnedErrorForUtt = pinnedError
+                    if (pinnedError != null) {
+                        _uiState.update { it.copy(errorMessage = "实体钉选落盘失败: $pinnedError") }
+                    }
 
                     if (skipMtForSelfOrSameLang) {
                         continue
@@ -3307,13 +4054,23 @@ class DailySessionCoordinator(
                     }
 
                     val mtWaitOk = withTimeoutOrNull(15_000L) {
-                        while (!mtReady.get() && isActive) {
+                        while (!engineReadiness.isMtReady() && !pauseLiveMt && isActive) {
                             delay(50)
                         }
-                        mtReady.get()
+                        engineReadiness.isMtReady()
                     } ?: false
                     if (!isActive) break
-                    if (!mtWaitOk || pauseLiveMt) continue
+                    if (!mtWaitOk || pauseLiveMt) {
+                        val pendingTotal = runCatching {
+                            deps.repository.listPendingUtterances(session.id).size +
+                                deps.repository.countPendingAudioRanges(session.id)
+                        }.getOrNull()
+                        if (pendingTotal != null) {
+                            runCatching { deps.repository.updatePendingCatchUpCount(session.id, pendingTotal) }
+                            _uiState.update { it.copy(pendingCatchUpCount = pendingTotal) }
+                        }
+                        continue
+                    }
 
                     // 由 HyMt3Engine 按 seg.sourceLang 统一执行至多一次丹麦语 MT 预归一化
                     val mtGlossary = if (route.effectiveTarget == SpokenLanguage.ZH) {
@@ -3321,69 +4078,101 @@ class DailySessionCoordinator(
                     } else {
                         emptyList()
                     }
+                    val output = LiveTranslationText()
+                    val owner = PendingTranslationText(session.id, uttId, output.text)
+                    pendingText = owner
+                    _uiState.update { st ->
+                        if (st.sessionId == session.id && st.isSessionRunning && !st.isPaused &&
+                            st.sourceLang == srcLang && st.targetLang == dstLang
+                        ) st.copy(pendingText = owner) else st
+                    }
                     val mtRes = deps.mtEngine.translate(
                         sourceText = corrText,
                         targetLang = route.effectiveTarget.mtTargetName,
                         sourceLang = srcLang,
                         glossary = mtGlossary,
                         usePrefixCache = true,
+                        cacheSessionId = session.id,
+                        reuseLiveInput = true,
                         maxTokens = 280,
-                        priorityHigh = false
+                        priorityHigh = false,
+                        onTokenStream = output
                     )
-                    if (matchedKeyword == null) {
+                    val mtOutcome = resolveLiveTranslationOutcome(
+                        rawTranslation = mtRes.translatedText,
+                        pinnedError = pinnedError
+                    )
+                    if (!mtOutcome.isBlankFailure && matchedKeyword == null) {
                         matchedKeyword = KeywordAlertMatcher.findFirstMatch(
                             corrText,
-                            mtRes.translatedText,
+                            mtOutcome.chineseTranslation,
                             keywords
                         )
                         if (matchedKeyword != null) {
                             triggerKeywordHaptics(matchedKeyword)
                         }
                     }
-                    val doneEntity = pendingEntity.copy(
-                        chineseTranslation = mtRes.translatedText,
-                        translationState = TranslationStates.DONE,
-                        isKeywordAlerted = pendingEntity.isKeywordAlerted || matchedKeyword != null
+                    val finalEntity = pendingEntity.copy(
+                        chineseTranslation = mtOutcome.chineseTranslation,
+                        translationState = mtOutcome.translationState,
+                        isKeywordAlerted = pendingEntity.isKeywordAlerted || matchedKeyword != null,
+                        failureReason = mtOutcome.failureReason
                     )
-                    deps.repository.upsertUtterance(doneEntity)
+                    deps.repository.upsertUtterance(finalEntity)
+                    _uiState.update { st ->
+                        if (st.pendingText !== owner || st.sessionId != session.id) st
+                        else st.copy(utterances = st.utterances.map { row ->
+                            if (row.entity.id == pendingEntity.id && row.entity.translationState == TranslationStates.PENDING) {
+                                row.copy(entity = row.entity.copy(
+                                    chineseTranslation = finalEntity.chineseTranslation,
+                                    translationState = finalEntity.translationState,
+                                    failureReason = finalEntity.failureReason
+                                ))
+                            } else row
+                        }, pendingText = null)
+                    }
+                    if (mtOutcome.isBlankFailure) {
+                        _uiState.update { it.copy(errorMessage = "实时翻译结果为空，已标记失败（可点击重试）") }
+                    }
                 } catch (ce: CancellationException) {
                     if (!handled) {
-                        withContext(NonCancellable) {
-                            val pr = persistPendingAudioRange(
-                                sessionId = session.id,
-                                seqIndex = seg.seqIndex,
-                                startSample = seg.archiveStartSample,
-                                endSample = seg.archiveEndSample,
-                                startMs = seg.startMs,
-                                endMs = seg.endMs,
-                                sourceLang = srcLang.code,
-                                targetLang = dstLang.code,
-                                asrEngine = asrKind.name,
-                                reason = PendingAudioReasons.STOP_BACKLOG
-                            )
-                            if (pr.isPersisted) {
-                                segmentReconciler.markPendingAudio(session.id, seg.seqIndex, PendingAudioReasons.STOP_BACKLOG)
-                            } else {
-                                segmentReconciler.markBlankOrFailed(session.id, seg.seqIndex, "PERSIST_FAILED:${pr.rangeId}")
-                            }
-                        }
+                        handleUncommittedFailure(PendingAudioReasons.STOP_BACKLOG)
                     }
                     throw ce
                 } catch (err: Throwable) {
                     val reason = err.message ?: err::class.java.simpleName
-                    if (savedUtterance != null) {
+                    val existingSaved = savedUtterance
+                    if (existingSaved != null) {
+                        val combinedReason = combineFailureReasons(
+                            pinnedErrorForUtt?.let { "$FAILURE_PREFIX_PINNED_ENTITIES$it" },
+                            reason
+                        )
                         runCatching {
                             deps.repository.upsertUtterance(
-                                savedUtterance.copy(
+                                existingSaved.copy(
                                     translationState = TranslationStates.FAILED,
-                                    failureReason = reason
+                                    failureReason = combinedReason
                                 )
                             )
                         }
+                        _uiState.update { it.copy(errorMessage = "听译处理异常（已标记失败，可点击重试）: $reason") }
+                    } else if (!handled) {
+                        val failRes = handleUncommittedFailure("COMMIT_ERROR")
+                        if (failRes.persisted) {
+                            handled = true
+                            _uiState.update { it.copy(errorMessage = "听译处理异常（已入队待补识别）: $reason") }
+                        } else {
+                            _uiState.update {
+                                it.copy(errorMessage = "听译处理异常且待处理区间落盘失败（已保留分段待恢复）: $reason / ${failRes.errorDetail}")
+                            }
+                        }
                     } else {
-                        segmentReconciler.markBlankOrFailed(session.id, seg.seqIndex, reason)
+                        _uiState.update { it.copy(errorMessage = "听译处理异常: $reason") }
                     }
-                    _uiState.update { it.copy(errorMessage = "听译处理异常: $reason") }
+                } finally {
+                    pendingText?.let { owner ->
+                        _uiState.update { if (it.pendingText === owner) it.copy(pendingText = null) else it }
+                    }
                 }
             }
         }
@@ -3432,7 +4221,7 @@ class DailySessionCoordinator(
                 _uiState.update {
                     it.copy(
                         isCamppLoaded = true,
-                        engineReadyStatus = if (asrReady.get() && mtReady.get()) {
+                        engineReadyStatus = if (engineReadiness.isReadyFor(it.sourceLang, it.targetLang, it.activeAsrKind)) {
                             "会议模式四引擎就绪 (ASR + Hy-MT3 + CAM++ + Silero)"
                         } else {
                             it.engineReadyStatus
@@ -3444,17 +4233,24 @@ class DailySessionCoordinator(
     }
 
     private fun startModelWarmupAsync(settings: AppSettings, loadCampp: Boolean = false) {
+        val stAtStart = _uiState.value
+        val ticket = engineReadiness.beginSwitch(
+            source = stAtStart.sourceLang,
+            target = stAtStart.targetLang,
+            desiredAsr = stAtStart.activeAsrKind,
+            preserveLoadedAsrIfMatching = false
+        )
         warmupJob?.cancel()
         warmupJob = scope.launch {
             engineLifecycleMutex.withLock {
-                val st = _uiState.value
                 applyTrilingualEngineStateLocked(
                     settings = settings,
-                    source = st.sourceLang,
-                    target = st.targetLang,
-                    asrKind = st.activeAsrKind,
-                    loadCampp = loadCampp || st.isMeetingUpgraded,
-                    forceReloadAsr = true
+                    source = stAtStart.sourceLang,
+                    target = stAtStart.targetLang,
+                    asrKind = stAtStart.activeAsrKind,
+                    loadCampp = loadCampp || _uiState.value.isMeetingUpgraded,
+                    forceReloadAsr = true,
+                    expectedEpoch = ticket.epoch
                 )
             }
         }
@@ -3466,17 +4262,19 @@ class DailySessionCoordinator(
         target: SpokenLanguage,
         asrKind: ActiveAsrKind,
         loadCampp: Boolean,
-        forceReloadAsr: Boolean
+        forceReloadAsr: Boolean,
+        expectedEpoch: Long = engineReadiness.currentEpoch()
     ) {
         runCatching {
+            if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@runCatching
             val badge = TrilingualLanguageRouter.pairBadge(source, target)
-            val needReloadAsr = forceReloadAsr || !asrReady.get()
+            val needReloadAsr = forceReloadAsr || !engineReadiness.isAsrReadyFor(asrKind)
             if (needReloadAsr) {
-                asrReady.set(false)
+                engineReadiness.clearAsrReady()
                 catchUpScheduler.cancelAndAwait(timeoutMs = 150L)
             }
             if (catchUpScheduler.hasDetachedBusy()) {
-                mtReady.set(false)
+                engineReadiness.clearMtReady()
                 _uiState.update {
                     it.copy(
                         isWarmingModels = true,
@@ -3486,6 +4284,7 @@ class DailySessionCoordinator(
                 // S03：旧任务仍在原生推理中，严禁无保护 release/load/warmup 共享 ASR/MT 引擎
                 catchUpScheduler.awaitAllDetached()
             }
+            if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@runCatching
             if (activeEngineLease == null) {
                 val res = pendingLiveReservation
                 if (res != null) {
@@ -3497,8 +4296,11 @@ class DailySessionCoordinator(
                     }
                 }
             }
+            if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@runCatching
             if (!deps.engineArbiter.isHeldBy(activeEngineLease)) {
-                _uiState.update { it.copy(isWarmingModels = false) }
+                if (engineReadiness.isEpochCurrent(expectedEpoch)) {
+                    _uiState.update { it.copy(isWarmingModels = false) }
+                }
                 return@runCatching
             }
             if (needReloadAsr) {
@@ -3508,37 +4310,52 @@ class DailySessionCoordinator(
                         engineReadyStatus = "正在按需切换 $badge 识别引擎..."
                     )
                 }
-                // 严格互斥：先卸载非当前使用的 2 个 ASR 引擎，避免双 ASR 常驻吃内存
-                when (asrKind) {
-                    ActiveAsrKind.PIANISSIMO_DA -> {
-                        deps.xAsrEngine.release()
-                        deps.senseVoiceEngine.release()
-                        deps.mtEngine.trimNativeMemory()
-                        val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
-                        deps.asrEngine.load(asrDir, settings.asrThreads)
+                // 严格互斥：先卸载非当前使用的 2 个 ASR 引擎，避免双 ASR 常驻吃内存；持 liveAsrDecodeMutex 防止并发释放正在解码的引擎
+                val loadedForCurrent = liveAsrDecodeMutex.withLock {
+                    if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@withLock false
+                    when (asrKind) {
+                        ActiveAsrKind.PIANISSIMO_DA -> {
+                            deps.xAsrEngine.release()
+                            deps.senseVoiceEngine.release()
+                            deps.mtEngine.trimNativeMemory()
+                            val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
+                            deps.asrEngine.load(asrDir, settings.asrThreads)
+                        }
+                        ActiveAsrKind.XASR_ZH_EN -> {
+                            deps.asrEngine.release()
+                            deps.senseVoiceEngine.release()
+                            deps.mtEngine.trimNativeMemory()
+                            val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
+                            deps.xAsrEngine.load(xDir, settings.asrThreads)
+                            deps.xAsrEngine.startStream()
+                        }
+                        ActiveAsrKind.SENSEVOICE_ZH_EN -> {
+                            deps.asrEngine.release()
+                            deps.xAsrEngine.release()
+                            deps.mtEngine.trimNativeMemory()
+                            val svDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
+                            deps.senseVoiceEngine.load(svDir, senseVoiceLangFor(source), settings.asrThreads)
+                        }
                     }
-                    ActiveAsrKind.XASR_ZH_EN -> {
-                        deps.asrEngine.release()
-                        deps.senseVoiceEngine.release()
-                        deps.mtEngine.trimNativeMemory()
-                        val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
-                        deps.xAsrEngine.load(xDir, settings.asrThreads)
-                        deps.xAsrEngine.startStream()
-                    }
-                    ActiveAsrKind.SENSEVOICE_ZH_EN -> {
-                        deps.asrEngine.release()
-                        deps.xAsrEngine.release()
-                        deps.mtEngine.trimNativeMemory()
-                        val svDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
-                        deps.senseVoiceEngine.load(svDir, senseVoiceLangFor(source), settings.asrThreads)
+                    if (engineReadiness.markAsrReady(expectedEpoch, asrKind)) {
+                        true
+                    } else {
+                        engineReadiness.recordLoadedAsrStale(asrKind)
+                        false
                     }
                 }
-                asrReady.set(true)
+                if (!loadedForCurrent || !engineReadiness.isEpochCurrent(expectedEpoch)) return@runCatching
             }
 
             _uiState.update { it.copy(engineReadyStatus = "$badge ASR 就绪 · 正在载入 Hy-MT3 ${settings.preferredMtQuant}...") }
-            ensureMtEngineLoaded()
-            mtReady.set(true)
+            val mtGlossaryForTarget = if (target == SpokenLanguage.ZH) activeMtGlossary else emptyList()
+            ensureMtEngineLoaded(
+                updateUiState = true,
+                overrideTargetLang = target,
+                overrideMtGlossary = mtGlossaryForTarget,
+                expectedEpoch = expectedEpoch
+            )
+            if (!engineReadiness.markMtReady(expectedEpoch, target)) return@runCatching
 
             if (loadCampp && !camppReady.get()) {
                 val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
@@ -3556,6 +4373,7 @@ class DailySessionCoordinator(
                     }
                 }
             }
+            if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@runCatching
             val loadedName = File(deps.mtEngine.currentModelPath() ?: "").name
             val asrTag = when (asrKind) {
                 ActiveAsrKind.PIANISSIMO_DA -> "pianissimo-da"
@@ -3587,12 +4405,14 @@ class DailySessionCoordinator(
             }
         }.onFailure { err ->
             if (err is CancellationException) throw err
-            _uiState.update {
-                it.copy(
-                    isWarmingModels = false,
-                    engineReadyStatus = "模型切换/预热失败",
-                    errorMessage = "模型加载失败: ${err.message}"
-                )
+            if (engineReadiness.isEpochCurrent(expectedEpoch)) {
+                _uiState.update {
+                    it.copy(
+                        isWarmingModels = false,
+                        engineReadyStatus = "模型切换/预热失败",
+                        errorMessage = "模型加载失败: ${err.message}"
+                    )
+                }
             }
         }
     }
@@ -3600,7 +4420,8 @@ class DailySessionCoordinator(
     private suspend fun ensureMtEngineLoaded(
         updateUiState: Boolean = true,
         overrideTargetLang: SpokenLanguage? = null,
-        overrideMtGlossary: List<MtGlossaryPair>? = null
+        overrideMtGlossary: List<MtGlossaryPair>? = null,
+        expectedEpoch: Long? = null
     ) {
         val settings = deps.preferences.current()
         val gguf = deps.registry.resolvePreferredGguf(settings.preferredMtQuant)
@@ -3623,15 +4444,15 @@ class DailySessionCoordinator(
         if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
             deps.mtEngine.load(gguf.file, nCtx = 2048, nThreads = decision.effectiveMtThreads)
             deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
-            if (updateUiState) {
-                mtReady.set(true)
+            if (updateUiState && expectedEpoch != null &&
+                engineReadiness.markMtReady(expectedEpoch, effectiveTarget)
+            ) {
                 _uiState.update { it.copy(activeQuantTag = gguf.quantizationTag) }
             }
         } else {
             deps.mtEngine.setThreads(decision.effectiveMtThreads)
-            deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
-            if (updateUiState) {
-                mtReady.set(true)
+            if (updateUiState && expectedEpoch != null) {
+                engineReadiness.markMtReady(expectedEpoch, effectiveTarget)
             }
         }
     }
@@ -3871,7 +4692,6 @@ class DailySessionCoordinator(
 
         if (!dec.allowLivePreview) {
             previewJob?.cancel()
-            xAsrLiveChannel?.trySend(null)
         }
 
         val stBefore = _uiState.value
@@ -3913,8 +4733,9 @@ class DailySessionCoordinator(
                 engineReadyStatus = statusMsg
             )
         }
+        if (!dec.allowLivePreview) requestXAsrReset()
 
-        if (mtReady.get()) {
+        if (engineReadiness.isMtReady() || deps.mtEngine.isLoaded()) {
             scope.launch {
                 runCatching { deps.mtEngine.setThreads(dec.effectiveMtThreads) }
             }
@@ -3948,11 +4769,25 @@ class DailySessionCoordinator(
         overrideSourceLang: SpokenLanguage? = null,
         overrideTargetLang: SpokenLanguage? = null
     ) {
-        launchPendingCatchUp(
-            targetSessionId = sessionId,
-            overrideSourceLang = overrideSourceLang,
-            overrideTargetLang = overrideTargetLang
-        )
+        scope.launch(Dispatchers.IO) {
+            val requeued = runCatching {
+                deps.repository.requeueFailedUtterancesForRetry(sessionId)
+            }.getOrDefault(0)
+            if (requeued > 0 && (activeSession?.id == sessionId || _uiState.value.sessionId == sessionId)) {
+                val rem = runCatching {
+                    deps.repository.countPendingAudioRanges(sessionId) +
+                        deps.repository.listPendingUtterances(sessionId).size
+                }.getOrNull()
+                if (rem != null) {
+                    _uiState.update { it.copy(pendingCatchUpCount = rem) }
+                }
+            }
+            launchPendingCatchUp(
+                targetSessionId = sessionId,
+                overrideSourceLang = overrideSourceLang,
+                overrideTargetLang = overrideTargetLang
+            )
+        }
     }
 
     fun assignPendingRangeLanguageAndRetry(
@@ -4173,7 +5008,7 @@ class DailySessionCoordinator(
             override fun canDecodeNow(asrKind: ActiveAsrKind): Boolean {
                 // 活跃会话仅使用当前已加载且匹配的引擎，避免跨语种重载抢占实时流水线；非活跃会话按需解码
                 if (activeSession == null) return true
-                return asrReady.get() && _uiState.value.activeAsrKind == asrKind
+                return engineReadiness.isAsrReadyFor(asrKind) && _uiState.value.activeAsrKind == asrKind
             }
             override suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput {
                 catchUpScheduler.setActiveNativeEngine(token, asrKind, usingMt = false)
@@ -4234,7 +5069,7 @@ class DailySessionCoordinator(
                 try {
                     val g = if (targetLang == SpokenLanguage.ZH) sessionMtGlossary else emptyList()
                     ensureMtEngineLoaded(
-                        updateUiState = activeSession?.id == targetSession?.id && !catchUpScheduler.isTokenDetached(token),
+                        updateUiState = false,
                         overrideTargetLang = targetLang,
                         overrideMtGlossary = g
                     )
@@ -4244,6 +5079,7 @@ class DailySessionCoordinator(
                         sourceLang = sourceLang,
                         glossary = g,
                         usePrefixCache = true,
+                        cacheSessionId = targetSession?.id,
                         maxTokens = 280,
                         priorityHigh = false
                     )
@@ -4286,31 +5122,40 @@ class DailySessionCoordinator(
     }
 
     private fun observeSessionUtterances(sessionId: String) {
+        val gen = sessionGenerationGuard.current()
         utterancesCollectJob?.cancel()
         utterancesCollectJob = scope.launch {
             deps.repository.observeUtterances(sessionId).collectLatest { list ->
-                val rate = deps.preferences.current().dkkToCnyRate
-                val activeIds = HashSet<String>(list.size)
-                val mapped = list.map { utt ->
-                    activeIds.add(utt.id)
-                    val entities = utteranceEntityCache.getOrCompute(
-                        utteranceId = utt.id,
-                        text = utt.danishCorrected,
-                        sourceLang = utt.sourceLang,
-                        dkkToCnyRate = rate
-                    ) { text, r ->
-                        DanishEntityEngine.extractEntities(
-                            text,
-                            dkkToCnyRate = r,
-                            includeCnyApprox = true
-                        )
-                    }
-                    LiveUtteranceItem(utt, entities)
-                }
-                utteranceEntityCache.retainOnly(activeIds)
-                _uiState.update { it.copy(utterances = mapped) }
+                if (!isActive || !sessionGenerationGuard.isCurrent(gen)) return@collectLatest
+                publishUtterances(sessionId, gen, list)
             }
         }
+    }
+
+    private fun publishUtterances(sessionId: String, gen: Long, list: List<UtteranceEntity>) {
+        val rate = deps.preferences.current().dkkToCnyRate
+        val activeIds = HashSet<String>(list.size)
+        val mapped = list.map { utt ->
+            activeIds.add(utt.id)
+            val entities = utteranceEntityCache.getOrCompute(
+                utteranceId = utt.id,
+                text = utt.danishCorrected,
+                sourceLang = utt.sourceLang,
+                dkkToCnyRate = rate
+            ) { text, r ->
+                DanishEntityEngine.extractEntities(
+                    text,
+                    dkkToCnyRate = r,
+                    includeCnyApprox = true
+                )
+            }
+            LiveUtteranceItem(utt, entities)
+        }
+        _uiState.update { st ->
+            if (st.sessionId != sessionId || !sessionGenerationGuard.isCurrent(gen)) st
+            else st.copy(utterances = mapped)
+        }
+        if (sessionGenerationGuard.isCurrent(gen)) utteranceEntityCache.retainOnly(activeIds)
     }
 
     private fun startTimerLoop() {
@@ -4413,6 +5258,7 @@ class DailySessionCoordinator(
             }
             scope.launch {
                 captureSwitchMutex.withLock {
+                    if (isStoppingSession.get() || (st.isSessionRunning && activeSession?.id != st.sessionId)) return@withLock
                     // Android 14-16 一次性令牌红线：切入/切回 PLAYBACK 时总是清空旧投影并发起全新授权，严禁复用旧令牌
                     if (currentAudioSource == AudioSources.PLAYBACK) {
                         activeCapturer?.stop()
@@ -4438,6 +5284,7 @@ class DailySessionCoordinator(
         val normalized = if (targetSource == AudioSources.CALL_SPEAKER) AudioSources.CALL_SPEAKER else AudioSources.MIC
         scope.launch {
             captureSwitchMutex.withLock {
+                if (isStoppingSession.get() || activeSession?.id != (if (st.isSessionRunning) st.sessionId else null)) return@withLock
                 pendingConsentRequestId = null
                 val wasPlayback = (currentAudioSource == AudioSources.PLAYBACK)
                 currentAudioSource = normalized
@@ -4504,9 +5351,10 @@ class DailySessionCoordinator(
     }
 
     fun attachMediaProjection(projection: MediaProjection) {
+        val expectedId = activeSession?.id
         scope.launch {
             captureSwitchMutex.withLock {
-                if (!_uiState.value.isSessionRunning) {
+                if (expectedId == null || activeSession?.id != expectedId || isStoppingSession.get() || !_uiState.value.isSessionRunning) {
                     runCatching { projection.stop() }
                     AudioSessionService.downgradeToMic(appContext)
                     return@withLock
@@ -4598,6 +5446,7 @@ class DailySessionCoordinator(
                 needsAudioSourceSelection = true,
                 waveformRms = 0f,
                 liveDraft = null,
+                pendingText = null,
                 engineReadyStatus = reason
             )
         }
@@ -4851,15 +5700,24 @@ class DailySessionCoordinator(
             val dropped = encodeDroppedFrames.incrementAndGet()
             encodeDroppedSamples.addAndGet(pcm.size.toLong())
             if (dropped == 1L || dropped % 32L == 0L) {
-                _uiState.update { it.copy(errorMessage = "录音编码队列拥塞，已丢弃 $dropped 帧（${encodeDroppedSamples.get() * 1000L / 16_000L} ms）") }
+                reportQueueDrops()
             }
         }
         if (frameCh.trySend(event).isFailure) {
             val dropped = vadDroppedFrames.incrementAndGet()
             vadDroppedSamples.addAndGet(pcm.size.toLong())
             if (dropped == 1L || dropped % 32L == 0L) {
-                _uiState.update { it.copy(errorMessage = "实时识别队列拥塞，已丢弃 $dropped 帧（已登记待补识别，不影响录音）") }
+                reportQueueDrops()
             }
+        }
+    }
+
+    private fun reportQueueDrops() {
+        _uiState.update { state ->
+            if (encodeFaulted.get() || state.errorMessage?.startsWith("录音分段编码异常") == true) state
+            else state.copy(errorMessage = formatQueueDropErrorMessage(
+                encodeDroppedSamples.get(), vadDroppedFrames.get()
+            ))
         }
     }
 
@@ -4909,4 +5767,11 @@ class DailySessionCoordinator(
             }
         }
     }
+}
+
+internal fun formatQueueDropErrorMessage(lostSamples: Long, skippedFrames: Long): String {
+    val recognition = "实时识别队列已丢弃 $skippedFrames 帧"
+    if (lostSamples == 0L) return "$recognition，请核对录音与识别结果"
+    val recording = "录音已有缺口，编码队列已丢弃 ${lostSamples * 1000L / 16_000L} ms 音频"
+    return if (skippedFrames > 0L) "$recording。$recognition" else recording
 }

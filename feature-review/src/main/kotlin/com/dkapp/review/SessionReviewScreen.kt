@@ -62,6 +62,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -107,6 +108,7 @@ import com.dkapp.data.device.DeviceProfile
 import com.dkapp.data.db.UtteranceEntity
 import com.dkapp.data.export.SessionExportFormat
 import com.dkapp.data.export.SessionExporter
+import com.dkapp.data.export.ZipAudioArchiveStatus
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
@@ -133,6 +135,66 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+/**
+ * 复盘页分段语向展示与未知语向列表截断控制辅助器（C11）：
+ * 逐句读取分段自身语向，避免整场语向覆盖单句标签与实体提取，并支持展开第 6 条及后续未知段。
+ */
+object ReviewSegmentDisplayHelper {
+    const val DEFAULT_UNKNOWN_LANG_PREVIEW_COUNT = 5
+
+    fun shouldExtractDanishEntities(utt: UtteranceEntity): Boolean {
+        return SpokenLanguage.fromCodeOrNull(utt.sourceLang) == SpokenLanguage.DA
+    }
+
+    fun resolveUtteranceIsLatin(
+        text: String,
+        utteranceSourceLangCode: String?,
+        sessionSourceLangCode: String?
+    ): Boolean {
+        val segmentSource = SpokenLanguage.fromCodeOrNull(utteranceSourceLangCode)
+        return when (segmentSource) {
+            SpokenLanguage.ZH -> false
+            SpokenLanguage.DA, SpokenLanguage.EN -> true
+            SpokenLanguage.ZH_EN_AUTO, null -> {
+                val fallback = SpokenLanguage.fromCode(sessionSourceLangCode ?: "", SpokenLanguage.DA)
+                TrilingualLanguageRouter.detectDominantLanguage(text, fallback) != SpokenLanguage.ZH
+            }
+        }
+    }
+
+    fun formatUtteranceLangLabel(
+        sourceLangCode: String?,
+        targetLangCode: String?,
+        isSameLang: Boolean,
+        isEnglish: Boolean
+    ): String {
+        val src = SpokenLanguage.fromCodeOrNull(sourceLangCode)
+        val dst = SpokenLanguage.fromCodeOrNull(targetLangCode)
+        val srcText = src?.let(::shortLangCode) ?: if (isEnglish) "Unknown" else "未知"
+        return when {
+            isSameLang || (src != null && dst == src) -> srcText
+            dst != null -> "$srcText→${shortLangCode(dst)}"
+            else -> srcText
+        }
+    }
+
+    fun <T> selectVisibleUnknownLangItems(
+        items: List<T>,
+        expanded: Boolean,
+        previewCount: Int = DEFAULT_UNKNOWN_LANG_PREVIEW_COUNT
+    ): List<T> {
+        if (expanded || items.size <= previewCount) return items
+        return items.take(previewCount)
+    }
+
+    private fun shortLangCode(lang: SpokenLanguage): String = when (lang) {
+        SpokenLanguage.DA -> "DA"
+        SpokenLanguage.EN -> "EN"
+        SpokenLanguage.ZH -> "ZH"
+        SpokenLanguage.ZH_EN_AUTO -> "ZH/EN"
+    }
+}
 
 /**
  * 会后复盘与多格式导出详情页（P4 编辑式双层排版 + 7B 流光进度 + 白板胶片条灯箱）：
@@ -185,6 +247,7 @@ fun SessionReviewScreen(
 
     var selectedSpeakerFilter by remember(sessionId) { mutableStateOf<String?>(null) }
     var isPinnedExpanded by remember(sessionId) { mutableStateOf(true) }
+    var showAllUnknownLangItems by remember(sessionId) { mutableStateOf(false) }
     var showInitialDraft by remember(sessionId) { mutableStateOf(true) }
     var highlightedUtteranceId by remember(sessionId) { mutableStateOf<String?>(null) }
     var statusBanner by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -265,12 +328,14 @@ fun SessionReviewScreen(
     }
 
     val speakerMap = remember(speakers) { speakers.associateBy { it.clusterId } }
-    val entitiesByUttId = remember(utterances, session?.sourceLang) {
-        if (session?.sourceLang == "da") {
-            utterances.associate { it.id to DanishEntityEngine.extractEntities(it.danishCorrected) }
-        } else {
-            emptyMap()
-        }
+    val entitiesByUttId = remember(utterances) {
+        utterances.mapNotNull { utt ->
+            if (ReviewSegmentDisplayHelper.shouldExtractDanishEntities(utt)) {
+                utt.id to DanishEntityEngine.extractEntities(utt.danishCorrected)
+            } else {
+                null
+            }
+        }.toMap()
     }
     val filteredUtterances = remember(utterances, selectedSpeakerFilter) {
         val f = selectedSpeakerFilter
@@ -280,6 +345,22 @@ fun SessionReviewScreen(
         session?.audioPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
     }
     val attachments = remember(sessionId) { repository.listSessionAttachments(sessionId) }
+    val hasRawSegmentsOnDisk by produceState(
+        initialValue = false,
+        key1 = sessionId,
+        key2 = session?.recoveryState,
+        key3 = session?.endedAt
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val segDir = File(context.filesDir, "sessions/$sessionId/segments")
+            if (!segDir.exists() || !segDir.isDirectory) {
+                false
+            } else {
+                val regex = Regex("seg_[0-9]{6,}\\.m4a")
+                segDir.listFiles().orEmpty().any { it.isFile && it.length() > 0L && regex.matches(it.name) }
+            }
+        }
+    }
     var inspectedAttachment by remember(sessionId) { mutableStateOf<File?>(null) }
     val refinedCount = remember(utterances) { utterances.count { it.refinedTranslation.isNotBlank() } }
 
@@ -530,6 +611,7 @@ fun SessionReviewScreen(
             }
             val recoveryStateNow = session?.recoveryState
             val showRecoveryCard = pendingAudioItems.isNotEmpty() || gapItems.isNotEmpty() ||
+                hasRawSegmentsOnDisk ||
                 recoveryStateNow == RecoveryStates.RECOVERED_PARTIAL ||
                 recoveryStateNow == RecoveryStates.PENDING_RECOVERY ||
                 recoveryStateNow == RecoveryStates.FAILED
@@ -552,10 +634,38 @@ fun SessionReviewScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val titleText = when (recoveryStateNow) {
-                                RecoveryStates.RECOVERED_PARTIAL -> "部分录音已恢复（存在缺口 ${gapItems.size} 处）"
-                                RecoveryStates.PENDING_RECOVERY -> "录音等待恢复（分段已保留）"
-                                RecoveryStates.FAILED -> "录音恢复失败（既有字幕已保留）"
-                                else -> "待补识别音频 ${pendingAudioItems.size} 段" + if (gapItems.isNotEmpty()) " · 缺口 ${gapItems.size} 处" else ""
+                                RecoveryStates.RECOVERED_PARTIAL -> if (s.isEnglish) {
+                                    if (gapItems.isNotEmpty()) {
+                                        "Main audio unverified · ${gapItems.size} known gap(s) (raw segments kept)"
+                                    } else {
+                                        "Main audio coverage unverified (raw segments kept)"
+                                    }
+                                } else {
+                                    if (gapItems.isNotEmpty()) {
+                                        "主文件有效覆盖未核实 · 已知缺口 ${gapItems.size} 处（封口原段已保留）"
+                                    } else {
+                                        "主文件有效覆盖未核实（封口原段已保留）"
+                                    }
+                                }
+                                RecoveryStates.PENDING_RECOVERY -> if (s.isEnglish) {
+                                    "Recording pending recovery · unverified (raw segments kept)"
+                                } else {
+                                    "录音待恢复 · 覆盖未核实（封口原段已保留）"
+                                }
+                                RecoveryStates.FAILED -> if (s.isEnglish) {
+                                    "Recording recovery failed (transcript & available segments kept)"
+                                } else {
+                                    "录音恢复失败（既有字幕与可用原段已保留）"
+                                }
+                                else -> if (hasRawSegmentsOnDisk && pendingAudioItems.isEmpty() && gapItems.isEmpty()) {
+                                    if (s.isEnglish) {
+                                        "Raw segments retained (main audio coverage unverified)"
+                                    } else {
+                                        "存在封口原段（主文件覆盖未核实）"
+                                    }
+                                } else {
+                                    "待补识别音频 ${pendingAudioItems.size} 段" + if (gapItems.isNotEmpty()) " · 缺口 ${gapItems.size} 处" else ""
+                                }
                             }
                             Text(
                                 text = titleText,
@@ -578,35 +688,103 @@ fun SessionReviewScreen(
                                 }
                             }
                         }
-                        val unknownLangItems = pendingAudioItems.filter { SpokenLanguage.fromCodeOrNull(it.sourceLang) == null }
-                        if (unknownLangItems.isNotEmpty()) {
+                        if (hasRawSegmentsOnDisk ||
+                            recoveryStateNow == RecoveryStates.RECOVERED_PARTIAL ||
+                            recoveryStateNow == RecoveryStates.PENDING_RECOVERY
+                        ) {
                             Text(
-                                text = "以下 ${unknownLangItems.size} 段语向未知，请手动指定后自动补识别（不会影响其他已确认片段）：",
+                                text = if (s.isEnglish) {
+                                    "Main audio is unverified for full coverage. Export path: Export -> ZIP (saves under exports/ with raw segments, sample ranges, and gap notes)."
+                                } else {
+                                    "提示：当前主文件有效覆盖未核实。导出路径：点击右上「导出 → ZIP」（保存至应用目录 exports/，将一并携带封口原段、采样区间与缺口说明）。"
+                                },
                                 fontSize = 11.5.sp,
                                 color = c.inkMuted
                             )
-                            unknownLangItems.take(5).forEach { r ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                        }
+                        val unknownLangItems = pendingAudioItems.filter { SpokenLanguage.fromCodeOrNull(it.sourceLang) == null }
+                        if (unknownLangItems.isNotEmpty()) {
+                            val visibleUnknownItems = ReviewSegmentDisplayHelper.selectVisibleUnknownLangItems(
+                                items = unknownLangItems,
+                                expanded = showAllUnknownLangItems
+                            )
+                            val hiddenUnknownCount = (unknownLangItems.size - visibleUnknownItems.size).coerceAtLeast(0)
+                            val unknownLangScrollState = rememberScrollState()
+                            Text(
+                                text = if (s.isEnglish) {
+                                    "The ${unknownLangItems.size} segment(s) below have unknown language; assign one to queue catch-up (confirmed segments are unaffected):"
+                                } else {
+                                    "以下 ${unknownLangItems.size} 段语向未知，请手动指定后自动补识别（不会影响其他已确认片段）："
+                                },
+                                fontSize = 11.5.sp,
+                                color = c.inkMuted
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (showAllUnknownLangItems &&
+                                            unknownLangItems.size > ReviewSegmentDisplayHelper.DEFAULT_UNKNOWN_LANG_PREVIEW_COUNT
+                                        ) {
+                                            Modifier
+                                                .heightIn(max = 260.dp)
+                                                .verticalScroll(unknownLangScrollState)
+                                        } else {
+                                            Modifier
+                                        }
+                                    ),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                visibleUnknownItems.forEach { r ->
+                                    key(r.id) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)}",
+                                                style = DkType.monoMeta.copy(fontSize = 11.5.sp),
+                                                color = c.inkSecondary
+                                            )
+                                            listOf(SpokenLanguage.DA to "DA", SpokenLanguage.EN to "EN", SpokenLanguage.ZH to "ZH").forEach { (lang, label) ->
+                                                FilterChip(
+                                                    selected = false,
+                                                    enabled = !isLiveRecordingActive,
+                                                    onClick = {
+                                                        onAssignPendingRangeLanguage(sessionId, r.id, lang)
+                                                        statusBanner = if (s.isEnglish) {
+                                                            "Assigned ${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)} as $label and queued catch-up"
+                                                        } else {
+                                                            "已将 ${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)} 设为 $label 并入队补识别"
+                                                        }
+                                                    },
+                                                    label = { Text(label, fontSize = 11.sp) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (unknownLangItems.size > ReviewSegmentDisplayHelper.DEFAULT_UNKNOWN_LANG_PREVIEW_COUNT) {
+                                TextButton(
+                                    onClick = { showAllUnknownLangItems = !showAllUnknownLangItems },
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                    modifier = Modifier.heightIn(min = 32.dp)
                                 ) {
                                     Text(
-                                        text = "${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)}",
-                                        style = DkType.monoMeta.copy(fontSize = 11.5.sp),
-                                        color = c.inkSecondary
+                                        text = if (showAllUnknownLangItems) {
+                                            if (s.isEnglish) "Collapse to first 5" else "收起（仅显示前 5 段）"
+                                        } else {
+                                            if (s.isEnglish) {
+                                                "Show all ${unknownLangItems.size} ($hiddenUnknownCount more)"
+                                            } else {
+                                                "展开全部 ${unknownLangItems.size} 段（另有 $hiddenUnknownCount 段）"
+                                            }
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = c.accent
                                     )
-                                    listOf(SpokenLanguage.DA to "DA", SpokenLanguage.EN to "EN", SpokenLanguage.ZH to "ZH").forEach { (lang, label) ->
-                                        FilterChip(
-                                            selected = false,
-                                            enabled = !isLiveRecordingActive,
-                                            onClick = {
-                                                onAssignPendingRangeLanguage(sessionId, r.id, lang)
-                                                statusBanner = "已将 ${formatReviewMmSs(r.startMs)}–${formatReviewMmSs(r.endMs)} 设为 $label 并入队补识别"
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) }
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -797,7 +975,7 @@ fun SessionReviewScreen(
                         ReviewUtteranceRow(
                             utt = utt,
                             speaker = speakerMap[utt.speakerClusterId],
-                            sourceLangCode = session?.sourceLang ?: "da",
+                            sourceLangCode = session?.sourceLang,
                             entities = entitiesByUttId[utt.id].orEmpty(),
                             showInitialDraft = showInitialDraft,
                             isPlaying = isPlayingThis,
@@ -1088,23 +1266,96 @@ fun SessionReviewScreen(
                     fontSize = 12.sp,
                     color = c.inkMuted
                 )
+                if (hasRawSegmentsOnDisk ||
+                    currentSession.recoveryState == RecoveryStates.RECOVERED_PARTIAL ||
+                    currentSession.recoveryState == RecoveryStates.PENDING_RECOVERY
+                ) {
+                    Text(
+                        text = if (s.isEnglish) {
+                            "Unverified/partial session: ZIP export includes available raw segments, sample ranges, known gaps, and risk notes (saved under exports/)."
+                        } else {
+                            "未核实/部分录音：导出 .zip 将同时携带封口原段、采样区间、已知缺口及风险提示（保存至 exports/）。"
+                        },
+                        fontSize = 11.5.sp,
+                        color = c.warm
+                    )
+                }
                 SessionExportFormat.entries.forEach { format ->
                     OutlinedButton(
                         onClick = {
                             scope.launch {
                                 runCatching {
-                                    val file = withContext(Dispatchers.IO) {
-                                        SessionExporter.export(
+                                    val exportResult = withContext(Dispatchers.IO) {
+                                        val segs = if (format == SessionExportFormat.ZIP) {
+                                            repository.listAudioSegments(currentSession.id)
+                                        } else emptyList()
+                                        val ranges = if (format == SessionExportFormat.ZIP) {
+                                            repository.listAllPendingAudioRanges(currentSession.id)
+                                        } else emptyList()
+                                        SessionExporter.exportWithResult(
                                             context = context,
                                             format = format,
                                             session = currentSession,
                                             utterances = utterances,
                                             speakers = speakers,
                                             pinnedEntities = pinnedEntities,
-                                            attachments = attachments
+                                            attachments = attachments,
+                                            audioSegments = segs,
+                                            pendingAudioRanges = ranges
                                         )
                                     }
-                                    statusBanner = s.reviewExportedFmt.format(file.name, (file.length() / 1024L).coerceAtLeast(1L))
+                                    val file = exportResult.file
+                                    val exportPathText = "${file.parentFile?.name ?: "exports"}/${file.name}"
+                                    val baseMsg = s.reviewExportedFmt.format(file.name, (file.length() / 1024L).coerceAtLeast(1L))
+                                    val audioNotice = exportResult.audioSummary?.let { summary ->
+                                        when (summary.status) {
+                                            ZipAudioArchiveStatus.MAIN_AUDIO -> {
+                                                val note = summary.statusNote?.takeIf { it.isNotBlank() }
+                                                if (note != null) {
+                                                    if (s.isEnglish) {
+                                                        if (summary.archivedSegmentCount > 0) {
+                                                            "Main audio unverified; archived with ${summary.archivedSegmentCount} raw segment(s). Check audio_status.json."
+                                                        } else {
+                                                            "Main audio coverage unverified / partial recovery. Check audio_status.json."
+                                                        }
+                                                    } else {
+                                                        note
+                                                    }
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                            ZipAudioArchiveStatus.SEGMENTS_FALLBACK ->
+                                                if (s.isEnglish) {
+                                                    val skipNote = if (summary.skippedInvalidSegmentCount > 0) {
+                                                        ", ${summary.skippedInvalidSegmentCount} skipped"
+                                                    } else ""
+                                                    "Partial audio: ${summary.archivedSegmentCount} unmerged segment(s)$skipNote"
+                                                } else {
+                                                    summary.statusNote
+                                                }
+                                            ZipAudioArchiveStatus.UNAVAILABLE ->
+                                                if (s.isEnglish) {
+                                                    val skipNote = if (summary.skippedInvalidSegmentCount > 0) {
+                                                        " (${summary.skippedInvalidSegmentCount} skipped)"
+                                                    } else ""
+                                                    "Audio unavailable; transcript only$skipNote"
+                                                } else {
+                                                    summary.statusNote
+                                                }
+                                            ZipAudioArchiveStatus.NONE_RECORDED ->
+                                                if (s.isEnglish) {
+                                                    "No audio; transcript only"
+                                                } else {
+                                                    "无音频，仅含文稿"
+                                                }
+                                        }
+                                    }
+                                    statusBanner = if (!audioNotice.isNullOrBlank()) {
+                                        "$audioNotice · $baseMsg ($exportPathText)"
+                                    } else {
+                                        "$baseMsg ($exportPathText)"
+                                    }
                                     showExportSheet = false
                                     runCatching {
                                         val shareIntent = SessionExporter.buildShareIntent(context, file, format)
@@ -1395,7 +1646,7 @@ private fun ReviewPinnedEntitiesBar(
 private fun ReviewUtteranceRow(
     utt: UtteranceEntity,
     speaker: SpeakerEntity?,
-    sourceLangCode: String,
+    sourceLangCode: String?,
     entities: List<DanishEntity>,
     showInitialDraft: Boolean,
     isPlaying: Boolean,
@@ -1410,12 +1661,24 @@ private fun ReviewUtteranceRow(
     val c = DkTheme.colors
     val s = DkTheme.strings
     val spkName = speaker?.displayName ?: SpeakerClusteringEngine.defaultDisplayName(utt.speakerClusterId)
-    val configuredSource = remember(sourceLangCode) { SpokenLanguage.fromCode(sourceLangCode, SpokenLanguage.DA) }
-    val isLatinSrc = remember(utt.danishCorrected, configuredSource) {
-        TrilingualLanguageRouter.detectDominantLanguage(utt.danishCorrected, configuredSource) != SpokenLanguage.ZH
+    val segmentSource = remember(utt.sourceLang) { SpokenLanguage.fromCodeOrNull(utt.sourceLang) }
+    val isLatinSrc = remember(utt.danishCorrected, utt.sourceLang, sourceLangCode) {
+        ReviewSegmentDisplayHelper.resolveUtteranceIsLatin(
+            text = utt.danishCorrected,
+            utteranceSourceLangCode = utt.sourceLang,
+            sessionSourceLangCode = sourceLangCode
+        )
     }
     val hasRefined = utt.refinedTranslation.isNotBlank()
     val isSameLang = utt.translationState == TranslationStates.SAME_LANG
+    val langLabel = remember(utt.sourceLang, utt.targetLang, isSameLang, s.isEnglish) {
+        ReviewSegmentDisplayHelper.formatUtteranceLangLabel(
+            sourceLangCode = utt.sourceLang,
+            targetLangCode = utt.targetLang,
+            isSameLang = isSameLang,
+            isEnglish = s.isEnglish
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -1451,32 +1714,45 @@ private fun ReviewUtteranceRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = spkName,
-                style = DkType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                color = if (isPlaying) c.accent else c.inkSecondary,
-                modifier = Modifier.clickable { onSpeakerClick(utt.speakerClusterId, spkName) }
-            )
-            Text(
-                text = "${formatReviewMmSs(utt.startMs)} – ${formatReviewMmSs(utt.endMs)}",
-                style = DkType.monoMeta.copy(fontSize = 11.5.sp),
-                color = c.inkMuted
-            )
-            if (utt.isKeywordAlerted) {
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = s.keywordBadge,
-                    style = DkType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                    color = c.warm
+                    text = spkName,
+                    style = DkType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    color = if (isPlaying) c.accent else c.inkSecondary,
+                    modifier = Modifier.clickable { onSpeakerClick(utt.speakerClusterId, spkName) }
                 )
-            }
-            if (isSameLang) {
                 Text(
-                    text = s.sameLangBadge,
-                    style = DkType.meta.copy(fontSize = 11.sp),
+                    text = "${formatReviewMmSs(utt.startMs)} – ${formatReviewMmSs(utt.endMs)}",
+                    style = DkType.monoMeta.copy(fontSize = 11.5.sp),
                     color = c.inkMuted
                 )
+                Text(
+                    text = langLabel,
+                    style = DkType.monoMeta.copy(fontSize = 11.sp),
+                    color = if (segmentSource == null) c.warm else c.inkMuted,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                if (utt.isKeywordAlerted) {
+                    Text(
+                        text = s.keywordBadge,
+                        style = DkType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.warm
+                    )
+                }
+                if (isSameLang) {
+                    Text(
+                        text = s.sameLangBadge,
+                        style = DkType.meta.copy(fontSize = 11.sp),
+                        color = c.inkMuted
+                    )
+                }
             }
-            Spacer(Modifier.weight(1f))
             if (hasAudio && isPlaying) {
                 Text(
                     text = s.reviewPlayingTag,

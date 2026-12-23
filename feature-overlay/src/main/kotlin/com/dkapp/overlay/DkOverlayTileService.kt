@@ -9,6 +9,16 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.dkapp.session.AudioSessionService
 import com.dkapp.session.DailySessionDependenciesProvider
+import com.dkapp.session.TileOverlayAction
+import com.dkapp.session.decideTileClickAction
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /**
  * 下拉控制中心「DK 悬浮字幕」快捷磁贴：
@@ -19,9 +29,26 @@ import com.dkapp.session.DailySessionDependenciesProvider
  */
 class DkOverlayTileService : TileService() {
 
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var tileStateJob: Job? = null
+
     override fun onStartListening() {
         super.onStartListening()
         refreshTileState()
+        observeTileState()
+    }
+
+    override fun onStopListening() {
+        tileStateJob?.cancel()
+        tileStateJob = null
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        tileStateJob?.cancel()
+        tileStateJob = null
+        tileScope.cancel()
+        super.onDestroy()
     }
 
     override fun onClick() {
@@ -29,19 +56,46 @@ class DkOverlayTileService : TileService() {
         val provider = application as? DailySessionDependenciesProvider
         val coord = provider?.dailySessionCoordinator
 
-        if (!Settings.canDrawOverlays(this) || coord == null || !coord.hasMicPermission()) {
+        val action = decideTileClickAction(
+            canDrawOverlays = Settings.canDrawOverlays(this),
+            hasCoordinator = coord != null,
+            hasMicPermission = coord?.hasMicPermission() == true,
+            isCoreModelsReady = coord?.isCoreModelsReady() == true,
+            isSessionRunning = coord?.uiState?.value?.isSessionRunning == true,
+            isSessionStarting = coord?.isSessionStarting() == true,
+            isStartBlockedByExclusiveTask = coord?.isStartBlockedByExclusiveTask() == true
+        )
+        if (action == TileOverlayAction.LAUNCH_MAIN_ACTIVITY || coord == null) {
+            updateTileActive(active = false)
             launchMainActivityForOverlay()
             return
         }
 
         try {
-            if (!coord.uiState.value.isSessionRunning) {
-                AudioSessionService.startService(this)
-                coord.startNewDailySession()
+            when (action) {
+                TileOverlayAction.START_SESSION_AND_OVERLAY -> {
+                    AudioSessionService.startService(this)
+                    coord.startNewDailySession()
+                    coord.expandOverlayWhenRunning()
+                    updateTileActive(active = coord.uiState.value.isSessionRunning)
+                    observeTileState()
+                }
+                TileOverlayAction.AWAIT_STARTING_EXPAND_OVERLAY -> {
+                    coord.expandOverlayWhenRunning()
+                    updateTileActive(active = coord.uiState.value.isSessionRunning)
+                    observeTileState()
+                }
+                TileOverlayAction.KEEP_RUNNING_EXPAND_OVERLAY -> {
+                    OverlaySubtitleService.startExpanded(this)
+                    updateTileActive(active = true)
+                }
+                TileOverlayAction.LAUNCH_MAIN_ACTIVITY -> {
+                    updateTileActive(active = false)
+                    launchMainActivityForOverlay()
+                }
             }
-            OverlaySubtitleService.startExpanded(this)
-            updateTileActive(active = true)
         } catch (err: Throwable) {
+            updateTileActive(active = coord.uiState.value.isSessionRunning)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && err is ForegroundServiceStartNotAllowedException) {
                 launchMainActivityForOverlay()
             } else {
@@ -67,6 +121,20 @@ class DkOverlayTileService : TileService() {
         } else {
             @Suppress("DEPRECATION")
             startActivityAndCollapse(intent)
+        }
+    }
+
+    private fun observeTileState() {
+        val provider = application as? DailySessionDependenciesProvider
+        val coord = provider?.dailySessionCoordinator ?: return
+        if (tileStateJob?.isActive == true) return
+        tileStateJob = tileScope.launch {
+            coord.uiState
+                .map { it.isSessionRunning }
+                .distinctUntilChanged()
+                .collect { active ->
+                    updateTileActive(active)
+                }
         }
     }
 

@@ -366,4 +366,23 @@ class PendingAudioRangeLoaderTest {
         assertEquals(1, partialCount)
         assertTrue("单次分段解码上限应 <= 2s，实际=$maxDecodeSamples", maxDecodeSamples <= 32_000L)
     }
+
+    @Test
+    fun `remains compatible with FINALIZED_ESTIMATED segments without dropping catch-up`() = runBlocking {
+        val port = FakePort(
+            session = SessionEntity(
+                "s1", "DAILY", "MIC", "t", 1_000L,
+                endedAt = 20_000L, durationMs = 4_000L, audioPath = "/main.m4a",
+                recoveryState = RecoveryStates.RECOVERED_PARTIAL
+            ),
+            segments = listOf(
+                seg(0, 0, 2).copy(state = AudioSegmentStates.FINALIZED_ESTIMATED),
+                seg(1, 2, 4).copy(state = AudioSegmentStates.FINALIZED_ESTIMATED)
+            ),
+            existingFiles = mutableSetOf("/seg_0.m4a", "/seg_1.m4a")
+        )
+        val res = PendingAudioRangeLoader(port).loadRangeAudio("s1", range(0, 4))
+        assertTrue("FINALIZED_ESTIMATED 不得被静默丢弃，实际=$res", res is LoadedRangeAudio.Ready)
+        assertEquals(4 * 16_000, (res as LoadedRangeAudio.Ready).samples.size)
+    }
 }

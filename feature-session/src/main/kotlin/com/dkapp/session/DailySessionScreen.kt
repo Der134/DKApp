@@ -10,6 +10,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.MutatePriority
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,7 +61,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +74,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -102,6 +108,8 @@ import com.dkapp.data.db.TranslationStates
 import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
+import com.dkapp.mt.ClockReviewRequired
+import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.nlp.DanishEntity
 import com.dkapp.ui.AcousticLevelHairline
 import com.dkapp.ui.AppUiLanguage
@@ -121,6 +129,7 @@ import com.dkapp.ui.SilkOrbMode
 import com.dkapp.ui.WordTapEvent
 import com.dkapp.ui.consumeUpwardSheetOverscroll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -292,29 +301,43 @@ fun DailySessionScreen(
     }
 
     val totalDisplayCount = state.utterances.size + if (state.liveDraft != null) 1 else 0
-    val isAtBottom by remember(totalDisplayCount) {
-        derivedStateOf {
-            if (totalDisplayCount == 0) true
-            else {
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= totalDisplayCount - 2
+    val historyScroll = remember(listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f && listState.canScrollBackward) {
+                    autoStickToBottom = false
+                }
+                return Offset.Zero
             }
         }
     }
 
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && !isAtBottom) {
-            autoStickToBottom = false
-        } else if (!listState.isScrollInProgress && isAtBottom) {
-            autoStickToBottom = true
-            lastSeenItemCount = totalDisplayCount
-        }
+    LaunchedEffect(totalDisplayCount, autoStickToBottom) {
+        if (autoStickToBottom) lastSeenItemCount = totalDisplayCount
     }
 
-    LaunchedEffect(totalDisplayCount, state.liveDraft?.danishPreview) {
-        if (totalDisplayCount > 0 && autoStickToBottom) {
-            listState.animateScrollToItem((totalDisplayCount - 1).coerceAtLeast(0))
-            lastSeenItemCount = totalDisplayCount
+    // 订阅实际滚动边界，覆盖译文换行、前句异步回填和警示条改变视口的情况。
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(autoStickToBottom, listState.isScrollInProgress, listState.canScrollForward)
+        }.collect { (follow, moving, hasMore) ->
+            if (!moving && !hasMore) {
+                autoStickToBottom = true
+            } else if (!moving && follow && hasMore) {
+                launch {
+                    val last = listState.layoutInfo.totalItemsCount - 1
+                    if (last < 0 || !autoStickToBottom || listState.isScrollInProgress) return@launch
+                    if (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index != last) {
+                        listState.scrollToItem(last)
+                    }
+                    val info = listState.layoutInfo
+                    val tail = info.visibleItemsInfo.lastOrNull() ?: return@launch
+                    val distance = tail.offset + tail.size + info.afterContentPadding - info.viewportEndOffset
+                    if (autoStickToBottom && tail.index == last && distance > 0) {
+                        listState.scrollBy(distance.toFloat())
+                    }
+                }
+            }
         }
     }
 
@@ -457,8 +480,12 @@ fun DailySessionScreen(
                         state = listState,
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
-                        contentPadding = PaddingValues(start = 22.dp, end = 20.dp, top = 8.dp, bottom = 18.dp),
+                            .fillMaxWidth()
+                            .nestedScroll(historyScroll),
+                        contentPadding = PaddingValues(
+                            start = 22.dp, end = 20.dp, top = 8.dp,
+                            bottom = if (state.errorMessage.isNullOrBlank()) 18.dp else 0.dp
+                        ),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
                         val lastIndex = state.utterances.lastIndex
@@ -466,6 +493,10 @@ fun DailySessionScreen(
                             val isCurrent = (index == lastIndex && state.liveDraft == null)
                             BilingualUtteranceRow(
                                 item = item,
+                                partialText = state.pendingText?.takeIf {
+                                    state.isSessionRunning && !state.isPaused && it.sessionId == state.sessionId &&
+                                        it.sessionId == item.entity.sessionId && it.utteranceId == item.entity.id
+                                }?.text,
                                 speaker = state.speakers[item.entity.speakerClusterId],
                                 defaultSourceLang = state.sourceLang,
                                 isMeetingMode = state.isMeetingUpgraded,
@@ -516,10 +547,9 @@ fun DailySessionScreen(
             ) {
                 FloatingActionButton(
                     onClick = {
-                        autoStickToBottom = true
-                        lastSeenItemCount = totalDisplayCount
                         coroutineScope.launch {
-                            listState.animateScrollToItem((totalDisplayCount - 1).coerceAtLeast(0))
+                            listState.stopScroll(MutatePriority.UserInput)
+                            autoStickToBottom = true
                         }
                     },
                     containerColor = c.s3,
@@ -1092,18 +1122,19 @@ private fun TransientStatusNotice(
         else -> null
     } ?: return
 
-    val isError = !errorMessage.isNullOrBlank() || isThermalMtPaused || captureBlockReason != CaptureBlockReason.NONE
+    val hasDismissButton = !errorMessage.isNullOrBlank()
+    val isError = hasDismissButton || isThermalMtPaused || captureBlockReason != CaptureBlockReason.NONE
     Surface(
         color = if (isError) c.warm.copy(alpha = 0.14f) else c.s2,
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(horizontal = 16.dp, vertical = if (hasDismissButton) 2.dp else 4.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = if (hasDismissButton) 2.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1120,7 +1151,7 @@ private fun TransientStatusNotice(
                 color = if (isError) c.warm else c.inkSecondary,
                 modifier = Modifier.weight(1f)
             )
-            if (!errorMessage.isNullOrBlank()) {
+            if (hasDismissButton) {
                 TextButton(
                     onClick = onDismissError,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
@@ -1307,6 +1338,7 @@ private fun KeywordAlertBanner(keyword: String, onDismiss: () -> Unit) {
 @Composable
 private fun BilingualUtteranceRow(
     item: LiveUtteranceItem,
+    partialText: StateFlow<String>?,
     speaker: SpeakerEntity?,
     defaultSourceLang: SpokenLanguage,
     isMeetingMode: Boolean,
@@ -1442,14 +1474,22 @@ private fun BilingualUtteranceRow(
                         color = c.accent
                     )
                     Text(
-                        text = if (utt.chineseTranslation.isNotBlank()) utt.chineseTranslation else s.pendingTranslation,
+                        text = utt.chineseTranslation.ifBlank { subtitleText(partialText).ifBlank { s.pendingTranslation } },
                         style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
                         color = c.inkMuted
                     )
                 }
             }
             else -> {
-                val targetText = utt.chineseTranslation.ifBlank { s.emptyTranslationPlaceholder }
+                val targetText = utt.chineseTranslation.ifBlank {
+                    val reasons = utt.failureReason?.split(';').orEmpty()
+                    when {
+                        utt.translationState != TranslationStates.FAILED -> s.emptyTranslationPlaceholder
+                        ClockReviewRequired.MESSAGE in reasons -> s.checkClockInSource
+                        WeekReviewRequired.MESSAGE in reasons -> s.checkWeekInSource
+                        else -> s.emptyTranslationPlaceholder
+                    }
+                }
                 DkTappableWordText(
                     text = targetText,
                     style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
@@ -1478,6 +1518,12 @@ private fun BilingualUtteranceRow(
             }
         }
     }
+}
+
+@Composable
+private fun subtitleText(stream: StateFlow<String>?): String {
+    if (stream == null) return ""
+    return androidx.compose.runtime.key(stream) { stream.collectAsStateWithLifecycle().value }
 }
 
 @Composable
@@ -1530,9 +1576,10 @@ private fun LiveDraftRow(
                 color = c.inkSecondary
             )
         }
-        if (draft.chinesePreview.isNotBlank()) {
+        val translated = draft.chinesePreview.ifBlank { subtitleText(draft.partialText) }
+        if (translated.isNotBlank()) {
             Text(
-                text = draft.chinesePreview,
+                text = translated,
                 style = DkType.targetPrimary,
                 color = c.ink.copy(alpha = 0.88f)
             )

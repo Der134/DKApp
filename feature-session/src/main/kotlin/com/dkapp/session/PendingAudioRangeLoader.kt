@@ -79,7 +79,12 @@ internal class PendingAudioRangeLoader(
         val session = port.getSession(sessionId)
             ?: return LoadedRangeAudio.Unavailable("SESSION_NOT_FOUND")
         val segments = port.listAudioSegments(sessionId)
-            .filter { it.state == AudioSegmentStates.FINALIZED || it.state == AudioSegmentStates.MERGED }
+            // 兼容磁盘孤段恢复写入的 FINALIZED_ESTIMATED，避免静默丢失原有补处理能力
+            .filter {
+                it.state == AudioSegmentStates.FINALIZED ||
+                    it.state == AudioSegmentStates.FINALIZED_ESTIMATED ||
+                    it.state == AudioSegmentStates.MERGED
+            }
             .filter { it.endSample > range.startSample && it.startSample < range.endSample }
             .sortedWith(compareBy<AudioSegmentEntity> { it.startSample }.thenBy { it.segmentIndex })
 

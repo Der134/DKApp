@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -40,6 +42,7 @@ class AudioSessionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
     private var settingsObserverJob: Job? = null
+    private var idleWatchdogJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isProjectionForeground = false
 
@@ -117,9 +120,16 @@ class AudioSessionService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                    != PackageManager.PERMISSION_GRANTED
-                ) {
+                val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val keepService = shouldKeepAudioServiceOnStart(
+                    hasMicPermission = hasMic,
+                    hasCoordinator = coordinator != null,
+                    isCoreModelsReady = coordinator?.isCoreModelsReady() == true,
+                    isSessionRunning = coordinator?.uiState?.value?.isSessionRunning == true,
+                    canStartOrIsStarting = coordinator?.canStartOrIsStarting() == true
+                )
+                if (!keepService) {
                     ensureChannel()
                     runCatching { startForegroundCompat(includeMediaProjection = false, state = coordinator?.uiState?.value) }
                     stopSelfCleanly()
@@ -185,13 +195,42 @@ class AudioSessionService : Service() {
             var lastSource = ""
             var lastBlock = CaptureBlockReason.NONE
             var lastEn = isEnglishUi()
-            var wasRecording = false
+            var wasActive = false
             coordinator.uiState.collectLatest { state ->
-                if (state.isRecordingActive) {
-                    wasRecording = true
-                } else if (wasRecording && !state.isSessionRunning) {
+                if (state.isSessionRunning || state.isRecordingActive) {
+                    wasActive = true
+                    idleWatchdogJob?.cancel()
+                    idleWatchdogJob = null
+                } else if (shouldAutoStopAudioService(
+                        wasActive = wasActive,
+                        isSessionRunning = state.isSessionRunning,
+                        isRecordingActive = state.isRecordingActive,
+                        isSessionStarting = coordinator.isSessionStarting(),
+                        idleTimedOut = false
+                    )
+                ) {
                     stopSelfCleanly()
                     return@collectLatest
+                } else if (idleWatchdogJob?.isActive != true) {
+                    idleWatchdogJob = scope.launch {
+                        delay(START_IDLE_TIMEOUT_MS)
+                        if (!isActive) return@launch
+                        val cur = coordinator.uiState.value
+                        if (!cur.isSessionRunning && !cur.isRecordingActive && coordinator.expireIdleStart()) {
+                            stopSelfCleanly()
+                            return@launch
+                        }
+                        if (shouldAutoStopAudioService(
+                                wasActive = wasActive,
+                                isSessionRunning = cur.isSessionRunning,
+                                isRecordingActive = cur.isRecordingActive,
+                                isSessionStarting = coordinator.isSessionStarting(),
+                                idleTimedOut = true
+                            )
+                        ) {
+                            stopSelfCleanly()
+                        }
+                    }
                 }
                 val isEn = isEnglishUi()
                 val sec = state.elapsedMs / 1000L
@@ -269,6 +308,8 @@ class AudioSessionService : Service() {
     }
 
     private fun stopSelfCleanly() {
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = null
         observerJob?.cancel()
         observerJob = null
         settingsObserverJob?.cancel()
@@ -280,6 +321,8 @@ class AudioSessionService : Service() {
     }
 
     override fun onDestroy() {
+        idleWatchdogJob?.cancel()
+        idleWatchdogJob = null
         observerJob?.cancel()
         settingsObserverJob?.cancel()
         scope.cancel()
@@ -381,6 +424,7 @@ class AudioSessionService : Service() {
     companion object {
         private const val CHANNEL_ID = "dkapp_audio_session"
         private const val NOTIFICATION_ID = 4201
+        private const val START_IDLE_TIMEOUT_MS = 3_000L
         const val ACTION_START = "com.dkapp.session.ACTION_START"
         const val ACTION_PAUSE_RESUME = "com.dkapp.session.ACTION_PAUSE_RESUME"
         const val ACTION_STOP = "com.dkapp.session.ACTION_STOP"

@@ -18,9 +18,11 @@ import com.dkapp.mt.EngineOwner
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.ClockReviewRequired
 import com.dkapp.mt.SpokenLanguage
+import com.dkapp.mt.TranslationReviewRequired
+import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.mt.TrilingualLanguageRouter
-import com.dkapp.nlp.DanishMtPreNormalizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -38,9 +40,17 @@ object RefinementContextBuilder {
         utterances: List<UtteranceEntity>,
         targetIndex: Int,
         speakerNames: Map<String, String>,
-        maxChars: Int = 450
+        maxChars: Int = 450,
+        requiredSourceLang: SpokenLanguage? = null,
+        requiredTargetLang: SpokenLanguage? = null,
+        requireKnownLanguage: Boolean = false
     ): String {
         if (targetIndex !in utterances.indices || maxChars <= 0) return ""
+        val target = utterances[targetIndex]
+        val targetSrc = requiredSourceLang ?: SpokenLanguage.fromCodeOrNull(target.sourceLang)
+        val targetDst = requiredTargetLang ?: SpokenLanguage.fromCodeOrNull(target.targetLang)
+        if (requireKnownLanguage && targetSrc == null) return ""
+
         val lines = mutableListOf<String>()
         val fromIdx = (targetIndex - 2).coerceAtLeast(0)
         val toIdx = (targetIndex + 1).coerceAtMost(utterances.lastIndex)
@@ -49,12 +59,41 @@ object RefinementContextBuilder {
             val u = utterances[i]
             val src = u.danishCorrected.trim()
             if (src.isEmpty()) continue
+            val neighborSrc = SpokenLanguage.fromCodeOrNull(u.sourceLang)
+            val neighborDst = SpokenLanguage.fromCodeOrNull(u.targetLang)
+            val srcMatches = if (targetSrc == null) {
+                !requireKnownLanguage && neighborSrc == null
+            } else {
+                neighborSrc == targetSrc
+            }
+            val dstMatches = if (targetDst == null) {
+                neighborDst == null
+            } else {
+                neighborDst == targetDst
+            }
+            if (!srcMatches || !dstMatches) continue
             val role = if (i < targetIndex) "前文" else "下文"
             val spk = speakerNames[u.speakerClusterId]?.takeIf { it.isNotBlank() } ?: "说话人${u.speakerClusterId}"
             lines += "[$role·$spk] $src"
         }
         val joined = lines.joinToString("\n")
         return if (joined.length <= maxChars) joined else joined.take(maxChars).trimEnd() + "..."
+    }
+
+    /**
+     * 会话词表快照仅含丹中词条（"da" -> "zh"），只在 DA -> ZH 方向注入，
+     * 避免跨语向误导其他五方向或未知语向片段（C08）。
+     */
+    fun selectGlossaryForDirection(
+        glossary: List<MtGlossaryPair>,
+        sourceLang: SpokenLanguage?,
+        targetLang: SpokenLanguage
+    ): List<MtGlossaryPair> {
+        return if (sourceLang == SpokenLanguage.DA && targetLang == SpokenLanguage.ZH) {
+            glossary
+        } else {
+            emptyList()
+        }
     }
 
     fun parseGlossarySnapshot(json: String?): List<MtGlossaryPair> {
@@ -90,9 +129,118 @@ object RefinementContextBuilder {
         return if (sourceLang == SpokenLanguage.DA &&
             (targetLang == SpokenLanguage.ZH || targetLang == SpokenLanguage.EN)
         ) {
-            DanishMtPreNormalizer.normalizeForMt(sourceText, targetLang.mtTargetName)
+            HyMt3Engine.prepareMtSource(sourceText, targetLang.mtTargetName, sourceLang)
         } else {
             sourceText
+        }
+    }
+}
+
+enum class RefinementSegmentOutcome {
+    WRITTEN,
+    SKIPPED_EMPTY_SOURCE,
+    SKIPPED_SAME_LANG,
+    FAILED_EMPTY_OUTPUT,
+    NEEDS_WEEK_REVIEW,
+    NEEDS_CLOCK_REVIEW
+}
+
+/**
+ * 7B 精校逐句结果统计（C09）：严格区分处理、写入、跳过、失败与待核（区分周次与钟点），
+ * 避免空输出或同语跳过虚增完成数并将零写入会话标为已精校。
+ */
+data class RefinementTally(
+    val processedCount: Int = 0,
+    val writtenCount: Int = 0,
+    val skippedCount: Int = 0,
+    val failedCount: Int = 0,
+    val reviewCount: Int = 0,
+    val clockReviewCount: Int = 0
+) {
+    fun record(outcome: RefinementSegmentOutcome): RefinementTally = when (outcome) {
+        RefinementSegmentOutcome.WRITTEN -> copy(
+            processedCount = processedCount + 1,
+            writtenCount = writtenCount + 1
+        )
+        RefinementSegmentOutcome.SKIPPED_EMPTY_SOURCE,
+        RefinementSegmentOutcome.SKIPPED_SAME_LANG -> copy(
+            processedCount = processedCount + 1,
+            skippedCount = skippedCount + 1
+        )
+        RefinementSegmentOutcome.FAILED_EMPTY_OUTPUT -> copy(
+            processedCount = processedCount + 1,
+            failedCount = failedCount + 1
+        )
+        RefinementSegmentOutcome.NEEDS_WEEK_REVIEW -> copy(
+            processedCount = processedCount + 1,
+            reviewCount = reviewCount + 1
+        )
+        RefinementSegmentOutcome.NEEDS_CLOCK_REVIEW -> copy(
+            processedCount = processedCount + 1,
+            reviewCount = reviewCount + 1,
+            clockReviewCount = clockReviewCount + 1
+        )
+    }
+
+    fun canMarkSessionRefined(
+        totalCount: Int,
+        isFullSession: Boolean,
+        abortedForThermal: Boolean,
+        isActive: Boolean
+    ): Boolean = isFullSession &&
+        !abortedForThermal &&
+        isActive &&
+        totalCount > 0 &&
+        processedCount == totalCount &&
+        writtenCount > 0 &&
+        failedCount == 0 &&
+        reviewCount == 0
+
+    private fun formatReviewSuffix(): String {
+        val weekReviewCount = (reviewCount - clockReviewCount).coerceAtLeast(0)
+        return buildString {
+            if (weekReviewCount > 0) append("，周次待核 $weekReviewCount")
+            if (clockReviewCount > 0) append("，钟点待核 $clockReviewCount")
+        }
+    }
+
+    fun formatBreakdown(): String =
+        "处理 $processedCount，写入 $writtenCount，跳过 $skippedCount，失败 $failedCount${formatReviewSuffix()}"
+
+    fun buildTerminalStatus(
+        totalCount: Int,
+        isFullSession: Boolean,
+        abortedForThermal: Boolean,
+        tempC: Float?
+    ): Pair<String, String?> {
+        val unrefinedSuffix = if (isFullSession) "，未标记整场已精校" else ""
+        val reviewSuffix = formatReviewSuffix()
+        val hasReview = reviewCount > 0
+        return when {
+            abortedForThermal -> {
+                val tempLabel = tempC?.let { "%.1f°C".format(it) } ?: "SEVERE"
+                "检测到设备高温 ($tempLabel)，已暂停精校（处理 $processedCount/$totalCount，写入 $writtenCount，跳过 $skippedCount，失败 $failedCount$reviewSuffix）" to null
+            }
+            writtenCount == 0 && failedCount > 0 -> {
+                val msg = "7B 精校未写入任何译文（${formatBreakdown()}）$unrefinedSuffix"
+                msg to msg
+            }
+            writtenCount == 0 -> {
+                val tail = if (hasReview) "，已保留原文和原译$unrefinedSuffix" else unrefinedSuffix
+                "7B 精校未写入任何译文（${formatBreakdown()}）$tail" to null
+            }
+            processedCount < totalCount -> {
+                "7B 精校未完成（处理 $processedCount/$totalCount，写入 $writtenCount，跳过 $skippedCount，失败 $failedCount$reviewSuffix）$unrefinedSuffix" to null
+            }
+            failedCount > 0 || hasReview -> {
+                "7B 精校部分完成（${formatBreakdown()}），已保留未写入句原文和原译$unrefinedSuffix" to null
+            }
+            isFullSession -> {
+                "Hy-MT3-7B 离线精校完成（${formatBreakdown()}，已释放内存）" to null
+            }
+            else -> {
+                "Hy-MT3-7B 单句精校完成（${formatBreakdown()}，已释放内存）" to null
+            }
         }
     }
 }
@@ -104,7 +252,13 @@ data class RefinementProgress(
     val lastTokensPerSec: Double = 0.0,
     val batteryTempC: Float? = null,
     val statusMessage: String = "",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val processedCount: Int = 0,
+    val writtenCount: Int = 0,
+    val skippedCount: Int = 0,
+    val failedCount: Int = 0,
+    val reviewCount: Int = 0,
+    val clockReviewCount: Int = 0
 )
 
 /**
@@ -176,7 +330,7 @@ class OfflineSessionRefiner(
         val glossary = RefinementContextBuilder.parseGlossarySnapshot(session.glossarySnapshotJson)
 
         var abortedForThermal = false
-        var completedCount = 0
+        var tally = RefinementTally()
         var shouldNotifyCompleted = false
         var lease: EngineLease? = null
 
@@ -250,13 +404,26 @@ class OfflineSessionRefiner(
                 val (tempC, isSevereThermal) = sampleThermal()
                 if (isSevereThermal) {
                     abortedForThermal = true
+                    val (thermalStatus, thermalError) = tally.buildTerminalStatus(
+                        totalCount = targetIndices.size,
+                        isFullSession = targetUtteranceId == null,
+                        abortedForThermal = true,
+                        tempC = tempC
+                    )
                     onProgress(
                         RefinementProgress(
                             isRunning = false,
                             currentIndex = pos,
                             totalCount = targetIndices.size,
                             batteryTempC = tempC,
-                            statusMessage = "检测到设备高温 (${tempC?.let { "%.1f°C".format(it) } ?: "SEVERE"})，已安全保留已完成 $completedCount 句并暂停精校"
+                            statusMessage = thermalStatus,
+                            errorMessage = thermalError,
+                            processedCount = tally.processedCount,
+                            writtenCount = tally.writtenCount,
+                            skippedCount = tally.skippedCount,
+                            failedCount = tally.failedCount,
+                            reviewCount = tally.reviewCount,
+                            clockReviewCount = tally.clockReviewCount
                         )
                     )
                     break
@@ -278,71 +445,160 @@ class OfflineSessionRefiner(
                     effectiveTarget = segDst
                 }
                 if (cleanText.isNotEmpty() && !shouldSkipSameLang) {
-                    val preparedSource = RefinementContextBuilder.prepareSourceForRefinement(
-                        sourceText = cleanText,
+                    val effectiveGlossary = RefinementContextBuilder.selectGlossaryForDirection(
+                        glossary = glossary,
                         sourceLang = segSrc,
                         targetLang = effectiveTarget
                     )
-                    val bgWindow = RefinementContextBuilder.buildBackgroundWindow(
-                        utterances = allUtterances,
-                        targetIndex = uttIdx,
-                        speakerNames = speakerNames,
-                        maxChars = 450
-                    )
-                    val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
-                        sourceText = preparedSource,
-                        backgroundContext = bgWindow,
-                        targetLang = effectiveTarget.mtTargetName,
-                        glossary = glossary
-                    )
-                    val res = mtEngine.translateWithRawPrompt(
-                        fullPrompt = prompt,
-                        maxTokens = 320,
-                        priorityHigh = true
-                    )
+                    val res = try {
+                        val preparedSource = RefinementContextBuilder.prepareSourceForRefinement(
+                            sourceText = cleanText,
+                            sourceLang = segSrc,
+                            targetLang = effectiveTarget
+                        )
+                        val bgWindow = RefinementContextBuilder.buildBackgroundWindow(
+                            utterances = allUtterances,
+                            targetIndex = uttIdx,
+                            speakerNames = speakerNames,
+                            maxChars = 450,
+                            requiredSourceLang = segSrc,
+                            requiredTargetLang = effectiveTarget,
+                            requireKnownLanguage = true
+                        )
+                        val prompt = HyMt3PromptBuilder.buildContextRefinementPrompt(
+                            sourceText = preparedSource,
+                            backgroundContext = bgWindow,
+                            targetLang = effectiveTarget.mtTargetName,
+                            glossary = effectiveGlossary
+                        )
+                        val candidate = mtEngine.translateWithRawPrompt(
+                            fullPrompt = prompt,
+                            maxTokens = 320,
+                            priorityHigh = true
+                        )
+                        HyMt3Engine.verifyRefinedWeek(cleanText, effectiveTarget.mtTargetName, segSrc, candidate.translatedText, effectiveGlossary)
+                        candidate
+                    } catch (e: TranslationReviewRequired) {
+                        val outcome = when (e) {
+                            is ClockReviewRequired -> RefinementSegmentOutcome.NEEDS_CLOCK_REVIEW
+                            is WeekReviewRequired -> RefinementSegmentOutcome.NEEDS_WEEK_REVIEW
+                        }
+                        tally = tally.record(outcome)
+                        onProgress(
+                            RefinementProgress(
+                                isRunning = true,
+                                currentIndex = pos + 1,
+                                totalCount = targetIndices.size,
+                                batteryTempC = tempC,
+                                statusMessage = "第 ${uttIdx + 1} 段未覆盖 · ${e.message}（${tally.formatBreakdown()}）",
+                                processedCount = tally.processedCount,
+                                writtenCount = tally.writtenCount,
+                                skippedCount = tally.skippedCount,
+                                failedCount = tally.failedCount,
+                                reviewCount = tally.reviewCount,
+                                clockReviewCount = tally.clockReviewCount
+                            )
+                        )
+                        continue
+                    }
                     if (res.translatedText.isNotBlank()) {
                         repository.updateUtteranceRefinedTranslation(u.id, res.translatedText)
-                    }
-                    completedCount++
-                    onProgress(
-                        RefinementProgress(
-                            isRunning = true,
-                            currentIndex = pos + 1,
-                            totalCount = targetIndices.size,
-                            lastTokensPerSec = res.tokensPerSec,
-                            batteryTempC = tempC,
-                            statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size} · ${"%.1f".format(res.tokensPerSec)} tok/s"
+                        tally = tally.record(RefinementSegmentOutcome.WRITTEN)
+                        onProgress(
+                            RefinementProgress(
+                                isRunning = true,
+                                currentIndex = pos + 1,
+                                totalCount = targetIndices.size,
+                                lastTokensPerSec = res.tokensPerSec,
+                                batteryTempC = tempC,
+                                statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size} · ${"%.1f".format(res.tokensPerSec)} tok/s（${tally.formatBreakdown()}）",
+                                processedCount = tally.processedCount,
+                                writtenCount = tally.writtenCount,
+                                skippedCount = tally.skippedCount,
+                                failedCount = tally.failedCount,
+                                reviewCount = tally.reviewCount,
+                                clockReviewCount = tally.clockReviewCount
+                            )
                         )
-                    )
+                    } else {
+                        tally = tally.record(RefinementSegmentOutcome.FAILED_EMPTY_OUTPUT)
+                        onProgress(
+                            RefinementProgress(
+                                isRunning = true,
+                                currentIndex = pos + 1,
+                                totalCount = targetIndices.size,
+                                lastTokensPerSec = res.tokensPerSec,
+                                batteryTempC = tempC,
+                                statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size}（空输出未写入，${tally.formatBreakdown()}）",
+                                processedCount = tally.processedCount,
+                                writtenCount = tally.writtenCount,
+                                skippedCount = tally.skippedCount,
+                                failedCount = tally.failedCount,
+                                reviewCount = tally.reviewCount,
+                                clockReviewCount = tally.clockReviewCount
+                            )
+                        )
+                    }
                 } else {
-                    completedCount++
+                    val outcome = if (cleanText.isEmpty()) {
+                        RefinementSegmentOutcome.SKIPPED_EMPTY_SOURCE
+                    } else {
+                        RefinementSegmentOutcome.SKIPPED_SAME_LANG
+                    }
+                    val skipReason = if (cleanText.isEmpty()) "空原文跳过" else "同语跳过"
+                    tally = tally.record(outcome)
                     onProgress(
                         RefinementProgress(
                             isRunning = true,
                             currentIndex = pos + 1,
                             totalCount = targetIndices.size,
                             batteryTempC = tempC,
-                            statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size}（同语跳过）"
+                            statusMessage = "7B 精校进度 ${pos + 1}/${targetIndices.size}（$skipReason，${tally.formatBreakdown()}）",
+                            processedCount = tally.processedCount,
+                            writtenCount = tally.writtenCount,
+                            skippedCount = tally.skippedCount,
+                            failedCount = tally.failedCount,
+                            reviewCount = tally.reviewCount,
+                            clockReviewCount = tally.clockReviewCount
                         )
                     )
                 }
             }
 
-            if (!abortedForThermal && targetUtteranceId == null && coroutineContext.isActive) {
+            if (tally.canMarkSessionRefined(
+                    totalCount = targetIndices.size,
+                    isFullSession = targetUtteranceId == null,
+                    abortedForThermal = abortedForThermal,
+                    isActive = coroutineContext.isActive
+                )
+            ) {
                 repository.markSessionRefinedBy7b(sessionId, true)
             }
-            if (completedCount > 0 && coroutineContext.isActive) {
+            if (tally.writtenCount > 0 && coroutineContext.isActive) {
                 shouldNotifyCompleted = true
             }
             if (!abortedForThermal && coroutineContext.isActive) {
                 val (endTempC, _) = sampleThermal()
+                val (terminalStatus, terminalError) = tally.buildTerminalStatus(
+                    totalCount = targetIndices.size,
+                    isFullSession = targetUtteranceId == null,
+                    abortedForThermal = false,
+                    tempC = endTempC
+                )
                 onProgress(
                     RefinementProgress(
                         isRunning = false,
-                        currentIndex = targetIndices.size,
+                        currentIndex = tally.processedCount,
                         totalCount = targetIndices.size,
                         batteryTempC = endTempC,
-                        statusMessage = "Hy-MT3-7B 离线精校完成（共处理 $completedCount 句，已完成上下文润色并释放内存）"
+                        statusMessage = terminalStatus,
+                        errorMessage = terminalError,
+                        processedCount = tally.processedCount,
+                        writtenCount = tally.writtenCount,
+                        skippedCount = tally.skippedCount,
+                        failedCount = tally.failedCount,
+                        reviewCount = tally.reviewCount,
+                        clockReviewCount = tally.clockReviewCount
                     )
                 )
             }
@@ -352,7 +608,16 @@ class OfflineSessionRefiner(
             onProgress(
                 RefinementProgress(
                     isRunning = false,
-                    errorMessage = "7B 精校异常: ${t.message ?: t::class.java.simpleName}"
+                    currentIndex = tally.processedCount,
+                    totalCount = targetIndices.size,
+                    statusMessage = "7B 精校异常中断（${tally.formatBreakdown()}）",
+                    errorMessage = "7B 精校异常: ${t.message ?: t::class.java.simpleName}",
+                    processedCount = tally.processedCount,
+                    writtenCount = tally.writtenCount,
+                    skippedCount = tally.skippedCount,
+                    failedCount = tally.failedCount,
+                    reviewCount = tally.reviewCount,
+                    clockReviewCount = tally.clockReviewCount
                 )
             )
         } finally {

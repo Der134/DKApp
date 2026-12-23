@@ -1,9 +1,17 @@
 package com.dkapp.session
 
 import com.dkapp.data.db.ProcessingStates
+import com.dkapp.data.db.TranslationStates
+import com.dkapp.data.db.UtteranceEntity
+import com.dkapp.data.repo.PendingRangePersistResult
+import com.dkapp.data.repo.SampleSpan
+import com.dkapp.data.repo.SampleSpanOps
 import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.nlp.DanishEntity
+import com.dkapp.nlp.DanishEntityEngine
+import com.dkapp.nlp.EntityType
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -155,6 +163,10 @@ internal class LanguageTimelineRegistry {
         boundaries.lastOrNull { it.startSample <= sample } ?: boundaries.firstOrNull()
     }
 
+    fun snapshotBoundaries(): List<LanguageBoundary> = synchronized(lock) {
+        boundaries.toList()
+    }
+
     /**
      * 零拷贝区间切分（供 L3 温控纯录与队列丢帧持久化待处理音频区间使用）。
      */
@@ -195,10 +207,14 @@ internal class LanguageTimelineRegistry {
         samples: FloatArray,
         fallbackSource: SpokenLanguage,
         fallbackTarget: SpokenLanguage,
-        fallbackAsr: ActiveAsrKind
+        fallbackAsr: ActiveAsrKind,
+        snap: List<LanguageBoundary> = snapshotBoundaries()
     ): List<SlicedSegment> {
         if (samples.isEmpty() || endSample <= startSample) return emptyList()
-        val snap = synchronized(lock) { boundaries.toList() }
+        val span = endSample - startSample
+        require(span == samples.size.toLong()) {
+            "sliceByBoundaries 采样区间长度($span)与样本数(${samples.size})不一致"
+        }
         if (snap.isEmpty()) {
             return listOf(
                 SlicedSegment(startSample, endSample, fallbackSource, fallbackTarget, fallbackAsr, samples)
@@ -216,12 +232,11 @@ internal class LanguageTimelineRegistry {
         }
         val out = mutableListOf<SlicedSegment>()
         var cur = startSample
-        val totalSpan = (endSample - startSample).toDouble()
         for (boundarySample in splits + endSample) {
             if (boundarySample <= cur) continue
             val b = snap.lastOrNull { it.startSample <= cur } ?: snap.first()
-            val fromIdx = (((cur - startSample) / totalSpan) * samples.size).toInt().coerceIn(0, samples.size)
-            val toIdx = (((boundarySample - startSample) / totalSpan) * samples.size).toInt().coerceIn(fromIdx, samples.size)
+            val fromIdx = (cur - startSample).toInt()
+            val toIdx = (boundarySample - startSample).toInt()
             if (toIdx > fromIdx) {
                 out += SlicedSegment(
                     startSample = cur,
@@ -428,7 +443,672 @@ internal object CaptureSourceStateMachine {
 /**
  * 语音段边界与队列溢出检查辅助（保证单段音频不产生负时长）。
  */
+internal const val LOW_CONFIDENCE_THRESHOLD = 0.55f
+
 internal object AudioSegmentBounds {
     fun safeEndMs(startMs: Long, endMs: Long, minDurationMs: Long = 50L): Long =
         endMs.coerceAtLeast(startMs.coerceAtLeast(0L) + minDurationMs)
+}
+
+internal data class UtterancePinResult(
+    val savedUtterance: UtteranceEntity,
+    val pinnedError: String? = null
+)
+
+/**
+ * C04：逐句定稿先落盘 utterance，成功后立即标记 COMMITTED 并触发 [onCommitted]；
+ * 随后单独执行实体钉选，钉选失败不得回退为未提交或重复入队待补识别。
+ */
+internal suspend fun saveUtteranceThenPinEntities(
+    utterance: UtteranceEntity,
+    reconciler: SegmentReconciler,
+    upsertUtterance: suspend (UtteranceEntity) -> Unit,
+    replacePinnedEntities: suspend () -> Unit,
+    onCommitted: (UtteranceEntity) -> Unit
+): UtterancePinResult {
+    upsertUtterance(utterance)
+    reconciler.markCommitted(utterance.sessionId, utterance.seqIndex)
+    onCommitted(utterance)
+    return try {
+        replacePinnedEntities()
+        UtterancePinResult(savedUtterance = utterance, pinnedError = null)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (pinErr: Throwable) {
+        UtterancePinResult(
+            savedUtterance = utterance,
+            pinnedError = pinErr.message ?: pinErr::class.java.simpleName
+        )
+    }
+}
+
+internal data class PreUpsertFailureResult(
+    val persisted: Boolean,
+    val rangeId: String?,
+    val errorDetail: String?
+)
+
+/**
+ * C04：首次落盘前异常（CancellationException 与普通异常）统一通过既有 persistPendingAudioRange 持久化；
+ * 若持久化失败或抛错，不得假报成功，必须标记失败并触发可恢复状态与分段保留。
+ */
+internal suspend fun persistUncommittedSegmentFailure(
+    sessionId: String,
+    seqIndex: Int,
+    reasonTag: String,
+    reconciler: SegmentReconciler,
+    persistRange: suspend (reason: String) -> PendingRangePersistResult,
+    onPersistFailure: suspend (detail: String) -> Unit
+): PreUpsertFailureResult {
+    val pr = try {
+        persistRange(reasonTag)
+    } catch (ce: CancellationException) {
+        val msg = ce.message ?: ce::class.java.simpleName
+        val failDetail = "PERSIST_THREW:$msg"
+        reconciler.markBlankOrFailed(sessionId, seqIndex, failDetail)
+        onPersistFailure(failDetail)
+        throw ce
+    } catch (persistErr: Throwable) {
+        val msg = persistErr.message ?: persistErr::class.java.simpleName
+        val failDetail = "PERSIST_THREW:$msg"
+        reconciler.markBlankOrFailed(sessionId, seqIndex, failDetail)
+        onPersistFailure(failDetail)
+        return PreUpsertFailureResult(persisted = false, rangeId = null, errorDetail = failDetail)
+    }
+    return if (pr.isPersisted) {
+        reconciler.markPendingAudio(sessionId, seqIndex, reasonTag)
+        PreUpsertFailureResult(persisted = true, rangeId = pr.rangeId, errorDetail = null)
+    } else {
+        val failDetail = "PERSIST_FAILED:${pr.rangeId}"
+        reconciler.markBlankOrFailed(sessionId, seqIndex, failDetail)
+        onPersistFailure(failDetail)
+        PreUpsertFailureResult(persisted = false, rangeId = pr.rangeId, errorDetail = failDetail)
+    }
+}
+
+internal data class ResolvedCommitAudioRange(
+    val startSample: Long,
+    val endSample: Long,
+    val exactEndClamped: Long,
+    val samples: FloatArray,
+    val usedFallback: Boolean
+)
+
+/**
+ * C02：仅保留与 `[maxOf(0, lastCommittedEndSample), endArchSample)` 的真实重叠区间，
+ * 裁切已提交前半段及超出 `endArchSample` 的越界尾部，保证 `endSample - startSample == samples.size`；
+ * 无重叠时返回 null。若扩窗完整读取成功且不跨丢帧缺口则返回扩窗样本，否则回退到裁切后的真实样本。
+ */
+internal fun resolveCommitAudioRange(
+    epochSample: Long,
+    segStartSample: Long,
+    segSamples: FloatArray,
+    endArchSample: Long,
+    lastCommittedEndSample: Long,
+    preRollSamples: Long = 5_120L,
+    tailPadSamples: Long = 1_920L,
+    lossGaps: List<SampleSpan> = emptyList(),
+    languageBoundaries: List<LanguageBoundary> = emptyList(),
+    readExact: (startSample: Long, endSample: Long) -> FloatArray?
+): ResolvedCommitAudioRange? {
+    if (segSamples.isEmpty()) return null
+    val minAllowedStart = maxOf(0L, lastCommittedEndSample)
+    val rawStart = epochSample + segStartSample
+    val rawEnd = rawStart + segSamples.size.toLong()
+    val effectiveStart = maxOf(rawStart, minAllowedStart)
+    val effectiveEnd = minOf(rawEnd, endArchSample)
+    if (effectiveEnd <= effectiveStart) return null
+    val trimFront = (effectiveStart - rawStart).toInt()
+    val trimEnd = (rawEnd - effectiveEnd).toInt()
+    val trueSamples = if (trimFront == 0 && trimEnd == 0) {
+        segSamples
+    } else {
+        segSamples.copyOfRange(trimFront, segSamples.size - trimEnd)
+    }
+    val safePre = preRollSamples.coerceAtLeast(0L)
+    val safeTail = tailPadSamples.coerceAtLeast(0L)
+    // 只限制补音，语音内部的切语点仍交给 sliceByBoundaries 拆分。
+    val left = languageBoundaries.lastOrNull { it.startSample <= effectiveStart }?.startSample ?: 0L
+    val right = languageBoundaries.firstOrNull { it.startSample >= effectiveEnd }?.startSample ?: endArchSample
+    val paddedStart = maxOf(minAllowedStart, epochSample, left, effectiveStart - safePre)
+    val paddedEnd = minOf(right, if (endArchSample - effectiveEnd < safeTail) endArchSample else effectiveEnd + safeTail)
+
+    val canUsePadded = paddedEnd > paddedStart &&
+        paddedStart <= effectiveStart &&
+        paddedEnd >= effectiveEnd &&
+        lossGaps.none { SampleSpanOps.overlaps(it.startSample, it.endSample, paddedStart, paddedEnd) }
+    if (canUsePadded) {
+        val expectedLen = paddedEnd - paddedStart
+        if (expectedLen <= Int.MAX_VALUE.toLong()) {
+            val padded = readExact(paddedStart, paddedEnd)
+            if (padded != null && padded.size.toLong() == expectedLen) {
+                return ResolvedCommitAudioRange(
+                    startSample = paddedStart,
+                    endSample = paddedEnd,
+                    exactEndClamped = effectiveEnd,
+                    samples = padded,
+                    usedFallback = false
+                )
+            }
+        }
+    }
+    return ResolvedCommitAudioRange(
+        startSample = effectiveStart,
+        endSample = effectiveEnd,
+        exactEndClamped = effectiveEnd,
+        samples = trueSamples,
+        usedFallback = true
+    )
+}
+
+/**
+ * C03：VAD_ERROR 严格依据帧自身 `[frameStartSample, frameEndSample)` 与语言边界表分段，绝不取生产者当前位置。
+ */
+internal fun resolveVadErrorSlices(
+    frameStartSample: Long,
+    frameEndSample: Long,
+    languageTimeline: LanguageTimelineRegistry,
+    fallbackSource: SpokenLanguage,
+    fallbackTarget: SpokenLanguage,
+    fallbackAsr: ActiveAsrKind
+): List<SampleLanguageRange> {
+    val safeStart = frameStartSample.coerceAtLeast(0L)
+    val safeEnd = frameEndSample.coerceAtLeast(safeStart)
+    if (safeEnd <= safeStart) return emptyList()
+    return languageTimeline.sliceRanges(
+        startSample = safeStart,
+        endSample = safeEnd,
+        fallbackSource = fallbackSource,
+        fallbackTarget = fallbackTarget,
+        fallbackAsr = fallbackAsr
+    )
+}
+
+internal sealed class RedecodeWindowResult {
+    data class Ready(
+        val startSample: Long,
+        val endSample: Long,
+        val samples: FloatArray,
+        val expanded: Boolean
+    ) : RedecodeWindowResult()
+
+    data class Unavailable(val reason: String) : RedecodeWindowResult()
+}
+
+/**
+ * C06：手动重识别安全窗口规划器：
+ * - 严格要求目标 `[targetStartSample, targetEndSample)` 完整可用且无真实丢帧重叠；
+ * - 仅在同语种、无丢帧缺口范围内向左右扩展上下文，严禁跨语言扩窗或仅用相邻句替代目标句。
+ */
+internal object RedecodeWindowPlanner {
+    fun resolve(
+        targetStartSample: Long,
+        targetEndSample: Long,
+        targetSourceLang: SpokenLanguage?,
+        targetUtteranceId: String,
+        paddingSamples: Long = 2 * 16_000L,
+        boundaries: List<LanguageBoundary> = emptyList(),
+        utterances: List<UtteranceEntity> = emptyList(),
+        lossGaps: List<SampleSpan> = emptyList(),
+        sampleRate: Int = 16_000,
+        readExact: (startSample: Long, endSample: Long) -> FloatArray?
+    ): RedecodeWindowResult {
+        if (targetStartSample < 0L || targetEndSample <= targetStartSample) {
+            return RedecodeWindowResult.Unavailable("INVALID_TARGET_RANGE")
+        }
+        if (lossGaps.any { SampleSpanOps.overlaps(it.startSample, it.endSample, targetStartSample, targetEndSample) }) {
+            return RedecodeWindowResult.Unavailable("TARGET_OVERLAPS_LOSS_GAP")
+        }
+
+        val (safeStart, safeEnd) = resolveSafeBounds(
+            targetStart = targetStartSample,
+            targetEnd = targetEndSample,
+            targetSourceLang = targetSourceLang,
+            targetUtteranceId = targetUtteranceId,
+            paddingSamples = paddingSamples,
+            boundaries = boundaries,
+            utterances = utterances,
+            lossGaps = lossGaps,
+            sampleRate = sampleRate
+        ) ?: return RedecodeWindowResult.Unavailable("TARGET_LANGUAGE_CONFLICT")
+
+        val candidates = linkedSetOf(
+            safeStart to safeEnd,
+            safeStart to targetEndSample,
+            targetStartSample to safeEnd,
+            targetStartSample to targetEndSample
+        )
+        for ((cs, ce) in candidates) {
+            if (ce <= cs || cs > targetStartSample || ce < targetEndSample) continue
+            val expectedLen = ce - cs
+            if (expectedLen > Int.MAX_VALUE.toLong()) continue
+            val samples = readExact(cs, ce)
+            if (samples != null && samples.size.toLong() == expectedLen) {
+                return RedecodeWindowResult.Ready(
+                    startSample = cs,
+                    endSample = ce,
+                    samples = samples,
+                    expanded = cs < targetStartSample || ce > targetEndSample
+                )
+            }
+        }
+        return RedecodeWindowResult.Unavailable("TARGET_AUDIO_INCOMPLETE_OR_EVICTED")
+    }
+
+    private fun resolveSafeBounds(
+        targetStart: Long,
+        targetEnd: Long,
+        targetSourceLang: SpokenLanguage?,
+        targetUtteranceId: String,
+        paddingSamples: Long,
+        boundaries: List<LanguageBoundary>,
+        utterances: List<UtteranceEntity>,
+        lossGaps: List<SampleSpan>,
+        sampleRate: Int
+    ): Pair<Long, Long>? {
+        if (targetSourceLang == null) return targetStart to targetEnd
+        val safePad = paddingSamples.coerceAtLeast(0L)
+        var safeStart = (targetStart - safePad).coerceAtLeast(0L)
+        var safeEnd = if (Long.MAX_VALUE - targetEnd < safePad) Long.MAX_VALUE else targetEnd + safePad
+
+        if (boundaries.isNotEmpty()) {
+            val sorted = boundaries.sortedBy { it.startSample }
+            val hasInternalConflict = sorted.any {
+                it.startSample > targetStart && it.startSample < targetEnd && it.sourceLang != targetSourceLang
+            }
+            val activeIdx = sorted.indexOfLast { it.startSample <= targetStart }
+            if (hasInternalConflict || (activeIdx >= 0 && sorted[activeIdx].sourceLang != targetSourceLang)) {
+                return null
+            }
+            val lastLeftDiffIdx = (activeIdx downTo 0).firstOrNull { sorted[it].sourceLang != targetSourceLang }
+            if (lastLeftDiffIdx != null) {
+                safeStart = maxOf(safeStart, sorted[lastLeftDiffIdx + 1].startSample.coerceAtMost(targetStart))
+            }
+            sorted.firstOrNull { it.startSample >= targetEnd && it.sourceLang != targetSourceLang }
+                ?.let { safeEnd = minOf(safeEnd, it.startSample) }
+        }
+
+        for (u in utterances) {
+            if (u.id == targetUtteranceId || u.endMs <= u.startMs) continue
+            if (targetSourceLang != SpokenLanguage.DA && SpokenLanguage.fromCodeOrNull(u.sourceLang) == targetSourceLang) continue
+            val uStart = (u.startMs * sampleRate.toLong()) / 1_000L
+            val uEnd = (u.endMs * sampleRate.toLong()) / 1_000L
+            when {
+                uEnd <= targetStart -> safeStart = maxOf(safeStart, uEnd)
+                uStart >= targetEnd -> safeEnd = minOf(safeEnd, uStart)
+                else -> return targetStart to targetEnd
+            }
+        }
+
+        for (g in lossGaps) {
+            if (g.endSample <= g.startSample) continue
+            if (g.endSample <= targetStart) safeStart = maxOf(safeStart, g.endSample)
+            else if (g.startSample >= targetEnd) safeEnd = minOf(safeEnd, g.startSample)
+        }
+        return safeStart to safeEnd
+    }
+}
+
+private val wholeHour = Regex("""(?iu)(?<![\p{L}\p{N}_])(?:kl\.?|klokken)[ \t\u00a0]+([01]?\d|2[0-3])\b(?![.:：]\d)""")
+private val meridiem = Regex("""(?i)[ \t\u00a0]*(am|pm)\b""")
+
+private fun redecodeTimes(text: String, entities: List<DanishEntity>): List<String> {
+    val times = sortedMapOf<Int, String>()
+    fun add(start: Int, end: Int, time: String) {
+        val suffix = meridiem.matchAt(text, end)?.groupValues?.get(1).orEmpty()
+        times[start] = time + suffix.lowercase()
+    }
+    for (e in entities) {
+        if (e.type == EntityType.TIME) add(e.startIndex, e.endIndex, e.normalizedDisplay)
+    }
+    for (m in wholeHour.findAll(text)) {
+        add(m.range.first, m.range.last + 1, m.groupValues[1].padStart(2, '0') + ":00")
+    }
+    return times.values.toList()
+}
+
+internal fun hasRedecodeClockConflict(existingText: String, newText: String, newEntities: List<DanishEntity>): Boolean {
+    val previous = redecodeTimes(existingText, DanishEntityEngine.extractEntities(existingText, includeCnyApprox = false))
+    return previous.isNotEmpty() && previous != redecodeTimes(newText, newEntities)
+}
+
+// ==================== C05：空译防误完成与失败句安全重试 ====================
+
+internal const val FAILURE_REASON_BLANK_TRANSLATION = "BLANK_TRANSLATION"
+internal const val FAILURE_PREFIX_PINNED_ENTITIES = "PINNED_ENTITIES_FAILED:"
+
+internal fun combineFailureReasons(vararg reasons: String?): String? {
+    val parts = reasons
+        .mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }
+        .distinct()
+    return if (parts.isEmpty()) null else parts.joinToString(";")
+}
+
+internal data class LiveTranslationOutcome(
+    val chineseTranslation: String,
+    val translationState: String,
+    val failureReason: String?,
+    val isBlankFailure: Boolean
+)
+
+/**
+ * C05：实时翻译结果校验，空串或纯空白严禁写入 DONE，必须标记 FAILED 并记录显式原因。
+ */
+internal fun resolveLiveTranslationOutcome(
+    rawTranslation: String,
+    pinnedError: String?
+): LiveTranslationOutcome {
+    val pinnedTag = pinnedError?.trim()?.takeIf { it.isNotEmpty() }?.let { "$FAILURE_PREFIX_PINNED_ENTITIES$it" }
+    return if (rawTranslation.isBlank()) {
+        LiveTranslationOutcome(
+            chineseTranslation = "",
+            translationState = TranslationStates.FAILED,
+            failureReason = combineFailureReasons(pinnedTag, FAILURE_REASON_BLANK_TRANSLATION),
+            isBlankFailure = true
+        )
+    } else {
+        LiveTranslationOutcome(
+            chineseTranslation = rawTranslation,
+            translationState = TranslationStates.DONE,
+            failureReason = pinnedTag,
+            isBlankFailure = false
+        )
+    }
+}
+
+// ==================== C07：切语与引擎就绪代际协调器 ====================
+
+internal data class EngineSwitchTicket(
+    val epoch: Long,
+    val needReloadAsr: Boolean,
+    val needConfirmMt: Boolean
+)
+
+internal data class EngineReadinessSnapshot(
+    val epoch: Long,
+    val sourceLang: SpokenLanguage,
+    val targetLang: SpokenLanguage,
+    val desiredAsrKind: ActiveAsrKind,
+    val loadedAsrKind: ActiveAsrKind?,
+    val asrReady: Boolean,
+    val mtReady: Boolean,
+    val mtTargetLang: SpokenLanguage?
+)
+
+/**
+ * C07：以单一锁和单调代际 [epoch] 同步维护「期望语向/引擎」与「实际已就绪语向/引擎」，
+ * 防止切语后旧 ASR/MT 就绪状态与新语向短暂并存，或过时预热任务回写就绪状态。
+ */
+internal class EngineReadinessCoordinator(
+    initialSource: SpokenLanguage = SpokenLanguage.DA,
+    initialTarget: SpokenLanguage = SpokenLanguage.ZH,
+    initialAsr: ActiveAsrKind = ActiveAsrKind.PIANISSIMO_DA
+) {
+    private val lock = Any()
+    private var epoch: Long = 0L
+    private var sourceLang: SpokenLanguage = initialSource
+    private var targetLang: SpokenLanguage = initialTarget
+    private var desiredAsrKind: ActiveAsrKind = initialAsr
+    private var loadedAsrKind: ActiveAsrKind? = null
+    private var asrReady: Boolean = false
+    private var mtReady: Boolean = false
+    private var mtTargetLang: SpokenLanguage? = null
+
+    fun invalidateAll(
+        source: SpokenLanguage,
+        target: SpokenLanguage,
+        desiredAsr: ActiveAsrKind
+    ): Long = synchronized(lock) {
+        epoch += 1L
+        sourceLang = source
+        targetLang = target
+        desiredAsrKind = desiredAsr
+        loadedAsrKind = null
+        asrReady = false
+        mtReady = false
+        mtTargetLang = null
+        epoch
+    }
+
+    fun beginSwitch(
+        source: SpokenLanguage,
+        target: SpokenLanguage,
+        desiredAsr: ActiveAsrKind,
+        preserveLoadedAsrIfMatching: Boolean
+    ): EngineSwitchTicket = synchronized(lock) {
+        val nextEpoch = epoch + 1L
+        epoch = nextEpoch
+        val keepAsr = preserveLoadedAsrIfMatching && asrReady && loadedAsrKind == desiredAsr
+        val keepMt = keepAsr &&
+            sourceLang == source &&
+            targetLang == target &&
+            desiredAsrKind == desiredAsr &&
+            mtReady &&
+            mtTargetLang == target
+        sourceLang = source
+        targetLang = target
+        desiredAsrKind = desiredAsr
+        if (!keepAsr) {
+            loadedAsrKind = null
+            asrReady = false
+        }
+        if (!keepMt) {
+            mtReady = false
+            mtTargetLang = null
+        }
+        EngineSwitchTicket(
+            epoch = nextEpoch,
+            needReloadAsr = !keepAsr,
+            needConfirmMt = !keepMt
+        )
+    }
+
+    fun currentEpoch(): Long = synchronized(lock) { epoch }
+
+    fun isEpochCurrent(expectedEpoch: Long): Boolean = synchronized(lock) { epoch == expectedEpoch }
+
+    fun isAsrReady(): Boolean = synchronized(lock) { asrReady && loadedAsrKind == desiredAsrKind }
+
+    fun isAsrReadyFor(asrKind: ActiveAsrKind): Boolean = synchronized(lock) {
+        asrReady && loadedAsrKind == asrKind && desiredAsrKind == asrKind
+    }
+
+    fun currentEpochForReadyAsr(asrKind: ActiveAsrKind): Long? = synchronized(lock) {
+        if (asrReady && loadedAsrKind == asrKind && desiredAsrKind == asrKind) epoch else null
+    }
+
+    fun isMtReady(): Boolean = synchronized(lock) { mtReady && mtTargetLang == targetLang }
+
+    fun isMtReadyFor(target: SpokenLanguage): Boolean = synchronized(lock) {
+        mtReady && mtTargetLang == target && targetLang == target
+    }
+
+    fun isReadyFor(source: SpokenLanguage, target: SpokenLanguage, asrKind: ActiveAsrKind): Boolean =
+        synchronized(lock) {
+            sourceLang == source &&
+                targetLang == target &&
+                desiredAsrKind == asrKind &&
+                asrReady &&
+                loadedAsrKind == asrKind &&
+                mtReady &&
+                mtTargetLang == target
+        }
+
+    fun markAsrReady(expectedEpoch: Long, asrKind: ActiveAsrKind): Boolean = synchronized(lock) {
+        if (epoch != expectedEpoch || desiredAsrKind != asrKind) return@synchronized false
+        loadedAsrKind = asrKind
+        asrReady = true
+        true
+    }
+
+    fun recordLoadedAsrStale(asrKind: ActiveAsrKind) = synchronized(lock) {
+        loadedAsrKind = asrKind
+        asrReady = false
+    }
+
+    fun clearAsrReady() = synchronized(lock) {
+        loadedAsrKind = null
+        asrReady = false
+    }
+
+    fun markMtReady(expectedEpoch: Long, target: SpokenLanguage): Boolean = synchronized(lock) {
+        if (epoch != expectedEpoch || targetLang != target) return@synchronized false
+        mtTargetLang = target
+        mtReady = true
+        true
+    }
+
+    fun markMtReadyIfMatchingTarget(target: SpokenLanguage): Boolean = synchronized(lock) {
+        if (targetLang != target) return@synchronized false
+        mtTargetLang = target
+        mtReady = true
+        true
+    }
+
+    fun clearMtReady() = synchronized(lock) {
+        mtTargetLang = null
+        mtReady = false
+    }
+
+    fun snapshot(): EngineReadinessSnapshot = synchronized(lock) {
+        EngineReadinessSnapshot(
+            epoch = epoch,
+            sourceLang = sourceLang,
+            targetLang = targetLang,
+            desiredAsrKind = desiredAsrKind,
+            loadedAsrKind = loadedAsrKind,
+            asrReady = asrReady,
+            mtReady = mtReady,
+            mtTargetLang = mtTargetLang
+        )
+    }
+}
+
+// ==================== C10：提词快捷短语缓存语种校验 ====================
+
+internal data class QuickPhraseApplyDecision(
+    val chineseInput: String,
+    val outputText: String,
+    val outputLang: SpokenLanguage?,
+    val errorMessage: String?
+)
+
+/**
+ * C10：仅当快捷短语缓存语种与当前目标语种明确一致时才直接填入输出卡；
+ * 跨语种或历史未标注语种均清空输出并提示重新翻译，避免英语/丹麦语错用与错播。
+ */
+internal fun decideQuickPhraseApply(
+    phraseChinese: String,
+    phraseCachedText: String,
+    cachedLang: SpokenLanguage?,
+    targetLang: SpokenLanguage
+): QuickPhraseApplyDecision = when {
+    cachedLang == targetLang -> QuickPhraseApplyDecision(
+        chineseInput = phraseChinese,
+        outputText = phraseCachedText,
+        outputLang = cachedLang,
+        errorMessage = null
+    )
+    cachedLang == null -> QuickPhraseApplyDecision(
+        chineseInput = phraseChinese,
+        outputText = "",
+        outputLang = null,
+        errorMessage = "该历史短语未记录语种，请点击「译」重新生成${targetLang.displayName}"
+    )
+    else -> QuickPhraseApplyDecision(
+        chineseInput = phraseChinese,
+        outputText = "",
+        outputLang = null,
+        errorMessage = "该短语仅缓存${cachedLang.displayName}，请点击「译」生成${targetLang.displayName}"
+    )
+}
+
+internal fun canPlayDanishPromptTts(
+    targetLang: SpokenLanguage,
+    outputLang: SpokenLanguage?,
+    outputText: String,
+    isTranslating: Boolean = false
+): Boolean = !isTranslating &&
+    targetLang == SpokenLanguage.DA &&
+    outputLang == SpokenLanguage.DA &&
+    outputText.isNotBlank()
+
+internal fun canSavePromptPhrase(
+    chineseInput: String,
+    outputText: String,
+    targetLang: SpokenLanguage,
+    outputLang: SpokenLanguage?,
+    isTranslating: Boolean = false
+): Boolean = !isTranslating &&
+    chineseInput.isNotBlank() &&
+    outputText.isNotBlank() &&
+    outputLang != null &&
+    outputLang == targetLang
+
+// ==================== C15：快捷磁贴与前台服务防残留判定 ====================
+
+enum class TileOverlayAction {
+    LAUNCH_MAIN_ACTIVITY,
+    START_SESSION_AND_OVERLAY,
+    AWAIT_STARTING_EXPAND_OVERLAY,
+    KEEP_RUNNING_EXPAND_OVERLAY
+}
+
+fun decideTileClickAction(
+    canDrawOverlays: Boolean,
+    hasCoordinator: Boolean,
+    hasMicPermission: Boolean,
+    isCoreModelsReady: Boolean,
+    isSessionRunning: Boolean,
+    isSessionStarting: Boolean,
+    isStartBlockedByExclusiveTask: Boolean
+): TileOverlayAction {
+    if (!canDrawOverlays || !hasCoordinator || !hasMicPermission || !isCoreModelsReady) {
+        return TileOverlayAction.LAUNCH_MAIN_ACTIVITY
+    }
+    if (isSessionRunning) {
+        return TileOverlayAction.KEEP_RUNNING_EXPAND_OVERLAY
+    }
+    if (isSessionStarting) {
+        return TileOverlayAction.AWAIT_STARTING_EXPAND_OVERLAY
+    }
+    if (isStartBlockedByExclusiveTask) {
+        return TileOverlayAction.LAUNCH_MAIN_ACTIVITY
+    }
+    return TileOverlayAction.START_SESSION_AND_OVERLAY
+}
+
+internal fun shouldKeepAudioServiceOnStart(
+    hasMicPermission: Boolean,
+    hasCoordinator: Boolean,
+    isCoreModelsReady: Boolean,
+    isSessionRunning: Boolean,
+    canStartOrIsStarting: Boolean
+): Boolean = hasMicPermission &&
+    hasCoordinator &&
+    (isSessionRunning || (isCoreModelsReady && canStartOrIsStarting))
+
+internal fun shouldAutoStopAudioService(
+    wasActive: Boolean,
+    isSessionRunning: Boolean,
+    isRecordingActive: Boolean,
+    isSessionStarting: Boolean,
+    idleTimedOut: Boolean
+): Boolean {
+    if (isSessionRunning || isRecordingActive) return false
+    if (wasActive) return true
+    return idleTimedOut && !isSessionStarting
+}
+
+/** Idle service expiry and permission to open the capturer must be mutually exclusive. */
+internal class SessionStartGuard {
+    private enum class Phase { IDLE, PREPARING, OPENING, EXPIRED }
+    private val phase = java.util.concurrent.atomic.AtomicReference(Phase.IDLE)
+
+    fun begin() = phase.compareAndSet(Phase.IDLE, Phase.PREPARING)
+    fun isStarting() = phase.get() != Phase.IDLE
+    fun expireIdle() = phase.compareAndSet(Phase.PREPARING, Phase.EXPIRED) || expired()
+    fun expired() = phase.get() == Phase.EXPIRED
+    fun claimCapture() = phase.compareAndSet(Phase.PREPARING, Phase.OPENING)
+    fun finish() = phase.set(Phase.IDLE)
 }

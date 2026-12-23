@@ -224,4 +224,12 @@ class SessionReliabilityTest {
         assertFalse("旧会话延迟回调不得通过代际校验", guard.isCurrent(g1))
         assertTrue(guard.isCurrent(g2))
     }
+
+    @Test
+    fun `recognition alert retains known audio loss without promising recovery`() {
+        assertEquals("实时识别队列已丢弃 1105 帧，请核对录音与识别结果", formatQueueDropErrorMessage(0L, 1105L))
+        val recording = "录音已有缺口，编码队列已丢弃 40864 ms 音频"
+        assertEquals(recording, formatQueueDropErrorMessage(1277L * 512, 0L))
+        assertEquals("$recording。实时识别队列已丢弃 1105 帧", formatQueueDropErrorMessage(1277L * 512, 1105L))
+    }
 }

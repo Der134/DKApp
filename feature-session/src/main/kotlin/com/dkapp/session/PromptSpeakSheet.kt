@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dkapp.data.db.QuickPhraseEntity
+import com.dkapp.data.repo.QuickPhraseCachePolicy
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.ui.DkTheme
 import com.dkapp.ui.consumeUpwardSheetOverscroll
@@ -201,7 +202,13 @@ fun PromptSpeakPanelContent(
                 }
             }
 
-            if (prompt.targetLang == SpokenLanguage.DA && prompt.isTtsAvailable && prompt.danishOutput.isNotBlank()) {
+            if (canPlayDanishPromptTts(
+                    targetLang = prompt.targetLang,
+                    outputLang = prompt.outputLang,
+                    outputText = prompt.danishOutput,
+                    isTranslating = prompt.isTranslating
+                ) && prompt.isTtsAvailable
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -224,7 +231,7 @@ fun PromptSpeakPanelContent(
                         Text(if (prompt.isSynthesizingOrPlaying) s.promptReading else s.promptPlayToOther)
                     }
                 }
-            } else if (prompt.targetLang != SpokenLanguage.DA && prompt.danishOutput.isNotBlank()) {
+            } else if (!prompt.isTranslating && prompt.targetLang != SpokenLanguage.DA && prompt.danishOutput.isNotBlank()) {
                 Text(
                     text = s.promptTtsDaOnlyHint,
                     fontSize = 11.sp,
@@ -276,7 +283,14 @@ fun PromptSpeakPanelContent(
                     ) {
                         Text(s.promptTranslateBtnFmt.format(s.langShort(prompt.targetLang.code)))
                     }
-                    if (prompt.danishOutput.isNotBlank()) {
+                    if (canSavePromptPhrase(
+                            chineseInput = prompt.chineseInput,
+                            outputText = prompt.danishOutput,
+                            targetLang = prompt.targetLang,
+                            outputLang = prompt.outputLang,
+                            isTranslating = prompt.isTranslating
+                        )
+                    ) {
                         TextButton(onClick = onSaveCustomPhrase) {
                             Text(s.promptSavePhraseBtn, fontSize = 11.sp)
                         }
@@ -320,8 +334,14 @@ fun PromptSpeakPanelContent(
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                            val cachedCode = QuickPhraseCachePolicy.resolveCachedLanguageCode(phrase)
+                            val cachedPreview = when {
+                                cachedCode == null -> "[?] ${phrase.cachedDanishText}"
+                                cachedCode != prompt.targetLang.code -> "[${cachedCode.uppercase()}] ${phrase.cachedDanishText}"
+                                else -> phrase.cachedDanishText
+                            }
                             Text(
-                                text = phrase.cachedDanishText,
+                                text = cachedPreview,
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
