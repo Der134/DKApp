@@ -26,6 +26,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import kotlin.math.sqrt
 
 data class VadSegment(
@@ -399,6 +401,220 @@ class PianissimoAsrEngine {
         recognizer = null
         loadedModelDir = null
         loadedThreads = -1
+    }
+}
+
+/**
+ * R37/R38 运行时 Parakeet-RNNT-110M 解码器回归守卫（不可绕过）。
+ * 在每次构造 OfflineRecognizer 前强制计算真实 SHA-256：
+ * - 硬拒已知 2-step `add_sos=True` 缺陷解码器黑名单；
+ * - 仅放行经过验证的 1-step 修复版解码器白名单。
+ */
+object Parakeet110mDecoderGuard {
+    const val BUGGY_FP32_SHA256 = "093250ffbe07a84e4599ae1b5f51ce588afeee1aa676e445722cfd75f3540044"
+    const val BUGGY_INT8_SHA256 = "4e5dc8ec63d8e7b80c31ff464761126c09e4146cb7c6cd9c4bf6ee61a264073e"
+    const val BUGGY_FP16_CTRL_SHA256 = "ce29528bbd8bc691ebf1b0df234466fc9f7453a40a74c0bb5f288144fff11b80"
+
+    const val FIXED_LOCAL_SHA256 = "ef1c039c429cff4ddfec82aafd893a72c53f0a6a5d9ced6ad2e338a5d6549e69"
+    const val FIXED_R35_COLAB_SHA256 = "059e75f441eb7c2b0d1171492917c3eb17c69a8e55a26a107d0591a884141e6e"
+
+    val BLOCKLIST_SHA256: Map<String, String> = mapOf(
+        BUGGY_FP32_SHA256 to "R27-R32 buggy FP32 add_sos=True 2-step decoder (outputs (1,640,2))",
+        BUGGY_INT8_SHA256 to "R27/R30 buggy INT8 add_sos=True 2-step decoder (outputs (1,640,2))",
+        BUGGY_FP16_CTRL_SHA256 to "R32 buggy FP16 ctrl add_sos=True 2-step decoder (outputs (1,640,2))"
+    )
+
+    val ALLOWLIST_SHA256: Map<String, String> = mapOf(
+        FIXED_LOCAL_SHA256 to "R36 local zero-weight-change 1-step decoder_1step_fixed.onnx",
+        FIXED_R35_COLAB_SHA256 to "R35 Colab live 1-step decoder.onnx"
+    )
+
+    fun sha256Hex(file: File): String {
+        if (!file.isFile || !file.canRead() || file.length() <= 0L) {
+            throw SecurityException("Parakeet-110M 解码器文件不可读或为空: ${file.absolutePath}")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(256 * 1024)
+        FileInputStream(file).use { fis ->
+            while (true) {
+                val read = fis.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifySha256Digest(rawDigest: String, label: String = "decoder"): String {
+        val digest = rawDigest.trim().lowercase()
+        BLOCKLIST_SHA256[digest]?.let { reason ->
+            throw SecurityException("拒绝加载黑名单缺陷解码器 ($label, sha256=$digest): $reason")
+        }
+        if (digest !in ALLOWLIST_SHA256) {
+            throw SecurityException("拒绝加载未在白名单内的解码器 ($label, sha256=$digest)")
+        }
+        return digest
+    }
+
+    fun verifyDecoderSha256(file: File): String {
+        val digest = sha256Hex(file)
+        return verifySha256Digest(digest, file.name)
+    }
+}
+
+/**
+ * NVIDIA Parakeet-RNNT-110M 丹麦语 FP32 引擎封装（Path B，与 P11 并行保留且运行时严格互斥）。
+ * 关键参数：featureDim=80, sampleRate=16000, dither=0.0f, modelType="nemo_transducer", greedy_search。
+ * 绝不误选 *.int8.onnx 或 *.fp16.onnx，且每次 load() 前强制通过 [Parakeet110mDecoderGuard] 校验。
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class Parakeet110mFp32AsrEngine {
+    private val dispatcher = Dispatchers.Default.limitedParallelism(1)
+    private var recognizer: OfflineRecognizer? = null
+    private var loadedModelDir: String? = null
+    private var loadedThreads: Int = -1
+    private var loadedDecoderSize: Long = -1L
+    private var loadedDecoderLastModified: Long = -1L
+    private var loadedDecoderSha256: String? = null
+
+    data class ModelFiles(
+        val encoder: File,
+        val decoder: File,
+        val joiner: File,
+        val tokens: File
+    )
+
+    companion object {
+        const val SAMPLE_RATE = 16_000
+        const val FEATURE_DIM = 80
+        const val MODEL_TYPE = "nemo_transducer"
+
+        fun resolveModelFiles(modelDir: File): ModelFiles? {
+            if (!modelDir.exists() || !modelDir.isDirectory) return null
+            val files = modelDir.listFiles()?.toList().orEmpty()
+            fun exactRegular(name: String): File? =
+                files.firstOrNull { it.isFile && it.name == name && it.length() > 0L }
+
+            val enc = exactRegular("encoder.onnx")
+            val dec = exactRegular("decoder.onnx") ?: exactRegular("decoder_1step_fixed.onnx")
+            val jn = exactRegular("joiner.onnx")
+            val tok = exactRegular("tokens.txt")
+
+            return if (enc != null && dec != null && jn != null && tok != null) {
+                ModelFiles(enc, dec, jn, tok)
+            } else null
+        }
+    }
+
+    fun lastVerifiedDecoderSha256(): String? = loadedDecoderSha256
+
+    suspend fun load(modelDir: File, numThreads: Int = 4): Double = withContext(dispatcher) {
+        val threads = numThreads.coerceIn(1, 6)
+        val mf = requireNotNull(resolveModelFiles(modelDir)) {
+            "Parakeet-110M FP32 模型文件不完整（仅接受 encoder.onnx / decoder.onnx|decoder_1step_fixed.onnx / joiner.onnx / tokens.txt）: ${modelDir.absolutePath}"
+        }
+        val decSize = mf.decoder.length()
+        val decMtime = mf.decoder.lastModified()
+        if (recognizer != null &&
+            loadedModelDir == modelDir.absolutePath &&
+            loadedThreads == threads &&
+            loadedDecoderSize == decSize &&
+            loadedDecoderLastModified == decMtime &&
+            loadedDecoderSha256 != null
+        ) {
+            return@withContext 0.0
+        }
+
+        // 不可绕过：先销毁旧实例并校验磁盘 decoder SHA-256，不通过则绝不创建 OfflineRecognizer
+        val t0 = System.nanoTime()
+        recognizer?.release()
+        recognizer = null
+        loadedDecoderSha256 = null
+        val verifiedSha = Parakeet110mDecoderGuard.verifyDecoderSha256(mf.decoder)
+
+        val config = OfflineRecognizerConfig(
+            featConfig = FeatureConfig(
+                sampleRate = SAMPLE_RATE,
+                featureDim = FEATURE_DIM,
+                dither = 0.0f
+            ),
+            modelConfig = OfflineModelConfig(
+                transducer = OfflineTransducerModelConfig(
+                    encoder = mf.encoder.absolutePath,
+                    decoder = mf.decoder.absolutePath,
+                    joiner = mf.joiner.absolutePath
+                ),
+                numThreads = threads,
+                debug = false,
+                provider = "cpu",
+                modelType = MODEL_TYPE,
+                tokens = mf.tokens.absolutePath
+            ),
+            decodingMethod = "greedy_search"
+        )
+        recognizer = OfflineRecognizer(null, config)
+        loadedModelDir = modelDir.absolutePath
+        loadedThreads = threads
+        loadedDecoderSize = decSize
+        loadedDecoderLastModified = decMtime
+        loadedDecoderSha256 = verifiedSha
+        (System.nanoTime() - t0) / 1_000_000.0
+    }
+
+    suspend fun decode(
+        modelDir: File,
+        samples: FloatArray,
+        sampleRate: Int = SAMPLE_RATE,
+        numThreads: Int = 4
+    ): AsrDecodeResult = withContext(dispatcher) {
+        load(modelDir, numThreads)
+        val engine = requireNotNull(recognizer) { "Parakeet-110M FP32 引擎未加载" }
+        val t0 = System.nanoTime()
+        val stream = engine.createStream()
+        try {
+            stream.acceptWaveform(samples, sampleRate)
+            engine.decode(stream)
+            val result = engine.getResult(stream)
+            val decodeMs = (System.nanoTime() - t0) / 1_000_000.0
+            val audioMs = (samples.size * 1000L) / sampleRate
+            val rtf = if (audioMs > 0L) decodeMs / audioMs.toDouble() else 0.0
+            val tokens = result.tokens.toList()
+            val text = result.text.trim()
+            val conf = estimateConfidence(text, tokens.size, audioMs)
+            AsrDecodeResult(
+                text = text,
+                tokens = tokens,
+                audioDurationMs = audioMs,
+                decodeMs = decodeMs,
+                rtf = rtf,
+                estimatedConfidence = conf
+            )
+        } finally {
+            stream.release()
+        }
+    }
+
+    private fun estimateConfidence(text: String, tokenCount: Int, audioMs: Long): Float {
+        if (text.isBlank()) return 0.1f
+        val secs = (audioMs / 1000f).coerceAtLeast(0.4f)
+        val charsPerSec = text.length / secs
+        val wordCount = text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        return when {
+            audioMs >= 2500L && wordCount <= 2 -> 0.42f
+            charsPerSec < 2.5f -> 0.45f
+            tokenCount == 0 -> 0.5f
+            else -> 0.88f
+        }
+    }
+
+    suspend fun release() = withContext(dispatcher) {
+        recognizer?.release()
+        recognizer = null
+        loadedModelDir = null
+        loadedThreads = -1
+        loadedDecoderSize = -1L
+        loadedDecoderLastModified = -1L
+        loadedDecoderSha256 = null
     }
 }
 

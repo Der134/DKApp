@@ -22,10 +22,22 @@ object GlossaryHitFilter {
     private val TOKEN_REGEX = Regex("""[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*""")
 
     private val INFLECTION_SUFFIXES = listOf(
-        "erne", "ene", "ede", "ere", "et", "en", "er", "es", "te", "de", "e", "r", "s"
+        "ernes", "enes", "edes", "erne", "ende", "ene", "ede", "ere",
+        "ets", "ens", "ers", "tes", "des",
+        "et", "en", "er", "es", "te", "de", "e", "r", "s"
     )
-    private val DOUBLE_CONS_SUFFIXES = setOf("et", "en", "er", "e", "ede")
-    private val APPEND_E_SUFFIXES = setOf("erne", "en", "te", "de", "et", "er", "es", "s")
+    private val LONG_UNAMBIGUOUS_SUFFIXES = setOf(
+        "ernes", "enes", "edes", "erne", "ene", "ets", "ens"
+    )
+    private val DOUBLE_CONS_SUFFIXES = setOf(
+        "ernes", "enes", "edes", "erne", "ene", "ets", "ens", "et", "en", "er", "e", "ede"
+    )
+    private val NOMINAL_APPEND_E_SUFFIXES = setOf(
+        "en", "et", "er", "es", "ene", "erne"
+    )
+    private val APPEND_E_SUFFIXES = setOf(
+        "ernes", "enes", "edes", "erne", "ende", "ene", "en", "te", "de", "tes", "des", "et", "er", "es", "ets", "ens", "s"
+    )
 
     private data class Hit(
         val firstPos: Int,
@@ -218,10 +230,11 @@ object GlossaryHitFilter {
         for (suf in INFLECTION_SUFFIXES) {
             if (tokLower.endsWith(suf)) {
                 val stem = tokLower.substring(0, tokLower.length - suf.length)
-                if (stem.length >= 4) {
+                val minStem = if (suf in LONG_UNAMBIGUOUS_SUFFIXES) 3 else 4
+                if (stem.length >= minStem) {
                     cands.add(stem)
                     if (suf in DOUBLE_CONS_SUFFIXES &&
-                        stem.length >= 5 &&
+                        stem.length >= 4 &&
                         stem[stem.length - 1] == stem[stem.length - 2] &&
                         stem[stem.length - 1].isLetter()
                     ) {
@@ -230,6 +243,12 @@ object GlossaryHitFilter {
                     if (suf in APPEND_E_SUFFIXES && !stem.endsWith("e")) {
                         cands.add(stem + "e")
                     }
+                } else if (stem.length == 3 &&
+                    suf in NOMINAL_APPEND_E_SUFFIXES &&
+                    !stem.endsWith("e")
+                ) {
+                    // 仅恢复 +e 词尾（如 molen -> mole, gaden -> gade, timen -> time），不放宽裸 3 字母词干
+                    cands.add(stem + "e")
                 }
             }
         }

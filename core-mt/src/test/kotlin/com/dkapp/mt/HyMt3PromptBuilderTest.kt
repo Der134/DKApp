@@ -23,7 +23,30 @@ class HyMt3PromptBuilderTest {
             glossary = listOf(MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥"))
         )
         assertTrue(withGlossary.startsWith("参考下面的翻译：\nØresundsbroen 翻译成 厄勒海峡大桥\n将以下文本翻译为中文"))
+        assertTrue(withGlossary.contains("必须原样使用上面指定的译名"))
         assertTrue(withGlossary.endsWith("Øresundsbroen åbner kl. 14."))
+
+        val zhToDaNoGlossary = HyMt3PromptBuilder.buildFullPrompt("我们在北星路12号见面。", HyMt3PromptBuilder.TARGET_DANISH)
+        assertTrue(zhToDaNoGlossary.contains("路名 门牌号"))
+        assertTrue(zhToDaNoGlossary.contains("出发/到达方向"))
+
+        val zhToDaWithGlossary = HyMt3PromptBuilder.buildFullPrompt(
+            sourceText = "请去中心广场8号。",
+            targetLang = HyMt3PromptBuilder.TARGET_DANISH,
+            glossary = listOf(MtGlossaryPair("Centrum", "中心"))
+        )
+        assertTrue(zhToDaWithGlossary.contains("必须原样使用上面指定的译名"))
+        assertTrue(zhToDaWithGlossary.contains("路名 门牌号"))
+        assertTrue(zhToDaWithGlossary.contains("陈述句"))
+
+        val daToZh = HyMt3PromptBuilder.buildFullPrompt(
+            sourceText = "Vi mødes kl. 09:00.",
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = SpokenLanguage.DA
+        )
+        assertTrue(daToZh.contains("勿臆造上午/下午/晚上"))
+        assertTrue(daToZh.contains("出发/到达方向"))
+        assertTrue(daToZh.contains("否定及事实确定性"))
     }
 
     @Test
@@ -82,7 +105,7 @@ class HyMt3PromptBuilderTest {
             glossary = listOf(MtGlossaryPair("København", "哥本哈根"))
         )
         assertTrue(withCtx.startsWith("参考下面的翻译：\nKøbenhavn 翻译成 哥本哈根\n【背景信息】"))
-        assertTrue(withCtx.contains("请结合背景信息将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释："))
+        assertTrue(withCtx.contains("请结合背景信息将以下文本翻译为中文，注意必须原样使用上面指定的译名"))
         assertTrue(withCtx.endsWith("【待翻译文本】\nVi rykker det til uge 43."))
     }
 

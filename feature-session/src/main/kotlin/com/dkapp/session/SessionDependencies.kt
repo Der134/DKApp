@@ -3,6 +3,7 @@ package com.dkapp.session
 import android.net.Uri
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.GtcrnDenoiserEngine
+import com.dkapp.asr.Parakeet110mFp32AsrEngine
 import com.dkapp.asr.PianissimoAsrEngine
 import com.dkapp.asr.PiperTtsEngine
 import com.dkapp.asr.SenseVoiceAsrEngine
@@ -20,6 +21,8 @@ import com.dkapp.mt.HyMt3Engine
 interface DailySessionDependenciesProvider {
     val dailySessionCoordinator: DailySessionCoordinator
     val appPreferences: AppPreferences
+    val isMicCaptureDisabled: Boolean
+        get() = false
 }
 
 data class SessionEngineDependencies(
@@ -41,5 +44,7 @@ data class SessionEngineDependencies(
     val onRecognizeGlossaryImage: (suspend (Uri) -> OfflineOcrExtraction)? = null,
     val onSessionStoppedForIndexing: (String) -> Unit = {},
     val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter(),
-    val onActiveSessionChanged: (String?) -> Unit = {}
+    val onActiveSessionChanged: (String?) -> Unit = {},
+    val parakeet110mEngine: Parakeet110mFp32AsrEngine = Parakeet110mFp32AsrEngine(),
+    val isMicCaptureDisabled: Boolean = false
 )

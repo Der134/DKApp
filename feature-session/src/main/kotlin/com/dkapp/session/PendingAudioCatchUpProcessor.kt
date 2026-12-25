@@ -16,13 +16,13 @@ import com.dkapp.mt.TrilingualLanguageRouter
 import com.dkapp.nlp.DanishEntity
 import kotlinx.coroutines.CancellationException
 
-internal data class CoveredAudioSlice(
+data class CoveredAudioSlice(
     val startSample: Long,
     val endSample: Long,
     val samples: FloatArray
 )
 
-internal sealed class LoadedRangeAudio {
+sealed class LoadedRangeAudio {
     data class Ready(val samples: FloatArray) : LoadedRangeAudio()
     data class Partial(
         val available: List<CoveredAudioSlice>,
@@ -33,12 +33,12 @@ internal sealed class LoadedRangeAudio {
     data class Unavailable(val reason: String) : LoadedRangeAudio()
 }
 
-internal data class PendingDecodeOutput(
+data class PendingDecodeOutput(
     val text: String,
     val confidence: Float = 0.88f
 )
 
-internal sealed class SpeechScreenResult {
+sealed class SpeechScreenResult {
     data object SpeechDetected : SpeechScreenResult()
     data object ConfirmedSilence : SpeechScreenResult()
     data class InsufficientCondition(val reason: String) : SpeechScreenResult()
@@ -135,7 +135,7 @@ internal object ShortVadScreeningPolicy {
     }
 }
 
-internal interface PendingAudioCatchUpStore {
+interface PendingAudioCatchUpStore {
     suspend fun getSession(sessionId: String): SessionEntity?
     suspend fun listPendingAudioRanges(sessionId: String): List<PendingAudioRangeEntity>
     suspend fun getPendingAudioRangeById(id: String): PendingAudioRangeEntity? = null
@@ -152,11 +152,11 @@ internal interface PendingAudioCatchUpStore {
     suspend fun updatePendingCatchUpCount(sessionId: String, count: Int)
 }
 
-internal interface PendingAudioLoader {
+interface PendingAudioLoader {
     suspend fun loadRangeAudio(sessionId: String, range: PendingAudioRangeEntity): LoadedRangeAudio
 }
 
-internal interface PendingAudioDecoder {
+interface PendingAudioDecoder {
     fun canDecodeNow(asrKind: ActiveAsrKind): Boolean
     suspend fun decode(asrKind: ActiveAsrKind, sourceLang: SpokenLanguage, samples: FloatArray): PendingDecodeOutput
     /** S04：可选空闲 VAD 语音活动筛查（兼容旧签名）。返回 false 确认纯静音、true 有语音、null 不可判定。 */
@@ -166,11 +166,11 @@ internal interface PendingAudioDecoder {
         ShortVadScreeningPolicy.classifyLegacyBoolean(samples, containsSpeech(samples))
 }
 
-internal interface PendingTextTranslator {
+interface PendingTextTranslator {
     suspend fun translate(text: String, sourceLang: SpokenLanguage?, targetLang: SpokenLanguage): String?
 }
 
-internal data class PendingCatchUpSummary(
+data class PendingCatchUpSummary(
     val decodedRanges: Int = 0,
     val blankOrFailedRanges: Int = 0,
     val deferredRanges: Int = 0,
@@ -374,7 +374,7 @@ internal object ShortIntervalContextPlanner {
  * 统一待处理音频区间（`THERMAL_L3` / `RECOVERY` / `STOP_BACKLOG` / `FRAME_QUEUE_DROP` / `ENGINE_SWITCH_DEFERRED`）
  * 与待译语句的幂等、限速、温控可中断、有界窗口加载、严格语言隔离补处理引擎（纯 Kotlin，JVM 可测）。
  */
-internal class PendingAudioCatchUpProcessor(
+class PendingAudioCatchUpProcessor(
     private val store: PendingAudioCatchUpStore,
     private val loader: PendingAudioLoader,
     private val decoder: PendingAudioDecoder,

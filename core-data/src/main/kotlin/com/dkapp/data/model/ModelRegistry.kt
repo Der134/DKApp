@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.dkapp.asr.CamppSpeakerEngine
+import com.dkapp.asr.Parakeet110mFp32AsrEngine
 import com.dkapp.asr.PianissimoAsrEngine
 import com.dkapp.asr.PiperTtsEngine
 import com.dkapp.asr.SenseVoiceAsrEngine
@@ -22,6 +23,7 @@ import java.security.MessageDigest
 
 enum class ModelSlot(val dirName: String, val displayName: String, val requiredForCore: Boolean) {
     ASR("asr_pianissimo_da_int8", "丹麦语 ASR (pianissimo-da INT8)", true),
+    ASR_PARAKEET_110M_FP32("asr_parakeet_110m_da_fp32", "丹麦语 ASR (Parakeet-110M FP32)", false),
     ASR_XASR("asr_xasr_zh_en_int8", "中英真流式 ASR (X-ASR 480ms INT8)", false),
     ASR_SENSEVOICE("asr_sensevoice_int8", "中英高精 ASR (SenseVoice INT8)", false),
     MT("mt_hymt3_1.8b", "多语实时翻译 (Hy-MT3-1.8B GGUF)", true),
@@ -36,7 +38,8 @@ enum class ModelSlot(val dirName: String, val displayName: String, val requiredF
 data class GgufVariant(
     val file: File,
     val quantizationTag: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val sourceSlot: String? = null
 )
 
 data class ModelSlotStatus(
@@ -121,7 +124,7 @@ class ModelRegistry(private val context: Context) {
                 ?.filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) && it.length() > 0L }
                 ?.forEach { f ->
                     val tag = inferQuantizationTag(f.name)
-                    found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length()))
+                    found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length(), sourceSlot = "mt_1.8b"))
                 }
         }
         return sortGgufVariants(found.values)
@@ -132,6 +135,15 @@ class ModelRegistry(private val context: Context) {
      */
     fun resolvePreferredGguf(preferredQuant: String = "Q8_0"): GgufVariant? =
         pickPreferredGguf(discoverAllGgufVariants(), preferredQuant)
+
+    /**
+     * 评估专用严格量化解析（禁止跨量化回退）：
+     * - 找不到精确匹配量化标签时返回 null；
+     * - 提供 expectedSha256 时校验 SHA-256；
+     * - 同量化多文件且未被 expectedSha256 唯一锁定则抛出 IllegalStateException。
+     */
+    fun resolveExactGguf(requiredQuant: String, expectedSha256: String? = null): GgufVariant? =
+        pickExactGguf(discoverAllGgufVariants(), requiredQuant, expectedSha256)
 
     fun discoverAllRefine7bGgufVariants(): List<GgufVariant> {
         val dirs = listOfNotNull(
@@ -151,7 +163,7 @@ class ModelRegistry(private val context: Context) {
                         f.name.contains("Q4", ignoreCase = true) -> "Q4"
                         else -> f.nameWithoutExtension
                     }
-                    found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length()))
+                    found.putIfAbsent(f.absolutePath, GgufVariant(f, tag, f.length(), sourceSlot = "mt_refine_7b"))
                 }
         }
         return sortRefine7bVariants(found.values)
@@ -159,6 +171,9 @@ class ModelRegistry(private val context: Context) {
 
     fun resolvePreferredRefine7bGguf(preferredQuant: String? = null): GgufVariant? =
         pickPreferredRefine7bGguf(discoverAllRefine7bGgufVariants(), preferredQuant)
+
+    fun resolveExactRefine7bGguf(requiredQuant: String, expectedSha256: String? = null): GgufVariant? =
+        pickExactRefine7bGguf(discoverAllRefine7bGgufVariants(), requiredQuant, expectedSha256)
 
     /**
      * 查找可选 GTCRN 户外降噪模型（若未推送则优雅降级为纯 80Hz 高通滤波）。
@@ -341,6 +356,7 @@ class ModelRegistry(private val context: Context) {
     private fun isSlotDirReady(slot: ModelSlot, dir: File): Boolean {
         return when (slot) {
             ModelSlot.ASR -> PianissimoAsrEngine.resolveModelFiles(dir) != null
+            ModelSlot.ASR_PARAKEET_110M_FP32 -> Parakeet110mFp32AsrEngine.resolveModelFiles(dir) != null
             ModelSlot.ASR_XASR -> XAsrStreamingEngine.resolveModelFiles(dir) != null
             ModelSlot.ASR_SENSEVOICE -> SenseVoiceAsrEngine.resolveModelFiles(dir) != null
             ModelSlot.MT, ModelSlot.MT_REFINE_7B -> dir.listFiles()?.any {
@@ -360,6 +376,7 @@ class ModelRegistry(private val context: Context) {
         if (!ready) {
             return when (slot) {
                 ModelSlot.ASR -> "缺少 encoder/decoder/joiner .onnx 或 tokens.txt"
+                ModelSlot.ASR_PARAKEET_110M_FP32 -> "未导入（可选，仅接受 FP32 encoder.onnx / decoder.onnx|decoder_1step_fixed.onnx / joiner.onnx / tokens.txt）"
                 ModelSlot.ASR_XASR -> "未导入（可运行 scripts/download_and_push_zh_en_asr.ps1 导入 X-ASR 480ms INT8）"
                 ModelSlot.ASR_SENSEVOICE -> "未导入（可运行 scripts/download_and_push_zh_en_asr.ps1 导入 SenseVoice INT8）"
                 ModelSlot.MT -> "缺少 Hy-MT3-1.8B *.gguf"
@@ -395,7 +412,7 @@ class ModelRegistry(private val context: Context) {
                 ?: throw SecurityException("拒绝导入非法文件名: $rawName")
             onProgress("正在导入 ${dst.name} ...")
             val stream = context.contentResolver.openInputStream(uri) ?: continue
-            val expectedSha = PINNED_ASSET_SHA256[dst.name]
+            val expectedSha = expectedAssetSha256(slot, dst.name)
             val ok = stream.use { input ->
                 atomicWriteStream(input, dst, expectedSha256 = expectedSha)
             }
@@ -412,7 +429,7 @@ class ModelRegistry(private val context: Context) {
         val rootDir = (externalModelsRoot() ?: internalModelsRoot()).apply { mkdirs() }
         var count = 0
 
-        fun copyTreeRecursive(parentDocId: String, targetDir: File) {
+        fun copyTreeRecursive(parentDocId: String, targetDir: File, currentSlot: ModelSlot?) {
             targetDir.mkdirs()
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             val projection = arrayOf(
@@ -431,12 +448,13 @@ class ModelRegistry(private val context: Context) {
                     val safeChild = sanitizeAndResolveChild(targetDir, rawName)
                         ?: throw SecurityException("拒绝导入越界或非法路径项: $rawName")
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        copyTreeRecursive(docId, safeChild)
+                        val childSlot = ModelSlot.entries.firstOrNull { it.dirName == safeChild.name } ?: currentSlot
+                        copyTreeRecursive(docId, safeChild, childSlot)
                     } else {
                         onProgress("导入 ${safeChild.name} ...")
                         val fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         val stream = context.contentResolver.openInputStream(fileUri) ?: continue
-                        val expectedSha = PINNED_ASSET_SHA256[safeChild.name]
+                        val expectedSha = expectedAssetSha256(currentSlot, safeChild.name)
                         val ok = stream.use { input ->
                             atomicWriteStream(input, safeChild, expectedSha256 = expectedSha)
                         }
@@ -450,7 +468,7 @@ class ModelRegistry(private val context: Context) {
         val folderName = rootDocId.substringAfterLast('/').substringAfterLast(':')
         val matchedSlot = ModelSlot.entries.firstOrNull { it.dirName == folderName }
         val baseDst = if (matchedSlot != null) File(rootDir, matchedSlot.dirName) else rootDir
-        copyTreeRecursive(rootDocId, baseDst)
+        copyTreeRecursive(rootDocId, baseDst, matchedSlot)
         count
     }
 
@@ -502,6 +520,24 @@ class ModelRegistry(private val context: Context) {
             "Xiaomi-OCR-0.mmproj-q8_0.gguf" to "5bb1667416f8e8dd7d32cd07fa3b63c055cf66765f1aaca767e907477f3274f0",
             "Xiaomi-OCR-0.mmproj-bf16.gguf" to "634d6bc95781ebf4a3f06570a59859fa5082d488db540fd474bc6b4061aec90e"
         )
+
+        val PINNED_PARAKEET_110M_SHA256: Map<String, String> = mapOf(
+            "encoder.onnx" to "08c52d4a6305785792575fe5503a2773c11f55c68b1f5d01c498bde5ff58d7b7",
+            "decoder.onnx" to "ef1c039c429cff4ddfec82aafd893a72c53f0a6a5d9ced6ad2e338a5d6549e69",
+            "decoder_1step_fixed.onnx" to "ef1c039c429cff4ddfec82aafd893a72c53f0a6a5d9ced6ad2e338a5d6549e69",
+            "joiner.onnx" to "7df049ffa70da31b7d4f1a17b260a063a9a616a47dd9f4f9c7d9695e77b2ce6d",
+            "tokens.txt" to "f6240fdbb496236106174a08b086a1a59a209aea50c5468b5233f0da9e62780b"
+        )
+
+        /**
+         * 按 ModelSlot 解析预期 SHA-256，防止 Parakeet-110M / X-ASR / SenseVoice / Piper 与 P11 的同名 tokens.txt 发生哈希碰撞。
+         */
+        fun expectedAssetSha256(slot: ModelSlot?, fileName: String): String? = when (slot) {
+            ModelSlot.ASR_PARAKEET_110M_FP32 -> PINNED_PARAKEET_110M_SHA256[fileName]
+            ModelSlot.ASR -> PINNED_ASSET_SHA256[fileName]
+            null -> PINNED_ASSET_SHA256[fileName]
+            else -> if (fileName == "tokens.txt") null else PINNED_ASSET_SHA256[fileName]
+        }
 
         /**
          * SAF 文件/目录名防穿越校验（DK-V4-03）：拒绝 . / .. / 路径分隔符 / NUL 及越出 slotDir 的规范路径。
@@ -654,6 +690,55 @@ class ModelRegistry(private val context: Context) {
                 ?: sortedVariants.first()
         }
 
+        private fun computeFileSha256Hex(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(256 * 1024)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        fun pickExactGguf(
+            sortedVariants: List<GgufVariant>,
+            requiredQuant: String,
+            expectedSha256: String? = null
+        ): GgufVariant? {
+            val trimmedQuant = requiredQuant.trim()
+            require(trimmedQuant.isNotEmpty()) { "requiredQuant must not be blank" }
+            val matches = sortedVariants.filter { it.quantizationTag.equals(trimmedQuant, ignoreCase = true) }
+            if (matches.isEmpty()) return null
+
+            val trimmedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (trimmedSha != null) {
+                val withSha = matches.map { it to computeFileSha256Hex(it.file) }
+                val pinned = withSha.filter { it.second == trimmedSha }.map { it.first }
+                if (pinned.isEmpty()) {
+                    val detail = withSha.joinToString { "${it.first.file.name}=${it.second}" }
+                    throw IllegalStateException(
+                        "GGUF SHA-256 mismatch for quant=$trimmedQuant expected=$trimmedSha actual=[$detail]"
+                    )
+                }
+                if (pinned.size >= 2) {
+                    throw IllegalStateException(
+                        "Ambiguous GGUF files for quant=$trimmedQuant matching sha256=$trimmedSha: ${pinned.joinToString { it.file.name }}"
+                    )
+                }
+                return pinned.single()
+            }
+
+            if (matches.size >= 2) {
+                throw IllegalStateException(
+                    "Ambiguous GGUF files for quant=$trimmedQuant: ${matches.joinToString { it.file.name }}"
+                )
+            }
+            return matches.single()
+        }
+
         fun sortRefine7bVariants(items: Collection<GgufVariant>): List<GgufVariant> =
             items.sortedWith(
                 compareBy<GgufVariant> {
@@ -682,6 +767,12 @@ class ModelRegistry(private val context: Context) {
                 ?: sortedVariants.firstOrNull { it.quantizationTag == "IQ2" }
                 ?: sortedVariants.first()
         }
+
+        fun pickExactRefine7bGguf(
+            sortedVariants: List<GgufVariant>,
+            requiredQuant: String,
+            expectedSha256: String? = null
+        ): GgufVariant? = pickExactGguf(sortedVariants, requiredQuant, expectedSha256)
 
         fun formatBytes(bytes: Long): String {
             return when {

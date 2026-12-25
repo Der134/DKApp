@@ -27,7 +27,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="@string/app_name"
+        android:label="${dkappLabel}"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -44,7 +44,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_mermaid"
             android:roundIcon="@mipmap/ic_launcher_mermaid"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -58,7 +58,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_guard"
             android:roundIcon="@mipmap/ic_launcher_guard"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -72,7 +72,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_andersen"
             android:roundIcon="@mipmap/ic_launcher_andersen"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -86,7 +86,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_ph"
             android:roundIcon="@mipmap/ic_launcher_ph"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -100,7 +100,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_nyhavn"
             android:roundIcon="@mipmap/ic_launcher_nyhavn"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -114,7 +114,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_swan"
             android:roundIcon="@mipmap/ic_launcher_swan"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -128,7 +128,7 @@
             android:exported="true"
             android:icon="@mipmap/ic_launcher_viking"
             android:roundIcon="@mipmap/ic_launcher_viking"
-            android:label="@string/app_name"
+            android:label="${dkappLabel}"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -184,6 +184,10 @@ class MainActivity : ComponentActivity() {
 
     private fun launchFloatingOverlayAndTrimUi() {
         val app = application as DkAppApplication
+        if (app.container.isMicCaptureDisabled) {
+            pendingOverlayAfterConsent = false
+            return
+        }
         val coordinator = app.container.dailySessionCoordinator
         if (!Settings.canDrawOverlays(this)) {
             pendingOverlayAfterConsent = true
@@ -208,6 +212,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(DkOverlayTileService.EXTRA_LAUNCH_OVERLAY, false)) {
+            if ((application as DkAppApplication).container.isMicCaptureDisabled) {
+                return
+            }
             val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             if (hasMic && Settings.canDrawOverlays(this)) {
@@ -255,10 +262,15 @@ class MainActivity : ComponentActivity() {
                 controller.isAppearanceLightStatusBars = useLightBars
                 controller.isAppearanceLightNavigationBars = useLightBars
             }
+            val micCaptureDisabled = container.isMicCaptureDisabled
             var hasMicPerm by remember {
                 mutableStateOf(
-                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
+                    if (micCaptureDisabled) {
+                        false
+                    } else {
+                        ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                    }
                 )
             }
             val modelsReadyOrRunning = coordinator.uiState.value.isSessionRunning || coordinator.isCoreModelsReady()
@@ -302,10 +314,49 @@ class MainActivity : ComponentActivity() {
 
             val rootCoroutineScope = rememberCoroutineScope()
             val saveableStateHolder = rememberSaveableStateHolder()
+            val importState by container.audioFileImportRunner.state.collectAsStateWithLifecycle()
+            var localImportStatus by remember { mutableStateOf<String?>(null) }
+            val latestIsExpandedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+            val importAudioLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocument()
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    localImportStatus = null
+                    rootCoroutineScope.launch {
+                        runCatching {
+                            container.audioFileImportRunner.importFromUri(uri)
+                        }.onSuccess { res ->
+                            localImportStatus = "已导入：${res.utteranceCount} 句（指纹 ${res.audioSha256.take(12)}）"
+                            if (latestIsExpandedRef.get()) {
+                                selectedHistorySessionId = res.sessionId
+                                selectedHistoryUtteranceId = null
+                            } else {
+                                reviewSessionId = res.sessionId
+                                reviewInitialUtteranceId = null
+                                reviewReturnTab = MainTab.HISTORY
+                                subRoute = SubRoute.REVIEW
+                            }
+                        }.onFailure { err ->
+                            localImportStatus = "音频导入失败：${err.message ?: err.javaClass.simpleName}"
+                        }
+                    }
+                }
+            }
+            val effectiveImportStatus = if (importState.isRunning) {
+                importState.statusMessage
+            } else {
+                localImportStatus ?: importState.errorMessage?.let { "音频导入失败：$it" }
+            }
 
             val permLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestMultiplePermissions()
             ) { result ->
+                if (micCaptureDisabled) {
+                    hasMicPerm = false
+                    pendingStartDailyAfterConsent = false
+                    pendingOverlayAfterConsent = false
+                    return@rememberLauncherForActivityResult
+                }
                 val granted = result[Manifest.permission.RECORD_AUDIO] == true ||
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
@@ -324,7 +375,8 @@ class MainActivity : ComponentActivity() {
                         inMainLiveTab = (subRoute == SubRoute.NONE && activeTab == MainTab.LIVE),
                         isSessionRunning = coordinator.uiState.value.isSessionRunning,
                         autoStartRecording = container.appPreferences.current().autoStartRecording,
-                        userInitiatedStartFromOrb = userRequestedStart
+                        userInitiatedStartFromOrb = userRequestedStart,
+                        micCaptureDisabled = micCaptureDisabled
                     )
                 ) {
                     coordinator.startNewDailySession()
@@ -332,6 +384,7 @@ class MainActivity : ComponentActivity() {
             }
 
             fun requestAudioPermissions() {
+                if (micCaptureDisabled) return
                 val perms = buildList {
                     add(Manifest.permission.RECORD_AUDIO)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -350,7 +403,8 @@ class MainActivity : ComponentActivity() {
                         isModelOnboarding = (subRoute == SubRoute.MODEL_ONBOARDING),
                         isSessionRunning = coordinator.uiState.value.isSessionRunning,
                         autoStartRecording = container.appPreferences.current().autoStartRecording,
-                        hasMicPermission = hasMicPerm
+                        hasMicPermission = hasMicPerm,
+                        micCaptureDisabled = micCaptureDisabled
                     )
                 ) {
                     StartupLaunchPolicy.ColdLaunchAction.LAUNCH_OVERLAY -> launchFloatingOverlayAndTrimUi()
@@ -367,6 +421,7 @@ class MainActivity : ComponentActivity() {
             DkTheme(variant = themeVariant, language = uiLanguage) {
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val widthTier = classifyWindowWidthTier(maxWidth.value.toInt())
+                    latestIsExpandedRef.set(widthTier == DkWindowWidthTier.EXPANDED)
                     val throttlePolicy = resolveRenderThrottlePolicy(
                         tier = widthTier,
                         isHeavyWorkloadOrDualPane = (widthTier == DkWindowWidthTier.EXPANDED && activeTab == MainTab.LIVE),
@@ -385,6 +440,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     fun executeToggleRecordingShortcut() {
+                        if (micCaptureDisabled) return
                         if (coordinator.uiState.value.isSessionRunning) {
                             coordinator.togglePauseResume()
                         } else if (hasMicPerm) {
@@ -557,10 +613,10 @@ class MainActivity : ComponentActivity() {
                                 if (coordinator.isCoreModelsReady()) {
                                     subRoute = SubRoute.NONE
                                     activeTab = MainTab.LIVE
-                                    val autoStart = container.appPreferences.current().autoStartRecording
-                                    if (hasMicPerm && autoStart) {
+                                    val autoStart = !micCaptureDisabled && container.appPreferences.current().autoStartRecording
+                                    if (!micCaptureDisabled && hasMicPerm && autoStart) {
                                         coordinator.startNewDailySession()
-                                    } else if (!hasMicPerm && autoStart) {
+                                    } else if (!micCaptureDisabled && !hasMicPerm && autoStart) {
                                         requestAudioPermissions()
                                     }
                                 }
@@ -581,7 +637,7 @@ class MainActivity : ComponentActivity() {
                         PreMeetingScreen(
                             coordinator = coordinator,
                             hasMicPermission = hasMicPerm,
-                            onRequestMicPermission = { requestAudioPermissions() },
+                            onRequestMicPermission = { if (!micCaptureDisabled) requestAudioPermissions() },
                             onBack = {
                                 subRoute = SubRoute.NONE
                                 activeTab = MainTab.LIVE
@@ -631,6 +687,8 @@ class MainActivity : ComponentActivity() {
                                     coordinator.assignPendingRangeLanguageAndRetry(targetSid, rangeId, lang)
                                 },
                                 engineArbiter = container.engineArbiter,
+                                summaryStore = container.sessionSummaryStore,
+                                summaryCoordinator = container.offlineMeetingSummaryCoordinator,
                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                     activeLookupRequest = ActiveLookupRequest(
                                         query = ev.tappedWord,
@@ -733,10 +791,12 @@ class MainActivity : ComponentActivity() {
                                         DailySessionScreen(
                                             coordinator = coordinator,
                                             hasMicPermission = hasMicPerm,
-                                            onRequestMicPermission = { requestAudioPermissions() },
+                                            onRequestMicPermission = { if (!micCaptureDisabled) requestAudioPermissions() },
                                             onRequestMicPermissionAndStart = {
-                                                pendingStartDailyAfterConsent = true
-                                                requestAudioPermissions()
+                                                if (!micCaptureDisabled) {
+                                                    pendingStartDailyAfterConsent = true
+                                                    requestAudioPermissions()
+                                                }
                                             },
                                             onOpenPreMeeting = { subRoute = SubRoute.PRE_MEETING },
                                             onOpenHistory = { activeTab = MainTab.HISTORY },
@@ -751,11 +811,13 @@ class MainActivity : ComponentActivity() {
                                                 subRoute = SubRoute.SETTINGS
                                             },
                                             onLaunchOverlay = {
-                                                if (!hasMicPerm) {
-                                                    pendingOverlayAfterConsent = true
-                                                    requestAudioPermissions()
-                                                } else {
-                                                    launchFloatingOverlayAndTrimUi()
+                                                if (!micCaptureDisabled) {
+                                                    if (!hasMicPerm) {
+                                                        pendingOverlayAfterConsent = true
+                                                        requestAudioPermissions()
+                                                    } else {
+                                                        launchFloatingOverlayAndTrimUi()
+                                                    }
                                                 }
                                             },
                                             embeddedInMainTabs = true,
@@ -898,7 +960,12 @@ class MainActivity : ComponentActivity() {
                                                         onOpenSessionAtUtterance = { sid, uid ->
                                                             selectedHistorySessionId = sid
                                                             selectedHistoryUtteranceId = uid
-                                                        }
+                                                        },
+                                                        onImportAudioClick = {
+                                                            importAudioLauncher.launch(arrayOf("audio/*"))
+                                                        },
+                                                        isImportingAudio = importState.isRunning,
+                                                        importStatusMessage = effectiveImportStatus
                                                     )
                                                 }
                                                 VerticalDivider(thickness = 0.5.dp, color = cDual.divider)
@@ -935,6 +1002,8 @@ class MainActivity : ComponentActivity() {
                                                                     coordinator.assignPendingRangeLanguageAndRetry(targetSid, rangeId, lang)
                                                                 },
                                                                 engineArbiter = container.engineArbiter,
+                                                                summaryStore = container.sessionSummaryStore,
+                                                                summaryCoordinator = container.offlineMeetingSummaryCoordinator,
                                                                 onLookupWord = { ev: WordTapEvent, srcSid, uttId, startMs, endMs, sentence ->
                                                                     activeLookupRequest = ActiveLookupRequest(
                                                                         query = ev.tappedWord,
@@ -995,7 +1064,12 @@ class MainActivity : ComponentActivity() {
                                                     reviewInitialUtteranceId = uid
                                                     reviewReturnTab = MainTab.HISTORY
                                                     subRoute = SubRoute.REVIEW
-                                                }
+                                                },
+                                                onImportAudioClick = {
+                                                    importAudioLauncher.launch(arrayOf("audio/*"))
+                                                },
+                                                isImportingAudio = importState.isRunning,
+                                                importStatusMessage = effectiveImportStatus
                                             )
                                         }
                                     }

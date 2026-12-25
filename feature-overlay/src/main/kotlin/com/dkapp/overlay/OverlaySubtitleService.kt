@@ -175,6 +175,11 @@ class OverlaySubtitleService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val provider = application as? DailySessionDependenciesProvider
+        if (provider?.isMicCaptureDisabled == true) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!Settings.canDrawOverlays(this)) {
             stopSelf()
             return START_NOT_STICKY

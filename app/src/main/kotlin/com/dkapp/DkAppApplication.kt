@@ -35,6 +35,9 @@ class DkAppApplication :
     override val appPreferences: AppPreferences
         get() = container.appPreferences
 
+    override val isMicCaptureDisabled: Boolean
+        get() = container.isMicCaptureDisabled
+
     override val dictionaryHostDependencies: DictionaryHostDependencies by lazy {
         object : DictionaryHostDependencies {
             override val lexiconEngine: SqliteLexiconEngine

@@ -1,6 +1,7 @@
 package com.dkapp.data.prefs
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +18,7 @@ data class AppSettings(
     val alertKeywordsRaw: String = "",
     val sourceLangCode: String = "da",
     val targetLangCode: String = "zh",
+    val preferredDaAsr: String = "PIANISSIMO_DA",
     val preferredZhEnAsr: String = "XASR",
     val overlayFontSizeSp: Int = 16,
     val overlayDisplayMode: String = "BILINGUAL",
@@ -40,8 +42,20 @@ data class AppSettings(
 /**
  * 轻量本地配置持久化（离线汇率、Q8_0/Q4_K_M 默认量化偏好、M1 标定默认核数、自动开录与抗噪默认值）。
  */
-class AppPreferences(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("dkapp_settings", Context.MODE_PRIVATE)
+class AppPreferences internal constructor(
+    private val prefs: SharedPreferences,
+    private val forceDisableAutoStartRecording: Boolean = false
+) {
+    constructor(
+        context: Context,
+        forceDisableAutoStartRecording: Boolean = false
+    ) : this(
+        prefs = context.applicationContext.getSharedPreferences("dkapp_settings", Context.MODE_PRIVATE),
+        forceDisableAutoStartRecording = forceDisableAutoStartRecording
+    )
+
+    val isAutoStartRecordingLockedOff: Boolean
+        get() = forceDisableAutoStartRecording
 
     private val _settings = MutableStateFlow(readFromPrefs())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -84,8 +98,9 @@ class AppPreferences(context: Context) {
     }
 
     fun setAutoStartRecording(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_START, enabled).apply()
-        _settings.value = _settings.value.copy(autoStartRecording = enabled)
+        val effective = if (forceDisableAutoStartRecording) false else enabled
+        prefs.edit().putBoolean(KEY_AUTO_START, effective).apply()
+        _settings.value = _settings.value.copy(autoStartRecording = effective)
     }
 
     fun setAlertKeywordsRaw(raw: String) {
@@ -102,6 +117,12 @@ class AppPreferences(context: Context) {
             sourceLangCode = sourceCode,
             targetLangCode = targetCode
         )
+    }
+
+    fun setPreferredDaAsr(engine: String) {
+        val norm = normalizeDaAsr(engine)
+        prefs.edit().putString(KEY_PREFERRED_DA_ASR, norm).apply()
+        _settings.value = _settings.value.copy(preferredDaAsr = norm)
     }
 
     fun setPreferredZhEnAsr(engine: String) {
@@ -250,11 +271,12 @@ class AppPreferences(context: Context) {
             mtThreads = prefs.getInt(KEY_MT_THREADS, 4).coerceIn(1, 8),
             idleMtThreads = prefs.getInt(KEY_IDLE_MT_THREADS, 6).coerceIn(1, 8),
             outdoorNoiseReduction = prefs.getBoolean(KEY_OUTDOOR_NR, false),
-            autoStartRecording = prefs.getBoolean(KEY_AUTO_START, true),
+            autoStartRecording = if (forceDisableAutoStartRecording) false else prefs.getBoolean(KEY_AUTO_START, true),
             ttsAutoUnloadMinutes = prefs.getInt(KEY_TTS_UNLOAD_MIN, 5).coerceIn(1, 30),
             alertKeywordsRaw = prefs.getString(KEY_ALERT_KEYWORDS, "") ?: "",
             sourceLangCode = prefs.getString(KEY_SOURCE_LANG, "da") ?: "da",
             targetLangCode = prefs.getString(KEY_TARGET_LANG, "zh") ?: "zh",
+            preferredDaAsr = normalizeDaAsr(prefs.getString(KEY_PREFERRED_DA_ASR, "PIANISSIMO_DA")),
             preferredZhEnAsr = prefs.getString(KEY_PREFERRED_ZH_EN_ASR, "XASR") ?: "XASR",
             overlayFontSizeSp = prefs.getInt(KEY_OVERLAY_FONT_SP, 16).coerceIn(13, 22),
             overlayDisplayMode = prefs.getString(KEY_OVERLAY_DISPLAY_MODE, "BILINGUAL") ?: "BILINGUAL",
@@ -286,6 +308,9 @@ class AppPreferences(context: Context) {
     }
 
     companion object {
+        fun normalizeDaAsr(raw: String?): String =
+            if (raw.equals("PARAKEET_110M_FP32", ignoreCase = true)) "PARAKEET_110M_FP32" else "PIANISSIMO_DA"
+
         fun normalizeMtQuant(raw: String?): String = when (raw?.trim()?.uppercase()) {
             "Q4_K_M" -> "Q4_K_M"
             "IQ4_NL" -> "IQ4_NL"
@@ -316,6 +341,7 @@ class AppPreferences(context: Context) {
         private const val KEY_ALERT_KEYWORDS = "alert_keywords_raw"
         private const val KEY_SOURCE_LANG = "source_lang_code"
         private const val KEY_TARGET_LANG = "target_lang_code"
+        private const val KEY_PREFERRED_DA_ASR = "preferred_da_asr"
         private const val KEY_PREFERRED_ZH_EN_ASR = "preferred_zh_en_asr"
         private const val KEY_OVERLAY_FONT_SP = "overlay_font_size_sp"
         private const val KEY_OVERLAY_DISPLAY_MODE = "overlay_display_mode"

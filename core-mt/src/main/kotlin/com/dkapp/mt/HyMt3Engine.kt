@@ -114,6 +114,7 @@ data class MtTranslationResult(
     val tokensPerSec: Double,
     val usedPrefixCache: Boolean,
     val injectedGlossaryTerms: Int = 0,
+    val injectedFalseFriendHints: Int = 0,
     val cachedPrefixTokens: Int = 0,
     val prefixWarmupMs: Double = 0.0,
     val originalWeekOutput: String? = null,
@@ -239,18 +240,19 @@ class HyMt3Engine internal constructor(
      */
     suspend fun warmupPrefix(
         targetLang: String = HyMt3PromptBuilder.TARGET_CHINESE,
-        @Suppress("UNUSED_PARAMETER") glossary: List<MtGlossaryPair> = emptyList()
+        @Suppress("UNUSED_PARAMETER") glossary: List<MtGlossaryPair> = emptyList(),
+        sourceLang: SpokenLanguage? = null
     ): Double = gate.withGate(highPriority = true) {
         withContext(dispatcher) {
             check(handle != 0L) { "Hy-MT3 引擎尚未加载" }
             warmedPrefix = null
-            val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, emptyList())
+            val prefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, emptyList(), sourceLang)
             val ms = bridge.nativeWarmupPrefix(handle, prefix, prepareOnly = false)
             check(ms >= 0.0) { "KV 前缀预热失败 (code=$ms)" }
             currentCoroutineContext().ensureActive()
             warmedPrefix = PrefixCacheKey(
                 sessionScope = null,
-                sourceLang = null,
+                sourceLang = sourceLang,
                 targetLang = targetLang,
                 expectedPrefix = prefix,
                 isGenericWarmup = true
@@ -298,6 +300,12 @@ class HyMt3Engine internal constructor(
 
                 // 仅明确源语种为丹麦语（DA）时才启用丹麦语词形归一、外名反查与 MT 预归一化（D04）
                 val isDanishSource = (sourceLang == SpokenLanguage.DA)
+                val checksDanishNumbers = isDanishSource && targetLang in DANISH_NUMBER_TARGET_LANGS
+                if (checksDanishNumbers &&
+                    DanishMtPreNormalizer.findMalformedCompoundNumerals(cleanSource).isNotEmpty()
+                ) {
+                    throw NumberReviewRequired("MALFORMED_DANISH_NUMERAL")
+                }
                 val effective = GlossaryHitFilter.select(
                     source = cleanSource,
                     glossary = glossary,
@@ -305,8 +313,18 @@ class HyMt3Engine internal constructor(
                     resolver = if (isDanishSource) glossaryLemmaResolver else null,
                     exonymLookup = if (isDanishSource) exonymLookup else null
                 )
+                val falseFriendHints = if (checksDanishNumbers) {
+                    DanishFalseFriendHints.select(
+                        source = cleanSource,
+                        targetLang = targetLang,
+                        userDefinedTerms = glossary + effective
+                    )
+                } else {
+                    emptyList()
+                }
+                val promptGlossary = if (falseFriendHints.isEmpty()) effective else effective + falseFriendHints
                 val week = CalendarWeekTranslation.from(cleanSource, targetLang, sourceLang)
-                val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, effective)
+                val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(targetLang, promptGlossary, sourceLang)
                 val sessionScope = cacheSessionId?.takeUnless { it.isBlank() }
                 val key = PrefixCacheKey(sessionScope, sourceLang, targetLang, expectedPrefix, false)
                 val previous = warmedPrefix
@@ -320,11 +338,15 @@ class HyMt3Engine internal constructor(
                 val applyPrefixCache = usePrefixCache && warmup >= 0.0
                 val prefixWarmupMs = warmup.coerceAtLeast(0.0)
 
-                val mtSource = if (isDanishSource) {
-                    DanishMtPreNormalizer.normalizeForMt(week?.prepared ?: cleanSource, targetLang)
-                } else {
-                    cleanSource
+                val mtSource = when {
+                    isDanishSource -> DanishMtPreNormalizer.normalizeForMt(week?.prepared ?: cleanSource, targetLang)
+                    sourceLang == SpokenLanguage.ZH && targetLang == HyMt3PromptBuilder.TARGET_DANISH ->
+                        ChineseMtPreNormalizer.normalizeForMt(cleanSource, targetLang)
+                    else -> cleanSource
                 }
+                val hasExplicitAmounts = isDanishSource && checksDanishNumbers &&
+                    CalendarWeekTranslation.hasExplicitAmounts(mtSource)
+                val bufferLiveStream = (week != null || hasExplicitAmounts)
                 // 始终向 nativeTranslateScoped 传入完整前缀 + 源文本，绝不裸传后缀
                 val inputToNative = expectedPrefix + mtSource
 
@@ -354,7 +376,7 @@ class HyMt3Engine internal constructor(
                     sink = object : TranslateSink {
                         override fun onToken(piece: String) {
                             translationContext.ensureActive()
-                            if (week == null) emitPiece(piece)
+                            if (!bufferLiveStream) emitPiece(piece)
                         }
 
                         override fun onMetrics(
@@ -380,6 +402,7 @@ class HyMt3Engine internal constructor(
                                     tokensPerSec = tokensPerSec,
                                     usedPrefixCache = false,
                                     injectedGlossaryTerms = effective.size,
+                                    injectedFalseFriendHints = falseFriendHints.size,
                                     cachedPrefixTokens = 0,
                                     prefixWarmupMs = prefixWarmupMs
                                 )
@@ -411,8 +434,20 @@ class HyMt3Engine internal constructor(
                     val raw = translation.translatedText
                     val verified = week.canonicalOutput(raw, mtSource)
                     week.verify(mtSource, verified, effective)
+                    if (checksDanishNumbers) {
+                        CalendarWeekTranslation.verifyExplicitDanishAmounts(mtSource, verified, targetLang)
+                    }
                     if (verified != raw) translation = translation.copy(translatedText = verified, originalWeekOutput = raw)
                     if (onTokenStream != null) {
+                        val retained = warmedPrefix
+                        warmedPrefix = null
+                        translationContext.ensureActive()
+                        emitPiece(translation.translatedText)
+                        warmedPrefix = retained
+                    }
+                } else if (checksDanishNumbers) {
+                    CalendarWeekTranslation.verifyExplicitDanishAmounts(mtSource, translation.translatedText, targetLang)
+                    if (hasExplicitAmounts && onTokenStream != null) {
                         val retained = warmedPrefix
                         warmedPrefix = null
                         translationContext.ensureActive()
@@ -564,9 +599,34 @@ class HyMt3Engine internal constructor(
     }
 
     companion object {
+        private val DANISH_NUMBER_TARGET_LANGS = setOf(
+            HyMt3PromptBuilder.TARGET_CHINESE,
+            HyMt3PromptBuilder.TARGET_ENGLISH,
+            "Chinese",
+            "English"
+        )
+
         fun verifyRefinedWeek(source: String, target: String, lang: SpokenLanguage?, output: String, glossary: List<MtGlossaryPair>) {
-            val week = CalendarWeekTranslation.from(source, target, lang) ?: return
-            week.verify(DanishMtPreNormalizer.normalizeForMt(week.prepared, target), output, glossary)
+            val checksDanishNumbers = lang == SpokenLanguage.DA && target in DANISH_NUMBER_TARGET_LANGS
+            if (checksDanishNumbers &&
+                DanishMtPreNormalizer.findMalformedCompoundNumerals(source).isNotEmpty()
+            ) {
+                throw NumberReviewRequired("MALFORMED_DANISH_NUMERAL")
+            }
+            val week = CalendarWeekTranslation.from(source, target, lang)
+            if (week != null) {
+                val normalizedSource = DanishMtPreNormalizer.normalizeForMt(week.prepared, target)
+                week.verify(normalizedSource, output, glossary)
+                if (checksDanishNumbers) {
+                    CalendarWeekTranslation.verifyExplicitDanishAmounts(normalizedSource, output, target)
+                }
+            } else if (checksDanishNumbers) {
+                CalendarWeekTranslation.verifyExplicitDanishAmounts(
+                    DanishMtPreNormalizer.normalizeForMt(source, target),
+                    output,
+                    target
+                )
+            }
         }
 
         /**

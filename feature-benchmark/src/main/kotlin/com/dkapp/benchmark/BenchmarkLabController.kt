@@ -85,6 +85,7 @@ class BenchmarkLabController(
     private val context: Context,
     private val deps: BenchmarkDependencies
 ) {
+    val isMicCaptureDisabled: Boolean get() = deps.isMicCaptureDisabled
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeBenchJob: Job? = null
 
@@ -127,7 +128,8 @@ class BenchmarkLabController(
         gemmaEmbeddingEngine = deps.gemmaEmbeddingEngine,
         lexiconEngine = deps.lexiconEngine,
         xiaomiOcrEngine = deps.xiaomiOcrEngine,
-        vlmOcrPipeline = deps.vlmOcrPipeline
+        vlmOcrPipeline = deps.vlmOcrPipeline,
+        parakeet110mEngine = deps.parakeet110mEngine
     )
 
     private val _uiState = MutableStateFlow(BenchmarkUiState())

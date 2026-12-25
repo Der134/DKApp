@@ -96,7 +96,10 @@ fun SessionHistoryScreen(
     semanticSearchManager: SessionSemanticSearchManager? = null,
     selectedSessionId: String? = null,
     onSessionDeleted: (String) -> Unit = {},
-    onOpenSessionAtUtterance: (sessionId: String, utteranceId: String) -> Unit = { sid, _ -> onOpenSession(sid) }
+    onOpenSessionAtUtterance: (sessionId: String, utteranceId: String) -> Unit = { sid, _ -> onOpenSession(sid) },
+    onImportAudioClick: (() -> Unit)? = null,
+    isImportingAudio: Boolean = false,
+    importStatusMessage: String? = null
 ) {
     val c = DkTheme.colors
     val s = DkTheme.strings
@@ -196,13 +199,26 @@ fun SessionHistoryScreen(
                         fontWeight = FontWeight.Medium,
                         color = c.ink
                     )
-                    OutlinedButton(
-                        onClick = onOpenPreMeeting,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        border = BorderStroke(1.dp, c.pillBorder),
-                        modifier = Modifier.heightIn(min = 38.dp)
-                    ) {
-                        Text(s.historyNewMeeting, fontSize = 12.sp, color = c.ink)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (onImportAudioClick != null) {
+                            OutlinedButton(
+                                onClick = onImportAudioClick,
+                                enabled = !isImportingAudio,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, c.pillBorder),
+                                modifier = Modifier.heightIn(min = 38.dp)
+                            ) {
+                                Text(s.historyImportAudio, fontSize = 12.sp, color = c.ink)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onOpenPreMeeting,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            border = BorderStroke(1.dp, c.pillBorder),
+                            modifier = Modifier.heightIn(min = 38.dp)
+                        ) {
+                            Text(s.historyNewMeeting, fontSize = 12.sp, color = c.ink)
+                        }
                     }
                 }
                 HorizontalDivider(thickness = 0.5.dp, color = c.divider)
@@ -248,6 +264,34 @@ fun SessionHistoryScreen(
                             selectedLabelColor = c.ink
                         )
                     )
+                }
+            }
+
+            if (!importStatusMessage.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = c.s2,
+                    border = BorderStroke(0.5.dp, c.divider)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isImportingAudio) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.6.dp, color = c.accent)
+                        }
+                        Text(
+                            text = importStatusMessage,
+                            fontSize = 12.sp,
+                            color = c.inkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -473,6 +517,7 @@ private fun SessionHistoryCard(
         onDispose { reportTextInputFocus(false) }
     }
     val isMeeting = session.mode == SessionModes.MEETING
+    val isImported = session.mode == SessionModes.IMPORTED
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -507,10 +552,14 @@ private fun SessionHistoryCard(
                         )
                     ) {
                         Text(
-                            text = if (isMeeting) s.historyBadgeMeeting else s.historyBadgeDaily,
+                            text = when {
+                                isMeeting -> s.historyBadgeMeeting
+                                isImported -> s.historyBadgeImported
+                                else -> s.historyBadgeDaily
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
-                            color = if (isMeeting) c.accent else c.inkSecondary,
+                            color = if (isMeeting || isImported) c.accent else c.inkSecondary,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }

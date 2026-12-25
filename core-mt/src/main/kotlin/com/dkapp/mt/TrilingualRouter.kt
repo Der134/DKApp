@@ -35,6 +35,7 @@ enum class SpokenLanguage(
 
 enum class ActiveAsrKind {
     PIANISSIMO_DA,
+    PARAKEET_110M_DA_FP32,
     XASR_ZH_EN,
     SENSEVOICE_ZH_EN
 }
@@ -73,10 +74,16 @@ object TrilingualLanguageRouter {
         source: SpokenLanguage,
         preferredZhEn: String,
         hasXAsr: Boolean,
-        hasSenseVoice: Boolean
+        hasSenseVoice: Boolean,
+        preferredDa: String = "PIANISSIMO_DA",
+        hasParakeet110m: Boolean = false
     ): ActiveAsrKind {
         if (source == SpokenLanguage.DA) {
-            return ActiveAsrKind.PIANISSIMO_DA
+            return if (preferredDa.equals("PARAKEET_110M_FP32", ignoreCase = true) && hasParakeet110m) {
+                ActiveAsrKind.PARAKEET_110M_DA_FP32
+            } else {
+                ActiveAsrKind.PIANISSIMO_DA
+            }
         }
         val wantSenseVoice = preferredZhEn.equals("SENSEVOICE", ignoreCase = true)
         return when {

@@ -3,11 +3,13 @@ package com.dkapp.data.export
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import com.dkapp.audio.AudioFileImportDecoder
 import com.dkapp.audio.M4aPlaybackTimeMapper
 import com.dkapp.audio.M4aTimingTrailer
 import com.dkapp.audio.SegmentPcmJournal
 import com.dkapp.data.db.AudioSegmentEntity
 import com.dkapp.data.db.AudioSegmentStates
+import com.dkapp.data.db.AudioSources
 import com.dkapp.data.db.PendingAudioRangeEntity
 import com.dkapp.data.db.PinnedEntityRecord
 import com.dkapp.data.db.RecoveryStates
@@ -423,10 +425,12 @@ object SessionExporter {
         ) { tmpFile ->
             when (format) {
                 SessionExportFormat.MARKDOWN -> {
-                    writeUtf8WithSync(tmpFile, renderMarkdown(session, utterances, speakers, pinnedEntities))
+                    val audioSha = resolveImportedAudioSha256(session, filesDir)
+                    writeUtf8WithSync(tmpFile, renderMarkdown(session, utterances, speakers, pinnedEntities, audioSha))
                 }
                 SessionExportFormat.TEXT -> {
-                    writeUtf8WithSync(tmpFile, renderPlainText(session, utterances, speakers))
+                    val audioSha = resolveImportedAudioSha256(session, filesDir)
+                    writeUtf8WithSync(tmpFile, renderPlainText(session, utterances, speakers, audioSha))
                 }
                 SessionExportFormat.SRT -> {
                     writeUtf8WithSync(tmpFile, renderSrt(utterances, speakers))
@@ -622,7 +626,8 @@ object SessionExporter {
         } else {
             null
         }
-        val markdownBase = renderMarkdown(session, utterances, speakers, pinnedEntities)
+        val importedAudioSha = resolveImportedAudioSha256(session, filesDir)
+        val markdownBase = renderMarkdown(session, utterances, speakers, pinnedEntities, importedAudioSha)
         val markdownInZip = if (hasStatusNotice) {
             buildString {
                 append(markdownBase)
@@ -676,11 +681,17 @@ object SessionExporter {
                     zip.closeEntry()
 
                     zip.putNextEntry(ZipEntry("entities.json"))
-                    zip.write(renderEntitiesJson(session, pinnedEntities, speakers).toByteArray(Charsets.UTF_8))
+                    zip.write(renderEntitiesJson(session, pinnedEntities, speakers, importedAudioSha).toByteArray(Charsets.UTF_8))
                     zip.closeEntry()
 
                     if (hasMainAudio && mainAudioFile != null) {
-                        zip.putNextEntry(ZipEntry("audio.m4a"))
+                        val audioEntryName = if (session.audioSource == AudioSources.FILE) {
+                            val ext = mainAudioFile.extension.lowercase(Locale.US).ifEmpty { "m4a" }
+                            "audio.$ext"
+                        } else {
+                            "audio.m4a"
+                        }
+                        zip.putNextEntry(ZipEntry(audioEntryName))
                         copyFileVerified(mainAudioFile, mainAudioLength, zip, noFollowLinks = true)
                         zip.closeEntry()
                     }
@@ -826,11 +837,32 @@ object SessionExporter {
         }
     }
 
+    internal fun resolveImportedAudioSha256(session: SessionEntity, filesDir: File?): String? {
+        if (session.audioSource != AudioSources.FILE) return null
+        if (filesDir != null && isSafeSessionId(session.id)) {
+            val metaFile = File(filesDir, "sessions/${session.id}/import_meta.json")
+            if (metaFile.isFile && metaFile.length() > 0L) {
+                val sha = runCatching {
+                    JSONObject(metaFile.readText(Charsets.UTF_8)).optString("audioSha256", "").trim().lowercase(Locale.US)
+                }.getOrNull()
+                if (!sha.isNullOrEmpty() && sha.length == 64) return sha
+            }
+        }
+        val path = session.audioPath?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path)
+        return if (file.isFile && file.length() > 0L) {
+            runCatching { AudioFileImportDecoder.sha256Hex(file) }.getOrNull()
+        } else {
+            null
+        }
+    }
+
     fun renderMarkdown(
         session: SessionEntity,
         utterances: List<UtteranceEntity>,
         speakers: List<SpeakerEntity>,
-        pinnedEntities: List<PinnedEntityRecord>
+        pinnedEntities: List<PinnedEntityRecord>,
+        audioSha256: String? = null
     ): String {
         val speakerMap = speakers.associateBy { it.clusterId }
         val srcTag = if (session.sourceLang.equals("zh_en", ignoreCase = true)) "ZH/EN" else session.sourceLang.uppercase(Locale.US)
@@ -839,6 +871,9 @@ object SessionExporter {
             appendLine("# ${session.title}")
             appendLine()
             appendLine("- **模式**: ${session.mode} | **音源**: ${session.audioSource} | **语种方向**: $srcTag → $tgtTag")
+            if (!audioSha256.isNullOrBlank()) {
+                appendLine("- **音频指纹 (SHA-256)**: `$audioSha256`")
+            }
             appendLine("- **开始时间**: ${formatDateTime(session.createdAt)}")
             appendLine("- **总时长**: ${formatDuration(session.durationMs)} | **总句数**: ${utterances.size}")
             if (session.isRefinedBy7b) {
@@ -884,12 +919,16 @@ object SessionExporter {
     fun renderPlainText(
         session: SessionEntity,
         utterances: List<UtteranceEntity>,
-        speakers: List<SpeakerEntity>
+        speakers: List<SpeakerEntity>,
+        audioSha256: String? = null
     ): String {
         val speakerMap = speakers.associateBy { it.clusterId }
         return buildString {
             appendLine(session.title)
             appendLine("${formatDateTime(session.createdAt)} · ${formatDuration(session.durationMs)}")
+            if (!audioSha256.isNullOrBlank()) {
+                appendLine("Audio SHA-256: $audioSha256")
+            }
             appendLine("=".repeat(48))
             appendLine()
             for (u in utterances.sortedWith(compareBy<UtteranceEntity> { it.seqIndex }.thenBy { it.startMs }.thenBy { it.id })) {
@@ -935,7 +974,8 @@ object SessionExporter {
     fun renderEntitiesJson(
         session: SessionEntity,
         pinnedEntities: List<PinnedEntityRecord>,
-        speakers: List<SpeakerEntity>
+        speakers: List<SpeakerEntity>,
+        audioSha256: String? = null
     ): String {
         val speakersJson = JSONArray().apply {
             speakers.forEach { s ->
@@ -967,10 +1007,14 @@ object SessionExporter {
             .put("sessionId", session.id)
             .put("title", session.title)
             .put("mode", session.mode)
+            .put("audioSource", session.audioSource)
             .put("sourceLang", session.sourceLang)
             .put("targetLang", session.targetLang)
             .put("createdAt", session.createdAt)
             .put("durationMs", session.durationMs)
+            .apply {
+                if (!audioSha256.isNullOrBlank()) put("audioSha256", audioSha256)
+            }
             .put("speakers", speakersJson)
             .put("pinnedEntities", entitiesJson)
             .toString(2)

@@ -21,20 +21,34 @@ val hasReleaseSigning = releaseStoreFile?.exists() == true &&
     releaseKeyAlias.isNotEmpty() &&
     releaseKeyPassword.isNotEmpty()
 
+val researchAppId = providers.gradleProperty("dkappResearchAppId").orNull?.trim().orEmpty()
+val disableMicCapture = providers.gradleProperty("dkappDisableMicCapture").orNull?.toBooleanStrictOrNull()
+    ?: researchAppId.isNotEmpty()
+val effectiveApplicationId = researchAppId.ifEmpty { "com.dkapp" }
+val effectiveAppLabel = if (researchAppId.isNotEmpty()) {
+    "DKApp ISO ${researchAppId.substringAfterLast('.').uppercase()}"
+} else {
+    "DKApp"
+}
+
 android {
     namespace = "com.dkapp"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.dkapp"
+        applicationId = effectiveApplicationId
         minSdk = 29
         targetSdk = 36
         versionCode = 4
         versionName = "0.3.0-p8.1"
+        manifestPlaceholders["dkappLabel"] = effectiveAppLabel
+        buildConfigField("boolean", "OFFLINE_NO_MIC_BUILD", disableMicCapture.toString())
 
         ndk {
             abiFilters += "arm64-v8a"
         }
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     androidResources {
@@ -77,8 +91,14 @@ android {
         }
     }
 
+    if (disableMicCapture) {
+        sourceSets.getByName("debug").manifest.srcFile("src/nomic/AndroidManifest.xml")
+        sourceSets.getByName("release").manifest.srcFile("src/nomic/AndroidManifest.xml")
+    }
+
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -128,4 +148,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
 
     testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.junit)
 }

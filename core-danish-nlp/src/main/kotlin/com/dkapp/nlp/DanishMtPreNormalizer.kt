@@ -40,6 +40,43 @@ object DanishMtPreNormalizer {
         RegexOption.IGNORE_CASE
     )
 
+    private val compoundCandidateRegex = Regex(
+        """(?iu)(?<![\p{L}\p{N}_])([a-zæøåé]{1,6})og(tyve|tredive|fyrre|halvtreds|tres|halvfjerds|firs|halvfems)(?:indstyve)?(?![\p{L}\p{N}_])"""
+    )
+
+    private val truncatedVigesimalCurrencyRegex = Regex(
+        """(?iu)(?<![\p{L}\p{N}_])((?:[a-zæøåé]{1,5}og)?(?:halvtred|halvfjerd|halvfem|fyrretyv))${HWS}+(?:kr\.?(?![\p{L}\p{N}_])|kroner\b|dkk\b)"""
+    )
+
+    private val legitimateCompoundWords = setOf(
+        "togtyve", "togtyven", "togtyvene", "togtyves"
+    )
+    private val legitimateApproxPrefixes = setOf(
+        "nogle", "mange", "flere"
+    )
+
+    /**
+     * 检测畸形或截断的丹麦语复合/二十进制数词（如 ASR 漏音导致的 `fioghalvfems`、`firoghalvfems` 或货币前截断词干）。
+     * 绝不做猜测式修复，由上层强制转入人工核对（PENDING）。
+     */
+    fun findMalformedCompoundNumerals(sourceText: String): List<String> {
+        if (sourceText.isEmpty()) return emptyList()
+        val found = LinkedHashSet<String>()
+        for (m in compoundCandidateRegex.findAll(sourceText)) {
+            val lower = m.value.lowercase()
+            val prefix = m.groupValues[1].lowercase()
+            if (lower in legitimateCompoundWords || lower.startsWith("etellerandet")) continue
+            if (prefix in legitimateApproxPrefixes) continue
+            if (!DanishNumberParser.isValidUnitDigitWord(prefix)) {
+                found.add(m.value)
+            }
+        }
+        for (m in truncatedVigesimalCurrencyRegex.findAll(sourceText)) {
+            found.add(m.groupValues[1])
+        }
+        return found.toList()
+    }
+
     fun normalizeForMt(sourceText: String, targetLang: String): String {
         if (sourceText.isEmpty() || targetLang !in activeTargetLangs) return sourceText
 

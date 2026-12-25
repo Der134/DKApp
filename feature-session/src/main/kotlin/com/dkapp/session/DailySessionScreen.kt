@@ -109,6 +109,7 @@ import com.dkapp.mt.ActiveAsrKind
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TrilingualLanguageRouter
 import com.dkapp.mt.ClockReviewRequired
+import com.dkapp.mt.NumberReviewRequired
 import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.nlp.DanishEntity
 import com.dkapp.ui.AcousticLevelHairline
@@ -1459,9 +1460,22 @@ private fun BilingualUtteranceRow(
             } else Modifier
         )
 
-        // 译文层（同语免译干净单行，不再重复占位；已定稿译文亦支持点击反查）
+        // 译文层（同语免译干净单行，不再重复占位；已定稿译文亦支持点击反查；人工待核句直接提示而非无限转圈）
+        val reviewPrompt = if (!isSameLang && utt.chineseTranslation.isBlank()) {
+            resolveReviewPrompt(utt.failureReason, s)
+        } else {
+            null
+        }
         when {
             isSameLang -> Unit
+            reviewPrompt != null -> {
+                Text(
+                    text = reviewPrompt,
+                    style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
+                    color = c.warm,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
             utt.translationState == TranslationStates.PENDING -> {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1481,15 +1495,7 @@ private fun BilingualUtteranceRow(
                 }
             }
             else -> {
-                val targetText = utt.chineseTranslation.ifBlank {
-                    val reasons = utt.failureReason?.split(';').orEmpty()
-                    when {
-                        utt.translationState != TranslationStates.FAILED -> s.emptyTranslationPlaceholder
-                        ClockReviewRequired.MESSAGE in reasons -> s.checkClockInSource
-                        WeekReviewRequired.MESSAGE in reasons -> s.checkWeekInSource
-                        else -> s.emptyTranslationPlaceholder
-                    }
-                }
+                val targetText = utt.chineseTranslation.ifBlank { s.emptyTranslationPlaceholder }
                 DkTappableWordText(
                     text = targetText,
                     style = if (isCurrentFocus) DkType.targetPrimary else DkType.targetHistory,
@@ -1525,6 +1531,44 @@ private fun subtitleText(stream: StateFlow<String>?): String {
     if (stream == null) return ""
     return androidx.compose.runtime.key(stream) { stream.collectAsStateWithLifecycle().value }
 }
+
+internal fun resolveReviewPrompt(
+    failureReason: String?,
+    strings: com.dkapp.ui.DkStrings
+): String? {
+    val reasons = failureReason?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    if (reasons.isEmpty()) return null
+    return when {
+        reasons.any { it == ClockReviewRequired.MESSAGE || it == "INCOMPLETE_CLOCK" } ->
+            strings.checkClockInSource
+        reasons.any {
+            it == WeekReviewRequired.MESSAGE ||
+                it in WEEK_REVIEW_REASON_CODES
+        } -> strings.checkWeekInSource
+        reasons.any {
+            it == NumberReviewRequired.MESSAGE ||
+                it in NUMBER_REVIEW_REASON_CODES
+        } -> strings.checkNumberInSource
+        else -> null
+    }
+}
+
+private val WEEK_REVIEW_REASON_CODES = setOf(
+    "WEEK_LABEL",
+    "WEEK_NUMBER",
+    "WEEK_SCOPE",
+    "UNSUPPORTED_OUTPUT",
+    "NUMBERS",
+    "TIME",
+    "AMOUNT",
+    "GLOSSARY",
+    "AMBIGUOUS_SOURCE"
+)
+
+private val NUMBER_REVIEW_REASON_CODES = setOf(
+    "AMOUNT_MISMATCH",
+    "MALFORMED_DANISH_NUMERAL"
+)
 
 @Composable
 private fun LiveDraftRow(
@@ -1990,6 +2034,7 @@ private fun SessionControlDrawerSheet(
             )
             val asrDesc = when (state.activeAsrKind) {
                 ActiveAsrKind.PIANISSIMO_DA -> "pianissimo-da INT8"
+                ActiveAsrKind.PARAKEET_110M_DA_FP32 -> "Parakeet-110M FP32"
                 ActiveAsrKind.SENSEVOICE_ZH_EN -> "SenseVoice INT8"
                 ActiveAsrKind.XASR_ZH_EN -> s.xasrStreamLabel
             }

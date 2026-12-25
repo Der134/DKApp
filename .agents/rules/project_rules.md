@@ -46,27 +46,20 @@
 - **M1 → M2 硬前置门禁**：M1 阶段必须优先交付可独立编译运行的工程骨架、双 JNI 桥接与 `feature-benchmark/` 页面（随后保存在「设置 → 性能体检」）。在 M1 通过 `./gradlew assembleDebug` 且用户在 OPPO Find X9 Ultra 真机完成 6 模型体检与 15 分钟压测确认前，**严禁提前编写 M2–M4 的悬浮窗或复杂会议业务 UI 代码**。
 - **编译闭环与中文沟通**：每次阶段性代码改动后必须执行 `./gradlew assembleDebug` 自检修完所有构建错误（同时检查 Merged Manifest 确认无 `INTERNET` 权限混入）；所有架构说明、代码注释与执行摘要统一使用清晰准确的中文。
 
-## 6. 真机视觉截图闭环验证、记忆文档与 GitHub 交付同步强制规范（最高执行纪律）
+## 6. 云端审核与本机验证
+
+云端禁止操作真机或采集截图。以下真机相关条款仅供本人另行批准的本机验证使用。
 
 - **6.1 验证者必截图 + 必读图核验红线**：
   - 凡涉及 UI 展示、交互状态、大字号排版、悬浮窗层叠/半透明渲染、弹窗或跑分结果的真机验证（无论主 Agent 还是任何验证子 Agent / verifier），**严禁仅凭 `uiautomator dump` XML 或 `logcat` 文本宣告通过**。
   - 每个关键验证节点必须截取真机屏幕 PNG，并立即调用 `read_file`（或图像分析工具）打开读取截图像素画面，直接核验文字完整性、按钮可见性/无裁切溢出、视觉层叠效果、状态文案与跑分指标，然后再下结论。
 - **6.2 截图唯一落盘目录与手机零残留铁律**：
-  - 所有验证截图必须统一保存在项目根目录的 **`verification_screenshots/`** 目录（`F:\workspace\DKApp\verification_screenshots\`），按 `<阶段>_<日期或序号>_<场景>.png` 命名，**严禁**保存在手机（`/sdcard/`、`/sdcard/Pictures/`、`/data/local/tmp/` 等）、系统临时目录、Desktop 或 `.gemini/` 等任何其他位置。
+  - 所有验证截图必须统一保存在项目根目录的 **`verification_screenshots/`** 目录，按 `<阶段>_<日期或序号>_<场景>.png` 命名，**严禁**保存在手机（`/sdcard/`、`/sdcard/Pictures/`、`/data/local/tmp/` 等）、系统临时目录、Desktop 或 `.gemini/` 等任何其他位置。
   - 截屏必须通过二进制流直落本机（如 Python `subprocess.check_output(["adb", "-s", "<serial>", "exec-out", "screencap", "-p"])` 写入 `verification_screenshots/<name>.png`，**严禁**在 PowerShell 中用 `>` 重定向二进制流以免损坏 PNG 文件头）。
   - 若验证过程中辅助操作在手机端生成了任何临时文件（例如 `/sdcard/window_dump.xml` 等），必须在当步结束前立即执行 `adb shell rm -f` 删除并确认手机端零残留。
-- **6.3 项目记忆文档每步必更新铁律**：
-  - 项目根目录维护唯一权威活记忆文档 **`PROJECT_MEMORY.md`**（`F:\workspace\DKApp\PROJECT_MEMORY.md`），完整记录架构、模块、模型资产、C++/数据库契约、门禁/真机实测数据、避坑结论与演进计划。
-  - **每完成一个执行步骤**（代码修改、脚本变更、规则更新、模型推送、构建门禁、真机验证、排障修复、阶段切换），必须同步更新 `PROJECT_MEMORY.md` 对应章节并在底部「步进执行与验证流水日志」追加本步记录、改动文件与关联截图路径，严禁跳过或延后补记。
-- **6.4 每轮对话交付必提交并推送 GitHub 铁律**：
-  - 远端仓库：`https://github.com/Der134/DKApp`（推送前核实可见性，禁止提交账号、凭据及私人材料，主分支 `main`）。
-  - 凡本轮对话产生有效工作区文件交付（代码、脚本、规则、文档、验证截图等改动），在向用户最终汇报前**必须**依次完成：
-    1. 按 6.3 节同步更新 `PROJECT_MEMORY.md`；
-    2. 检查 `git status` 与暂存文件体积，确保未混入密钥、`local.properties`、`models_staging/` 或 `> 60 MB` 大型外部权重；
-    3. 执行清晰的 `git add` + `git commit` + `git push origin main`；
-    4. 在回复中向用户回报本次提交的短哈希（short SHA）与推送状态。
-  - 若某轮对话仅做纯只读问答、未产生任何工作区文件改动，则无需空提交。
+- **6.3 云端交接**：在对话中汇报范围、差异、实测结果和未验证项。保留现有历史进度记录，不自动更新本机总表或历史报告。
+- **6.4 云端审核**：默认只保留工作区变更，供本人在 Review Changes 审核。未经新的明确批准，禁止提交、推送、开拉取请求、合入、打标或发布。不得修改 main。不得上传个人材料、密钥、设备信息、日志、模型或构建产物。
 - **6.5 UI 重构方案文件唯一归档目录铁律**：
-  - 本次及后续所有与「高端典雅科技感 UI 重构方案」相关的文件（交互样机 HTML、视觉设计规范、设计令牌表、对比评审文档、分步重构计划等），**只能统一存放在项目根目录 `ui_redesign/`**（`F:\workspace\DKApp\ui_redesign\`），严禁散落到仓库根目录、子模块目录、Desktop 或其他临时路径。
+  - 本次及后续所有与「高端典雅科技感 UI 重构方案」相关的文件（交互样机 HTML、视觉设计规范、设计令牌表、对比评审文档、分步重构计划等），**只能统一存放在项目根目录 `ui_redesign/`**，严禁散落到仓库根目录、子模块目录、Desktop 或其他临时路径。
   - 若通过 `/generative_ui` 在对话 Artifact 目录生成新版交互样机或对比预览，在交付落盘仓库时必须同步整理归档至 `ui_redesign/` 并维护 `ui_redesign/README.md` 索引。
   - 例外：真机验证截图仍按 6.2 只落盘 `verification_screenshots/`（P4 用 `p4_` 前缀），并在 `ui_redesign/README.md` 中建立索引链接。

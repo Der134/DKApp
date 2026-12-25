@@ -253,4 +253,34 @@ class GlossaryHitFilterTest {
             upperAllowed
         )
     }
+
+    @Test
+    fun `matches extended Danish definite plural genitive and 3-letter noun inflections`() {
+        val cases = listOf(
+            "Aftalernes vilkår skal bevares." to MtGlossaryPair("aftale", "协议"),
+            "Forbuddets tekst hænger ved indgangen." to MtGlossaryPair("forbud", "禁令"),
+            "Medlemmernes forslag blev vedtaget." to MtGlossaryPair("medlem", "成员"),
+            "Dokumenternes bilag mangler." to MtGlossaryPair("dokument", "文件"),
+            "Kontrakten gennemførtes i går." to MtGlossaryPair("gennemføre", "执行"),
+            "Togets afgang blev ændret." to MtGlossaryPair("tog", "列车"),
+            "Husene ligger mod syd." to MtGlossaryPair("hus", "房屋"),
+            "Broens vognbane er spærret." to MtGlossaryPair("bro", "桥梁"),
+            "Den afgørende beslutning følger." to MtGlossaryPair("afgøre", "决定"),
+            "Vi går langs molen ved solnedgang." to MtGlossaryPair("mole", "防波堤"),
+            "Katten gemmer sig bag hækken." to MtGlossaryPair("hæk", "树篱"),
+            "Jeg venter på bussen i gaden." to MtGlossaryPair("bus", "公交车"),
+            "Stil koppen på bordet." to MtGlossaryPair("kop", "杯子"),
+            "Bilen drejer ind i gaden." to MtGlossaryPair("gade", "街道"),
+            "Timen starter præcis." to MtGlossaryPair("time", "课程")
+        )
+        for ((src, pair) in cases) {
+            val selected = GlossaryHitFilter.select(
+                source = src,
+                glossary = listOf(pair),
+                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                resolver = null
+            )
+            assertEquals("Failed for source: $src", listOf(pair), selected)
+        }
+    }
 }

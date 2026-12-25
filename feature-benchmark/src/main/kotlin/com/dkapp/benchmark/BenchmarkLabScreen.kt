@@ -84,6 +84,7 @@ fun BenchmarkLabScreen(
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val stressState by StressTestCoordinator.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val micCaptureDisabled = controller.isMicCaptureDisabled
     val anyBenchRunning = uiState.isSingleRunning ||
         uiState.isComparisonRunning ||
         uiState.isRefine7bRunning ||
@@ -134,7 +135,7 @@ fun BenchmarkLabScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
-        if (granted[Manifest.permission.RECORD_AUDIO] == true) {
+        if (!micCaptureDisabled && granted[Manifest.permission.RECORD_AUDIO] == true) {
             MeetingStressTestService.start(context)
         }
     }
@@ -238,7 +239,9 @@ fun BenchmarkLabScreen(
                 2 -> StressTab(
                     uiState = uiState,
                     stressState = stressState,
+                    micCaptureDisabled = micCaptureDisabled,
                     onStartStress = {
+                        if (micCaptureDisabled) return@StressTab
                         val perms = buildList {
                             add(Manifest.permission.RECORD_AUDIO)
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -772,6 +775,7 @@ private fun MtComparisonCard(cmp: MtComparisonResult) {
 private fun StressTab(
     uiState: BenchmarkUiState,
     stressState: StressLiveState,
+    micCaptureDisabled: Boolean = false,
     onStartStress: () -> Unit,
     onStopStress: () -> Unit,
     onExportJson: () -> Unit,
@@ -797,6 +801,7 @@ private fun StressTab(
                     ) {
                         listOf(
                             "PIANISSIMO_DA" to "丹麦语 pianissimo-da",
+                            "PARAKEET_110M_DA_FP32" to "丹麦语 Parakeet-110M FP32",
                             "XASR_ZH_EN" to "中英 X-ASR 流式",
                             "SENSEVOICE_ZH_EN" to "中英 SenseVoice"
                         ).forEach { (mode, label) ->
@@ -856,10 +861,21 @@ private fun StressTab(
                     }
 
                     Spacer(modifier = Modifier.height(4.dp))
+                    if (micCaptureDisabled) {
+                        Text(
+                            text = if (DkTheme.strings.isEnglish) {
+                                "Foreground stress service disabled in offline no-mic build."
+                            } else {
+                                "离线无麦克风隔离构建已禁用前台并发压测服务。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val s = DkTheme.strings
                         if (!stressState.isRunning) {
-                            Button(onClick = onStartStress) {
+                            Button(onClick = onStartStress, enabled = !micCaptureDisabled) {
                                 Text(s.benchStressStart)
                             }
                         } else {

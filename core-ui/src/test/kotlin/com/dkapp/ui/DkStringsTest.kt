@@ -74,5 +74,8 @@ class DkStringsTest {
         assertTrue(DkStringsEn.promptTtsRouteSpeakerMuted.isNotBlank())
         assertTrue(DkStringsZh.reviewRefineLiveRecordingWarning.isNotBlank())
         assertTrue(DkStringsEn.reviewRefineLiveRecordingWarning.isNotBlank())
+        assertTrue(DkStringsZh.checkNumberInSource.isNotBlank())
+        assertTrue(DkStringsEn.checkNumberInSource.isNotBlank())
+        assertNotEquals(DkStringsZh.checkNumberInSource, DkStringsEn.checkNumberInSource)
     }
 }

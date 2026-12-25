@@ -113,6 +113,11 @@ import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.data.summary.MeetingSummaryDocument
+import com.dkapp.data.summary.SessionSummaryExporter
+import com.dkapp.data.summary.SessionSummaryStore
+import com.dkapp.review.summary.OfflineMeetingSummaryCoordinator
+import com.dkapp.review.summary.OfflineSummaryResult
 import com.dkapp.mt.EngineExclusiveArbiter
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
@@ -221,6 +226,8 @@ fun SessionReviewScreen(
     onRetryPendingCatchUp: (String) -> Unit = {},
     onAssignPendingRangeLanguage: (sessionId: String, rangeId: String, sourceLang: SpokenLanguage) -> Unit = { _, _, _ -> },
     engineArbiter: EngineExclusiveArbiter? = null,
+    summaryStore: SessionSummaryStore? = null,
+    summaryCoordinator: OfflineMeetingSummaryCoordinator? = null,
     onLookupWord: (
         event: WordTapEvent,
         sessionId: String,
@@ -258,6 +265,33 @@ fun SessionReviewScreen(
     var showTitleEditDialog by remember(sessionId) { mutableStateOf(false) }
     var renamingSpeaker by remember(sessionId) { mutableStateOf<Pair<String, String>?>(null) }
     var showExportSheet by remember(sessionId) { mutableStateOf(false) }
+    var showPlanBSummarySheet by remember(sessionId) { mutableStateOf(false) }
+    var planBSummaryDoc by remember(sessionId) { mutableStateOf<MeetingSummaryDocument?>(null) }
+    var planBPendingDoc by remember(sessionId) { mutableStateOf<MeetingSummaryDocument?>(null) }
+    var planBPendingDigest by remember(sessionId) { mutableStateOf<String?>(null) }
+    var planBExistingDigest by remember(sessionId) { mutableStateOf<String?>(null) }
+    var planBDiffSummary by remember(sessionId) { mutableStateOf<String?>(null) }
+    var planBLastModelInfo by remember(sessionId) { mutableStateOf<String?>(null) }
+    var isPlanBSummaryRunning by remember(sessionId) { mutableStateOf(false) }
+    var planBSummaryStatus by remember(sessionId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(sessionId, summaryStore, showPlanBSummarySheet) {
+        if (summaryStore != null) {
+            val loaded = withContext(Dispatchers.IO) {
+                val confirmed = runCatching { summaryStore.load(sessionId) }.getOrNull()
+                val pending = runCatching { summaryStore.loadPending(sessionId) }.getOrNull()
+                val cDigest = runCatching { summaryStore.sha256Of(sessionId) }.getOrNull()
+                val pDigest = runCatching { summaryStore.sha256PendingOf(sessionId) }.getOrNull()
+                listOf(confirmed, pending, cDigest, pDigest)
+            }
+            val confirmed = loaded[0] as MeetingSummaryDocument?
+            val pending = loaded[1] as MeetingSummaryDocument?
+            planBSummaryDoc = confirmed
+            planBPendingDoc = pending
+            planBExistingDigest = loaded[2] as String?
+            planBPendingDigest = loaded[3] as String?
+            planBDiffSummary = pending?.let { OfflineMeetingSummaryCoordinator.buildDiffSummary(confirmed, it) }
+        }
+    }
     var showRefineConfirmDialog by remember(sessionId) { mutableStateOf(false) }
     var refinementProgress by remember(sessionId) { mutableStateOf(RefinementProgress()) }
     var refinementJob by remember(sessionId) { mutableStateOf<Job?>(null) }
@@ -524,6 +558,21 @@ fun SessionReviewScreen(
                             fontSize = 12.sp,
                             color = c.accent
                         )
+                    }
+                    if (summaryCoordinator != null) {
+                        OutlinedButton(
+                            onClick = { showPlanBSummarySheet = true },
+                            enabled = !isPlanBSummaryRunning && !refinementProgress.isRunning && utterances.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            border = BorderStroke(1.dp, c.pillBorder),
+                            modifier = Modifier.heightIn(min = 38.dp)
+                        ) {
+                            Text(
+                                text = if (s.isEnglish) "Summary(B)" else "整场摘要(B)",
+                                fontSize = 12.sp,
+                                color = c.ink
+                            )
+                        }
                     }
                     Button(
                         onClick = { showExportSheet = true },
@@ -1234,6 +1283,384 @@ fun SessionReviewScreen(
                         .heightIn(min = 46.dp)
                 ) {
                     Text(s.reviewReclusterStartBtn, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
+
+    if (showPlanBSummarySheet && summaryCoordinator != null) {
+        val planBSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val uttById = remember(utterances) { utterances.associateBy { it.id } }
+        fun formatRefIds(ids: List<String>): String {
+            if (ids.isEmpty()) return "无"
+            return ids.joinToString("、") { id ->
+                val u = uttById[id]
+                if (u != null) {
+                    val sec = (u.startMs / 1000L).coerceAtLeast(0L)
+                    "$id (${sec / 60L}:${(sec % 60L).toString().padStart(2, '0')})"
+                } else {
+                    id
+                }
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = { showPlanBSummarySheet = false },
+            sheetState = planBSheetState,
+            containerColor = c.s2,
+            contentColor = c.ink
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 580.dp)
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "整场会议摘要（Plan B，独立于逐句 7B 精校）",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.ink
+                )
+                Text(
+                    text = "已确认摘要存储于 summaries/<sessionId>.summary.json；待核草稿独立存于 .summary.pending.json，绝不覆盖此前确认稿，不修改 Room 原记录或四格式导出。",
+                    fontSize = 12.sp,
+                    color = c.inkMuted
+                )
+                planBSummaryStatus?.let { msg ->
+                    Text(text = msg, fontSize = 12.sp, color = c.accent)
+                }
+                val confirmedDoc = planBSummaryDoc
+                val pendingDoc = planBPendingDoc
+                val displayDoc = pendingDoc ?: confirmedDoc
+                if (pendingDoc != null) {
+                    val gateOk = pendingDoc.auditReport.passedStrictGate &&
+                        pendingDoc.auditReport.missingCommitmentCoverageCount == 0
+                    Text(
+                        text = if (gateOk) {
+                            if (confirmedDoc != null) {
+                                "状态：新草稿已通过严格校验，等待显式确认替换（原已确认摘要尚未被覆盖）"
+                            } else {
+                                "状态：新草稿已通过严格校验，等待显式确认为已确认摘要"
+                            }
+                        } else if (confirmedDoc != null) {
+                            "状态：待核 / 未通过严格校验（已保留此前已确认摘要，下方展示最新待核草稿）"
+                        } else {
+                            "状态：待核 / 未通过严格校验（禁止作为已确认摘要导出）"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.accent
+                    )
+                    planBDiffSummary?.takeIf { it.isNotBlank() }?.let { diff ->
+                        Text(text = diff, fontSize = 12.sp, color = c.inkSecondary)
+                    }
+                    val digestText = buildString {
+                        planBPendingDigest?.let { append("待确认SHA-256: ${it.take(12)}…") }
+                        planBExistingDigest?.let {
+                            if (isNotEmpty()) append(" | ")
+                            append("原确认SHA-256: ${it.take(12)}…")
+                        }
+                        planBLastModelInfo?.let {
+                            if (isNotEmpty()) append("\n")
+                            append(it)
+                        }
+                    }
+                    if (digestText.isNotBlank()) {
+                        Text(text = digestText, fontSize = 11.5.sp, color = c.inkMuted)
+                    }
+                } else if (confirmedDoc != null && confirmedDoc.auditReport.passedStrictGate) {
+                    Text(
+                        text = "状态：已确认（通过严格回指与覆盖校验）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.ink
+                    )
+                } else if (confirmedDoc != null) {
+                    Text(
+                        text = "状态：待核（未通过严格校验，禁止导出为已确认 summary.md）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.accent
+                    )
+                }
+                if (displayDoc != null) {
+                    Text(
+                        text = "模型/后端: ${displayDoc.backendId} | 模式: ${displayDoc.generationMode} (${displayDoc.chunkCount} 块) | 最大块Token估算: ${displayDoc.estimatedMaxChunkTokens} | 源句: ${displayDoc.sourceUtteranceCount}",
+                        fontSize = 12.sp,
+                        color = c.inkMuted
+                    )
+                    Text(
+                        text = "结论 ${displayDoc.conclusions.size} | 待办 ${displayDoc.actionItems.size} | 已撤回 ${displayDoc.withdrawnItems.size} | 未决 ${displayDoc.openQuestions.size} | 拦截 ${displayDoc.rejectedItems.size} | 漏项 ${displayDoc.auditReport.missingCommitmentCoverageCount}",
+                        fontSize = 12.sp,
+                        color = c.ink
+                    )
+                    if (displayDoc.auditReport.noCommitmentsDetected) {
+                        Text(
+                            text = "提示：本场会话未检测到明确承诺、待办或决定。",
+                            fontSize = 12.sp,
+                            color = c.inkMuted
+                        )
+                    }
+
+                    Text(text = "结论", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                    if (displayDoc.conclusions.isEmpty()) {
+                        Text(text = "暂无结论。", fontSize = 12.sp, color = c.inkMuted)
+                    } else {
+                        displayDoc.conclusions.forEach { item ->
+                            Text(
+                                text = "• ${item.text}\n  来源: ${formatRefIds(item.sourceUtteranceIds)}",
+                                fontSize = 12.sp,
+                                color = c.ink
+                            )
+                        }
+                    }
+
+                    Text(text = "待办", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                    if (displayDoc.actionItems.isEmpty()) {
+                        Text(text = "暂无待办。", fontSize = 12.sp, color = c.inkMuted)
+                    } else {
+                        displayDoc.actionItems.forEach { item ->
+                            val due = item.dueText.takeIf { it.isNotBlank() }?.let { " | 期限: $it" }.orEmpty()
+                            Text(
+                                text = "• ${item.text} (负责人: ${item.owner}$due)\n  来源: ${formatRefIds(item.sourceUtteranceIds)}",
+                                fontSize = 12.sp,
+                                color = c.ink
+                            )
+                        }
+                    }
+
+                    Text(text = "已撤回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                    if (displayDoc.withdrawnItems.isEmpty()) {
+                        Text(text = "暂无已撤回项。", fontSize = 12.sp, color = c.inkMuted)
+                    } else {
+                        displayDoc.withdrawnItems.forEach { item ->
+                            Text(
+                                text = "• ${item.text}\n  撤回依据: ${formatRefIds(item.withdrawnByUtteranceIds)}",
+                                fontSize = 12.sp,
+                                color = c.ink
+                            )
+                        }
+                    }
+
+                    Text(text = "未决项", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                    if (displayDoc.openQuestions.isEmpty()) {
+                        Text(text = "暂无未决项。", fontSize = 12.sp, color = c.inkMuted)
+                    } else {
+                        displayDoc.openQuestions.forEach { item ->
+                            Text(
+                                text = "• ${item.text}\n  来源: ${formatRefIds(item.sourceUtteranceIds)}",
+                                fontSize = 12.sp,
+                                color = c.ink
+                            )
+                        }
+                    }
+
+                    if (displayDoc.rejectedItems.isNotEmpty() || displayDoc.auditReport.omittedCommitmentUtteranceIds.isNotEmpty()) {
+                        Text(text = "拦截 / 待核 / 漏项原因", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.accent)
+                        if (displayDoc.auditReport.omittedCommitmentUtteranceIds.isNotEmpty()) {
+                            Text(
+                                text = "• 漏项未覆盖句: ${formatRefIds(displayDoc.auditReport.omittedCommitmentUtteranceIds)}",
+                                fontSize = 12.sp,
+                                color = c.accent
+                            )
+                        }
+                        displayDoc.rejectedItems.forEach { rej ->
+                            Text(
+                                text = "• [${rej.reasonCode}] ${rej.text.ifBlank { rej.section }} — ${rej.detail}",
+                                fontSize = 12.sp,
+                                color = c.inkMuted
+                            )
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "当前会话尚未生成整场会议摘要。",
+                        fontSize = 12.sp,
+                        color = c.inkMuted
+                    )
+                }
+                Button(
+                    onClick = {
+                        if (isPlanBSummaryRunning) return@Button
+                        scope.launch {
+                            isPlanBSummaryRunning = true
+                            planBSummaryStatus = "正在调用本地离线模型生成并校验整场摘要…"
+                            try {
+                                val res = withContext(Dispatchers.IO) {
+                                    summaryCoordinator.generateAndSave(sessionId)
+                                }
+                                when (res) {
+                                    is OfflineSummaryResult.Success -> {
+                                        planBSummaryDoc = res.document
+                                        planBPendingDoc = null
+                                        planBPendingDigest = null
+                                        planBExistingDigest = res.confirmedDigest
+                                        planBDiffSummary = null
+                                        planBSummaryStatus = "已确认保存: ${res.summaryFile.name} (通过=true)"
+                                    }
+                                    is OfflineSummaryResult.PendingConfirmation -> {
+                                        planBSummaryDoc = res.preservedConfirmed
+                                        planBPendingDoc = res.draft
+                                        planBPendingDigest = res.pendingDigest
+                                        planBExistingDigest = res.existingConfirmedDigest
+                                        planBDiffSummary = res.diffSummary
+                                        planBLastModelInfo = "模型: ${res.model.quantTag} (${res.model.sha256.take(12)}…)"
+                                        planBSummaryStatus = "新草稿已暂存至 ${res.pendingFile.name}，尚未覆盖原已确认摘要；请核对后点击「确认替换已确认摘要」。"
+                                    }
+                                    is OfflineSummaryResult.NeedsReview -> {
+                                        planBSummaryDoc = res.preservedConfirmed
+                                        planBPendingDoc = res.draft
+                                        planBPendingDigest = res.pendingDigest
+                                        planBExistingDigest = res.existingConfirmedDigest
+                                        planBDiffSummary = res.diffSummary
+                                        planBLastModelInfo = "模型: ${res.model.quantTag} (${res.model.sha256.take(12)}…)"
+                                        val keepMsg = if (res.preservedConfirmed != null) "，已保留此前确认稿" else ""
+                                        planBSummaryStatus = "已写入待核草稿: ${res.pendingFile.name}$keepMsg（${res.reason}）"
+                                    }
+                                    is OfflineSummaryResult.Failed -> {
+                                        planBSummaryStatus = "生成失败 [${res.code}]: ${res.message}"
+                                    }
+                                }
+                            } catch (ce: CancellationException) {
+                                planBSummaryStatus = "已取消整场摘要生成（未写入半成品）。"
+                                throw ce
+                            } finally {
+                                isPlanBSummaryRunning = false
+                            }
+                        }
+                    },
+                    enabled = !isPlanBSummaryRunning && !refinementProgress.isRunning && utterances.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(if (isPlanBSummaryRunning) "生成中…" else "生成整场摘要")
+                }
+                if (pendingDoc != null) {
+                    val canConfirmPending = pendingDoc.auditReport.passedStrictGate &&
+                        pendingDoc.auditReport.missingCommitmentCoverageCount == 0 &&
+                        !planBPendingDigest.isNullOrBlank()
+                    Button(
+                        onClick = {
+                            val expectedPending = planBPendingDigest ?: return@Button
+                            val expectedExisting = planBExistingDigest
+                            scope.launch {
+                                isPlanBSummaryRunning = true
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        summaryCoordinator.confirmPendingSummary(
+                                            sessionId = sessionId,
+                                            expectedPendingDigest = expectedPending,
+                                            expectedExistingDigest = expectedExisting
+                                        )
+                                    }
+                                    when (res) {
+                                        is OfflineSummaryResult.Success -> {
+                                            planBSummaryDoc = res.document
+                                            planBPendingDoc = null
+                                            planBPendingDigest = null
+                                            planBExistingDigest = res.confirmedDigest
+                                            planBDiffSummary = null
+                                            planBSummaryStatus = "已显式确认并替换已确认摘要: ${res.summaryFile.name}"
+                                        }
+                                        is OfflineSummaryResult.Failed -> {
+                                            planBSummaryStatus = "确认替换被拒绝 [${res.code}]: ${res.message}"
+                                        }
+                                        else -> Unit
+                                    }
+                                } finally {
+                                    isPlanBSummaryRunning = false
+                                }
+                            }
+                        },
+                        enabled = canConfirmPending && !isPlanBSummaryRunning,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("确认替换已确认摘要")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val deleted = withContext(Dispatchers.IO) {
+                                    summaryCoordinator.deletePendingSummary(sessionId)
+                                }
+                                planBPendingDoc = null
+                                planBPendingDigest = null
+                                planBDiffSummary = null
+                                planBSummaryStatus = if (deleted) {
+                                    "已放弃待核草稿；原已确认摘要保持不变。"
+                                } else {
+                                    "无待核草稿可放弃。"
+                                }
+                            }
+                        },
+                        enabled = !isPlanBSummaryRunning,
+                        border = BorderStroke(1.dp, c.pillBorder),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("放弃待核草稿")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val activeDoc = planBSummaryDoc ?: return@OutlinedButton
+                        if (activeDoc.sessionId != sessionId ||
+                            !activeDoc.auditReport.passedStrictGate ||
+                            activeDoc.auditReport.missingCommitmentCoverageCount > 0
+                        ) return@OutlinedButton
+                        scope.launch {
+                            runCatching {
+                                val exportFile = withContext(Dispatchers.IO) {
+                                    val exportDir = File(context.filesDir, "exports")
+                                    SessionSummaryExporter.exportSummaryMarkdown(
+                                        exportDir = exportDir,
+                                        prefix = "dkapp_${sessionId}_planb",
+                                        document = activeDoc,
+                                        utterances = utterances,
+                                        speakers = speakers
+                                    )
+                                }
+                                planBSummaryStatus = "已导出已确认 summary.md: exports/${exportFile.name}"
+                            }.onFailure { err ->
+                                planBSummaryStatus = "导出失败: ${err.message}"
+                            }
+                        }
+                    },
+                    enabled = confirmedDoc != null &&
+                        confirmedDoc.sessionId == sessionId &&
+                        confirmedDoc.auditReport.passedStrictGate &&
+                        confirmedDoc.auditReport.missingCommitmentCoverageCount == 0 &&
+                        !isPlanBSummaryRunning,
+                    border = BorderStroke(1.dp, c.pillBorder),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("导出 summary.md（仅已确认稿）")
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val deleted = withContext(Dispatchers.IO) {
+                                summaryCoordinator.deleteSummaryKeepingOriginal(sessionId)
+                            }
+                            planBSummaryDoc = null
+                            planBSummaryStatus = if (deleted) {
+                                "已仅删除已确认摘要文件；原记录与四格式导出保持完整。"
+                            } else {
+                                "无已确认摘要文件可删除。"
+                            }
+                        }
+                    },
+                    enabled = confirmedDoc != null && !isPlanBSummaryRunning,
+                    border = BorderStroke(1.dp, c.pillBorder),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("仅删除已确认摘要（保留原记录）")
                 }
             }
         }

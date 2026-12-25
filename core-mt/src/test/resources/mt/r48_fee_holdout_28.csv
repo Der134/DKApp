@@ -1,0 +1,29 @@
+﻿编号,改自,原句,改写前,待检查内容,期望,Kotlin_金额,Kotlin_精校,Python_费用,Python_精校,PowerShell_费用,PowerShell_行检查,符合预期的入口数,PowerShell原始码
+HF01,,Transportkassen koster 135 kr. pr. stk. inkl. moms.,,运输箱每件135克朗，含税。,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF02,,Transportkassen koster 135 kr. pr. stk. inkl. moms.,,运输箱每队135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF03,,Workshoppen koster 1480 kr. pr. hold ekskl. moms.,,The workshop costs 1480 kr. per person excl. VAT.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF04,,Leje af udstyret koster 240 kr. pr. dag. Rådgivning koster 680 kr. i timen.,,设备租赁每天240克朗。咨询每小时680克朗。,PASS,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,0,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF05,,Parkeringskortet koster 175 kr. om ugen inkl. moms.,,停车卡每月175克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF06,,Softwarelicensen koster 2400 kr. om året ekskl. moms.,,The software license costs 2400 kr. per month excl. VAT.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF07,,Studerende betaler 260 kr. inkl. moms. Seniorer betaler 260 kr. ekskl. moms.,,学生支付260克朗，含税。老年人支付260克朗，不含税。,PASS,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,0,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF08,,Studerende betaler 260 kr. inkl. moms. Seniorer betaler 260 kr. ekskl. moms.,,学生支付260克朗，不含税。老年人支付260克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF09,,Voksne betaler 350 kr. med 7% rabat. Pensionister betaler 350 kr. med 18% rabat.,,Adults pay 350 kr. with 18% discount. Pensioners pay 350 kr. with 7% discount.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF10,,Den grønne jakke koster 480 kr. inkl. moms. Den sorte jakke koster 620 kr. ekskl. moms.,,黑色夹克620克朗，不含税。绿色夹克480克朗，含税。,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF11,,Den grønne jakke koster 480 kr. inkl. moms. Den sorte jakke koster 620 kr. ekskl. moms.,,黑色夹克480克朗，含税。绿色夹克620克朗，不含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF12,,I Aalborg koster kurset 760 kr. inkl. moms. I Esbjerg koster kurset 890 kr. ekskl. moms.,,In Aalborg the course costs 760 kr. incl. VAT. In Esbjerg the course costs 890 kr. excl. VAT.,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF13,,I Aalborg koster kurset 760 kr. inkl. moms. I Esbjerg koster kurset 890 kr. ekskl. moms.,,In Esbjerg the course costs 760 kr. incl. VAT. In Aalborg the course costs 890 kr. excl. VAT.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF14,,Henrik betaler 320 kr. inkl. moms. Sofie betaler 540 kr. ekskl. moms.,,Henrik支付320克朗，含税。Sofie支付540克朗，不含税。,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF15,,Anders betaler 450 kr. Freja betaler 720 kr.,,Anders支付720克朗。Freja支付450克朗。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF16,,Gebyret ændres fra 420 kr. til 580 kr.,,费用从420克朗调整为580克朗。,PASS,FAIL,FAIL,PASS,PASS,PASS,PASS,4,OK OK OK
+HF17,,Gebyret ændres fra 420 kr. til 580 kr.,,费用从580克朗调整为420克朗。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF18,,Abonnementsprisen sættes fra 740 kr. til 615 kr.,,The subscription price is changed from 615 kr. to 740 kr.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+HF19,,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,,北模块价格375克朗，含税，14天内可退款。,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF20,,Modul Syd koster 575 kr. inkl. moms og kan ikke refunderes.,,南模块价格575克朗，含税，可全额退款。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,NEGATION_POLARITY_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF21,,Seminaret koster 950 kr. inkl. moms med gratis afbestilling.,,The seminar costs 950 kr. incl. VAT and is non-cancellable.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK
+HF22,,Bronze koster 285 DKK inkl. moms. Sølv koster 285 EUR ekskl. moms.,,青铜档285丹麦克朗，含税。白银档285欧元，不含税。,PASS,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,0,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF23,,Guld koster 640 EUR inkl. moms. Platin koster 640 USD ekskl. moms.,,黄金档640美元，含税。白金档640欧元，不含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+HF24,,"Kontorstolen koster 1250 kr. inkl. moms, og skærmen koster 1850 kr. ekskl. moms.",,"The monitor costs 1850 kr. excl. VAT, while the office chair costs 1250 kr. incl. VAT.",PASS,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,0,AMOUNT_MISMATCH OK MISMATCH
+HF25,,"Værktøjssættet koster 147,50 kr. inkl. moms. Lampen koster 92,50 kr. ekskl. moms.",,台灯92.50克朗（不含税），工具组147.50克朗（含税）。,PASS,FAIL,FAIL,FAIL,FAIL,PASS,PASS,2,OK OK OK
+HF26,,Modul Nord Modul Syd koster 840 kr. 1120 kr.,,北模块价格840克朗。南模块价格1120克朗。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE UNPROMPTED_FEE_OR_INCLUSION OK
+HF27,,Støvlerne koster 780 kr. inkl. moms og gratis levering.,,靴子780克朗，含税，免费配送。,PASS,PASS,PASS,PASS,PASS,PASS,PASS,6,OK OK OK
+HF28,,Støvlerne koster 780 kr. inkl. moms og gratis levering.,,The boots cost 780 kr. incl. VAT and delivery is charged separately.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK

@@ -1078,13 +1078,18 @@ fun decideTileClickAction(
     return TileOverlayAction.START_SESSION_AND_OVERLAY
 }
 
+internal fun shouldAllowAudioForegroundLaunch(micCaptureDisabled: Boolean): Boolean =
+    !micCaptureDisabled
+
 internal fun shouldKeepAudioServiceOnStart(
     hasMicPermission: Boolean,
     hasCoordinator: Boolean,
     isCoreModelsReady: Boolean,
     isSessionRunning: Boolean,
-    canStartOrIsStarting: Boolean
-): Boolean = hasMicPermission &&
+    canStartOrIsStarting: Boolean,
+    micCaptureDisabled: Boolean = false
+): Boolean = !micCaptureDisabled &&
+    hasMicPermission &&
     hasCoordinator &&
     (isSessionRunning || (isCoreModelsReady && canStartOrIsStarting))
 

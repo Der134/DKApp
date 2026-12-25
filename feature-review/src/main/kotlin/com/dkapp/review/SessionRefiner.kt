@@ -19,6 +19,7 @@ import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
 import com.dkapp.mt.ClockReviewRequired
+import com.dkapp.mt.NumberReviewRequired
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TranslationReviewRequired
 import com.dkapp.mt.WeekReviewRequired
@@ -29,7 +30,17 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.coroutines.coroutineContext
+
+data class LoadedRefineModelReceipt(
+    val file: File,
+    val fileName: String,
+    val quantTag: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val fellBackFromQuant: String? = null
+)
 
 /**
  * Hy-MT3-7B 会后上下文精校纯逻辑辅助器：构建前2句+后1句滑动背景窗与术语表快照解析。
@@ -142,11 +153,12 @@ enum class RefinementSegmentOutcome {
     SKIPPED_SAME_LANG,
     FAILED_EMPTY_OUTPUT,
     NEEDS_WEEK_REVIEW,
-    NEEDS_CLOCK_REVIEW
+    NEEDS_CLOCK_REVIEW,
+    NEEDS_NUMBER_REVIEW
 }
 
 /**
- * 7B 精校逐句结果统计（C09）：严格区分处理、写入、跳过、失败与待核（区分周次与钟点），
+ * 7B 精校逐句结果统计（C09）：严格区分处理、写入、跳过、失败与待核（区分周次、钟点与数字/金额），
  * 避免空输出或同语跳过虚增完成数并将零写入会话标为已精校。
  */
 data class RefinementTally(
@@ -155,7 +167,11 @@ data class RefinementTally(
     val skippedCount: Int = 0,
     val failedCount: Int = 0,
     val reviewCount: Int = 0,
-    val clockReviewCount: Int = 0
+    val clockReviewCount: Int = 0,
+    val numberReviewCount: Int = 0,
+    val loadedModelFile: String? = null,
+    val loadedModelQuant: String? = null,
+    val loadedModelSha256: String? = null
 ) {
     fun record(outcome: RefinementSegmentOutcome): RefinementTally = when (outcome) {
         RefinementSegmentOutcome.WRITTEN -> copy(
@@ -180,6 +196,11 @@ data class RefinementTally(
             reviewCount = reviewCount + 1,
             clockReviewCount = clockReviewCount + 1
         )
+        RefinementSegmentOutcome.NEEDS_NUMBER_REVIEW -> copy(
+            processedCount = processedCount + 1,
+            reviewCount = reviewCount + 1,
+            numberReviewCount = numberReviewCount + 1
+        )
     }
 
     fun canMarkSessionRefined(
@@ -197,10 +218,11 @@ data class RefinementTally(
         reviewCount == 0
 
     private fun formatReviewSuffix(): String {
-        val weekReviewCount = (reviewCount - clockReviewCount).coerceAtLeast(0)
+        val weekReviewCount = (reviewCount - clockReviewCount - numberReviewCount).coerceAtLeast(0)
         return buildString {
             if (weekReviewCount > 0) append("，周次待核 $weekReviewCount")
             if (clockReviewCount > 0) append("，钟点待核 $clockReviewCount")
+            if (numberReviewCount > 0) append("，数字待核 $numberReviewCount")
         }
     }
 
@@ -245,6 +267,102 @@ data class RefinementTally(
     }
 }
 
+data class Refine7bItemAccounting(
+    val refinedTranslation: String,
+    val isRefined: Boolean,
+    val itemStatus: String,
+    val incompleteReason: String?
+)
+
+data class Refine7bReceiptSummary(
+    val status: String,
+    val totalItems: Int,
+    val refinedCount: Int,
+    val writtenCount: Int,
+    val reviewCount: Int,
+    val skippedCount: Int,
+    val failedCount: Int
+)
+
+/**
+ * Pure accounting helper for 7B refinement receipts.
+ * Never backfills initial translation into refinedTranslation when refinement did not produce output.
+ */
+object Refine7bReceiptAccounting {
+    fun evaluateItem(
+        refinedTranslationRaw: String?,
+        sourceText: String,
+        sourceLang: String?,
+        targetLang: String?,
+        hadReviewOnly: Boolean = false
+    ): Refine7bItemAccounting {
+        val refined = refinedTranslationRaw?.trim() ?: ""
+        if (refined.isNotEmpty()) {
+            return Refine7bItemAccounting(
+                refinedTranslation = refined,
+                isRefined = true,
+                itemStatus = "REFINED",
+                incompleteReason = null
+            )
+        }
+        val cleanSource = sourceText.trim()
+        if (cleanSource.isEmpty()) {
+            return Refine7bItemAccounting(
+                refinedTranslation = "",
+                isRefined = false,
+                itemStatus = "SKIPPED",
+                incompleteReason = "EMPTY_SOURCE"
+            )
+        }
+        if (!sourceLang.isNullOrBlank() && sourceLang.equals(targetLang, ignoreCase = true)) {
+            return Refine7bItemAccounting(
+                refinedTranslation = "",
+                isRefined = false,
+                itemStatus = "SKIPPED",
+                incompleteReason = "SAME_LANGUAGE"
+            )
+        }
+        if (hadReviewOnly) {
+            return Refine7bItemAccounting(
+                refinedTranslation = "",
+                isRefined = false,
+                itemStatus = "REVIEW_REQUIRED",
+                incompleteReason = "REVIEW_REQUIRED"
+            )
+        }
+        return Refine7bItemAccounting(
+            refinedTranslation = "",
+            isRefined = false,
+            itemStatus = "FAILED",
+            incompleteReason = "NOT_REFINED"
+        )
+    }
+
+    fun computeSummary(
+        totalItems: Int,
+        refinedCount: Int,
+        writtenCount: Int,
+        reviewCount: Int,
+        skippedCount: Int,
+        failedCount: Int
+    ): Refine7bReceiptSummary {
+        val status = when {
+            writtenCount == 0 -> "FAIL"
+            totalItems > 0 && writtenCount == totalItems && refinedCount == totalItems && failedCount == 0 -> "PASS"
+            else -> "INCOMPLETE"
+        }
+        return Refine7bReceiptSummary(
+            status = status,
+            totalItems = totalItems,
+            refinedCount = refinedCount,
+            writtenCount = writtenCount,
+            reviewCount = reviewCount,
+            skippedCount = skippedCount,
+            failedCount = failedCount
+        )
+    }
+}
+
 data class RefinementProgress(
     val isRunning: Boolean = false,
     val currentIndex: Int = 0,
@@ -258,7 +376,11 @@ data class RefinementProgress(
     val skippedCount: Int = 0,
     val failedCount: Int = 0,
     val reviewCount: Int = 0,
-    val clockReviewCount: Int = 0
+    val clockReviewCount: Int = 0,
+    val numberReviewCount: Int = 0,
+    val loadedModelFile: String? = null,
+    val loadedModelQuant: String? = null,
+    val loadedModelSha256: String? = null
 )
 
 /**
@@ -283,21 +405,34 @@ class OfflineSessionRefiner(
     suspend fun refineSession(
         sessionId: String,
         targetUtteranceId: String? = null,
+        strictEvalQuant: String? = null,
+        strictEvalExpectedSha256: String? = null,
+        onModelLoaded: ((LoadedRefineModelReceipt) -> Unit)? = null,
         onProgress: (RefinementProgress) -> Unit
     ) = withContext(Dispatchers.Default) {
-        val prefQuant = preferences.current().preferredRefine7bQuant
-            .takeIf { !it.equals("AUTO", ignoreCase = true) }
-            ?: deviceProfile?.defaultRefine7bQuant
-        var gguf = registry.resolvePreferredRefine7bGguf(prefQuant)
-        if (gguf == null) {
-            onProgress(
-                RefinementProgress(
-                    isRunning = false,
-                    errorMessage = "未检测到 Hy-MT3-7B GGUF，请运行 scripts/download_and_push_hymt3_7b.ps1 拉取 Q4_K_M 权重并推送至 mt_hymt3_7b/"
+        val strictMode = !strictEvalQuant.isNullOrBlank()
+        val allVariants = registry.discoverAllRefine7bGgufVariants()
+        val selection = resolveModelForRefinement(
+            variants = allVariants,
+            preferredQuantPref = preferences.current().preferredRefine7bQuant,
+            deviceDefaultQuant = deviceProfile?.defaultRefine7bQuant,
+            strictEvalQuant = strictEvalQuant,
+            strictEvalExpectedSha256 = strictEvalExpectedSha256
+        )
+        var gguf = when (selection) {
+            is ModelSelectionOutcome.Selected -> selection.variant
+            is ModelSelectionOutcome.Failed -> {
+                onProgress(
+                    RefinementProgress(
+                        isRunning = false,
+                        errorMessage = selection.message
+                    )
                 )
-            )
-            return@withContext
+                return@withContext
+            }
         }
+        var fellBackFromQuant: String? = null
+        var loadedReceipt: LoadedRefineModelReceipt? = null
 
         val session = repository.getSession(sessionId)
         if (session == null) {
@@ -365,24 +500,39 @@ class OfflineSessionRefiner(
             // 主动物理内存水线门控：7B 独占前检查 MemAvailable，防止强行加载撞入 Swap/LMKD
             val headroomBytes = deviceProfile?.refine7bHeadroomBufferBytes ?: 1_500_000_000L
             val availBytes = SystemMemoryProbe.readAvailablePhysicalBytes(appContext)
-            if (availBytes > 0L && availBytes < gguf.sizeBytes + headroomBytes) {
-                val safeFallback: GgufVariant? = registry.discoverAllRefine7bGgufVariants()
-                    .filter { it.file.absolutePath != gguf.file.absolutePath }
-                    .sortedBy { it.sizeBytes }
-                    .firstOrNull { availBytes >= it.sizeBytes + headroomBytes }
-                if (safeFallback != null) {
-                    gguf = safeFallback
-                } else {
-                    val availMb = availBytes / (1024 * 1024)
-                    val needMb = (gguf.sizeBytes + headroomBytes) / (1024 * 1024)
+            when (val memOutcome = evaluateMemoryGateForRefinement(
+                selected = gguf,
+                allVariants = allVariants,
+                availableBytes = availBytes,
+                headroomBytes = headroomBytes,
+                strictEvalMode = strictMode
+            )) {
+                is MemoryGateOutcome.Proceed -> {
+                    gguf = memOutcome.variant
+                    fellBackFromQuant = memOutcome.fellBackFromQuant
+                }
+                is MemoryGateOutcome.Failed -> {
                     onProgress(
                         RefinementProgress(
                             isRunning = false,
-                            errorMessage = "当前可用物理内存不足 (${availMb} MB < 所需 ${needMb} MB)，已中止 7B 加载以避免系统 Swap 抖动或强杀，请先关闭后台占内存应用后重试。"
+                            errorMessage = memOutcome.message
                         )
                     )
                     return@withContext
                 }
+            }
+
+            val actualSha256 = registry.computeSha256(gguf.file)
+            if (strictMode && !strictEvalExpectedSha256.isNullOrBlank() &&
+                !actualSha256.equals(strictEvalExpectedSha256.trim(), ignoreCase = true)
+            ) {
+                onProgress(
+                    RefinementProgress(
+                        isRunning = false,
+                        errorMessage = "STRICT_EVAL_SHA256_MISMATCH: ${gguf.file.name} actual=$actualSha256 expected=${strictEvalExpectedSha256.trim()}"
+                    )
+                )
+                return@withContext
             }
 
             val (initTempC, _) = sampleThermal()
@@ -397,6 +547,16 @@ class OfflineSessionRefiner(
                 )
             )
             mtEngine.load(gguf.file, nCtx = 2048, nThreads = threads)
+            val receipt = LoadedRefineModelReceipt(
+                file = gguf.file,
+                fileName = gguf.file.name,
+                quantTag = gguf.quantizationTag,
+                sizeBytes = gguf.sizeBytes,
+                sha256 = actualSha256,
+                fellBackFromQuant = fellBackFromQuant
+            )
+            loadedReceipt = receipt
+            onModelLoaded?.invoke(receipt)
 
             for ((pos, uttIdx) in targetIndices.withIndex()) {
                 if (!coroutineContext.isActive) break
@@ -423,7 +583,11 @@ class OfflineSessionRefiner(
                             skippedCount = tally.skippedCount,
                             failedCount = tally.failedCount,
                             reviewCount = tally.reviewCount,
-                            clockReviewCount = tally.clockReviewCount
+                            clockReviewCount = tally.clockReviewCount,
+                            numberReviewCount = tally.numberReviewCount,
+                            loadedModelFile = loadedReceipt?.fileName,
+                            loadedModelQuant = loadedReceipt?.quantTag,
+                            loadedModelSha256 = loadedReceipt?.sha256
                         )
                     )
                     break
@@ -482,6 +646,7 @@ class OfflineSessionRefiner(
                         val outcome = when (e) {
                             is ClockReviewRequired -> RefinementSegmentOutcome.NEEDS_CLOCK_REVIEW
                             is WeekReviewRequired -> RefinementSegmentOutcome.NEEDS_WEEK_REVIEW
+                            is NumberReviewRequired -> RefinementSegmentOutcome.NEEDS_NUMBER_REVIEW
                         }
                         tally = tally.record(outcome)
                         onProgress(
@@ -496,7 +661,11 @@ class OfflineSessionRefiner(
                                 skippedCount = tally.skippedCount,
                                 failedCount = tally.failedCount,
                                 reviewCount = tally.reviewCount,
-                                clockReviewCount = tally.clockReviewCount
+                                clockReviewCount = tally.clockReviewCount,
+                                numberReviewCount = tally.numberReviewCount,
+                                loadedModelFile = loadedReceipt?.fileName,
+                                loadedModelQuant = loadedReceipt?.quantTag,
+                                loadedModelSha256 = loadedReceipt?.sha256
                             )
                         )
                         continue
@@ -517,7 +686,11 @@ class OfflineSessionRefiner(
                                 skippedCount = tally.skippedCount,
                                 failedCount = tally.failedCount,
                                 reviewCount = tally.reviewCount,
-                                clockReviewCount = tally.clockReviewCount
+                                clockReviewCount = tally.clockReviewCount,
+                                numberReviewCount = tally.numberReviewCount,
+                                loadedModelFile = loadedReceipt?.fileName,
+                                loadedModelQuant = loadedReceipt?.quantTag,
+                                loadedModelSha256 = loadedReceipt?.sha256
                             )
                         )
                     } else {
@@ -535,7 +708,11 @@ class OfflineSessionRefiner(
                                 skippedCount = tally.skippedCount,
                                 failedCount = tally.failedCount,
                                 reviewCount = tally.reviewCount,
-                                clockReviewCount = tally.clockReviewCount
+                                clockReviewCount = tally.clockReviewCount,
+                                numberReviewCount = tally.numberReviewCount,
+                                loadedModelFile = loadedReceipt?.fileName,
+                                loadedModelQuant = loadedReceipt?.quantTag,
+                                loadedModelSha256 = loadedReceipt?.sha256
                             )
                         )
                     }
@@ -559,7 +736,11 @@ class OfflineSessionRefiner(
                             skippedCount = tally.skippedCount,
                             failedCount = tally.failedCount,
                             reviewCount = tally.reviewCount,
-                            clockReviewCount = tally.clockReviewCount
+                            clockReviewCount = tally.clockReviewCount,
+                            numberReviewCount = tally.numberReviewCount,
+                            loadedModelFile = loadedReceipt?.fileName,
+                            loadedModelQuant = loadedReceipt?.quantTag,
+                            loadedModelSha256 = loadedReceipt?.sha256
                         )
                     )
                 }
@@ -598,7 +779,11 @@ class OfflineSessionRefiner(
                         skippedCount = tally.skippedCount,
                         failedCount = tally.failedCount,
                         reviewCount = tally.reviewCount,
-                        clockReviewCount = tally.clockReviewCount
+                        clockReviewCount = tally.clockReviewCount,
+                        numberReviewCount = tally.numberReviewCount,
+                        loadedModelFile = loadedReceipt?.fileName,
+                        loadedModelQuant = loadedReceipt?.quantTag,
+                        loadedModelSha256 = loadedReceipt?.sha256
                     )
                 )
             }
@@ -617,7 +802,11 @@ class OfflineSessionRefiner(
                     skippedCount = tally.skippedCount,
                     failedCount = tally.failedCount,
                     reviewCount = tally.reviewCount,
-                    clockReviewCount = tally.clockReviewCount
+                    clockReviewCount = tally.clockReviewCount,
+                    numberReviewCount = tally.numberReviewCount,
+                    loadedModelFile = loadedReceipt?.fileName,
+                    loadedModelQuant = loadedReceipt?.quantTag,
+                    loadedModelSha256 = loadedReceipt?.sha256
                 )
             )
         } finally {
@@ -646,6 +835,103 @@ class OfflineSessionRefiner(
     }
 
     companion object {
+        sealed class ModelSelectionOutcome {
+            data class Selected(val variant: GgufVariant) : ModelSelectionOutcome()
+            data class Failed(val code: String, val message: String) : ModelSelectionOutcome()
+        }
+
+        sealed class MemoryGateOutcome {
+            data class Proceed(val variant: GgufVariant, val fellBackFromQuant: String? = null) : MemoryGateOutcome()
+            data class Failed(val code: String, val message: String) : MemoryGateOutcome()
+        }
+
+        fun resolveModelForRefinement(
+            variants: List<GgufVariant>,
+            preferredQuantPref: String?,
+            deviceDefaultQuant: String?,
+            strictEvalQuant: String? = null,
+            strictEvalExpectedSha256: String? = null
+        ): ModelSelectionOutcome {
+            if (!strictEvalQuant.isNullOrBlank()) {
+                val reqQuant = strictEvalQuant.trim()
+                val userPref = preferredQuantPref?.trim().orEmpty()
+                if (userPref.isNotEmpty() && !userPref.equals("AUTO", ignoreCase = true) &&
+                    !userPref.equals(reqQuant, ignoreCase = true)
+                ) {
+                    return ModelSelectionOutcome.Failed(
+                        code = "STRICT_EVAL_PREFERENCE_CONFLICT",
+                        message = "STRICT_EVAL_PREFERENCE_CONFLICT: user pref=$userPref conflicts with required strict quant=$reqQuant"
+                    )
+                }
+                val exact = try {
+                    ModelRegistry.pickExactRefine7bGguf(variants, reqQuant, strictEvalExpectedSha256)
+                } catch (e: IllegalStateException) {
+                    val code = if (e.message?.contains("SHA-256 mismatch", ignoreCase = true) == true) {
+                        "STRICT_EVAL_SHA256_MISMATCH"
+                    } else {
+                        "STRICT_EVAL_AMBIGUOUS_MODEL"
+                    }
+                    return ModelSelectionOutcome.Failed(
+                        code = code,
+                        message = "$code: ${e.message ?: "strict selection failed"}"
+                    )
+                }
+                return if (exact != null) {
+                    ModelSelectionOutcome.Selected(exact)
+                } else {
+                    ModelSelectionOutcome.Failed(
+                        code = "STRICT_EVAL_EXACT_MODEL_MISSING",
+                        message = "STRICT_EVAL_EXACT_MODEL_MISSING: required quant=$reqQuant (cross-quant fallback disabled)"
+                    )
+                }
+            }
+
+            val prefQuant = preferredQuantPref
+                ?.takeIf { !it.isBlank() && !it.equals("AUTO", ignoreCase = true) }
+                ?: deviceDefaultQuant
+            val picked = ModelRegistry.pickPreferredRefine7bGguf(variants, prefQuant)
+            return if (picked != null) {
+                ModelSelectionOutcome.Selected(picked)
+            } else {
+                ModelSelectionOutcome.Failed(
+                    code = "MODEL_MISSING",
+                    message = "未检测到 Hy-MT3-7B GGUF，请运行 scripts/download_and_push_hymt3_7b.ps1 拉取 Q4_K_M 权重并推送至 mt_hymt3_7b/"
+                )
+            }
+        }
+
+        fun evaluateMemoryGateForRefinement(
+            selected: GgufVariant,
+            allVariants: List<GgufVariant>,
+            availableBytes: Long,
+            headroomBytes: Long,
+            strictEvalMode: Boolean
+        ): MemoryGateOutcome {
+            if (availableBytes <= 0L || availableBytes >= selected.sizeBytes + headroomBytes) {
+                return MemoryGateOutcome.Proceed(selected)
+            }
+            val availMb = availableBytes / (1024 * 1024)
+            val needMb = (selected.sizeBytes + headroomBytes) / (1024 * 1024)
+            if (strictEvalMode) {
+                return MemoryGateOutcome.Failed(
+                    code = "STRICT_EVAL_LOW_MEMORY_NO_FALLBACK",
+                    message = "STRICT_EVAL_LOW_MEMORY_NO_FALLBACK: available=${availMb}MB < required=${needMb}MB for ${selected.file.name}"
+                )
+            }
+            val safeFallback: GgufVariant? = allVariants
+                .filter { it.file.absolutePath != selected.file.absolutePath }
+                .sortedBy { it.sizeBytes }
+                .firstOrNull { availableBytes >= it.sizeBytes + headroomBytes }
+            return if (safeFallback != null) {
+                MemoryGateOutcome.Proceed(safeFallback, fellBackFromQuant = selected.quantizationTag)
+            } else {
+                MemoryGateOutcome.Failed(
+                    code = "LOW_MEMORY",
+                    message = "当前可用物理内存不足 (${availMb} MB < 所需 ${needMb} MB)，已中止 7B 加载以避免系统 Swap 抖动或强杀，请先关闭后台占内存应用后重试。"
+                )
+            }
+        }
+
         fun resolveRefineThreads(configuredIdleThreads: Int, deviceProfile: DeviceProfile?): Int {
             val maxThreads = if (deviceProfile?.isXringO1 == true) {
                 deviceProfile.maxAuxiliaryThreads.coerceAtMost(6)

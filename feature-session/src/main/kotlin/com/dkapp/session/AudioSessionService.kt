@@ -56,6 +56,15 @@ class AudioSessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val provider = application as? DailySessionDependenciesProvider
         val coordinator = provider?.dailySessionCoordinator
+        val micCaptureDisabled = provider?.isMicCaptureDisabled == true
+
+        if (micCaptureDisabled) {
+            if (intent?.action == ACTION_UPGRADE_MEDIA_PROJECTION) {
+                coordinator?.onMediaProjectionConsentDenied()
+            }
+            stopSelfCleanly()
+            return START_NOT_STICKY
+        }
 
         when (intent?.action) {
             ACTION_PAUSE_RESUME -> {
@@ -127,7 +136,8 @@ class AudioSessionService : Service() {
                     hasCoordinator = coordinator != null,
                     isCoreModelsReady = coordinator?.isCoreModelsReady() == true,
                     isSessionRunning = coordinator?.uiState?.value?.isSessionRunning == true,
-                    canStartOrIsStarting = coordinator?.canStartOrIsStarting() == true
+                    canStartOrIsStarting = coordinator?.canStartOrIsStarting() == true,
+                    micCaptureDisabled = micCaptureDisabled
                 )
                 if (!keepService) {
                     ensureChannel()
@@ -435,11 +445,18 @@ class AudioSessionService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
 
         fun startService(context: Context) {
+            val provider = context.applicationContext as? DailySessionDependenciesProvider
+            if (!shouldAllowAudioForegroundLaunch(provider?.isMicCaptureDisabled == true)) return
             val intent = Intent(context, AudioSessionService::class.java).setAction(ACTION_START)
             ContextCompat.startForegroundService(context, intent)
         }
 
         fun upgradeToMediaProjection(context: Context, resultCode: Int, resultData: Intent) {
+            val provider = context.applicationContext as? DailySessionDependenciesProvider
+            if (!shouldAllowAudioForegroundLaunch(provider?.isMicCaptureDisabled == true)) {
+                provider?.dailySessionCoordinator?.onMediaProjectionConsentDenied()
+                return
+            }
             val intent = Intent(context, AudioSessionService::class.java)
                 .setAction(ACTION_UPGRADE_MEDIA_PROJECTION)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)

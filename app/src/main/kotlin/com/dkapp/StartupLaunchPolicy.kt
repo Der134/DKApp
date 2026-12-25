@@ -22,8 +22,12 @@ object StartupLaunchPolicy {
         isModelOnboarding: Boolean,
         isSessionRunning: Boolean,
         autoStartRecording: Boolean,
-        hasMicPermission: Boolean
+        hasMicPermission: Boolean,
+        micCaptureDisabled: Boolean = false
     ): ColdLaunchAction {
+        if (micCaptureDisabled) {
+            return ColdLaunchAction.STANDBY
+        }
         if (launchedFromTileOverlay) {
             return if (hasMicPermission) {
                 ColdLaunchAction.LAUNCH_OVERLAY
@@ -47,9 +51,10 @@ object StartupLaunchPolicy {
         inMainLiveTab: Boolean,
         isSessionRunning: Boolean,
         autoStartRecording: Boolean,
-        userInitiatedStartFromOrb: Boolean
+        userInitiatedStartFromOrb: Boolean,
+        micCaptureDisabled: Boolean = false
     ): Boolean {
-        if (!granted || pendingOverlayAfterConsent || !inMainLiveTab || isSessionRunning) {
+        if (micCaptureDisabled || !granted || pendingOverlayAfterConsent || !inMainLiveTab || isSessionRunning) {
             return false
         }
         return userInitiatedStartFromOrb || autoStartRecording

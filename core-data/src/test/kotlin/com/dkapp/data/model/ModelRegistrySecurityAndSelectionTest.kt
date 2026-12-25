@@ -92,4 +92,26 @@ class ModelRegistrySecurityAndSelectionTest {
         val sorted = ModelRegistry.sortGgufVariants(listOf(b, a, c))
         assertEquals("Hy-MT3-1.8B-DKApp-Q8_0.gguf", sorted.first().file.name)
     }
+
+    @Test
+    fun `expectedAssetSha256 scopes tokens txt by ModelSlot to prevent P11 and 110M collision`() {
+        val p11Tokens = ModelRegistry.expectedAssetSha256(ModelSlot.ASR, "tokens.txt")
+        val da110mTokens = ModelRegistry.expectedAssetSha256(ModelSlot.ASR_PARAKEET_110M_FP32, "tokens.txt")
+        val xasrTokens = ModelRegistry.expectedAssetSha256(ModelSlot.ASR_XASR, "tokens.txt")
+        val ttsTokens = ModelRegistry.expectedAssetSha256(ModelSlot.TTS, "tokens.txt")
+
+        assertEquals("d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", p11Tokens)
+        assertEquals("f6240fdbb496236106174a08b086a1a59a209aea50c5468b5233f0da9e62780b", da110mTokens)
+        assertNull(xasrTokens)
+        assertNull(ttsTokens)
+        assertEquals(
+            "ef1c039c429cff4ddfec82aafd893a72c53f0a6a5d9ced6ad2e338a5d6549e69",
+            ModelRegistry.expectedAssetSha256(ModelSlot.ASR_PARAKEET_110M_FP32, "decoder.onnx")
+        )
+        assertEquals(
+            "08c52d4a6305785792575fe5503a2773c11f55c68b1f5d01c498bde5ff58d7b7",
+            ModelRegistry.expectedAssetSha256(ModelSlot.ASR_PARAKEET_110M_FP32, "encoder.onnx")
+        )
+        assertFalse(ModelSlot.ASR_PARAKEET_110M_FP32.requiredForCore)
+    }
 }

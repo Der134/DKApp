@@ -22,6 +22,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.content.ContextCompat
+import com.dkapp.asr.Parakeet110mFp32AsrEngine
 import com.dkapp.asr.SenseVoiceAsrEngine
 import com.dkapp.asr.SpeakerClusterInput
 import com.dkapp.asr.SpeakerClusteringEngine
@@ -499,7 +500,7 @@ class DailySessionCoordinator(
             SpokenLanguage.fromCode(initSettings.sourceLangCode, SpokenLanguage.DA),
             SpokenLanguage.fromCode(initSettings.targetLangCode, SpokenLanguage.ZH)
         )
-        val initAsr = resolveCurrentAsrKind(initSrc, initSettings.preferredZhEnAsr)
+        val initAsr = resolveCurrentAsrKind(initSrc, initSettings.preferredZhEnAsr, initSettings.preferredDaAsr)
         val initPromptTgt = if (initSrc == SpokenLanguage.ZH && initDst == SpokenLanguage.EN) {
             SpokenLanguage.EN
         } else {
@@ -569,22 +570,38 @@ class DailySessionCoordinator(
         }
     }
 
-    fun hasMicPermission(): Boolean =
-        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+    fun hasMicPermission(): Boolean {
+        if (deps.isMicCaptureDisabled) return false
+        return ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
+    }
 
     fun isCoreModelsReady(): Boolean = deps.registry.scanOverview().coreReady
 
-    private fun resolveCurrentAsrKind(source: SpokenLanguage, preferredZhEn: String): ActiveAsrKind {
+    private fun resolveCurrentAsrKind(
+        source: SpokenLanguage,
+        preferredZhEn: String,
+        preferredDa: String = deps.preferences.current().preferredDaAsr
+    ): ActiveAsrKind {
         val hasX = XAsrStreamingEngine.resolveModelFiles(deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)) != null
         val hasSv = SenseVoiceAsrEngine.resolveModelFiles(deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)) != null
-        return TrilingualLanguageRouter.resolveAsrKind(source, preferredZhEn, hasXAsr = hasX, hasSenseVoice = hasSv)
+        val has110m = Parakeet110mFp32AsrEngine.resolveModelFiles(
+            deps.registry.resolveSlotDir(ModelSlot.ASR_PARAKEET_110M_FP32)
+        ) != null
+        return TrilingualLanguageRouter.resolveAsrKind(
+            source = source,
+            preferredZhEn = preferredZhEn,
+            hasXAsr = hasX,
+            hasSenseVoice = hasSv,
+            preferredDa = preferredDa,
+            hasParakeet110m = has110m
+        )
     }
 
     fun setLanguagePair(source: SpokenLanguage, target: SpokenLanguage) {
         val (normSrc, normDst) = TrilingualLanguageRouter.normalizePair(source, target)
         val settings = deps.preferences.current()
-        val nextAsr = resolveCurrentAsrKind(normSrc, settings.preferredZhEnAsr)
+        val nextAsr = resolveCurrentAsrKind(normSrc, settings.preferredZhEnAsr, settings.preferredDaAsr)
         deps.preferences.setLanguagePair(normSrc.code, normDst.code)
 
         val defaultPromptTgt = when {
@@ -692,11 +709,20 @@ class DailySessionCoordinator(
         deps.preferences.setUiTheme(themeKey)
     }
 
+    fun setPreferredDaAsr(engineName: String) {
+        deps.preferences.setPreferredDaAsr(engineName)
+        applyPreferredAsrRefresh()
+    }
+
     fun setPreferredZhEnAsr(engineName: String) {
         deps.preferences.setPreferredZhEnAsr(engineName)
+        applyPreferredAsrRefresh()
+    }
+
+    private fun applyPreferredAsrRefresh() {
         val st = _uiState.value
         val settings = deps.preferences.current()
-        val nextAsr = resolveCurrentAsrKind(st.sourceLang, settings.preferredZhEnAsr)
+        val nextAsr = resolveCurrentAsrKind(st.sourceLang, settings.preferredZhEnAsr, settings.preferredDaAsr)
         val changed = st.activeAsrKind != nextAsr
         val switchSample = if (st.isSessionRunning && changed) audioTimeline.totalSamplesWritten() else 0L
         if (st.isSessionRunning && changed) {
@@ -770,6 +796,7 @@ class DailySessionCoordinator(
             gtcrnReady.set(false)
             camppReady.set(false)
             runCatching { deps.asrEngine.release() }
+            runCatching { deps.parakeet110mEngine.release() }
             runCatching { deps.xAsrEngine.release() }
             runCatching { deps.senseVoiceEngine.release() }
             runCatching { deps.camppEngine.release() }
@@ -854,9 +881,11 @@ class DailySessionCoordinator(
 
     fun isStartBlockedByExclusiveTask(): Boolean = deps.engineArbiter.isExclusiveNonLiveActive()
 
-    fun canStartOrIsStarting(): Boolean =
-        sessionStart.isStarting() ||
+    fun canStartOrIsStarting(): Boolean {
+        if (deps.isMicCaptureDisabled) return false
+        return sessionStart.isStarting() ||
             (hasMicPermission() && isCoreModelsReady() && !deps.engineArbiter.isExclusiveNonLiveActive())
+    }
 
     private fun startSessionInternal(
         mode: String,
@@ -866,6 +895,10 @@ class DailySessionCoordinator(
         preMeetingAttachments: List<File> = emptyList(),
         forceRestart: Boolean
     ) {
+        if (deps.isMicCaptureDisabled) {
+            _uiState.update { it.copy(errorMessage = "当前为离线无麦克风构建，已硬禁用录音与实时采集") }
+            return
+        }
         if (!hasMicPermission()) {
             if (!_uiState.value.isSessionRunning) {
                 AudioSessionService.stopService(appContext)
@@ -980,7 +1013,7 @@ class DailySessionCoordinator(
                     _uiState.value.sourceLang,
                     _uiState.value.targetLang
                 )
-                val initAsr = resolveCurrentAsrKind(sessionLangPair.first, settings.preferredZhEnAsr)
+                val initAsr = resolveCurrentAsrKind(sessionLangPair.first, settings.preferredZhEnAsr, settings.preferredDaAsr)
                 check(!sessionStart.expired()) { "会话启动超时" }
                 val session = deps.repository.createSession(
                     mode = mode,
@@ -4189,6 +4222,10 @@ class DailySessionCoordinator(
                 val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
                 deps.asrEngine.decode(asrDir, samples, 16_000, threads)
             }
+            ActiveAsrKind.PARAKEET_110M_DA_FP32 -> {
+                val da110mDir = deps.registry.resolveSlotDir(ModelSlot.ASR_PARAKEET_110M_FP32)
+                deps.parakeet110mEngine.decode(da110mDir, samples, 16_000, threads)
+            }
             ActiveAsrKind.XASR_ZH_EN -> {
                 val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
                 deps.xAsrEngine.load(xDir, threads)
@@ -4315,14 +4352,24 @@ class DailySessionCoordinator(
                     if (!engineReadiness.isEpochCurrent(expectedEpoch)) return@withLock false
                     when (asrKind) {
                         ActiveAsrKind.PIANISSIMO_DA -> {
+                            deps.parakeet110mEngine.release()
                             deps.xAsrEngine.release()
                             deps.senseVoiceEngine.release()
                             deps.mtEngine.trimNativeMemory()
                             val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
                             deps.asrEngine.load(asrDir, settings.asrThreads)
                         }
+                        ActiveAsrKind.PARAKEET_110M_DA_FP32 -> {
+                            deps.asrEngine.release()
+                            deps.xAsrEngine.release()
+                            deps.senseVoiceEngine.release()
+                            deps.mtEngine.trimNativeMemory()
+                            val da110mDir = deps.registry.resolveSlotDir(ModelSlot.ASR_PARAKEET_110M_FP32)
+                            deps.parakeet110mEngine.load(da110mDir, settings.asrThreads)
+                        }
                         ActiveAsrKind.XASR_ZH_EN -> {
                             deps.asrEngine.release()
+                            deps.parakeet110mEngine.release()
                             deps.senseVoiceEngine.release()
                             deps.mtEngine.trimNativeMemory()
                             val xDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
@@ -4331,6 +4378,7 @@ class DailySessionCoordinator(
                         }
                         ActiveAsrKind.SENSEVOICE_ZH_EN -> {
                             deps.asrEngine.release()
+                            deps.parakeet110mEngine.release()
                             deps.xAsrEngine.release()
                             deps.mtEngine.trimNativeMemory()
                             val svDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
@@ -4377,6 +4425,7 @@ class DailySessionCoordinator(
             val loadedName = File(deps.mtEngine.currentModelPath() ?: "").name
             val asrTag = when (asrKind) {
                 ActiveAsrKind.PIANISSIMO_DA -> "pianissimo-da"
+                ActiveAsrKind.PARAKEET_110M_DA_FP32 -> "Parakeet-110M FP32"
                 ActiveAsrKind.XASR_ZH_EN -> "X-ASR流式"
                 ActiveAsrKind.SENSEVOICE_ZH_EN -> "SenseVoice"
             }
@@ -4441,9 +4490,10 @@ class DailySessionCoordinator(
             batteryTempTenthsC = currentBatteryTempTenthsC
         )
         val targetLangName = effectiveTarget.mtTargetName
+        val effectiveSource = if (overrideTargetLang == null) st.sourceLang else null
         if (!deps.mtEngine.isLoaded() || deps.mtEngine.currentModelPath() != gguf.file.absolutePath) {
             deps.mtEngine.load(gguf.file, nCtx = 2048, nThreads = decision.effectiveMtThreads)
-            deps.mtEngine.warmupPrefix(targetLangName, activeGlossary)
+            deps.mtEngine.warmupPrefix(targetLangName, activeGlossary, sourceLang = effectiveSource)
             if (updateUiState && expectedEpoch != null &&
                 engineReadiness.markMtReady(expectedEpoch, effectiveTarget)
             ) {
@@ -4893,7 +4943,8 @@ class DailySessionCoordinator(
             sessionId = sid,
             fallbackTarget = fallbackTarget,
             defaultAsrResolver = { src ->
-                resolveCurrentAsrKind(src, deps.preferences.current().preferredZhEnAsr)
+                val cur = deps.preferences.current()
+                resolveCurrentAsrKind(src, cur.preferredZhEnAsr, cur.preferredDaAsr)
             },
             overrideSourceLang = req.overrideSourceLang,
             overrideTargetLang = req.overrideTargetLang,
@@ -5251,6 +5302,10 @@ class DailySessionCoordinator(
     )
 
     fun switchAudioSource(targetSource: String) {
+        if (deps.isMicCaptureDisabled) {
+            _uiState.update { it.copy(errorMessage = "当前为离线无麦克风构建，已硬禁用录音与内录采集") }
+            return
+        }
         val st = _uiState.value
         if (targetSource == AudioSources.PLAYBACK) {
             if (!st.isSessionRunning) {
@@ -5483,6 +5538,10 @@ class DailySessionCoordinator(
     fun enrollSelfVoiceprint() {
         val st = _uiState.value
         if (st.isEnrollingSelfVoice) return
+        if (deps.isMicCaptureDisabled) {
+            _uiState.update { it.copy(selfVoiceEnrollStatus = "当前为离线无麦克风构建，已硬禁用声纹录制") }
+            return
+        }
         if (!hasMicPermission()) {
             _uiState.update { it.copy(selfVoiceEnrollStatus = "缺少麦克风权限，无法录制声纹") }
             return

@@ -77,6 +77,7 @@ interface DkStrings {
     val emptyTranslationPlaceholder: String
     val checkClockInSource: String
     val checkWeekInSource: String
+    val checkNumberInSource: String
     val liveDraftBadge: String
     val scrollToBottom: String
     val scrollToBottomUnseen: String
@@ -272,6 +273,11 @@ interface DkStrings {
     // Session History Screen
     val historyTitle: String
     val historyNewMeeting: String
+    val historyImportAudio: String
+    val historyImportingAudioFmt: String
+    val historyImportAudioDoneFmt: String
+    val historyImportAudioFailFmt: String
+    val historyBadgeImported: String
     val historySearchPlaceholder: String
     val historyTabAll: String
     val historyTabMeeting: String
@@ -625,6 +631,7 @@ object DkStringsZh : DkStrings {
     override val emptyTranslationPlaceholder = "（无译文输出）"
     override val checkClockInSource = "钟点不完整，请核对丹麦语原文"
     override val checkWeekInSource = "周次需人工核对，请对照丹麦语原文"
+    override val checkNumberInSource = "数字或金额需人工核对，请对照丹麦语原文"
     override val liveDraftBadge = "实时 · 进行中"
     override val scrollToBottom = "回到底部"
     override val scrollToBottomUnseen = "回到底部 (%d)"
@@ -768,7 +775,7 @@ object DkStringsZh : DkStrings {
     override val settingsVoiceprintTitle = "本人声纹 · 免提通话"
     override val voiceprintFiveSec = "5 秒"
     override val voiceprintRecordingHint = "正在采集 · 请以自然音量朗读 5 秒"
-    override val voiceprintEnrolledHint = "已校准本人声纹（CAM++ 余弦 ≥ 0.72 跳过自声译文与穿透占位）"
+    override val voiceprintEnrolledHint = "已校准本人声纹（CAM++ 余弦 ≥ 0.56 跳过自声译文与穿透占位）"
     override val voiceprintIdleHint = "尚未录入（仅在「免提通话」模式下弱化本机发言）"
     override val voiceprintBusySessionHint = "当前正在实时听译中，请先返回主界面点击「结束本场」后再录入 5 秒本人声纹。"
     override val voiceprintBtnRecording = "采集中..."
@@ -810,6 +817,11 @@ object DkStringsZh : DkStrings {
     override val onboardingRecheckBtn = "已放好模型 · 重新检测进入"
     override val historyTitle = "历史会话"
     override val historyNewMeeting = "新建会议"
+    override val historyImportAudio = "导入音频"
+    override val historyImportingAudioFmt = "正在离线转写 %d/%d 段..."
+    override val historyImportAudioDoneFmt = "已导入音频：%d 段（指纹 %s）"
+    override val historyImportAudioFailFmt = "音频导入失败：%s"
+    override val historyBadgeImported = "导入"
     override val historySearchPlaceholder = "按会议/对话标题搜索..."
     override val historyTabAll = "全部"
     override val historyTabMeeting = "会议"
@@ -1093,6 +1105,7 @@ object DkStringsEn : DkStrings {
     override val emptyTranslationPlaceholder = "(No translation)"
     override val checkClockInSource = "Incomplete time. Check the Danish text."
     override val checkWeekInSource = "Check the week number against the Danish text."
+    override val checkNumberInSource = "Check the number or amount against the Danish text."
     override val liveDraftBadge = "Live · Streaming"
     override val scrollToBottom = "Latest"
     override val scrollToBottomUnseen = "Latest (%d)"
@@ -1236,7 +1249,7 @@ object DkStringsEn : DkStrings {
     override val settingsVoiceprintTitle = "Self Voiceprint · Speakerphone"
     override val voiceprintFiveSec = "5 sec"
     override val voiceprintRecordingHint = "Recording · Speak naturally for 5 seconds"
-    override val voiceprintEnrolledHint = "Voiceprint calibrated (CAM++ cos ≥ 0.72 suppresses self subtitles)"
+    override val voiceprintEnrolledHint = "Voiceprint calibrated (CAM++ cos ≥ 0.56 suppresses self subtitles)"
     override val voiceprintIdleHint = "Not enrolled (mutes self echo only in Speakerphone mode)"
     override val voiceprintBusySessionHint = "Stop the active session first before enrolling a 5-second voiceprint."
     override val voiceprintBtnRecording = "Capturing..."
@@ -1278,6 +1291,11 @@ object DkStringsEn : DkStrings {
     override val onboardingRecheckBtn = "Models Ready · Recheck & Enter"
     override val historyTitle = "Session History"
     override val historyNewMeeting = "New Meeting"
+    override val historyImportAudio = "Import Audio"
+    override val historyImportingAudioFmt = "Transcribing %d/%d..."
+    override val historyImportAudioDoneFmt = "Imported audio: %d segments (SHA %s)"
+    override val historyImportAudioFailFmt = "Audio import failed: %s"
+    override val historyBadgeImported = "Imported"
     override val historySearchPlaceholder = "Search sessions by title..."
     override val historyTabAll = "All"
     override val historyTabMeeting = "Meeting"

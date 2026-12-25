@@ -26,6 +26,7 @@ import com.dkapp.mt.EngineLease
 import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.ClockReviewRequired
 import com.dkapp.mt.HyMt3Engine
+import com.dkapp.mt.NumberReviewRequired
 import com.dkapp.mt.TranslationReviewRequired
 import com.dkapp.mt.WeekReviewRequired
 import com.dkapp.mt.HyMt3PromptBuilder
@@ -67,7 +68,8 @@ class SingleModelBenchmarkSuite(
     private val gemmaEmbeddingEngine: GemmaEmbeddingEngine? = null,
     private val lexiconEngine: SqliteLexiconEngine? = null,
     private val xiaomiOcrEngine: XiaomiOcrEngine? = null,
-    private val vlmOcrPipeline: DanishVlmOcrPipeline? = null
+    private val vlmOcrPipeline: DanishVlmOcrPipeline? = null,
+    private val parakeet110mEngine: Parakeet110mFp32AsrEngine = Parakeet110mFp32AsrEngine()
 ) {
 
     suspend fun runAll(
@@ -133,6 +135,9 @@ class SingleModelBenchmarkSuite(
         val asrRes = runCatching {
             check(decoded.samples.isNotEmpty()) { "音频样本为空" }
             val asrDir = registry.resolveSlotDir(ModelSlot.ASR)
+            parakeet110mEngine.release()
+            xAsrEngine.release()
+            senseVoiceEngine.release()
             val mem0 = SystemTelemetryCollector.sampleMemory()
             val loadMs = asrEngine.load(asrDir, asrThreads)
             val targetPcm = if (decoded.samples.size > 16_000 * 30) {
@@ -406,6 +411,7 @@ class SingleModelBenchmarkSuite(
                 )
             } else {
                 asrEngine.release()
+                parakeet110mEngine.release()
                 senseVoiceEngine.release()
                 mtEngine.release()
                 System.gc()
@@ -467,6 +473,7 @@ class SingleModelBenchmarkSuite(
                 )
             } else {
                 asrEngine.release()
+                parakeet110mEngine.release()
                 xAsrEngine.release()
                 mtEngine.release()
                 System.gc()
@@ -730,6 +737,7 @@ class SingleModelBenchmarkSuite(
         val (decoded, _) = loadZhEnAudio(customZhEnAudioUri)
 
         asrEngine.release()
+        parakeet110mEngine.release()
         senseVoiceEngine.release()
         xAsrEngine.release()
         System.gc()
@@ -757,6 +765,7 @@ class SingleModelBenchmarkSuite(
         val (decoded, _) = loadZhEnAudio(customZhEnAudioUri)
 
         asrEngine.release()
+        parakeet110mEngine.release()
         xAsrEngine.release()
         senseVoiceEngine.release()
         System.gc()
@@ -793,6 +802,7 @@ class SingleModelBenchmarkSuite(
 
         runCatching {
             asrEngine.release()
+            parakeet110mEngine.release()
             mtEngine.release()
             xAsrEngine.release()
             senseVoiceEngine.release()
@@ -1157,6 +1167,7 @@ class SingleModelBenchmarkSuite(
             val normalizedSource = HyMt3Engine.prepareMtSource(source, HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA)
             preparedSource = normalizedSource
             asrEngine.release()
+            parakeet110mEngine.release()
             xAsrEngine.release()
             senseVoiceEngine.release()
             camppEngine.release()
@@ -1373,6 +1384,9 @@ class SingleModelBenchmarkSuite(
                 onProgress("加载 P9 ASR + P8 ${primaryMt.quantizationTag} 串联测试...")
                 val asrThreads = 4
                 val e2eMtThreads = 4
+                parakeet110mEngine.release()
+                xAsrEngine.release()
+                senseVoiceEngine.release()
                 asrEngine.load(asrDir, asrThreads)
                 mtEngine.load(primaryMt.file, nCtx = 2048, nThreads = e2eMtThreads)
                 mtEngine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, emptyList())
@@ -1421,6 +1435,7 @@ class SingleModelBenchmarkSuite(
                         val label = when (e) {
                             is ClockReviewRequired -> "钟点"
                             is WeekReviewRequired -> "周次"
+                            is NumberReviewRequired -> "数字/金额"
                         }
                         notesBuilder.appendLine("$clipLabel ${label}需人工核对，未计入串联耗时（${e.reason}）")
                         continue
@@ -1524,6 +1539,7 @@ class SingleModelBenchmarkSuite(
                 when (e) {
                     is ClockReviewRequired -> clockReviewCount++
                     is WeekReviewRequired -> reviewCount++
+                    is NumberReviewRequired -> reviewCount++
                 }
                 Log.w(AUDIT_LOG_TAG, "MT sample $idx excluded: ${e.reason}")
                 return@forEachIndexed
@@ -1568,6 +1584,7 @@ class SingleModelBenchmarkSuite(
 
     private suspend fun releaseAllEnginesForAudit() {
         runCatching { asrEngine.release() }
+        runCatching { parakeet110mEngine.release() }
         runCatching { xAsrEngine.release() }
         runCatching { senseVoiceEngine.release() }
         runCatching { camppEngine.release() }

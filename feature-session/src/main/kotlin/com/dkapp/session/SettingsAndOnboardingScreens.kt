@@ -59,6 +59,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import com.dkapp.data.model.ModelRegistry
+import com.dkapp.data.model.ModelSlot
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.ui.AppIconPreview
@@ -101,7 +102,9 @@ fun SettingsScreen(
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val isFrozen = !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
 
-    val overview = remember(settings.preferredMtQuant, settings.preferredZhEnAsr) { registry.scanOverview() }
+    val overview = remember(settings.preferredMtQuant, settings.preferredDaAsr, settings.preferredZhEnAsr) {
+        registry.scanOverview()
+    }
     var rateDraft by remember(settings.dkkToCnyRate) {
         mutableStateOf(String.format(java.util.Locale.US, "%.2f", settings.dkkToCnyRate))
     }
@@ -203,11 +206,20 @@ fun SettingsScreen(
             }
 
             // 0.2 打开应用时默认状态（自动开始聆听 | 自动待机 · 纯查词省电）
+            val autoStartLockedOff = preferences.isAutoStartRecordingLockedOff
             SettingsGroupCard(title = s.settingsLaunchModeTitle) {
                 Text(
-                    text = s.settingsLaunchModeSub,
+                    text = if (autoStartLockedOff) {
+                        if (s.isEnglish) {
+                            "Offline no-mic build locks auto-start recording off."
+                        } else {
+                            "当前离线无麦克风构建已硬锁定为「自动待机」（不可开启自动录音）。"
+                        }
+                    } else {
+                        s.settingsLaunchModeSub
+                    },
                     fontSize = 12.sp,
-                    color = c.inkMuted
+                    color = if (autoStartLockedOff) c.warm else c.inkMuted
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -218,6 +230,7 @@ fun SettingsScreen(
                         Triple(false, s.settingsLaunchStandbyTitle, s.settingsLaunchStandbySub)
                     ).forEach { (isAuto, optionTitle, optionSub) ->
                         val selected = (settings.autoStartRecording == isAuto)
+                        val optionEnabled = !autoStartLockedOff
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (selected) c.accent.copy(alpha = 0.20f) else c.s2,
@@ -225,8 +238,9 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 66.dp)
+                                .graphicsLayer { alpha = if (optionEnabled || !isAuto) 1f else 0.45f }
                                 .clip(RoundedCornerShape(14.dp))
-                                .clickable { preferences.setAutoStartRecording(isAuto) }
+                                .clickable(enabled = optionEnabled) { preferences.setAutoStartRecording(isAuto) }
                         ) {
                             Column(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
@@ -425,7 +439,54 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. 中英 ASR 首选与三语方向
+            // 3. 丹麦语听写默认引擎（与中英严格互斥）
+            SettingsGroupCard(
+                title = if (s.isEnglish) {
+                    "Danish ASR Engine (Exclusive with ZH/EN)"
+                } else {
+                    "丹麦语听写默认引擎（与中英严格互斥）"
+                }
+            ) {
+                val hasParakeet110m = overview.slotStatuses
+                    .firstOrNull { it.slot == ModelSlot.ASR_PARAKEET_110M_FP32 }
+                    ?.ready == true
+                Text(
+                    if (s.isEnglish) {
+                        "pianissimo-da INT8 is the default baseline; Parakeet-110M FP32 (Path B) enforces 1-step decoder SHA-256 verification before load."
+                    } else {
+                        "pianissimo-da INT8 为默认基线；Parakeet-110M FP32（Path B）加载前强制校验 1-step 解码器指纹。"
+                    },
+                    fontSize = 12.sp,
+                    color = c.inkMuted
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "PIANISSIMO_DA" to "pianissimo-da INT8 (P11)",
+                        "PARAKEET_110M_FP32" to "Parakeet-110M FP32 (Path B)"
+                    ).forEach { (key, label) ->
+                        val enabled = key == "PIANISSIMO_DA" ||
+                            hasParakeet110m ||
+                            settings.preferredDaAsr.equals(key, ignoreCase = true)
+                        FilterChip(
+                            selected = settings.preferredDaAsr.equals(key, ignoreCase = true),
+                            onClick = { coordinator.setPreferredDaAsr(key) },
+                            enabled = enabled,
+                            modifier = Modifier.heightIn(min = 40.dp),
+                            label = { Text(label, fontSize = 12.5.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = c.accent.copy(alpha = 0.22f),
+                                selectedLabelColor = c.ink
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 4. 中英 ASR 首选与三语方向
             SettingsGroupCard(title = s.settingsAsrTitle) {
                 Text(
                     s.settingsAsrSub,

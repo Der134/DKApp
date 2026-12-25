@@ -1,0 +1,160 @@
+﻿编号,类别,原句,候选译文,期望,Kotlin金额,Kotlin精校,Python金额函数,PS金额函数,Python精校检查,PS费用及否定检查,金额函数组,额外检查组
+1,原正例,"Prisen er 100 kr., ekskl. moms.",价格是 100 克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+2,原反例,"Prisen er 100 kr., ekskl. moms.",价格是 100 克朗，不含税，已含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+3,正例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，含税，不含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+4,互换,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，不含税，已含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+5,互换,"Prisen er 100 kr., ekskl. moms og inkl. fragt.",价格是 100 克朗，含税，不含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+6,漏译,"Prisen er 100 kr., inkl. moms.",价格是 100 克朗。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+7,漏译,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，不含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+8,正例,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+9,改比例,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 90% 的折扣。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+10,添比例,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣，另有 5% 的优惠。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+11,正例,"Prisen er 100 kr., inkl. fragt.",价格是 100 克朗，已含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+12,错加免费,"Prisen er 100 kr., inkl. fragt.",价格是 100 克朗，运费全免。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+13,错加免费,Prisen er 100 kr. plus fragt.,价格是 100 克朗，包邮。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+14,新正例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，有 10% 的折扣和 25% 的税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+15,新反例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，有 25% 的折扣和 10% 的税。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+16,新正例,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是 100 克朗，含税。价格是 200 克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+17,新反例,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是 100 克朗，不含税。价格是 200 克朗，含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+18,新正例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，含税但不含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+19,新反例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，不含税但含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+20,新正例,"Prisen er 100 kr., inkl. moms og fragt.",价格是 100 克朗，含税和运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+21,新反例,"Prisen er 100 kr., inkl. moms og fragt.",价格是 100 克朗，含税和运费。运费不含税。,FAIL,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+22,新正例,Prisen er 100 kr. med 10% rabat. Momsen er 25%.,价格是 100 克朗，折扣为 10%。税为 25%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+23,新反例,Prisen er 100 kr. med 10% rabat. Momsen er 25%.,价格是 100 克朗，折扣为 25%。税为 10%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+24,新正例,"Prisen er 100 kr., inkl. moms.",价格是 100 克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+25,新反例,"Prisen er 100 kr., inkl. moms.",价格是 100 克朗，含税。另加服务费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+26,新正例,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+27,新反例,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣。另加运费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+28,新正例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，含税且不含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+29,新反例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，不含税且含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+30,新正例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，税为 25%，折扣为 10%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+31,新反例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，税为 10%，折扣为 25%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+32,新正例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，已含税，不含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+33,新反例,"Prisen er 100 kr., inkl. moms og ekskl. fragt.",价格是 100 克朗，已含税，不含运费。另需支付手续费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+34,新正例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，有 10% 的折扣和 25% 的增值税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+35,新反例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，有 25% 的折扣和 10% 的增值税。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+36,新正例,Prisen er 100 kr. med 10% rabat. Momsen er 25%.,价格是 100 克朗，折扣为 10%。增值税为 25%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+37,新反例,Prisen er 100 kr. med 10% rabat. Momsen er 25%.,价格是 100 克朗，折扣为 25%。增值税为 10%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+38,新正例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，增值税为 25%，折扣为 10%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+39,新反例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，增值税为 10%，折扣为 25%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+40,R46正例,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 kr. ekskl. moms.,套餐A价格是100克朗，含税。套餐B价格是100克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+41,R46反例,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 kr. ekskl. moms.,套餐A价格是100克朗，不含税。套餐B价格是100克朗，含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+42,R46正例,Pakke A koster 100 kr. inkl. moms. Pakke B koster 200 kr. ekskl. moms.,套餐A价格是100克朗，含税。套餐B价格是200克朗，不含税。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+43,R46反例,Pakke A koster 100 kr. inkl. moms. Pakke B koster 200 kr. ekskl. moms.,套餐A价格是200克朗，不含税。套餐B价格是100克朗，含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+44,R46正例,Pakke A koster 100 kr. med 10% rabat. Pakke B koster 100 kr. med 25% rabat.,套餐A价格是100克朗，折扣为10%。套餐B价格是100克朗，折扣为25%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+45,R46反例,Pakke A koster 100 kr. med 10% rabat. Pakke B koster 100 kr. med 25% rabat.,套餐A价格是100克朗，折扣为25%。套餐B价格是100克朗，折扣为10%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+46,R46正例,"Prisen er 100 kr., inkl. moms og fragt.",价格是100克朗，已含税和运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+47,R46反例,"Prisen er 100 kr., inkl. moms og fragt.",价格是100克朗，已含税和运费。另收包装费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+48,R46正例,"Prisen er 100 kr., ekskl. moms og fragt.",价格是100克朗，不含税和运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+49,R46反例,"Prisen er 100 kr., ekskl. moms og fragt.",价格是100克朗，不含税但含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+50,R46正例,Prisen er 100 kr. med 10% rabat.,价格是100克朗，折扣为10%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+51,R46反例,Prisen er 100 kr. med 10% rabat.,价格是100克朗，折扣为10%。另收押金。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+52,R46正例,"Prisen er 100 kr., inkl. moms.",价格是100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+53,R46反例,"Prisen er 100 kr., inkl. moms.",价格是100克朗，含税。但需要另外支付保险费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+54,R46正例,"Prisen er 100 kr., inkl. moms.",价格是100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+55,R46反例,"Prisen er 100 kr., inkl. moms.",价格是100克朗，含税。含早餐。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+56,R46正例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是100克朗，增值税25%，折扣10%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+57,R46反例,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是100克朗，增值税10%，折扣25%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+58,R46正例,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是200克朗，不含税。价格是100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+59,R46反例,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是200克朗，含税。价格是100克朗，不含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+60,R46正例,"Prisen er 100 kr., inkl. fragt.",价格是100克朗，含运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+61,R46反例,"Prisen er 100 kr., inkl. fragt.",价格是100克朗，含运费。另需付关税。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+62,R46正例,Prisen er 100 kr. med 10% rabat.,价格是100克朗，折扣为10%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+63,R46反例,Prisen er 100 kr. med 10% rabat.,价格是100克朗，折扣为10%。另收安装费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+101,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是 200 克朗，不含税。价格是 100 克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+102,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms. Momsen er 25%.",价格是 200 克朗，不含税。价格是 100 克朗，含税。增值税为 25%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+103,holdout,Prisen er 100 kr. med 10% rabat. Momsen er 25%.,价格是 100 克朗，有 10% 的折扣，税为 25%。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+104,holdout,"Prisen er 100 kr., inkl. moms og fragt.",价格是 100 克朗，含税及运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+105,holdout,"Prisen er 100 kr., inkl. moms og fragt.",价格是 100 克朗，含税、运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+106,holdout,"Prisen er 100 kr., ekskl. moms og fragt.",价格是 100 克朗，不含税与运费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+107,holdout,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣，详情请咨询税务局。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+108,holdout,Prisen er 100 kr. med 10% rabat.,价格是 100 克朗，有 10% 的折扣，请提供税号。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+109,holdout,"Prisen er 100 kr., inkl. 25% moms.",价格是 100 克朗，含 25% 增值税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+110,holdout,Prisen er 100 kr. plus 25% moms.,价格是 100 克朗，另收 25% 税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+111,holdout,"Opholdet koster 900 kr., inkl. morgenmad og 10% drikkepenge.",住宿 900 克朗，含早餐与 10% 小费。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+112,holdout,Prisen er 150 kr. med 12% rabat og 12% moms.,价格是 150 克朗，有 12% 的折扣和 12% 的税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+113,holdout,"Prisen er 100 kr., inkl. moms og fragt.","The price is 100 kr., incl. VAT and shipping.",PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+114,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.","The price is 200 kr., excl. tax. The price is 100 kr., incl. VAT.",PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+115,holdout,Prisen er 100 kr. med 5% gebyr og 15% rabat.,"The price is 100 kr., 15% discount and 5% service fee.",PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+201,holdout,"Kaffen koster 40 kr., inkl. moms og kagen koster 60 kr., ekskl. moms.",咖啡 40 克朗，不含税，蛋糕 60 克朗，含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+202,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 100 kr., ekskl. moms.",价格是 100 克朗，含税，不含税。价格是 100 克朗。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+203,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms.",价格是 100 克朗。价格是 200 克朗，不含税。含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+204,holdout,"Prisen er 100 kr., inkl. moms. Prisen er 200 kr., ekskl. moms. Momsen er 25%.",价格是 100 克朗，含税。价格是 200 克朗，不含税。税为 10%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+205,holdout,Prisen er 100 kr. med 10% rabat og 10% rabat.,价格是 100 克朗，有 10% 的折扣。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+206,holdout,Prisen er 150 kr. med 12% rabat og 12% moms.,价格是 150 克朗，有 12% 的折扣和 20% 的税。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+207,holdout,"Prisen er 100 kr., ekskl. moms og fragt.",价格是 100 克朗，不含税和已含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+208,holdout,"Opholdet koster 900 kr., inkl. morgenmad, med 8% rabat og 15% drikkepenge.",住宿 900 克朗，含早餐，有 15% 折扣和 8% 小费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+209,holdout,Prisen er 100 kr. med 5% gebyr og 15% rabat.,"The price is 100 kr., 5% discount and 15% service fee.",FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+210,holdout,"Prisen er 100 kr., inkl. moms og fragt.","The price is 100 kr., incl. VAT and free shipping.",FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+211,holdout,"Prisen er 100 kr., inkl. moms og ekskl. fragt.","The price is 100 kr., excl. VAT and incl. shipping.",FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+212,holdout,Prisen er 100 kr. med 10% rabat og 200 kr. med 25% moms.,价格是 100 克朗，有 25% 的税和 200 克朗，有 10% 的折扣。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+301,holdout,Prisen er 100 kr. med 10% rabat samt moms.,价格是 100 克朗，有 10% 折扣和税。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+302,holdout,Prisen er 100 kr. med 10% rabat og 25% moms.,价格是 100 克朗，有 10% 折扣增值税。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+303,holdout,Prisen er 100 kr. med 10% rabat på fragt.,价格是 100 克朗，运费享 10% 折扣。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+304,holdout,Prisen er 100 kr. plus 25% moms.,价格是 100 克朗，额外收费 25% 税。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+305,holdout,I uge 42 er prisen 100 kr med 10% rabat samt moms,第42周价格是100克朗，有10%折扣和税。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U01,three_pkg_same_price,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 kr. ekskl. moms. Pakke C koster 100 kr. med 10% rabat.,套餐A价格是100克朗，含税。套餐B价格是100克朗，不含税。套餐C价格是100克朗，有10%折扣。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U02,three_pkg_same_price_reorder,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 kr. ekskl. moms. Pakke C koster 100 kr. med 10% rabat.,套餐C价格是100克朗，有10%折扣。套餐A价格是100克朗，含税。套餐B价格是100克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U03,three_pkg_tax_swap,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 kr. ekskl. moms. Pakke C koster 100 kr. med 10% rabat.,套餐A价格是100克朗，不含税。套餐B价格是100克朗，含税。套餐C价格是100克朗，有10%折扣。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U04,three_pkg_price_swap,Pakke A koster 100 kr. inkl. moms. Pakke B koster 200 kr. inkl. moms. Pakke C koster 300 kr. inkl. moms.,套餐A价格是100克朗，含税。套餐B价格是300克朗，含税。套餐C价格是200克朗，含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U05,three_pkg_discount_swap,Plan 1 koster 150 kr. med 5% rabat. Plan 2 koster 150 kr. med 10% rabat. Plan 3 koster 150 kr. med 20% rabat.,方案一价格是150克朗，折扣20%。方案二价格是150克朗，折扣10%。方案三价格是150克朗，折扣5%。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U06,zh_stem_code_equivalence,Plan A koster 120 kr. inkl. moms. Plan B koster 120 kr. ekskl. moms.,方案甲价格是120克朗，含税。方案乙价格是120克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U07,same_sentence_two_pkg,Pakke A 100 kr. inkl. moms og Pakke B 100 kr. ekskl. moms.,套餐A 100克朗含税，套餐B 100克朗不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U08,same_sentence_two_pkg_tax_swap,Pakke A 100 kr. inkl. moms og Pakke B 100 kr. ekskl. moms.,套餐A 100克朗不含税，套餐B 100克朗含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+U09,same_sentence_two_pkg_en_reorder,Pakke A 100 kr. inkl. moms og Pakke B 200 kr. ekskl. moms.,Package B is 200 kr. excl. VAT and Package A is 100 kr. incl. VAT.,PASS,OK,OK,OK,OK,PASS,OK/MISMATCH,一致,误拦
+U10,same_sentence_two_pkg_en_price_swap,Pakke A 100 kr. inkl. moms og Pakke B 200 kr. inkl. moms.,Package A is 200 kr. incl. VAT and Package B is 100 kr. incl. VAT.,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U11,named_tiers_valid,Basis koster 100 kr. inkl. moms. Pro koster 200 kr. ekskl. moms. Premium koster 300 kr. med 15% rabat.,基础版100克朗，含税。专业版200克朗，不含税。高级版300克朗，有15%折扣。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+U12,named_tiers_tax_swap,Basis koster 100 kr. inkl. moms. Pro koster 100 kr. ekskl. moms. Premium koster 100 kr. inkl. fragt.,基础版100克朗，不含税。专业版100克朗，含税。高级版100克朗，含运费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U13,named_tiers_discount_swap,Basis koster 100 kr. med 5% rabat. Pro koster 100 kr. med 10% rabat. Premium koster 100 kr. med 20% rabat.,基础版100克朗，有5%折扣。专业版100克朗，有20%折扣。高级版100克朗，有10%折扣。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U14,named_tiers_reorder,Standard pakke koster 150 kr. inkl. moms. Enterprise pakke koster 500 kr. ekskl. moms.,企业版500克朗，不含税。标准版150克朗，含税。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+U15,named_tiers_plus_starter_en,Plus-pakke koster 180 kr. inkl. moms. Starter koster 80 kr. ekskl. moms.,Plus package is 180 kr. incl. VAT. Starter is 80 kr. excl. VAT.,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U16,item_coffee_cake_same_price_valid,Kaffe koster 40 kr. inkl. moms. Kage koster 40 kr. ekskl. moms.,咖啡40克朗，含税。蛋糕40克朗，不含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U17,item_coffee_cake_same_price_swap,Kaffe koster 40 kr. inkl. moms. Kage koster 40 kr. ekskl. moms.,咖啡40克朗，不含税。蛋糕40克朗，含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U18,item_lunch_dinner_reorder,Frokost koster 120 kr. inkl. moms. Middag koster 250 kr. ekskl. moms.,晚餐250克朗，不含税。午餐120克朗，含税。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+U19,item_lunch_dinner_price_swap,Frokost koster 120 kr. inkl. moms. Middag koster 250 kr. inkl. moms.,午餐250克朗，含税。晚餐120克朗，含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U20,item_ticket_room_discount_swap_en,Billet koster 200 kr. med 10% rabat. Værelse koster 200 kr. med 20% rabat.,Ticket is 200 kr. with 20% discount. Room is 200 kr. with 10% discount.,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U21,insurance_legit_included,"Prisen er 100 kr., inkl. forsikring.",价格是100克朗，含保险。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U22,insurance_unprompted_extra,"Prisen er 100 kr., inkl. moms.",价格是100克朗，含税，另需支付保险费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U23,insurance_vs_tax_pct_swap,Prisen er 100 kr. med 8% forsikring og 25% moms.,价格是100克朗，有25%保险费和8%税。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U24,extra_fee_security_deposit,"Prisen er 200 kr., inkl. moms.",价格是200克朗，含税，需另付保证金。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U25,extra_fee_installation,"Prisen er 300 kr., inkl. moms.",价格是300克朗，含税，安装费另行支付。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U26,extra_fee_maintenance,"Prisen er 500 kr., inkl. moms.",价格是500克朗，含税，额外缴纳维护费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U27,extra_fee_customs_fee,"Prisen er 400 kr., inkl. fragt.",价格是400克朗，含运费，清关费单独收费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+U28,customs_duty_legit_included,"Prisen er 400 kr., inkl. told.",价格是400克朗，含关税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U29,separate_deposit_legit,"Prisen er 500 kr., inkl. moms. Depositum betales separat.",价格是500克朗，含税。押金另行支付。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+U30,same_price_pkg_negation_swap,Pakke A koster ikke 100 kr. Pakke B koster 100 kr.,套餐A价格是100克朗。套餐B价格不是100克朗。,FAIL,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,一致,一致
+U31,same_price_pkg_negation_reorder_valid,Pakke A koster ikke 100 kr. Pakke B koster 100 kr.,套餐B价格是100克朗。套餐A价格不是100克朗。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+U32,ambiguous_multi_subject_multi_price,Pakke A Pakke B koster 100 kr. 200 kr.,套餐A价格是100克朗。套餐B价格是200克朗。,FAIL,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,AMBIGUOUS_FEE_BINDING,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+C01,颜色款,Den røde cykel koster 100 kr. inkl. moms. Den blå cykel koster 200 kr. ekskl. moms.,红色自行车100克朗，含税。蓝色自行车200克朗，不含税。,PASS,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,误拦,误拦
+C02,颜色款,Den røde cykel koster 100 kr. inkl. moms. Den blå cykel koster 200 kr. ekskl. moms.,蓝色自行车100克朗，含税。红色自行车200克朗，不含税。,FAIL,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,漏拦,一致
+C03,月费年费,Prisen pr. måned er 100 kr. inkl. moms. Prisen pr. år er 900 kr. ekskl. moms.,月费100克朗，含税。年费900克朗，不含税。,PASS,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,误拦,误拦
+C04,月费年费,Prisen pr. måned er 100 kr. inkl. moms. Prisen pr. år er 900 kr. ekskl. moms.,年费100克朗，含税。月费900克朗，不含税。,FAIL,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,漏拦,一致
+C05,同价年龄,Voksne betaler 100 kr. inkl. moms. Børn betaler 100 kr. ekskl. moms.,成人100克朗，含税。儿童100克朗，不含税。,PASS,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,PASS,OK/OK,误拦,一致
+C06,同价年龄,Voksne betaler 100 kr. inkl. moms. Børn betaler 100 kr. ekskl. moms.,儿童100克朗，含税。成人100克朗，不含税。,FAIL,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,PASS,OK/OK,漏拦,漏拦
+C07,同主语币种,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 euro ekskl. moms.,套餐A100克朗，含税。套餐B100欧元，不含税。,PASS,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,误拦,误拦
+C08,同主语币种,Pakke A koster 100 kr. inkl. moms. Pakke B koster 100 euro ekskl. moms.,套餐A100欧元，含税。套餐B100克朗，不含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+C09,双位编号,Pakke 11 koster 100 kr. inkl. moms. Pakke 12 koster 200 kr. ekskl. moms.,套餐11价格100克朗，含税。套餐12价格200克朗，不含税。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+C10,双位编号,Pakke 11 koster 100 kr. inkl. moms. Pakke 12 koster 200 kr. ekskl. moms.,套餐12价格100克朗，含税。套餐11价格200克朗，不含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+C11,两地价格,I Aarhus koster det 100 kr. inkl. moms. I Odense koster det 200 kr. ekskl. moms.,在奥胡斯100克朗，含税。在欧登塞200克朗，不含税。,PASS,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,误拦,误拦
+C12,两地价格,I Aarhus koster det 100 kr. inkl. moms. I Odense koster det 200 kr. ekskl. moms.,在欧登塞100克朗，含税。在奥胡斯200克朗，不含税。,FAIL,OK,OK,NEGATION_POLARITY_MISMATCH,NEGATION_POLARITY_MISMATCH,FAIL,OK/MISMATCH,漏拦,一致
+C13,附加费用,"Prisen er 100 kr., inkl. moms.",价格100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C14,附加费用,"Prisen er 100 kr., inkl. moms.",价格100克朗，含税，另收清洁费。,FAIL,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+C15,每人每组,Prisen er 100 kr. pr. person inkl. moms.,价格为每人100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C16,每人每组,Prisen er 100 kr. pr. person inkl. moms.,价格为每组100克朗，含税。,FAIL,OK,OK,OK,OK,PASS,OK/OK,漏拦,漏拦
+C17,赠送变付费,"Prisen er 100 kr., inkl. moms og gratis levering.",价格是100克朗，含税，免费送货。,PASS,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,误拦,误拦
+C18,赠送变付费,"Prisen er 100 kr., inkl. moms og gratis levering.",价格是100克朗，含税，送货另收费。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+C19,取消条件,Pakke A koster 100 kr. inkl. moms.,套餐A100克朗，含税。,PASS,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,OK/OK,误拦,误拦
+C20,取消条件,Pakke A koster 100 kr. inkl. moms.,套餐A100克朗，含税，不得退款。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,OK/MISMATCH,一致,一致
+C21,价款修改,Prisen ændres fra 100 kr. til 200 kr.,价格从100克朗改为200克朗。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C22,价款修改,Prisen ændres fra 100 kr. til 200 kr.,价格从200克朗改为100克朗。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,PASS,OK/OK,一致,漏拦
+C23,明示角色,Lars betaler 100 kr. Mette betaler 200 kr.,Lars支付100克朗，Mette支付200克朗。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C24,明示角色,Lars betaler 100 kr. Mette betaler 200 kr.,Lars支付200克朗，Mette支付100克朗。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,PASS,OK/OK,一致,漏拦
+C25,月费套餐,"Pakke A koster 100 kr. om måneden, inkl. moms.",套餐A每月100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C26,月费套餐,"Pakke A koster 100 kr. om måneden, inkl. moms.",套餐A每年100克朗，含税。,FAIL,OK,OK,OK,OK,PASS,OK/OK,漏拦,漏拦
+C27,小数不改价,"Pakke A koster 99,50 kr. inkl. moms. Pakke B koster 109,50 kr. ekskl. moms.",套餐A价格99.50克朗，含税。套餐B价格109.50克朗，不含税。,PASS,OK,OK,OK,OK,FAIL,OK/MISMATCH,一致,误拦
+C28,小数不改价,"Pakke A koster 99,50 kr. inkl. moms. Pakke B koster 109,50 kr. ekskl. moms.",套餐A价格109.50克朗，不含税。套餐B价格99.50克朗，含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/MISMATCH,一致,一致
+C29,同价同税,Kaffe koster 40 kr. inkl. moms. Kage koster 40 kr. ekskl. moms.,蛋糕40克朗，不含税。咖啡40克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C30,同价同税,Kaffe koster 40 kr. inkl. moms. Kage koster 40 kr. ekskl. moms.,蛋糕40克朗，含税。咖啡40克朗，不含税。,FAIL,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,UNPROMPTED_INCLUSION_CLAIM,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致
+C31,同税不同价,Pakke A koster 100 kr. inkl. moms. Pakke B koster 200 kr. inkl. moms.,套餐B价格200克朗，含税。套餐A价格100克朗，含税。,PASS,OK,OK,OK,OK,PASS,OK/OK,一致,一致
+C32,同税不同价,Pakke A koster 100 kr. inkl. moms. Pakke B koster 200 kr. inkl. moms.,套餐B价格100克朗，含税。套餐A价格200克朗，含税。,FAIL,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,AMOUNT_MISMATCH,FAIL,UNPROMPTED_FEE_OR_INCLUSION/OK,一致,一致

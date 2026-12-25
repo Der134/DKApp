@@ -66,4 +66,26 @@ class SessionRefinerLanguageIsolationTest {
         assertTrue(prompt.contains("【待翻译文本】\nVi mødes kl. 07:30 og betaler 370 kr. (60 kroner i gebyr)."))
         assertFalse(bg.contains("kl. 07:30"))
     }
+
+    @Test
+    fun `refinement tally tracks NEEDS_NUMBER_REVIEW separately and blocks marking session refined`() {
+        val tally = RefinementTally()
+            .record(RefinementSegmentOutcome.WRITTEN)
+            .record(RefinementSegmentOutcome.NEEDS_NUMBER_REVIEW)
+        assertEquals(2, tally.processedCount)
+        assertEquals(1, tally.writtenCount)
+        assertEquals(1, tally.reviewCount)
+        assertEquals(1, tally.numberReviewCount)
+        assertFalse(
+            tally.canMarkSessionRefined(
+                totalCount = 2,
+                isFullSession = true,
+                abortedForThermal = false,
+                isActive = true
+            )
+        )
+        assertTrue(tally.formatBreakdown().contains("数字待核 1"))
+        val prog = RefinementProgress(numberReviewCount = tally.numberReviewCount)
+        assertEquals(1, prog.numberReviewCount)
+    }
 }

@@ -53,6 +53,17 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    testOptions {
+        unitTests.all {
+            System.getProperty("dkapp.exportFeeResultsPath")?.let { path ->
+                it.systemProperty("dkapp.exportFeeResultsPath", path)
+            }
+            System.getProperty("dkapp.exportFee215Results")?.let { path ->
+                it.systemProperty("dkapp.exportFee215Results", path)
+            }
+        }
+    }
 }
 
 dependencies {

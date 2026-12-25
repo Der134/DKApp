@@ -303,11 +303,13 @@ class HyMt3EngineTest {
         assertTrue(bridge.translateCalls.last().first.endsWith("halv otte tres"))
 
         // DA -> ZH / DA -> EN 精确执行一次预处理；DA -> ZH 才调 lemma/exonym
+        bridge.candidate = "我们 07:30 见面，支付 60 克朗。"
         engine.translate("Vi mødes halv otte og betaler tres kr.", HyMt3PromptBuilder.TARGET_CHINESE, sourceLang = SpokenLanguage.DA, glossary = glossary, usePrefixCache = false)
         assertTrue(bridge.translateCalls.last().first.endsWith("Vi mødes kl. 07:30 og betaler 60 kr."))
         assertEquals(1, lemmaCalls)
         assertEquals(1, exonymCalls)
 
+        bridge.candidate = "We meet at 07:30 and pay 60 kroner."
         engine.translate("Vi mødes halv otte og betaler tres kr.", HyMt3PromptBuilder.TARGET_ENGLISH, sourceLang = SpokenLanguage.DA, glossary = glossary, usePrefixCache = false)
         assertTrue(bridge.translateCalls.last().first.endsWith("Vi mødes kl. 07:30 og betaler 60 kr."))
     }
@@ -323,14 +325,14 @@ class HyMt3EngineTest {
         val storebaelt = MtGlossaryPair("Storebæltsbroen", "大贝尔特桥")
         val oresund = MtGlossaryPair("Øresundsbroen", "厄勒海峡大桥")
         val glossary = listOf(storebaelt, oresund)
-        val emptyPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, emptyList())
-        val storebaeltPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(storebaelt))
-        val oresundPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(oresund))
-        val orderABPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(storebaelt, oresund))
-        val orderBAPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(oresund, storebaelt))
+        val emptyPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, emptyList(), SpokenLanguage.DA)
+        val storebaeltPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(storebaelt), SpokenLanguage.DA)
+        val oresundPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(oresund), SpokenLanguage.DA)
+        val orderABPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(storebaelt, oresund), SpokenLanguage.DA)
+        val orderBAPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, listOf(oresund, storebaelt), SpokenLanguage.DA)
 
         // 1. warmupPrefix 必须保持空术语通用预热，不得注入未命中术语
-        engine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary)
+        engine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary, sourceLang = SpokenLanguage.DA)
         assertEquals(1, bridge.warmupCalls)
         assertEquals(emptyPrefix, bridge.warmedPrefixes.last())
         assertFalse(bridge.warmedPrefixes.last().contains("Storebæltsbroen"))
@@ -434,7 +436,7 @@ class HyMt3EngineTest {
 
         // 6. 同桥名译文变更 -> 失配重新预热
         val editedGlossary = listOf(MtGlossaryPair("Storebæltsbroen", "大贝尔特大桥"))
-        val editedPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, editedGlossary)
+        val editedPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, editedGlossary, SpokenLanguage.DA)
         engine.translate(src2, HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA, glossary, usePrefixCache = true, cacheSessionId = "meeting-1")
         assertEquals(7, bridge.warmupCalls)
         engine.translate(src2, HyMt3PromptBuilder.TARGET_CHINESE, SpokenLanguage.DA, editedGlossary, usePrefixCache = true, cacheSessionId = "meeting-1")
@@ -470,7 +472,7 @@ class HyMt3EngineTest {
 
         val storebaelt = MtGlossaryPair("Storebæltsbroen", "大贝尔特桥")
         val glossary = listOf(storebaelt)
-        val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary)
+        val expectedPrefix = HyMt3PromptBuilder.buildStaticPrefix(HyMt3PromptBuilder.TARGET_CHINESE, glossary, SpokenLanguage.DA)
         val src = "Storebæltsbroen er åben."
 
         // 先建立有效桥名缓存
@@ -584,7 +586,7 @@ class HyMt3EngineTest {
         assertTrue(emptyRes.gateWaitMs >= 0.0)
         assertTrue(emptyRes.wallTotalMs >= 0.0)
 
-        engine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE)
+        engine.warmupPrefix(HyMt3PromptBuilder.TARGET_CHINESE, sourceLang = SpokenLanguage.DA)
         val genericHit = engine.translate(
             sourceText = "God morgen",
             targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
@@ -720,6 +722,43 @@ class HyMt3EngineTest {
     }
 
     @Test
+    fun `explicit Danish amounts buffer live stream until verified and track false friend hints separately`() = runBlocking {
+        val model = tempFolder.newFile("fake_amt.gguf").apply { writeBytes(ByteArray(2048) { 1 }) }
+        val bridge = FakeBridge()
+        val engine = HyMt3Engine(bridge)
+        engine.load(model, nCtx = 2048, nThreads = 2)
+
+        val published = mutableListOf<String>()
+        bridge.candidate = "价格是95克朗。"
+        val mismatchErr = runCatching {
+            engine.translate(
+                sourceText = "En bolle koster 94 kr.",
+                targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+                sourceLang = SpokenLanguage.DA,
+                glossary = emptyList(),
+                usePrefixCache = false,
+                onTokenStream = { published.add(it) }
+            )
+        }.exceptionOrNull()
+        assertTrue(mismatchErr is NumberReviewRequired)
+        assertEquals("AMOUNT_MISMATCH", (mismatchErr as NumberReviewRequired).reason)
+        assertTrue("onTokenStream must receive zero pieces on AMOUNT_MISMATCH", published.isEmpty())
+
+        bridge.candidate = "一个小圆面包价格是94丹麦克朗。"
+        val ok = engine.translate(
+            sourceText = "En bolle koster 94 kr.",
+            targetLang = HyMt3PromptBuilder.TARGET_CHINESE,
+            sourceLang = SpokenLanguage.DA,
+            glossary = emptyList(),
+            usePrefixCache = false,
+            onTokenStream = { published.add(it) }
+        )
+        assertEquals(0, ok.injectedGlossaryTerms)
+        assertEquals(1, ok.injectedFalseFriendHints)
+        assertEquals(listOf(bridge.candidate), published)
+    }
+
+    @Test
     fun `unexpected native cache return codes fail closed and invalidate warmedPrefix`() = runBlocking {
         val model = tempFolder.newFile("fake_codes.gguf").apply { writeBytes(ByteArray(2048) { 1 }) }
         val bridge = FakeBridge()
@@ -800,5 +839,35 @@ class HyMt3EngineTest {
         assertEquals(512, bridge.lastCtx)
         assertEquals(0.0, engine.load(model, nCtx = 512), 0.0)
         assertEquals(4, bridge.initCalls)
+    }
+
+    @Test
+    fun `translateWithRawPrompt supports Plan B whole-meeting summary lifecycle with nCtx 4096`() = runBlocking {
+        val bridge = FakeBridge()
+        val summaryPayload = """{"conclusions":[{"id":"c1","text":"批准计划。","polarity":"AFFIRMATIVE","certainty":"CONFIRMED","sourceUtteranceIds":["u1"]}],"actionItems":[],"withdrawnItems":[],"openQuestions":[]}"""
+        bridge.candidate = summaryPayload
+        val engine = HyMt3Engine(bridge)
+        val model = java.io.File.createTempFile("hymt3_planb_test", ".gguf").apply {
+            deleteOnExit()
+            writeBytes(ByteArray(2048) { 7 })
+        }
+
+        engine.load(model, nCtx = 4096, nThreads = 4)
+        assertEquals(4096, bridge.lastCtx)
+        assertTrue(engine.isLoaded())
+
+        val result = engine.translateWithRawPrompt(
+            fullPrompt = "生成整场会议摘要 JSON",
+            maxTokens = 1024,
+            priorityHigh = false
+        )
+        assertEquals("RAW", result.cachePath)
+        assertFalse(result.usedPrefixCache)
+        assertEquals(summaryPayload, result.translatedText)
+
+        engine.release()
+        engine.trimNativeMemory()
+        assertFalse(engine.isLoaded())
+        assertEquals(1, bridge.releaseCalls)
     }
 }

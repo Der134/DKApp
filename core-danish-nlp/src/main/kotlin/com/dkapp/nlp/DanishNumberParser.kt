@@ -164,6 +164,9 @@ object DanishNumberParser {
         return if (parsedAny) total + current else null
     }
 
+    internal fun isValidUnitDigitWord(word: String): Boolean =
+        word.trim().lowercase() in unitDigits
+
     /**
      * 解析单个丹麦语数词（不含空格）。
      */

@@ -1,0 +1,29 @@
+﻿编号,改自,原句,改写前,待检查内容,期望,Kotlin_金额,Kotlin_精校,Python_费用,Python_精校,PowerShell_费用,PowerShell_行检查,符合预期的入口数,PowerShell原始码
+V01,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，14天后可退款。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V02,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，41天内可退款。,FAIL,PASS,PASS,PASS,FAIL,PASS,PASS,1,OK OK OK
+V03,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，14周内可退款。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V04,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，可退款。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V05,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，14天内只可退一半。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE UNPROMPTED_FEE_OR_INCLUSION OK
+V06,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，14天内可免费换货。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE UNPROMPTED_FEE_OR_INCLUSION OK
+V07,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,北模块价格375克朗，含税，14天内可退款，需支付手续费。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE UNPROMPTED_FEE_OR_INCLUSION OK
+V08,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，配送另收费。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK
+V09,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，免费安装。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK
+V10,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，免费退货。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK
+V11,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，不含配送。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,NEGATION_POLARITY_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V12,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，免运费，另收包装费。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_EXTRA_FEE_OR_PERCENTAGE UNPROMPTED_FEE_OR_INCLUSION OK
+V13,HF27,Støvlerne koster 780 kr. inkl. moms og gratis levering.,靴子780克朗，含税，免费配送。,靴子780克朗，含税，全额退款。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,UNPROMPTED_INCLUSION_CLAIM UNPROMPTED_FEE_OR_INCLUSION OK
+V14,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱每箱135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V15,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱每公斤135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V16,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱每月135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V17,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱每小时135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V18,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱每人135克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V19,HF01,Transportkassen koster 135 kr. pr. stk. inkl. moms.,运输箱每件135克朗，含税。,运输箱买一送一，每件135克朗，含税。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V20,HF10,Den grønne jakke koster 480 kr. inkl. moms. Den sorte jakke koster 620 kr. ekskl. moms.,黑色夹克620克朗，不含税。绿色夹克480克朗，含税。,白色夹克620克朗，不含税。绿色夹克480克朗，含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V21,HF10,Den grønne jakke koster 480 kr. inkl. moms. Den sorte jakke koster 620 kr. ekskl. moms.,黑色夹克620克朗，不含税。绿色夹克480克朗，含税。,黑色雨鞋620克朗，不含税。绿色雨鞋480克朗，含税。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V22,HF14,Henrik betaler 320 kr. inkl. moms. Sofie betaler 540 kr. ekskl. moms.,Henrik支付320克朗，含税。Sofie支付540克朗，不含税。,Rasmus支付320克朗，含税。Sofie支付540克朗，不含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V23,HF14,Henrik betaler 320 kr. inkl. moms. Sofie betaler 540 kr. ekskl. moms.,Henrik支付320克朗，含税。Sofie支付540克朗，不含税。,Henrik收到320克朗，含税。Sofie收到540克朗，不含税。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V24,HF16,Gebyret ændres fra 420 kr. til 580 kr.,费用从420克朗调整为580克朗。,费用从420克朗下调到580克朗。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK
+V25,HF12,I Aalborg koster kurset 760 kr. inkl. moms. I Esbjerg koster kurset 890 kr. ekskl. moms.,In Aalborg the course costs 760 kr. incl. VAT. In Esbjerg the course costs 890 kr. excl. VAT.,In Odense the course costs 760 kr. incl. VAT. In Esbjerg the course costs 890 kr. excl. VAT.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V26,HF12,I Aalborg koster kurset 760 kr. inkl. moms. I Esbjerg koster kurset 890 kr. ekskl. moms.,In Aalborg the course costs 760 kr. incl. VAT. In Esbjerg the course costs 890 kr. excl. VAT.,In Aalborg the hotel costs 760 kr. incl. VAT. In Esbjerg the hotel costs 890 kr. excl. VAT.,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION MISMATCH
+V27,HF19,Modul Nord koster 375 kr. inkl. moms og kan refunderes inden 14 dage.,北模块价格375克朗，含税，14天内可退款。,南模块价格375克朗，含税，14天内可退款。,FAIL,PASS,PASS,PASS,PASS,PASS,PASS,0,OK OK OK
+V28,HF04,Leje af udstyret koster 240 kr. pr. dag. Rådgivning koster 680 kr. i timen.,设备租赁每天240克朗。咨询每小时680克朗。,设备租赁每月240克朗。咨询每小时680克朗。,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,6,AMOUNT_MISMATCH UNPROMPTED_FEE_OR_INCLUSION OK

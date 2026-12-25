@@ -6,7 +6,7 @@
             android:name="com.dkapp.dictionary.ProcessTextLookupActivity"
             android:exported="true"
             android:excludeFromRecents="true"
-            android:taskAffinity="com.dkapp.process_text"
+            android:taskAffinity="${applicationId}.process_text"
             android:launchMode="singleTop"
             android:theme="@style/Theme.DkApp.TranslucentLookup"
             android:windowSoftInputMode="adjustResize">

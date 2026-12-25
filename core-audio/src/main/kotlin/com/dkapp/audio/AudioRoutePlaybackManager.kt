@@ -17,12 +17,40 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 import kotlin.math.max
 
 enum class OutputRoute {
     HEADSET,
     EARPIECE,
     SPEAKER
+}
+
+enum class PlaybackCompletionStatus {
+    COMPLETED,
+    CANCELLED,
+    PARTIAL_WRITE_FAILED,
+    SPEED_CONFIG_FAILED,
+    HEAD_POSITION_READ_FAILED,
+    TIMED_OUT
+}
+
+data class PlaybackReceipt(
+    val route: OutputRoute,
+    val status: PlaybackCompletionStatus,
+    val expectedBytes: Int,
+    val writtenBytes: Int,
+    val expectedFrames: Int,
+    val finalHeadFrames: Int,
+    val requestedSpeed: Float,
+    val appliedSpeed: Float?,
+    val elapsedMs: Long,
+    val errorDetail: String? = null
+) {
+    val isCompleteSuccess: Boolean
+        get() = status == PlaybackCompletionStatus.COMPLETED &&
+            writtenBytes == expectedBytes &&
+            finalHeadFrames >= expectedFrames
 }
 
 /**
@@ -40,6 +68,10 @@ class AudioRoutePlaybackManager(
     private val activeJob = AtomicReference<Job?>(null)
     private val routingModified = AtomicBoolean(false)
     private val muteGuard = AtomicReference<PlaybackMuteGuard?>(null)
+
+    @Volatile
+    var lastPlaybackReceipt: PlaybackReceipt? = null
+        private set
 
     fun hasEarpiece(): Boolean {
         val outputs = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull()
@@ -96,7 +128,25 @@ class AudioRoutePlaybackManager(
         isRecordingActive: Boolean = true,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit = {}
-    ): OutputRoute = playInternal(
+    ): OutputRoute = playSlowReplayVerified(
+        samples = samples,
+        sampleRate = sampleRate,
+        speed = speed,
+        forceSpeaker = forceSpeaker,
+        isRecordingActive = isRecordingActive,
+        onMuteAsrChanged = onMuteAsrChanged,
+        onFinished = onFinished
+    ).route
+
+    suspend fun playSlowReplayVerified(
+        samples: FloatArray,
+        sampleRate: Int = 16_000,
+        speed: Float = 0.78f,
+        forceSpeaker: Boolean = false,
+        isRecordingActive: Boolean = true,
+        onMuteAsrChanged: (Boolean) -> Unit,
+        onFinished: () -> Unit = {}
+    ): PlaybackReceipt = playInternalVerified(
         samples = samples,
         sampleRate = sampleRate,
         speed = speed.coerceIn(0.65f, 1.25f),
@@ -121,7 +171,7 @@ class AudioRoutePlaybackManager(
         onFinished: () -> Unit = {}
     ): OutputRoute {
         val route = resolveRoute(forceSpeaker = playToOtherPerson, isRecordingActive = isRecordingActive)
-        return playInternal(
+        return playInternalVerified(
             samples = samples,
             sampleRate = sampleRate,
             speed = speed.coerceIn(0.65f, 1.25f),
@@ -129,10 +179,10 @@ class AudioRoutePlaybackManager(
             isRecordingActive = isRecordingActive,
             onMuteAsrChanged = onMuteAsrChanged,
             onFinished = onFinished
-        )
+        ).route
     }
 
-    private suspend fun playInternal(
+    private suspend fun playInternalVerified(
         samples: FloatArray,
         sampleRate: Int,
         speed: Float,
@@ -140,10 +190,22 @@ class AudioRoutePlaybackManager(
         isRecordingActive: Boolean,
         onMuteAsrChanged: (Boolean) -> Unit,
         onFinished: () -> Unit
-    ): OutputRoute = withContext(Dispatchers.IO) {
+    ): PlaybackReceipt = withContext(Dispatchers.IO) {
         if (samples.isEmpty()) {
+            val emptyReceipt = PlaybackReceipt(
+                route = route,
+                status = PlaybackCompletionStatus.COMPLETED,
+                expectedBytes = 0,
+                writtenBytes = 0,
+                expectedFrames = 0,
+                finalHeadFrames = 0,
+                requestedSpeed = speed,
+                appliedSpeed = speed,
+                elapsedMs = 0L
+            )
+            lastPlaybackReceipt = emptyReceipt
             onFinished()
-            return@withContext route
+            return@withContext emptyReceipt
         }
         val myJob = coroutineContext[Job]
         activeJob.getAndSet(myJob)?.cancel()
@@ -180,6 +242,31 @@ class AudioRoutePlaybackManager(
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
+        val trackOps = object : VerifiedTrackOps {
+            override fun writeChunk(bytes: ByteArray, offset: Int, length: Int): Int =
+                track.write(bytes, offset, length)
+
+            override fun setAndReadSpeed(speed: Float): Float {
+                track.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1.0f)
+                return track.playbackParams.speed
+            }
+
+            override fun play() {
+                track.play()
+            }
+
+            override fun readHeadPosition(): Int = track.playbackHeadPosition
+
+            override fun stopAndRelease() {
+                runCatching {
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.stop()
+                    }
+                }
+                runCatching { track.release() }
+            }
+        }
+
         var localGuard: PlaybackMuteGuard? = null
         var muteToken = 0L
         try {
@@ -193,50 +280,47 @@ class AudioRoutePlaybackManager(
                 muteGuard.getAndSet(null)?.forceReleaseAll()
             }
 
-            val written = track.write(pcmBytes, 0, pcmBytes.size)
-            check(written > 0) { "AudioTrack write 失败 ($written)" }
-
-            if (speed != 1.0f) {
-                runCatching {
-                    track.playbackParams = PlaybackParams().setSpeed(speed).setPitch(1.0f)
+            val receipt = executeVerifiedPlayback(
+                route = route,
+                pcmBytes = pcmBytes,
+                expectedFrames = samples.size,
+                sampleRate = sampleRate,
+                requestedSpeed = speed,
+                ops = trackOps,
+                pollIntervalMs = 35L,
+                extraTimeoutMs = 1500L,
+                onCompletedWait = {
+                    if (coroutineContext.isActive) {
+                        delay(80L)
+                    }
+                    if (localGuard != null && coroutineContext.isActive && activeJob.get() === myJob) {
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            delay(speakerEchoGuardMs.coerceAtLeast(250L))
+                        }
+                        if (activeJob.get() === myJob) {
+                            localGuard?.releaseMute(muteToken)
+                            muteGuard.compareAndSet(localGuard, null)
+                        }
+                    }
                 }
-            }
-
-            track.play()
-
-            val expectedDurationMs = ((samples.size * 1000.0 / sampleRate) / speed).toLong()
-            val deadlineMs = System.currentTimeMillis() + expectedDurationMs + 1500L
-            while (coroutineContext.isActive) {
-                val head = runCatching { track.playbackHeadPosition }.getOrDefault(samples.size)
-                if (head >= samples.size || System.currentTimeMillis() >= deadlineMs) {
-                    break
-                }
-                delay(35)
-            }
-            // 最后留一小段尾缓冲让 HAL 播完最后几毫秒音频
-            if (coroutineContext.isActive) {
-                delay(80)
-            }
-            if (localGuard != null && coroutineContext.isActive && activeJob.get() === myJob) {
-                // 正常结束路径保留扬声器残响保护，使用 NonCancellable 确保不会跳过解除静音
-                withContext(kotlinx.coroutines.NonCancellable) {
-                    delay(speakerEchoGuardMs.coerceAtLeast(250L))
-                }
-                if (activeJob.get() === myJob) {
-                    localGuard.releaseMute(muteToken)
-                    muteGuard.compareAndSet(localGuard, null)
-                }
-            }
-            route
+            )
+            lastPlaybackReceipt = receipt
+            receipt
         } catch (ce: CancellationException) {
+            lastPlaybackReceipt = PlaybackReceipt(
+                route = route,
+                status = PlaybackCompletionStatus.CANCELLED,
+                expectedBytes = pcmBytes.size,
+                writtenBytes = 0,
+                expectedFrames = samples.size,
+                finalHeadFrames = 0,
+                requestedSpeed = speed,
+                appliedSpeed = null,
+                elapsedMs = 0L,
+                errorDetail = "Cancelled"
+            )
             throw ce
         } finally {
-            runCatching {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.stop()
-                }
-            }
-            runCatching { track.release() }
             val isStillActive = activeJob.get() === myJob
             if (isStillActive) {
                 restoreAudioRouting()
@@ -308,10 +392,191 @@ class AudioRoutePlaybackManager(
         }
     }
 
+    internal interface VerifiedTrackOps {
+        fun writeChunk(bytes: ByteArray, offset: Int, length: Int): Int
+        fun setAndReadSpeed(speed: Float): Float
+        fun play()
+        fun readHeadPosition(): Int
+        fun stopAndRelease()
+    }
+
     companion object {
         private const val TYPE_BLE_HEADSET_INT = 26
         // Android 官方 AudioDeviceInfo 中 29 为 TYPE_HDMI_EARC（API 31，外放），33 才是 Android 17 (API 37) TYPE_BLE_HEARING_AID
         private const val TYPE_BLE_HEARING_AID_INT = 33
+
+        internal suspend fun executeVerifiedPlayback(
+            route: OutputRoute,
+            pcmBytes: ByteArray,
+            expectedFrames: Int,
+            sampleRate: Int,
+            requestedSpeed: Float,
+            ops: VerifiedTrackOps,
+            pollIntervalMs: Long = 35L,
+            extraTimeoutMs: Long = 1500L,
+            clockMs: () -> Long = { System.currentTimeMillis() },
+            onCompletedWait: suspend () -> Unit = {}
+        ): PlaybackReceipt {
+            val startMs = clockMs()
+            val expectedBytes = pcmBytes.size
+            var totalWritten = 0
+            var appliedSpeed: Float? = null
+            var finalHeadFrames = 0
+            try {
+                while (totalWritten < expectedBytes) {
+                    val written = ops.writeChunk(pcmBytes, totalWritten, expectedBytes - totalWritten)
+                    if (written <= 0) {
+                        return PlaybackReceipt(
+                            route = route,
+                            status = PlaybackCompletionStatus.PARTIAL_WRITE_FAILED,
+                            expectedBytes = expectedBytes,
+                            writtenBytes = totalWritten,
+                            expectedFrames = expectedFrames,
+                            finalHeadFrames = 0,
+                            requestedSpeed = requestedSpeed,
+                            appliedSpeed = null,
+                            elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                            errorDetail = "writeChunk returned $written at offset $totalWritten/$expectedBytes"
+                        )
+                    }
+                    totalWritten += written
+                }
+                if (totalWritten != expectedBytes) {
+                    return PlaybackReceipt(
+                        route = route,
+                        status = PlaybackCompletionStatus.PARTIAL_WRITE_FAILED,
+                        expectedBytes = expectedBytes,
+                        writtenBytes = totalWritten,
+                        expectedFrames = expectedFrames,
+                        finalHeadFrames = 0,
+                        requestedSpeed = requestedSpeed,
+                        appliedSpeed = null,
+                        elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                        errorDetail = "incomplete write $totalWritten/$expectedBytes"
+                    )
+                }
+
+                appliedSpeed = try {
+                    ops.setAndReadSpeed(requestedSpeed)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    return PlaybackReceipt(
+                        route = route,
+                        status = PlaybackCompletionStatus.SPEED_CONFIG_FAILED,
+                        expectedBytes = expectedBytes,
+                        writtenBytes = totalWritten,
+                        expectedFrames = expectedFrames,
+                        finalHeadFrames = 0,
+                        requestedSpeed = requestedSpeed,
+                        appliedSpeed = null,
+                        elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                        errorDetail = t.message ?: t::class.java.simpleName
+                    )
+                }
+                if (abs(appliedSpeed - requestedSpeed) > 0.05f) {
+                    return PlaybackReceipt(
+                        route = route,
+                        status = PlaybackCompletionStatus.SPEED_CONFIG_FAILED,
+                        expectedBytes = expectedBytes,
+                        writtenBytes = totalWritten,
+                        expectedFrames = expectedFrames,
+                        finalHeadFrames = 0,
+                        requestedSpeed = requestedSpeed,
+                        appliedSpeed = appliedSpeed,
+                        elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                        errorDetail = "appliedSpeed=$appliedSpeed != requestedSpeed=$requestedSpeed"
+                    )
+                }
+
+                ops.play()
+
+                val expectedDurationMs = if (sampleRate > 0 && requestedSpeed > 0f) {
+                    ((expectedFrames * 1000.0 / sampleRate) / requestedSpeed).toLong()
+                } else {
+                    0L
+                }
+                val deadlineMs = startMs + expectedDurationMs + extraTimeoutMs
+                while (coroutineContext.isActive) {
+                    val head = try {
+                        ops.readHeadPosition()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        return PlaybackReceipt(
+                            route = route,
+                            status = PlaybackCompletionStatus.HEAD_POSITION_READ_FAILED,
+                            expectedBytes = expectedBytes,
+                            writtenBytes = totalWritten,
+                            expectedFrames = expectedFrames,
+                            finalHeadFrames = finalHeadFrames,
+                            requestedSpeed = requestedSpeed,
+                            appliedSpeed = appliedSpeed,
+                            elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                            errorDetail = t.message ?: t::class.java.simpleName
+                        )
+                    }
+                    if (head < 0) {
+                        return PlaybackReceipt(
+                            route = route,
+                            status = PlaybackCompletionStatus.HEAD_POSITION_READ_FAILED,
+                            expectedBytes = expectedBytes,
+                            writtenBytes = totalWritten,
+                            expectedFrames = expectedFrames,
+                            finalHeadFrames = head,
+                            requestedSpeed = requestedSpeed,
+                            appliedSpeed = appliedSpeed,
+                            elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                            errorDetail = "negative playbackHeadPosition: $head"
+                        )
+                    }
+                    finalHeadFrames = max(finalHeadFrames, head)
+                    if (finalHeadFrames >= expectedFrames) {
+                        onCompletedWait()
+                        return PlaybackReceipt(
+                            route = route,
+                            status = PlaybackCompletionStatus.COMPLETED,
+                            expectedBytes = expectedBytes,
+                            writtenBytes = totalWritten,
+                            expectedFrames = expectedFrames,
+                            finalHeadFrames = finalHeadFrames,
+                            requestedSpeed = requestedSpeed,
+                            appliedSpeed = appliedSpeed,
+                            elapsedMs = (clockMs() - startMs).coerceAtLeast(0L)
+                        )
+                    }
+                    if (clockMs() >= deadlineMs) {
+                        return PlaybackReceipt(
+                            route = route,
+                            status = PlaybackCompletionStatus.TIMED_OUT,
+                            expectedBytes = expectedBytes,
+                            writtenBytes = totalWritten,
+                            expectedFrames = expectedFrames,
+                            finalHeadFrames = finalHeadFrames,
+                            requestedSpeed = requestedSpeed,
+                            appliedSpeed = appliedSpeed,
+                            elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                            errorDetail = "timed out at $finalHeadFrames/$expectedFrames frames"
+                        )
+                    }
+                    delay(pollIntervalMs)
+                }
+                return PlaybackReceipt(
+                    route = route,
+                    status = PlaybackCompletionStatus.CANCELLED,
+                    expectedBytes = expectedBytes,
+                    writtenBytes = totalWritten,
+                    expectedFrames = expectedFrames,
+                    finalHeadFrames = finalHeadFrames,
+                    requestedSpeed = requestedSpeed,
+                    appliedSpeed = appliedSpeed,
+                    elapsedMs = (clockMs() - startMs).coerceAtLeast(0L),
+                    errorDetail = "coroutine inactive"
+                )
+            } finally {
+                ops.stopAndRelease()
+            }
+        }
 
         /**
          * 严格区分「全双工可同时收音的耳机/助听器」与「外放音箱/HDMI/线路输出」。

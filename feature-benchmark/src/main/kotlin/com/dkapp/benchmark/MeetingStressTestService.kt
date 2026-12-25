@@ -18,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.dkapp.asr.CamppSpeakerEngine
+import com.dkapp.asr.Parakeet110mFp32AsrEngine
 import com.dkapp.asr.PianissimoAsrEngine
 import com.dkapp.asr.PiperTtsEngine
 import com.dkapp.asr.SenseVoiceAsrEngine
@@ -41,6 +42,7 @@ import com.dkapp.mt.GemmaEmbeddingEngine
 import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.HyMt3PromptBuilder
 import com.dkapp.mt.MtGlossaryPair
+import com.dkapp.mt.NumberReviewRequired
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.TranslationReviewRequired
 import com.dkapp.mt.WeekReviewRequired
@@ -76,7 +78,9 @@ data class BenchmarkDependencies(
     val lexiconEngine: SqliteLexiconEngine? = null,
     val xiaomiOcrEngine: XiaomiOcrEngine? = null,
     val vlmOcrPipeline: DanishVlmOcrPipeline? = null,
-    val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter()
+    val engineArbiter: EngineExclusiveArbiter = EngineExclusiveArbiter(),
+    val parakeet110mEngine: Parakeet110mFp32AsrEngine = Parakeet110mFp32AsrEngine(),
+    val isMicCaptureDisabled: Boolean = false
 )
 
 interface BenchmarkDependenciesProvider {
@@ -156,6 +160,18 @@ class MeetingStressTestService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                val micCaptureDisabled = (application as? BenchmarkDependenciesProvider)
+                    ?.benchmarkDependencies?.isMicCaptureDisabled == true
+                if (!shouldAllowStressServiceStart(intent.action, micCaptureDisabled)) {
+                    StressTestCoordinator.updateLive {
+                        it.copy(
+                            isRunning = false,
+                            errorMessage = "离线无麦克风隔离构建已禁用并发压测服务"
+                        )
+                    }
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 ensureNotificationChannel()
                 val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
@@ -225,6 +241,7 @@ class MeetingStressTestService : Service() {
                 val asrMode = initState.config.asrEngineMode
                 val isZhEnMode = asrMode == "XASR_ZH_EN" || asrMode == "SENSEVOICE_ZH_EN"
                 val asrDir = deps.registry.resolveSlotDir(ModelSlot.ASR)
+                val da110mDir = deps.registry.resolveSlotDir(ModelSlot.ASR_PARAKEET_110M_FP32)
                 val xAsrDir = deps.registry.resolveSlotDir(ModelSlot.ASR_XASR)
                 val senseVoiceDir = deps.registry.resolveSlotDir(ModelSlot.ASR_SENSEVOICE)
                 val spkDir = deps.registry.resolveSlotDir(ModelSlot.SPEAKER)
@@ -246,18 +263,26 @@ class MeetingStressTestService : Service() {
                     }
                 }
 
-                // 强制卸载懒加载的 Piper TTS 与非当前激活的 ASR 引擎（严格三选一互斥，严禁双 ASR 同驻）
+                // 强制卸载懒加载的 Piper TTS 与非当前激活的 ASR 引擎（严格四选一互斥，严禁双 ASR 同驻）
                 deps.piperEngine.release()
                 when (asrMode) {
+                    "PARAKEET_110M_DA_FP32" -> {
+                        deps.asrEngine.release()
+                        deps.xAsrEngine.release()
+                        deps.senseVoiceEngine.release()
+                    }
                     "XASR_ZH_EN" -> {
                         deps.asrEngine.release()
+                        deps.parakeet110mEngine.release()
                         deps.senseVoiceEngine.release()
                     }
                     "SENSEVOICE_ZH_EN" -> {
                         deps.asrEngine.release()
+                        deps.parakeet110mEngine.release()
                         deps.xAsrEngine.release()
                     }
                     else -> {
+                        deps.parakeet110mEngine.release()
                         deps.xAsrEngine.release()
                         deps.senseVoiceEngine.release()
                     }
@@ -280,6 +305,7 @@ class MeetingStressTestService : Service() {
                         encodedAudioMs = 0L,
                         isSyntheticSampleLoop = true,
                         statusMessage = when (asrMode) {
+                            "PARAKEET_110M_DA_FP32" -> "循环样本压测(非真采集)：加载 VAD / Parakeet-110M FP32 / CAM++ / Hy-MT3 引擎中..."
                             "XASR_ZH_EN" -> "循环样本压测(非真采集)：加载 VAD / X-ASR 480ms / Hy-MT3 引擎中..."
                             "SENSEVOICE_ZH_EN" -> "循环样本压测(非真采集)：加载 VAD / SenseVoice INT8 / Hy-MT3 引擎中..."
                             else -> "循环样本压测(非真采集)：加载 VAD / pianissimo-da / CAM++ / Hy-MT3 引擎中..."
@@ -289,6 +315,7 @@ class MeetingStressTestService : Service() {
 
                 deps.vadEngine.load(assets)
                 when (asrMode) {
+                    "PARAKEET_110M_DA_FP32" -> deps.parakeet110mEngine.load(da110mDir, initState.config.asrThreads)
                     "XASR_ZH_EN" -> deps.xAsrEngine.load(xAsrDir, initState.config.asrThreads)
                     "SENSEVOICE_ZH_EN" -> deps.senseVoiceEngine.load(senseVoiceDir, "auto", initState.config.asrThreads)
                     else -> deps.asrEngine.load(asrDir, initState.config.asrThreads)
@@ -325,6 +352,7 @@ class MeetingStressTestService : Service() {
                 var totalEmptyMt = 0
                 var totalMtOk = 0
                 var totalWeekReviews = 0
+                var totalNumberReviews = 0
                 var totalClockReviews = 0
                 var totalThermalThrottled = 0
                 var sawSevereThermal = false
@@ -421,6 +449,14 @@ class MeetingStressTestService : Service() {
                                     segAsrMs = (System.nanoTime() - tAsr0) / 1_000_000.0
                                     recognizedText = lastFull
                                 }
+                                "PARAKEET_110M_DA_FP32" -> {
+                                    if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
+                                        deps.parakeet110mEngine.decode(da110mDir, speechSamples.copyOf(24_000), sampleRateHz, cfg.asrThreads)
+                                    }
+                                    val asrOut = deps.parakeet110mEngine.decode(da110mDir, speechSamples, sampleRateHz, cfg.asrThreads)
+                                    segAsrMs = asrOut.decodeMs
+                                    recognizedText = asrOut.text
+                                }
                                 "SENSEVOICE_ZH_EN" -> {
                                     if (cfg.enablePreviewReDecode && !cfg.simulateScreenOffThrottle && speechSamples.size > 24_000) {
                                         deps.senseVoiceEngine.decode(senseVoiceDir, speechSamples.copyOf(24_000), "auto", sampleRateHz, cfg.asrThreads)
@@ -513,6 +549,9 @@ class MeetingStressTestService : Service() {
                                                 minuteWeekReviews++
                                                 totalWeekReviews++
                                             }
+                                            is NumberReviewRequired -> {
+                                                totalNumberReviews++
+                                            }
                                         }
                                     }
                                 }
@@ -586,6 +625,7 @@ class MeetingStressTestService : Service() {
                     }
 
                     val engineTag = when (asrMode) {
+                        "PARAKEET_110M_DA_FP32" -> "DA-110M"
                         "XASR_ZH_EN" -> "X-ASR"
                         "SENSEVOICE_ZH_EN" -> "SenseVoice"
                         else -> "DA"
@@ -687,11 +727,11 @@ class MeetingStressTestService : Service() {
                         encodedAudioMs = finalEncodedAudioMs,
                         isSyntheticSampleLoop = true,
                         errorMessage = if (noValidOutput) {
-                            "循环样本压测未产出有效译文（空VAD=$totalEmptyVad, 空ASR=$totalEmptyAsr, 空MT=$totalEmptyMt, 热降级=$totalThermalThrottled, 周次待核=$totalWeekReviews, 钟点待核=$totalClockReviews）"
+                            "循环样本压测未产出有效译文（空VAD=$totalEmptyVad, 空ASR=$totalEmptyAsr, 空MT=$totalEmptyMt, 热降级=$totalThermalThrottled, 周次待核=$totalWeekReviews, 钟点待核=$totalClockReviews, 数字待核=$totalNumberReviews）"
                         } else {
                             null
                         },
-                        statusMessage = "循环样本压测结束(非连续真录音): 耗时 ${totalElapsedSec}s · 轮次 $rounds · 分段 $totalVadSegments · 有效译文 $totalMtOk · 空VAD $totalEmptyVad · 空ASR $totalEmptyAsr · 空MT $totalEmptyMt · 周次待核 $totalWeekReviews · 钟点待核 $totalClockReviews · 编码音频 ${finalEncodedAudioMs / 1000}s · $thermalNote"
+                        statusMessage = "循环样本压测结束(非连续真录音): 耗时 ${totalElapsedSec}s · 轮次 $rounds · 分段 $totalVadSegments · 有效译文 $totalMtOk · 空VAD $totalEmptyVad · 空ASR $totalEmptyAsr · 空MT $totalEmptyMt · 周次待核 $totalWeekReviews · 钟点待核 $totalClockReviews · 数字待核 $totalNumberReviews · 编码音频 ${finalEncodedAudioMs / 1000}s · $thermalNote"
                     )
                 }
             } catch (t: Throwable) {
@@ -803,6 +843,9 @@ class MeetingStressTestService : Service() {
         private const val NOTIFICATION_ID = 9001
 
         fun start(context: Context) {
+            val micCaptureDisabled = (context.applicationContext as? BenchmarkDependenciesProvider)
+                ?.benchmarkDependencies?.isMicCaptureDisabled == true
+            if (!shouldAllowStressServiceStart(ACTION_START, micCaptureDisabled)) return
             val intent = Intent(context, MeetingStressTestService::class.java).setAction(ACTION_START)
             ContextCompat.startForegroundService(context, intent)
         }
@@ -831,3 +874,8 @@ internal fun decideStressMtAction(
 
 internal fun selectStressSpeechSegments(vadSegments: List<FloatArray>): List<FloatArray> =
     vadSegments.filter { it.isNotEmpty() }
+
+internal fun shouldAllowStressServiceStart(
+    action: String?,
+    micCaptureDisabled: Boolean
+): Boolean = action == MeetingStressTestService.ACTION_START && !micCaptureDisabled

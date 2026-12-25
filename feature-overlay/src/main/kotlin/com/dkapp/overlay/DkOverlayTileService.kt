@@ -55,6 +55,10 @@ class DkOverlayTileService : TileService() {
         super.onClick()
         val provider = application as? DailySessionDependenciesProvider
         val coord = provider?.dailySessionCoordinator
+        if (provider?.isMicCaptureDisabled == true) {
+            updateTileActive(active = false)
+            return
+        }
 
         val action = decideTileClickAction(
             canDrawOverlays = Settings.canDrawOverlays(this),

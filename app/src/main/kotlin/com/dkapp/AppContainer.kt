@@ -3,6 +3,7 @@ package com.dkapp
 import android.content.Context
 import com.dkapp.asr.CamppSpeakerEngine
 import com.dkapp.asr.GtcrnDenoiserEngine
+import com.dkapp.asr.Parakeet110mFp32AsrEngine
 import com.dkapp.asr.PianissimoAsrEngine
 import com.dkapp.asr.PiperTtsEngine
 import com.dkapp.asr.SenseVoiceAsrEngine
@@ -18,6 +19,7 @@ import com.dkapp.data.device.SystemMemoryProbe
 import com.dkapp.data.model.ModelRegistry
 import com.dkapp.data.prefs.AppPreferences
 import com.dkapp.data.repo.SessionRepository
+import com.dkapp.data.summary.SessionSummaryStore
 import com.dkapp.dictionary.DanishOcrAuxLexicon
 import com.dkapp.dictionary.DanishOcrLexiconSnapper
 import com.dkapp.dictionary.DanishProperNounSidecar
@@ -36,6 +38,8 @@ import com.dkapp.mt.HyMt3Engine
 import com.dkapp.mt.SpokenLanguage
 import com.dkapp.mt.XiaomiOcrEngine
 import com.dkapp.review.SessionSemanticSearchManager
+import com.dkapp.review.summary.OfflineMeetingSummaryCoordinator
+import com.dkapp.session.AndroidAudioFileImportRunner
 import com.dkapp.session.DailySessionCoordinator
 import com.dkapp.session.SessionEngineDependencies
 import kotlinx.coroutines.CoroutineScope
@@ -47,7 +51,10 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * 轻量纯 Kotlin 手动依赖容器（零 Hilt/KSP 注解摩擦，所有重型 C++ 模型均按需/懒加载）。
  */
-class AppContainer(context: Context) {
+class AppContainer(
+    context: Context,
+    val isMicCaptureDisabled: Boolean = BuildConfig.OFFLINE_NO_MIC_BUILD
+) {
     private val appContext = context.applicationContext
 
     val containerScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -57,7 +64,9 @@ class AppContainer(context: Context) {
     val activeSessionIdRef: AtomicReference<String?> = AtomicReference(null)
 
     val modelRegistry: ModelRegistry by lazy { ModelRegistry(appContext) }
-    val appPreferences: AppPreferences by lazy { AppPreferences(appContext) }
+    val appPreferences: AppPreferences by lazy {
+        AppPreferences(appContext, forceDisableAutoStartRecording = isMicCaptureDisabled)
+    }
     val database: DkAppDatabase by lazy { DkAppDatabase.getInstance(appContext) }
     val sessionRepository: SessionRepository by lazy {
         SessionRepository(appContext, database).apply {
@@ -69,6 +78,7 @@ class AppContainer(context: Context) {
 
     val vadEngine: SileroVadEngine by lazy { SileroVadEngine() }
     val asrEngine: PianissimoAsrEngine by lazy { PianissimoAsrEngine() }
+    val parakeet110mEngine: Parakeet110mFp32AsrEngine by lazy { Parakeet110mFp32AsrEngine() }
     val camppEngine: CamppSpeakerEngine by lazy { CamppSpeakerEngine() }
     val mtEngine: HyMt3Engine by lazy {
         HyMt3Engine().apply {
@@ -208,7 +218,9 @@ class AppContainer(context: Context) {
             lexiconEngine = lexiconEngine,
             xiaomiOcrEngine = xiaomiOcrEngine,
             vlmOcrPipeline = danishVlmOcrPipeline,
-            engineArbiter = engineArbiter
+            engineArbiter = engineArbiter,
+            parakeet110mEngine = parakeet110mEngine,
+            isMicCaptureDisabled = isMicCaptureDisabled
         )
     }
 
@@ -241,8 +253,35 @@ class AppContainer(context: Context) {
                     sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
                 },
                 engineArbiter = engineArbiter,
-                onActiveSessionChanged = { sid -> activeSessionIdRef.set(sid) }
+                onActiveSessionChanged = { sid -> activeSessionIdRef.set(sid) },
+                parakeet110mEngine = parakeet110mEngine,
+                isMicCaptureDisabled = isMicCaptureDisabled
             )
+        )
+    }
+
+    val audioFileImportRunner: AndroidAudioFileImportRunner by lazy {
+        AndroidAudioFileImportRunner(
+            context = appContext,
+            registry = modelRegistry,
+            preferences = appPreferences,
+            repository = sessionRepository,
+            vadEngine = vadEngine,
+            asrEngine = asrEngine,
+            parakeet110mEngine = parakeet110mEngine,
+            xAsrEngine = xAsrEngine,
+            senseVoiceEngine = senseVoiceEngine,
+            camppEngine = camppEngine,
+            mtEngine = mtEngine,
+            engineArbiter = engineArbiter,
+            onReleaseAuxiliaryEngines = {
+                gemmaEmbeddingEngine.unload()
+                xiaomiOcrEngine.unload()
+                releaseInactivePiperIfIdle()
+            },
+            onSessionImported = { sid ->
+                sessionSemanticSearchManager.triggerBackgroundIndexing(sid)
+            }
         )
     }
 
@@ -262,6 +301,22 @@ class AppContainer(context: Context) {
                 st.isRecordingActive && !st.isPaused
             },
             isExclusiveTaskActiveProvider = { engineArbiter.isExclusiveNonLiveActive() }
+        )
+    }
+    val sessionSummaryStore: SessionSummaryStore by lazy {
+        SessionSummaryStore(appContext.filesDir)
+    }
+    val offlineMeetingSummaryCoordinator: OfflineMeetingSummaryCoordinator by lazy {
+        OfflineMeetingSummaryCoordinator(
+            repository = sessionRepository,
+            registry = modelRegistry,
+            mtEngine = mtEngine,
+            engineArbiter = engineArbiter,
+            summaryStore = sessionSummaryStore,
+            releaseLiveEngines = { dailySessionCoordinator.releaseAllResidentEngines() },
+            threadsProvider = {
+                appPreferences.current().idleMtThreads.coerceIn(2, deviceProfile.maxAuxiliaryThreads)
+            }
         )
     }
     val wordbookRepository: WordbookRepository by lazy { WordbookRepository(database) }

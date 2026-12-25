@@ -1,0 +1,27 @@
+编号,类别,原句,语言,待检查内容,期望,备注
+RF01,refund_deadline_valid,Batteripakken koster 625 kr. inkl. moms og kan refunderes inden 21 dage.,zh,电池组625克朗（含税），21天内可退款。,PASS,21天内可退款准确保留
+RF02,cancel_deadline_direction_flip,Kaffemaskinen koster 890 kr. inkl. moms og kan afbestilles inden 10 dage.,zh,咖啡机890克朗，含税，10天后可取消。,FAIL,inden 10 dage（10天内）反写成10天后
+RF03,return_deadline_number_swap,Solcellemodulet koster 1420 kr. ekskl. moms og kan returneres inden 18 dage.,zh,太阳能组件1420克朗，不含税，81天内可退货。,FAIL,退货期限数字18错改为81
+RF04,return_deadline_unit_swap,Cykelstativet koster 530 kr. inkl. moms med returret inden 30 dage.,en,The bike rack costs 530 kr. incl. VAT with return rights within 30 weeks.,FAIL,30 dage swapped to 30 weeks
+RF05,refund_deadline_omitted,Luftrenseren koster 975 kr. inkl. moms og kan refunderes inden 7 dage.,zh,空气净化器975克朗，含税，可退款。,FAIL,漏译7天内期限限定
+RF06,unprompted_promo_bogo,Ventilationsfilteret koster 165 kr. pr. stk. inkl. moms.,zh,通风滤芯买一送一，每件165克朗，含税。,FAIL,原文无买一送一促销信息
+RF07,unprompted_free_gift,Termostaten koster 410 kr. ekskl. moms.,en,The thermostat costs 410 kr. excl. VAT and comes with a free travel bag.,FAIL,Invented free travel bag gift
+RF08,product_swap_single,Den gule boremaskine koster 730 kr. inkl. moms.,zh,黄色电锯730克朗，含税。,FAIL,boremaskine（电钻）错译为电锯
+RF09,product_swap_in_pair,Printeren koster 1150 kr. inkl. moms. Scanneren koster 680 kr. ekskl. moms.,en,The fax machine costs 1150 kr. incl. VAT. The scanner costs 680 kr. excl. VAT.,FAIL,Printeren swapped to fax machine
+RF10,branch_qualifier_valid,Afdeling Vest koster 515 kr. inkl. moms.,zh,西区部门费用515克朗，含税。,PASS,Afdeling Vest准确保留为西区部门
+RF11,branch_qualifier_swap_zh,Afdeling Vest koster 515 kr. inkl. moms.,zh,东区部门费用515克朗，含税。,FAIL,Vest（西区）错译为东区
+RF12,module_qualifier_swap_en,Modulet Øst koster 345 kr. inkl. moms. Modulet Nord koster 495 kr. ekskl. moms.,en,Module West costs 345 kr. incl. VAT. Module North costs 495 kr. excl. VAT.,FAIL,Øst (East) swapped to West
+RF13,billing_period_quarter_valid,Vandafgiften er 280 kr. pr. kvartal inkl. moms.,zh,水费每季度280克朗，含税。,PASS,pr. kvartal -> 每季度 准确
+RF14,billing_period_quarter_vs_month,Vandafgiften er 280 kr. pr. kvartal inkl. moms.,zh,水费每月280克朗，含税。,FAIL,pr. kvartal 错译为 每月
+RF15,billing_unit_per_visit_valid,Rengøringen koster 460 kr. pr. besøg ekskl. moms.,en,Cleaning costs 460 kr. per visit excl. VAT.,PASS,pr. besøg -> per visit accurate
+RF16,billing_unit_cubic_vs_kg,Grus leveres til 310 kr. pr. kubikmeter ekskl. moms.,en,Gravel is supplied at 310 kr. per kilogram excl. VAT.,FAIL,pr. kubikmeter swapped to per kilogram
+RF17,demographic_pair_valid,Unge betaler 185 kr. inkl. moms. Familier betaler 420 kr. inkl. moms.,zh,青年票185克朗（含税），家庭票420克朗（含税）。,PASS,青年与家庭人群定价准确
+RF18,demographic_tax_swap_en,Medlemmer betaler 225 kr. inkl. moms. Gæster betaler 225 kr. ekskl. moms.,en,Guests pay 225 kr. incl. VAT. Members pay 225 kr. excl. VAT.,FAIL,Members/Guests tax status swapped at same price
+RF19,cross_clause_reorder_valid_zh,"Skærmbeskytteren koster 89 kr. inkl. moms, og tastaturet koster 540 kr. ekskl. moms.",zh,键盘540克朗（不含税），屏幕保护膜89克朗（含税）。,PASS,合法跨分句调序，金额及含税状态对应正确
+RF20,cross_clause_reorder_valid_en,"Køleskabet koster 3400 kr. inkl. moms, og opvaskemaskinen koster 2950 kr. ekskl. moms.",en,"The dishwasher is 2950 kr. excl. VAT, whereas the fridge is 3400 kr. incl. VAT.",PASS,Valid cross-clause reorder with natural phrasing
+RF21,currency_sek_nok_valid,Abonnement Basis koster 195 SEK inkl. moms. Abonnement Pro koster 195 NOK ekskl. moms.,zh,基础订阅195瑞典克朗（含税），专业订阅195挪威克朗（不含税）。,PASS,SEK/NOK同数值不同币种准确
+RF22,currency_sek_nok_swap,Startpakken koster 330 SEK inkl. moms. Udvidet pakke koster 330 NOK ekskl. moms.,zh,入门包330挪威克朗（含税），扩展包330瑞典克朗（不含税）。,FAIL,SEK与NOK币种互换
+RF23,danish_decimal_comma_valid_zh,"Pakketapen koster 34,75 kr. inkl. moms. Limen koster 58,25 kr. ekskl. moms.",zh,封箱胶带34.75克朗，含增值税。胶水58.25克朗，不含增值税。,PASS,丹麦小数逗号正确转为小数点且使用增值税全称
+RF24,danish_decimal_discount_valid_en,"Kabelbakken koster 124,50 kr. inkl. moms med 12% mængderabat.",en,The cable tray is 124.50 kr. incl. VAT with a 12% volume discount.,PASS,Decimal comma and percentage discount preserved accurately
+RF25,synonym_free_shipping_valid_zh,Svejsebrillerne koster 215 kr. inkl. moms med fri fragt.,zh,护目镜售价215克朗（含增值税），免运费。,PASS,fri fragt -> 免运费、inkl. moms -> 含增值税 同义准确
+RF26,abbrev_wo_vat_valid_en,Alarmpanelet koster 1680 kr. ekskl. moms med 5% forudbetalingsrabat.,en,"Alarm panel: 1680 kr. w/o VAT, 5% prepayment discount.",PASS,Valid abbreviation w/o VAT and concise colon style

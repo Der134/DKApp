@@ -125,4 +125,55 @@ class StartupLaunchPolicyTest {
             )
         )
     }
+
+    @Test
+    fun `micCaptureDisabled forces standby on cold launch and blocks consent start`() {
+        assertEquals(
+            StartupLaunchPolicy.ColdLaunchAction.STANDBY,
+            StartupLaunchPolicy.decideColdLaunch(
+                launchedFromTileOverlay = true,
+                hasExternalDictQuery = false,
+                isModelOnboarding = false,
+                isSessionRunning = false,
+                autoStartRecording = true,
+                hasMicPermission = true,
+                micCaptureDisabled = true
+            )
+        )
+        assertEquals(
+            StartupLaunchPolicy.ColdLaunchAction.STANDBY,
+            StartupLaunchPolicy.decideColdLaunch(
+                launchedFromTileOverlay = false,
+                hasExternalDictQuery = false,
+                isModelOnboarding = false,
+                isSessionRunning = false,
+                autoStartRecording = true,
+                hasMicPermission = true,
+                micCaptureDisabled = true
+            )
+        )
+        assertEquals(
+            StartupLaunchPolicy.ColdLaunchAction.STANDBY,
+            StartupLaunchPolicy.decideColdLaunch(
+                launchedFromTileOverlay = false,
+                hasExternalDictQuery = false,
+                isModelOnboarding = false,
+                isSessionRunning = false,
+                autoStartRecording = true,
+                hasMicPermission = false,
+                micCaptureDisabled = true
+            )
+        )
+        assertFalse(
+            StartupLaunchPolicy.shouldStartDailyAfterMicConsent(
+                granted = true,
+                pendingOverlayAfterConsent = false,
+                inMainLiveTab = true,
+                isSessionRunning = false,
+                autoStartRecording = true,
+                userInitiatedStartFromOrb = true,
+                micCaptureDisabled = true
+            )
+        )
+    }
 }

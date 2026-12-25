@@ -31,12 +31,23 @@ class MediaProjectionConsentActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val provider = application as? DailySessionDependenciesProvider
+        if (!shouldAllowAudioForegroundLaunch(provider?.isMicCaptureDisabled == true)) {
+            provider?.dailySessionCoordinator?.onMediaProjectionConsentDenied()
+            finish()
+            return
+        }
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 
     companion object {
         fun launch(context: Context) {
+            val provider = context.applicationContext as? DailySessionDependenciesProvider
+            if (!shouldAllowAudioForegroundLaunch(provider?.isMicCaptureDisabled == true)) {
+                provider?.dailySessionCoordinator?.onMediaProjectionConsentDenied()
+                return
+            }
             val intent = Intent(context, MediaProjectionConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

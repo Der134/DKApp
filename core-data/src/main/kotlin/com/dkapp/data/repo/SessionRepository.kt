@@ -341,6 +341,53 @@ class SessionRepository(
         entity
     }
 
+    /**
+     * C14a：创建离线导入音频会话（零 DB schema 变更，复用 IMPORTED / FILE 常量，并在会话目录保存 import_meta.json 指纹）。
+     */
+    suspend fun createImportedSession(
+        sessionId: String,
+        audioFile: File,
+        audioSha256Hex: String,
+        durationMs: Long,
+        title: String,
+        sourceLang: String = "da",
+        targetLang: String = "zh",
+        glossarySnapshotJson: String = "[]",
+        originalFileName: String? = null
+    ): SessionEntity = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val safeTitle = title.trim().ifEmpty { "导入音频" }
+        val entity = SessionEntity(
+            id = sessionId,
+            mode = SessionModes.IMPORTED,
+            audioSource = AudioSources.FILE,
+            title = safeTitle,
+            createdAt = now,
+            endedAt = null,
+            durationMs = durationMs.coerceAtLeast(0L),
+            audioPath = audioFile.absolutePath,
+            glossarySnapshotJson = glossarySnapshotJson,
+            sourceLang = sourceLang,
+            targetLang = targetLang
+        )
+        sessionDao.upsertSession(entity)
+        try {
+            val metaDir = File(appContext.filesDir, "sessions/$sessionId").apply { mkdirs() }
+            val metaJson = org.json.JSONObject()
+                .put("sessionId", sessionId)
+                .put("audioSha256", audioSha256Hex.lowercase(Locale.US))
+                .put("originalFileName", originalFileName ?: audioFile.name)
+                .put("sizeBytes", audioFile.length())
+                .put("audioPath", audioFile.absolutePath)
+                .put("importedAtMs", now)
+            File(metaDir, "import_meta.json").writeText(metaJson.toString(2), Charsets.UTF_8)
+        } catch (t: Throwable) {
+            runCatching { sessionDao.deleteSessionById(sessionId) }
+            throw t
+        }
+        entity
+    }
+
     suspend fun getSession(sessionId: String): SessionEntity? = sessionDao.getSessionById(sessionId)
 
     suspend fun finishSession(sessionId: String, durationMs: Long) {
@@ -410,6 +457,33 @@ class SessionRepository(
     }
 
     suspend fun listUtterances(sessionId: String): List<UtteranceEntity> = utteranceDao.listUtterances(sessionId)
+
+    suspend fun countUtterances(sessionId: String): Int = utteranceDao.countBySession(sessionId)
+
+    fun deleteImportedSessionMetaIfExists(sessionId: String): Boolean = runCatching {
+        val sessionsRoot = File(appContext.filesDir, "sessions").canonicalFile
+        val sessionDir = File(sessionsRoot, sessionId)
+        val sessionDirPath = sessionDir.toPath()
+        if (java.nio.file.Files.isSymbolicLink(sessionDirPath)) return@runCatching false
+        val canonicalSessionDir = sessionDir.canonicalFile
+        if (canonicalSessionDir.parentFile != sessionsRoot) return@runCatching false
+
+        val metaFile = File(canonicalSessionDir, "import_meta.json")
+        var deletedAny = false
+        if (metaFile.exists() && !java.nio.file.Files.isSymbolicLink(metaFile.toPath())) {
+            val canonicalMeta = metaFile.canonicalFile
+            if (canonicalMeta.parentFile == canonicalSessionDir && canonicalMeta.isFile) {
+                deletedAny = canonicalMeta.delete()
+            }
+        }
+        if (canonicalSessionDir.exists() && canonicalSessionDir.isDirectory) {
+            val remaining = canonicalSessionDir.listFiles()
+            if (remaining != null && remaining.isEmpty()) {
+                canonicalSessionDir.delete()
+            }
+        }
+        deletedAny
+    }.getOrDefault(false)
 
     suspend fun listPendingUtterances(sessionId: String): List<UtteranceEntity> =
         utteranceDao.listUtterancesByTranslationState(sessionId, TranslationStates.PENDING)

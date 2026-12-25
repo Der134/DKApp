@@ -350,4 +350,26 @@ class BenchmarkFalsePassAuditTest {
         assertEquals(1600, kept[0].size)
         assertEquals(800, kept[1].size)
     }
+
+    @Test
+    fun b2_stressServiceRefusesStartWhenMicCaptureDisabled() {
+        assertFalse(
+            shouldAllowStressServiceStart(
+                action = MeetingStressTestService.ACTION_START,
+                micCaptureDisabled = true
+            )
+        )
+        assertTrue(
+            shouldAllowStressServiceStart(
+                action = MeetingStressTestService.ACTION_START,
+                micCaptureDisabled = false
+            )
+        )
+        assertFalse(
+            shouldAllowStressServiceStart(
+                action = MeetingStressTestService.ACTION_STOP,
+                micCaptureDisabled = false
+            )
+        )
+    }
 }
